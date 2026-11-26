@@ -1,0 +1,58 @@
+# post-wayland
+
+Working name (no codename yet) for a persistent, reattachable GUI session system written in Rust. Think tmux/Rex for graphical apps: apps run in an always-on **session host**; any number of **viewers** (Linux shell, Windows, macOS, browser, mobile) attach and detach, locally or over the internet. The end goal is a Linux desktop with **no Wayland in its core**, reached in stages.
+
+Status: planning is done; no code yet. **Next step: Stage 0 spike** (throwaway): Smithay headless compositor + per-window hardware encode + quinn QUIC + winit viewer, measured under netem at 50/150 ms RTT.
+
+## Read these first
+
+- `docs/plan.md` — architecture, components, key decisions, 8 stages with test and performance gates, budgets, risks, migration path. Snapshot of the canonical plan doc.
+- `docs/design-notes.md` — the reasoning behind the plan: Wayland research, design principles, app protocol sketch, cross-platform approach, Rust crate choices, shared SDK offerings.
+- Canonical plan (live, editable): https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC. It's a Claude Docs doc, so read or edit it with the Claude Docs connector tools, not web fetch. If it and `docs/plan.md` disagree, the live doc wins; refresh the snapshot.
+
+## Non-negotiable design rules
+
+1. **Hosts implement 100% of the core; apps use any subset.** No per-feature protocol extensions. The whole protocol is versioned as a unit, with a conformance suite.
+2. **Apps never see the transport.** No file descriptors, paths or platform types in the protocol. Keys are W3C `KeyboardEvent.code`, clipboard is MIME types, geometry is logical pixels plus scale.
+3. **Legacy is wrapped by a bridge, never added to the core.** Bridges are out-of-process clients of the app protocol (AP). The host core contains no Wayland or X11 code.
+4. **Spec first.** The protocol is a language-neutral schema; Rust and C bindings are generated from it. The app library and SDKs expose a stable C ABI (cbindgen).
+5. Apps always connect to a host on the same machine. Remoting is host↔viewer only. The host does not composite; viewers do, and viewers draw window chrome.
+6. Our reference viewers are built only on the public viewer SDK.
+
+## Dependencies are not black boxes
+
+Assume any integrated component that isn't bespoke to this project (Smithay, quinn, encoders/decoders, wgpu, AccessKit, libinput, PipeWire, etc.) may have improvements or optimisations we can make. In practice:
+
+- Profile through dependencies, not just our own code. Tracing spans and Tracy captures should cover their hot paths too.
+- When a dependency is the bottleneck or missing something, fix it at the source rather than working around it: carry the change as a fork via `[patch.crates-io]` (pinned git rev), and open an upstream PR.
+- Log every finding, patch and upstream PR in `docs/upstream.md` (what, why, measured gain, upstream status), so forks never become silent permanent divergence.
+- Prefer upstreaming over long-lived forks; a fork is a temporary carrying cost, not an architecture.
+
+## Wayland-free gate
+
+No crate in `host/`, `proto/`, `sdk/` (and later the shell kit and default-install viewers) may depend on `wayland-*` crates or Smithay's Wayland frontend. Enforce with a `cargo-deny` ban from Stage 1 onward. The Wayland bridge and the Linux guest viewer are the only exceptions.
+
+## Planned workspace layout
+
+```
+proto/            schema + codegen
+lib/              libap: app library (Rust core, C ABI)
+host/             session host (Wayland bridge runs as a separate process)
+transport/        QUIC, encoding, bandwidth adaptation
+sdk/viewer/       viewer SDK (Rust + C ABI)
+sdk/shell/        shell kit for bare-metal Linux viewers
+crates/           codec, keymap, clipmap, a11y-wire
+bridges/          wayland, x11, windows, macos
+viewers/          reference-{linux,windows,macos,web}
+testkit/          headless host, fakes, netem harness, golden images, conformance
+```
+
+## The user's preferences
+
+- Keep integration dead simple. Legacy should die or be wrapped in a translation layer rather than grow the protocol or base system.
+- The aim is to remove Wayland completely, while giving Hyprland and other compositors a smooth, reversible migration path (see "Migration path" in the plan).
+- Build in Rust. Test with VMs for cross-OS and multi-machine work, but most testing should run in fast layers that need no VM.
+
+## Environment
+
+Developer machine: Arch Linux (Omarchy, Hyprland desktop), cargo 1.99. macOS testing requires Apple hardware (Tart VMs). Performance numbers only count from bare-metal runners, never shared CI VMs.

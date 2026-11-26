@@ -1,0 +1,431 @@
+# Post-Wayland Display Stack — Architecture & Staged Plan
+
+> Snapshot of the canonical doc, taken 2026-11-26: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC (read or edit it with the Claude Docs connector). If they differ, the live doc wins. The doc's two drawn diagrams appear here as ASCII.
+
+## Summary
+
+We build a persistent, reattachable GUI session system in Rust that ends with a Linux desktop containing no Wayland code in its core. Apps keep running in an always-on **session host**; any number of **viewers** (desktop, laptop, phone, browser, bare-metal Linux shell) attach and detach, locally or over the internet. This is tmux/Rex for graphical apps.
+
+The plan has 8 stages. Each ends when its exit criteria pass, not on a date. Wayland is used early as scaffolding (Smithay, existing apps) and removed step by step: first from the host core (Stage 1), then from the local display path (Stage 5), then from the X11 path and the default install (Stage 7).
+
+**Definition of "Wayland-free"** (all must hold, checked in CI where possible):
+
+1. No crate in host, app library, viewer SDK or shell kit depends on any `wayland-*` crate or Smithay's Wayland frontend. Enforced by a `cargo-deny` ban.
+2. A bare-metal Linux machine boots from a login manager straight into our shell viewer. No Wayland compositor runs anywhere in the stack.
+3. X11 apps run through a direct X11 bridge, not through XWayland.
+4. Every first-party app and the agreed top-N app corpus run natively on the app protocol.
+5. The Wayland bridge is an optional, separately shipped package. Removing it breaks nothing except unported Wayland apps.
+
+Out of scope for "Wayland-free": guest viewers running inside someone else's desktop (a viewer window inside Hyprland or GNOME is a Wayland client, in the same way the macOS viewer is a Cocoa app).
+
+## Architecture overview
+
+```
+ Native apps                 Legacy Wayland apps          X11 apps
+ (SDL, winit, GTK, Qt        (unported long tail)         (xterm, Motif, Wine games)
+  via libap)                        │ Wayland                    │ X11
+      │                             ▼                            ▼
+      │                      Wayland bridge  [legacy]     X11 bridge  [legacy]
+      │ AP (local)           Smithay, separate process    XWayland until Stage 7,
+      │                      opt-in package from Stage 7  then Xvfb + XComposite
+      │                             │ AP                         │ AP
+      ▼                             ▼                            ▼
+ ┌──────────────────────────────────────────────────────────────────────────┐
+ │ SESSION HOST — always on, holds all state, encodes per window/viewer,     │
+ │ never composites                                                          │
+ │ [Window state] [A11y trees] [Clipboard] [Permissions] [Persistence] [Encoders] │
+ └──────────────────────────────────────────────────────────────────────────┘
+      │ Local VP                    │ Remote VP: QUIC, encrypted, encoded per window
+      │ (GPU buffer handles)        ├──────────────┬───────────────┬──────────────┐
+      ▼                             ▼              ▼               ▼              ▼
+ Linux shell                  Linux guest     Windows + Mac     Browser         Mobile
+ no compositor (Stage 5)      inside a        native windows    WASM, WebCodecs iOS, Android
+                              desktop (St. 1) (Stage 4)         (Stage 4)       (Stage 4–6)
+```
+
+Every app reaches the host through the app protocol (AP), directly or via a bridge process; every viewer reaches it through the viewer protocol (VP), locally with GPU buffer handles or remotely over QUIC. Input, clipboard and accessibility data flow back up the same connections.
+
+## Components
+
+There are two protocols and seven Rust deliverables. Each deliverable is a crate group in one workspace, and our own reference viewers are built only on the public SDK.
+
+| Component | What it does | Built on | Wayland in it? |
+| --- | --- | --- | --- |
+| **App protocol (AP)** | The spec apps speak to the host: about a dozen messages (windows, frames, input, attachment state, metadata, a11y, clipboard, capabilities). Defined in a language-neutral schema. | Schema + codegen | Never |
+| **Viewer protocol (VP)** | The spec viewers speak to the host. Two transports with identical semantics: local (socket + GPU buffer handles) and remote (QUIC + encoded streams). | Schema + codegen | Never |
+| **Host** | Always-on session server. Holds window state, metadata, a11y trees, clipboard, permissions and persistence. Arbitrates focus and input across viewers. Encodes per window, per viewer. Does not composite. | calloop, quinn, rustls, codec crate | Never (bridges are separate processes) |
+| **App library (libap)** | What apps and toolkits link against. Stable C ABI via cbindgen, plus a Rust crate. Hides IPC and buffer sharing (dmabuf / D3D shared textures / IOSurface). | Rust + C ABI | Never |
+| **Viewer SDK** | Everything every viewer needs: connection and auth, state mirror, hardware decode, input translation, clipboard sync, native-window-per-remote-window, a11y passthrough. C ABI too. | winit, wgpu, AccessKit, codec crate | Never |
+| **Shell kit** | For viewers that drive bare-metal Linux displays: DRM/KMS output, libinput, scene graph, damage tracking, layout primitives (tiling, floating, scrolling), lock, idle, HDR. | Smithay backend modules with its Wayland frontend feature disabled, libinput, libseat | Never |
+| **Bridges** | Separate processes that look like AP clients to the host. Wayland bridge (Smithay compositor), X11 bridge, later Windows and macOS native-app bridges. | Smithay, xwayland-satellite (early), Xvfb + XComposite (late) | Wayland bridge only, opt-in |
+| **Testkit** | Headless host, scripted fake apps and viewers, netem harness, golden-image diffing, conformance suite, perf harness. Shipped for third parties. | Rust | Never |
+
+Shared standalone crates: `codec` (one API over NVENC, VA-API, VideoToolbox, Media Foundation, WebCodecs), `keymap` (W3C codes, xkb, Windows virtual keys, macOS key codes), `clipmap` (MIME, UTI, Windows formats), `a11y-wire` (tree diff and serialization).
+
+## Key architecture decisions
+
+These decisions are fixed from Stage 1. Changing one later means a new protocol version.
+
+| # | Decision | Why |
+| --- | --- | --- |
+| 1 | Apps always connect to a host on the **same machine**. Remoting happens only between host and viewer. | Zero-copy locally, one place for encoding, no X11-style network transparency in the app API. |
+| 2 | The host **does not composite**. Viewers composite their own layout. | Each viewer has a different screen, DPI and input. The host stays small and stable. |
+| 3 | **Bridges are out-of-process AP clients.** | The host core never contains Wayland or X11 code, and a bridge crash never takes the host down. |
+| 4 | **Viewers draw window chrome.** Apps send title, icon, actions. | Native-looking chrome on every OS, and the client-side vs server-side decoration debate disappears. |
+| 5 | **Per-window encoding**, not whole-desktop. | Viewers can rearrange windows, and each window gets the right codec (lossless for text, video codecs for motion). |
+| 6 | **Whole-protocol versioning**, no extensions. Hosts implement 100% of a version; apps use any subset. | Prevents Wayland-style fragmentation. |
+| 7 | **No file descriptors, paths or platform types in the protocol.** Keys are W3C codes, clipboard is MIME types, geometry is logical pixels plus scale. | OS-neutral from day one. |
+| 8 | **Capabilities are a fixed list per version** (screen capture, global shortcut, notify, file pick). | Stops the capability mechanism becoming an extension system. |
+| 9 | **Local VP passes GPU buffer handles; remote VP encodes.** Same messages either way. | Local performance must match a Wayland compositor (see budgets). |
+| 10 | **Spec first.** The schema is the source of truth; Rust and C bindings are generated. | Third parties can implement either side without reading our code. |
+
+## Roadmap overview
+
+Wayland footprint per layer (● present, ◯ removed at this stage, · already gone):
+
+| Stage | Delivers | Host core | Local display | X11 path | Default install |
+| --- | --- | --- | --- | --- | --- |
+| 0 — Spike | Prove remote GUI feels good at 150 ms RTT | ● | ● | ● | ● |
+| **1 — Foundations** | Specs, host core, Wayland bridge as separate process | **◯** | ● | ● | ● |
+| 2 — Session semantics | Persistence, multi-viewer, device security | · | ● | ● | ● |
+| 3 — Native app protocol | libap with C ABI; SDL and winit backends; local VP | · | ● | ● | ● |
+| 4 — Cross-platform viewers | Windows, macOS and browser viewers | · | ● | ● | ● |
+| **5 — Local path and shell** | Boot into our shell on bare metal; parity with Hyprland | · | **◯** | ● | ● |
+| 6 — Ecosystem | GTK, Qt, Chromium, Flutter backends; 90% corpus native | · | · | ● | ● |
+| **7 — Wayland removal** | Direct X11 bridge; Wayland bridge becomes opt-in | · | · | **◯** | **◯** |
+
+Wayland is removed at three points: from the host core in Stage 1, from the local display path in Stage 5, and from the X11 path and default install in Stage 7. Stages 2 to 4 and 6 add capability without changing the footprint.
+
+## Migration path for existing compositors
+
+Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each compositor can move over in four optional steps, and users can move one app at a time, in either direction.
+
+**The main lever is `WAYLAND_DISPLAY`.** The Wayland bridge exposes an ordinary Wayland socket. Launch an app with `WAYLAND_DISPLAY` pointing at it (wrapped as `hostrun firefox`, or a per-app toggle in desktop entries) and the app runs inside the host instead of the compositor. Remove the variable to move it back. The app itself never knows.
+
+| Step | What the compositor changes | What users get | Available from |
+| --- | --- | --- | --- |
+| 1. Coexist | **Nothing.** Our guest viewer is a normal Wayland client and shows each host window as its own toplevel. | Opted-in apps survive compositor crashes, logouts and config reloads, and are reachable from a laptop, phone or browser. Window rules, workspaces and tiling still apply. | Stage 2 |
+| 2. Integrate | Links the viewer SDK, first as a Hyprland plugin we can write ourselves, later upstream. Host windows become first-class surfaces via local VP, zero-copy. | No guest-viewer hop: native latency, and animations and effects on host windows. | Stage 3 |
+| 3. Become a viewer | Hands its app-facing Wayland server to our bridge. Keeps its layout engine, config, keybinds, animations, IPC (`hyprctl`) and renderer backend. Keeps a small shell-only Wayland server for bars, launchers and lock screens. | Every app is persistent and remote-reachable by default. The compositor drops its portal backend, XWayland and clipboard code. | Stage 6 |
+| 4. Go native (optional) | Replaces shell-only Wayland clients (waybar, launchers, lock) with the shell kit's widget API, and optionally adopts shell kit backends. | A Wayland-free desktop that still looks and behaves like Hyprland. | Stage 7 |
+
+**What we must ship for this to feel seamless:**
+
+1. **A faithful guest viewer.** `app_id`, title, dialog parents, popup positioning, fractional scale, input methods and cursor shapes must match running the app directly, because Hyprland window rules match on class and title.
+2. **Clipboard and drag-and-drop across the boundary** between apps running directly in the compositor and apps in the host.
+3. **A portal backend** (`xdg-desktop-portal-<ours>`) that serves screen sharing, screenshots and global shortcuts through host capabilities, so legacy apps work whichever side they run on.
+4. **Reversibility everywhere:** per-app opt-in and opt-out, a global toggle, and uninstalling the host returns a plain Hyprland setup.
+5. **Two SDK routes:** Rust for Smithay-based compositors (niri, COSMIC), C ABI for C and C++ compositors (Hyprland, sway and other wlroots compositors, KWin, Mutter).
+
+**How the bridge maps common Wayland protocols:**
+
+| Wayland protocol | In the new model |
+| --- | --- |
+| xdg-shell (toplevels, popups) | Windows and popups |
+| linux-dmabuf, wl_shm | Frame submit |
+| xdg-decoration | Viewer-drawn chrome |
+| fractional-scale, viewporter | Scale in configure events |
+| text-input, input-method | Text input events |
+| Data device, primary selection | Clipboard broker |
+| Screencopy, screencast portal | `screen_capture` capability |
+| Global shortcuts portal | `global_shortcut` capability |
+| xdg-session-management | Host persistence |
+| idle-inhibit | Window metadata hint |
+| foreign-toplevel (taskbars) | Viewer API (the viewer already knows every window) |
+| layer-shell (bars, launchers) | Stays with the compositor in steps 1–3; shell kit widget API in step 4 |
+
+**Testing the migration:**
+
+- **Nested compositor CI:** Hyprland, sway, niri, KDE and GNOME run headless or nested, each with the guest viewer. Scripts check window-rule matching, popup placement, input methods, clipboard and drag-and-drop in both directions, and portal screen sharing.
+- **Compositor crash test:** kill the compositor; host apps survive and reappear when it restarts.
+- **Round-trip test:** move an app into the host and back; window rules and app state are preserved.
+- **Version matrix:** pin and test the last two releases of each compositor, since Hyprland in particular moves fast.
+- **Performance:** step 1 adds at most 2 ms p99 locally over running the app directly; step 2 must meet the 0.5 ms local budget.
+
+**Plan change:** step 2 needs local VP before the shell exists, so the local VP transport moves from Stage 5 to Stage 3. Start talking to compositor maintainers at Stage 1 by sharing the draft specs, but don't depend on them: the guest viewer and a Hyprland plugin need no upstream approval.
+
+## Stage 0 — Spike (throwaway)
+
+**Goal:** prove that remote GUI with per-window encoding feels good enough over a realistic network before anything else is built. All code here is thrown away.
+
+**Build:** a single process. Smithay headless compositor, per-window hardware encode, quinn QUIC, and a winit viewer on Linux. No protocol spec, no auth.
+
+**Prove it works:**
+
+- `foot`, `gtk4-demo`, Firefox and a 1080p video render correctly in the viewer.
+- Keyboard, mouse and scroll input reach the right window.
+- Kill the viewer and reconnect: apps are still running and the picture returns.
+
+**Prove it performs** (on LAN, and in netem namespaces at 50 ms and 150 ms RTT with 1% loss):
+
+- Glass-to-glass latency for typing, scrolling and dragging (see Performance budgets for method).
+- Bandwidth while idle, typing, scrolling text, and playing video.
+- Host CPU and GPU per window, and encode time per frame.
+
+**Exit criteria:** typing and scrolling at 150 ms RTT are judged usable by everyone on the team in a blind A/B against a local terminal and browser. All measurements are recorded as the baselines that set the final budgets.
+
+**Kill or pivot:** if typing at 150 ms is unusable even with a locally drawn cursor, stop and evaluate scene-level remoting (text and layout sent to the viewer) before Stage 1.
+
+**Wayland status:** fully dependent (Smithay compositor, Wayland apps only).
+
+## Stage 1 — Foundations
+
+**Goal:** the real architecture, with Wayland pushed out of the host core on day one.
+
+**Build:**
+
+- AP v0 and VP v0 schemas, plus codegen for Rust and C.
+- Host core: window model, AP server, VP server (remote transport only), per-window encoder pipeline.
+- **Wayland bridge as a separate process** that speaks AP to the host. Existing Wayland apps run through it.
+- Reference windowed viewer for Linux (a guest window on an existing desktop), built on a first cut of the viewer SDK.
+- Testkit v0: headless host, fake app, fake viewer, netem harness, golden-image diffing, CI perf harness.
+
+**Prove it works:**
+
+- Conformance suite v0 passes against the host: every AP and VP message, every state transition.
+- Golden-image tests: a fixed set of Wayland apps rendered through bridge, host and fake viewer match reference screenshots.
+- Protocol parsers fuzzed with `cargo-fuzz` in CI.
+- `cargo-deny` gate: no `wayland-*` crate in `host/`, `proto/` or `sdk/`.
+
+**Prove it performs:**
+
+- Re-run the Stage 0 benchmarks. The out-of-process bridge adds at most 1 ms p99 over the Stage 0 monolith.
+- Perf CI on dedicated bare-metal runners; any p95 regression over 5% fails the build.
+
+**Exit criteria:** conformance and golden tests are green, the `cargo-deny` gate is enforced, and Stage 0 performance is matched within the 1 ms bridge allowance.
+
+**Wayland status:** removed from host core. Still used by the bridge and by the guest viewer.
+
+## Stage 2 — Session semantics
+
+**Goal:** the product promise. Sessions survive anything short of a host reboot, several viewers can attach at once, and access is secure from anywhere.
+
+**Build:**
+
+- Attachment states (live, throttled, detached) and session persistence across viewer crashes and network loss.
+- Multi-viewer: per-viewer focus and input seats, input-conflict rules, sizing policy (mirror vs independent layout).
+- Clipboard broker and capability/permission broker.
+- Device identity: per-device keys, pairing, view-only vs control roles, revocation, end-to-end encryption.
+- Connection migration: survive IP changes (Wi-Fi to mobile) without a visible reconnect.
+
+**Prove it works:**
+
+- **Chaos tests:** kill the viewer mid-frame, kill a bridge, drop the network for 5 s / 60 s / 1 h, change IP mid-session. Apps must survive every case.
+- **Multi-viewer scripts:** two viewers at different sizes typing into the same session, focus handoff, conflicting input.
+- **Security:** unpaired device rejected, revoked key rejected mid-session, view-only device cannot inject input. Fuzz the auth handshake. External review of the crypto design before Stage 2 exits.
+- **Soak:** 72-hour session with scripted activity and repeated attach/detach.
+
+**Prove it performs:**
+
+- Reattach to first full frame: within the budget on LAN and at 150 ms RTT.
+- Detached session costs near-zero host CPU and no encoding.
+- Memory over the 72-hour soak is flat (no growth trend).
+- Network migration causes no input loss and no reconnect dialog.
+
+**Exit criteria:** all chaos, security and soak tests pass, and the reattach, idle-cost and memory budgets are met.
+
+**Wayland status:** unchanged from Stage 1.
+
+## Stage 3 — Native app protocol
+
+**Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.
+
+**Build:**
+
+- libap: the app library with a stable C ABI (cbindgen) and a Rust crate.
+- Toolkit backends for **SDL** and **winit** (both Rust-reachable, together covering many games and Rust apps).
+- Accessibility via AccessKit, published with `publish_a11y`.
+- Two or three first-party native apps (for example a terminal and a demo app) to dogfood the API.
+- **Local VP transport** (Unix socket plus dmabuf handles, no encoding), moved here from Stage 5 so compositors can integrate early (see Migration path).
+- Guest viewer and portal backend hardened for migration step 2, plus a Hyprland plugin prototype.
+
+**Prove it works:**
+
+- Conformance suite extended to libap: every message, every error path.
+- The same SDL and winit test apps run both natively and through the Wayland bridge, with identical golden images.
+- ABI checks: `cargo-semver-checks` on the Rust crate and an ABI diff on the C header in CI. Any unplanned break fails the build.
+- An accessibility tree round-trip test: a published tree arrives intact at a fake viewer.
+
+**Prove it performs:**
+
+- Native vs bridged, side by side, for the same app: latency, host CPU, memory and bandwidth. Native must be equal or better on every metric.
+- Zero-copy check: on the local path, no CPU copy of frame data (verified with counters in the host).
+
+**Exit criteria:** conformance and ABI checks are green, native beats or matches bridged on every metric, and libap v1 is frozen.
+
+**Wayland status:** native apps carry zero Wayland. Legacy apps still use the bridge.
+
+## Stage 4 — Cross-platform viewers
+
+**Goal:** reach a Linux session from Windows, macOS and a browser, with every remote window behaving like a native one.
+
+**Build:**
+
+- Viewer SDK v1 with platform layers for Windows (windows-rs) and macOS (objc2).
+- Reference viewers for Windows, macOS and web (Rust to WASM for logic, WebTransport and WebCodecs for transport and decode).
+- Native window per remote window, viewer-drawn native chrome, `actions` metadata mapped to the macOS menu bar and Windows jump lists.
+- Input mapping (Cmd/Ctrl, Option/Alt, input methods) and clipboard type mapping via the `keymap` and `clipmap` crates.
+- Mobile viewers (iOS, Android) may start here or slip to Stage 6.
+
+**Prove it works:**
+
+- **VM matrix in CI:** Windows 11 VMs and macOS VMs (Tart on Apple Silicon), each running the viewer against a Linux host, driven by scripted golden-image tests.
+- **Input mapping tables:** every shortcut and modifier combination is tested per OS against expected key events at the app.
+- **Clipboard round-trips:** text, rich text, images and files in both directions on each OS.
+- **Manual UX checklist per OS:** Alt-Tab, Mission Control, snapping, taskbar or Dock, multi-monitor, scaling.
+
+**Prove it performs:**
+
+- Decode latency per platform hardware decoder (VideoToolbox, Media Foundation, WebCodecs) within the decode budget, on real hardware rather than VMs.
+- Glass-to-glass latency from each OS to the same Linux host matches the Linux viewer within 2 ms.
+
+**Exit criteria:** VM matrix green, UX checklist signed off per OS, latency parity with the Linux viewer.
+
+**Wayland status:** unchanged. Windows, macOS and web viewers contain no Wayland.
+
+## Stage 5 — Local path and bare-metal shell
+
+**Goal:** a Linux machine boots straight into our own shell viewer, with no Wayland compositor anywhere, and it is as fast as the best Wayland compositors on the same hardware.
+
+**Build:**
+
+- Local VP transport (built in Stage 3) tuned for the shell's frame path: direct scanout, no copies.
+- Shell kit v1: DRM/KMS output, libinput, libseat, scene graph, damage tracking, direct scanout, VRR, HDR and color management, multi-monitor with mixed DPI and refresh rates, lock screen, idle and power.
+- Reference shell viewer with tiling and floating layouts, launchable from a login manager session entry.
+
+**Prove it works:**
+
+- Hardware lab (Intel, AMD and NVIDIA GPUs; laptop and desktop): boot, hotplug monitors, suspend and resume, lock and unlock, mixed-DPI multi-monitor, fullscreen games with direct scanout.
+- NixOS VM tests for session startup and login-manager integration.
+- Daily-driver gate: the team uses the shell as their main desktop for 4 weeks, with bugs triaged weekly.
+
+**Prove it performs** (compared against sway, niri and Hyprland on the same machines):
+
+- Input-to-photon latency: software measurement (evdev event timestamp to KMS page-flip timestamp) on every CI run, validated monthly with a photodiode or high-speed camera.
+- Frame pacing jitter at 60, 144 and 240 Hz.
+- Direct scanout engages for fullscreen games and video.
+- Laptop power: idle and 1080p video playback watts.
+- The extra host hop (app to host to viewer) adds at most 0.5 ms p99.
+
+**Exit criteria:** the hardware lab matrix passes, performance parity is met on every metric, and the team daily-drives it for 4 weeks.
+
+**Wayland status:** removed from the local display path. Only legacy apps still touch Wayland, inside the bridge process.
+
+## Stage 6 — Ecosystem and toolkit migration
+
+**Goal:** most real apps run natively, so the Wayland bridge becomes a fallback rather than the main path.
+
+**Build:**
+
+- Toolkit backends for **GTK**, **Qt**, **Chromium/Electron** and **Flutter**, written against the C ABI and offered upstream.
+- Viewer SDK and shell kit 1.0 with stable C ABIs, documentation and examples.
+- Public conformance suite and testkit that third-party viewers, hosts and backends can run in their own CI.
+- An agreed **app corpus**: the top 100 Linux desktop apps (browsers, editors, office, chat, creative, games).
+
+**Prove it works:**
+
+- Nightly corpus run: each app launched natively and through the bridge, scripted interactions, golden images and accessibility checks. A dashboard tracks native status per app.
+- At least one third-party viewer or shell built only from the public SDK passes conformance.
+
+**Prove it performs:**
+
+- Per-toolkit native vs bridged comparison on the same metrics as Stage 3. Native must be equal or better.
+- Electron and Chromium video playback uses compressed passthrough or hardware encode, within the video bandwidth budget.
+
+**Exit criteria:** at least 90% of the corpus runs natively, every first-party app is native, and the SDKs are at 1.0.
+
+**Wayland status:** the bridge serves only the unported long tail.
+
+## Stage 7 — Wayland removal
+
+**Goal:** meet every point of the "Wayland-free" definition in the Summary.
+
+**Build:**
+
+1. **Direct X11 bridge.** Replace the XWayland path with an xpra-style bridge: a headless X server (Xvfb or Xorg with a dummy driver), per-window capture via XComposite and XDamage, input via XTest. X11 apps no longer need Wayland.
+2. **Bridge split.** Move the Wayland bridge to its own package and repository. It is not installed by default; the host offers to install it the first time an unported Wayland app is launched.
+3. **Repository-wide gate.** Extend the `cargo-deny` ban to every default-install crate, including the shell kit and reference viewers (except the guest viewer for foreign desktops).
+4. **Optional retirement.** Archive the Wayland bridge, or hand it to community maintenance, once the corpus dashboard shows near-zero dependence.
+
+**Prove it works:**
+
+- X11 golden-image suite (xterm, classic GTK2 and Motif apps, Wine games) passes through the direct bridge with results matching the old XWayland path.
+- A clean install with no Wayland bridge passes the full corpus run for every native app and every X11 app.
+- A dependency audit of the default install image finds no Wayland libraries.
+
+**Prove it performs:**
+
+- Direct X11 bridge vs old XWayland path: latency, CPU and bandwidth equal or better.
+- Full performance suite re-run on the Wayland-free install with no regressions against Stage 5 and 6 results.
+
+**Exit criteria:** every point of the Wayland-free definition holds and is checked automatically in CI.
+
+**Wayland status:** none in the default install. Optional bridge package only.
+
+## Testing strategy
+
+Most bugs are caught in the fast layers. VMs and real hardware cover only what the lower layers cannot. Performance numbers come only from dedicated bare-metal runners, never shared CI VMs.
+
+| Layer | What it catches | Runs where | When | From stage |
+| --- | --- | --- | --- | --- |
+| Unit + protocol tests | Logic, state machines, message encoding | Any CI runner | Every commit | 1 |
+| Conformance suite | Any host, viewer or library not implementing 100% of the spec | Any CI runner | Every commit | 1 |
+| Fuzzing (`cargo-fuzz`) | Parser crashes, malformed messages, auth handshake bugs | CI, plus continuous fuzzing | Nightly | 1 |
+| Headless integration + golden images | Rendering regressions through bridge, host and viewer | Container, software rendering | Every commit | 1 |
+| Network conditions (netem namespaces) | Latency, loss, bandwidth caps, IP changes | Linux CI runner | Every commit (short), nightly (full) | 1 |
+| Chaos + soak | Persistence under crashes; leaks over 72 hours | Dedicated runner | Nightly (chaos), weekly (soak) | 2 |
+| Dependency gate (`cargo-deny`) | Wayland creeping back into core crates | Any CI runner | Every commit | 1 |
+| ABI + semver checks | Unplanned breaks in libap and SDK ABIs | Any CI runner | Every commit | 3 |
+| VM matrix (Windows, macOS, NixOS multi-machine) | OS integration, input and clipboard mapping, login and session startup | Windows VMs, Tart on Apple Silicon, NixOS VM tests | Nightly | 4 |
+| Hardware lab | GPU paths, hardware codecs, scanout, VRR, HDR, power, real latency | Physical Intel, AMD, NVIDIA and Apple machines | Nightly perf, weekly full matrix | 0 (manual), 5 (automated) |
+| App corpus | Real-world compatibility, native vs bridged status | Dedicated runner | Nightly | 6 |
+| Manual UX checklists + daily driving | Things automation misses: feel, polish, workflow breakage | People | Per release | 4 |
+
+**Regression rule:** a p95 performance regression over 5% on any budgeted metric fails the build on the perf runners.
+
+## Performance budgets
+
+These are proposed starting targets, not measurements. Stage 0 records real baselines, and the budgets are revised once at Stage 0 exit and then frozen. Local targets are relative to the best Wayland compositor on the same hardware, so they stay meaningful as hardware changes.
+
+| Metric | Budget (initial) | How measured | First gated |
+| --- | --- | --- | --- |
+| Local input-to-photon, added vs sway/niri/Hyprland | ≤ 0.5 ms p99 | evdev timestamp to KMS page-flip timestamp; monthly photodiode check | Stage 5 |
+| Local frame pacing jitter | ≤ 1 ms p99 at 60/144/240 Hz | Page-flip timestamps over 10-minute runs | Stage 5 |
+| Host hop overhead (local) | ≤ 0.5 ms p99 | Tracing spans: app commit to viewer receive | Stage 5 |
+| Bridge overhead vs monolith | ≤ 1 ms p99 | Same app, Stage 0 vs Stage 1 build | Stage 1 |
+| Remote overhead beyond network RTT | ≤ 16 ms p95 at 60 Hz | Glass-to-glass: scripted keypress to pixel change detected at viewer, minus measured RTT | Stage 1 |
+| Encode time per frame (hardware) | ≤ 4 ms p95 at 1080p | Encoder tracing spans | Stage 1 |
+| Decode time per frame (hardware) | ≤ 3 ms p95 at 1080p | Viewer tracing spans, per platform | Stage 4 |
+| Bandwidth: idle | ~0 (keepalives only) | Byte counters per stream | Stage 1 |
+| Bandwidth: typing in a terminal | ≤ 50 kbit/s | Byte counters, scripted typing | Stage 1 |
+| Bandwidth: scrolling text, 1080p | ≤ 5 Mbit/s | Byte counters, scripted scroll | Stage 1 |
+| Bandwidth: 1080p60 video | ≤ 8 Mbit/s | Byte counters, reference clip | Stage 1 |
+| Reattach to first full frame | ≤ 300 ms LAN, ≤ 1 s at 150 ms RTT | Timestamp from connect to first complete frame | Stage 2 |
+| Detached session host CPU | < 1% of one core | Process CPU sampling | Stage 2 |
+| Memory growth over 72 h soak | No upward trend | RSS sampled every minute, linear fit | Stage 2 |
+| Native vs bridged app | Equal or better on every metric | Same app, both paths, side by side | Stage 3 |
+| Laptop power, added vs reference compositor | ≤ 5% idle and video playback | Battery discharge rate or RAPL | Stage 5 |
+
+Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion for micro-benchmarks (codecs, serialization), and a results store that plots every metric per commit.
+
+## Risks, kill criteria and open questions
+
+| Risk | Stage | Signal | Response |
+| --- | --- | --- | --- |
+| Remote typing latency is unacceptable | 0 | Blind A/B fails at 150 ms RTT | Evaluate scene-level remoting (text and layout to the viewer) before Stage 1 |
+| Out-of-process bridge costs too much | 1 | Over 1 ms p99 added | Shared-memory ring for the frame path; last resort, an in-process bridge behind a feature flag |
+| Multi-viewer sizing feels wrong | 2 | Users fight over window size | Default to independent layouts per viewer; mirror only on request |
+| Crypto or auth design flaw | 2 | External review findings | Block Stage 2 exit until fixed; prefer established designs (Noise, TLS 1.3 with raw public keys) |
+| Local path cannot match Wayland compositors | 5 | Parity budgets missed | Merge host and local viewer into one process for the local case, keeping crash isolation for bridges |
+| NVIDIA driver quirks | 5 | Lab failures on NVIDIA only | Dedicated NVIDIA lab machines from Stage 0; track driver versions |
+| Toolkits will not accept backends upstream | 6 | Upstream declines | Maintain backends out of tree; the bridge covers the gap |
+| Corpus stalls below 90% native | 6 | Dashboard flat for two months | Keep the Wayland bridge in the default install longer; Stage 7 step 2 waits |
+
+**Open questions**
+
+- [ ] Is compressed video passthrough a core AP payload type in v1, or deferred to v2?
+- [ ] Does the low-latency / direct-scanout flag belong in AP v1?
+- [ ] Multi-viewer default: mirror or independent layouts?
+- [ ] Product codename and license (permissive for SDKs and libap is strongly advised to drive adoption).
+- [ ] Telemetry for the corpus dashboard: local-only lab data, or opt-in field data?
+- [ ] Hardware lab budget and location (minimum: one Intel, one AMD, one NVIDIA machine, one Apple Silicon Mac).
