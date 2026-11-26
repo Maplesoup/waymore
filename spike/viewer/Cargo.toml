@@ -1,0 +1,16 @@
+[package]
+name = "spike-viewer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+quinn.workspace = true
+spike-proto.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+softbuffer = "0.4"
+winit = "0.30"

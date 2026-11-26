@@ -1,0 +1,493 @@
+//! Headless Smithay compositor. It never renders: on every commit it copies the
+//! toplevel's shm buffer and hands it to the network thread. A window's frame
+//! callbacks fire when its stream takes the previous frame, so apps draw at the
+//! pace the network consumes, and go idle when no viewer is attached.
+
+use std::{ffi::OsString, sync::Arc, time::Instant};
+
+use anyhow::Result;
+use smithay::{
+    backend::input::{Axis, AxisSource, ButtonState, KeyState},
+    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
+    delegate_xdg_decoration, delegate_xdg_shell,
+    desktop::{PopupKind, PopupManager, utils::send_frames_surface_tree},
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{FilterResult, Keycode, XkbConfig},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+    },
+    output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        calloop::{
+            EventLoop, Interest, Mode, PostAction,
+            channel::{Channel, Event as ChannelEvent},
+            generic::Generic,
+        },
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            Client, Display, DisplayHandle, Resource,
+            backend::ClientData,
+            protocol::{wl_buffer::WlBuffer, wl_seat, wl_shm, wl_surface::WlSurface},
+        },
+    },
+    utils::{SERIAL_COUNTER, Serial, Transform},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+            with_states,
+        },
+        output::{OutputHandler, OutputManagerState},
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                set_data_device_focus,
+            },
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            XdgToplevelSurfaceData,
+            decoration::{XdgDecorationHandler, XdgDecorationState},
+        },
+        shm::{ShmHandler, ShmState, with_buffer_contents},
+        socket::ListeningSocketSource,
+    },
+};
+use spike_proto::{HostMsg, ViewerMsg, WindowId};
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{debug, info, warn};
+
+use crate::net::{HostEvent, NetEvent, RawFrame};
+
+/// Size offered to new windows until a viewer resizes them.
+const INITIAL_SIZE: (i32, i32) = (1280, 800);
+
+struct Window {
+    id: WindowId,
+    toplevel: ToplevelSurface,
+}
+
+pub struct Host {
+    start: Instant,
+    display_handle: DisplayHandle,
+    to_net: UnboundedSender<HostEvent>,
+    /// True while a viewer is connected. Surfaces whose frames aren't streamed
+    /// get their frame callbacks immediately while attached.
+    attached: bool,
+    /// Highest probe key sequence applied so far (stamped onto captured frames).
+    input_seq: u64,
+    next_id: WindowId,
+    windows: Vec<Window>,
+    output: Output,
+
+    compositor_state: CompositorState,
+    xdg_shell_state: XdgShellState,
+    shm_state: ShmState,
+    seat_state: SeatState<Host>,
+    data_device_state: DataDeviceState,
+    popups: PopupManager,
+    seat: Seat<Host>,
+}
+
+impl Host {
+    fn window_by_surface(&self, surface: &WlSurface) -> Option<&Window> {
+        self.windows.iter().find(|w| w.toplevel.wl_surface() == surface)
+    }
+
+    fn surface(&self, id: WindowId) -> Option<WlSurface> {
+        self.windows.iter().find(|w| w.id == id).map(|w| w.toplevel.wl_surface().clone())
+    }
+
+    fn now_ms(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn notify(&self, msg: HostMsg) {
+        let _ = self.to_net.send(HostEvent::Window(msg));
+    }
+
+    fn toplevel_title(toplevel: &ToplevelSurface) -> (String, String) {
+        with_states(toplevel.wl_surface(), |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
+            (data.title.clone().unwrap_or_default(), data.app_id.clone().unwrap_or_default())
+        })
+    }
+
+    /// Copies a committed shm buffer into a tightly packed BGRX frame.
+    fn capture(buffer: &WlBuffer, input_seq: u64) -> Option<RawFrame> {
+        let result = with_buffer_contents(buffer, |ptr, len, data| {
+            if !matches!(data.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
+                warn!(format = ?data.format, "unsupported shm format");
+                return None;
+            }
+            let (w, h, stride, offset) =
+                (data.width as usize, data.height as usize, data.stride as usize, data.offset as usize);
+            if w == 0 || h == 0 || stride < w * 4 || offset + stride * h > len {
+                return None;
+            }
+            // SAFETY: bounds checked above; smithay guarantees ptr..ptr+len is mapped.
+            let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let mut bgrx = Vec::with_capacity(w * h * 4);
+            for row in 0..h {
+                let start = offset + row * stride;
+                bgrx.extend_from_slice(&pool[start..start + w * 4]);
+            }
+            Some(RawFrame { width: w as u32, height: h as u32, input_seq, bgrx })
+        });
+        result.ok().flatten()
+    }
+
+    /// Fires the frame callbacks of `surface` and its subsurfaces.
+    fn send_frames(&self, surface: &WlSurface) {
+        send_frames_surface_tree(surface, &self.output, self.start.elapsed(), None, |_, _| Some(self.output.clone()));
+    }
+
+    fn handle_net(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::Attached => {
+                self.attached = true;
+                info!("viewer attached: apps resume drawing");
+                // Wake every app, including ones waiting on a commit that carried no buffer.
+                for w in &self.windows {
+                    self.send_frames(w.toplevel.wl_surface());
+                }
+            }
+            NetEvent::Detached => {
+                self.attached = false;
+                info!("viewer detached: apps idle until reattach");
+            }
+            NetEvent::FrameTaken(id) => {
+                if let Some(surface) = self.surface(id) {
+                    self.send_frames(&surface);
+                }
+            }
+            NetEvent::Input(msg) => self.handle_input(msg),
+        }
+    }
+
+    fn focus(&mut self, id: WindowId, serial: Serial) {
+        let Some(surface) = self.surface(id) else { return };
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if keyboard.current_focus().as_ref() == Some(&surface) {
+            return;
+        }
+        keyboard.set_focus(self, Some(surface), serial);
+        for w in &self.windows {
+            w.toplevel.with_pending_state(|s| {
+                if w.id == id {
+                    s.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    s.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            w.toplevel.send_pending_configure();
+        }
+    }
+
+    fn handle_input(&mut self, msg: ViewerMsg) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.now_ms();
+        match msg {
+            ViewerMsg::Hello { .. } => {}
+            ViewerMsg::Focus { window } => self.focus(window, serial),
+            ViewerMsg::Key { window, evdev, pressed, seq } => {
+                self.focus(window, serial);
+                self.input_seq = self.input_seq.max(seq);
+                let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+                let keyboard = self.seat.get_keyboard().unwrap();
+                // evdev -> xkb keycode is +8.
+                keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, serial, time, |_, _, _| {
+                    FilterResult::Forward
+                });
+            }
+            ViewerMsg::PointerMove { window, x, y } => {
+                let Some(surface) = self.surface(window) else { return };
+                // Every window sits at the global origin; the viewer sends surface-local coords.
+                let pointer = self.seat.get_pointer().unwrap();
+                let event = MotionEvent { location: (x, y).into(), serial, time };
+                pointer.motion(self, Some((surface, (0.0, 0.0).into())), &event);
+                pointer.frame(self);
+            }
+            ViewerMsg::PointerButton { window, button, pressed } => {
+                if pressed {
+                    self.focus(window, serial);
+                }
+                let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+                let pointer = self.seat.get_pointer().unwrap();
+                pointer.button(self, &ButtonEvent { button, state, serial, time });
+                pointer.frame(self);
+            }
+            ViewerMsg::Scroll { dx, dy, .. } => {
+                let mut frame = AxisFrame::new(time).source(AxisSource::Wheel);
+                if dx != 0.0 {
+                    frame = frame.value(Axis::Horizontal, dx);
+                }
+                if dy != 0.0 {
+                    frame = frame.value(Axis::Vertical, dy);
+                }
+                let pointer = self.seat.get_pointer().unwrap();
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            ViewerMsg::Resize { window, width, height } => {
+                if let Some(w) = self.windows.iter().find(|w| w.id == window) {
+                    w.toplevel.with_pending_state(|s| s.size = Some((width as i32, height as i32).into()));
+                    w.toplevel.send_pending_configure();
+                }
+            }
+        }
+    }
+}
+
+pub fn run(to_net: UnboundedSender<HostEvent>, from_net: Channel<NetEvent>, command: Vec<String>) -> Result<()> {
+    let mut event_loop: EventLoop<Host> = EventLoop::try_new()?;
+    let display: Display<Host> = Display::new()?;
+    let dh = display.handle();
+
+    // Globals that only need to stay alive for the life of the event loop.
+    let _xdg_decoration_state = XdgDecorationState::new::<Host>(&dh);
+    let _output_manager_state = OutputManagerState::new_with_xdg_output::<Host>(&dh);
+
+    let mut seat_state = SeatState::new();
+    let mut seat: Seat<Host> = seat_state.new_wl_seat(&dh, "spike");
+    seat.add_keyboard(XkbConfig::default(), 200, 25)?;
+    seat.add_pointer();
+
+    // A virtual 1080p output so clients have a scale and refresh to work with.
+    let output = Output::new(
+        "spike-0".into(),
+        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "spike".into(), model: "virtual".into() },
+    );
+    let _output_global = output.create_global::<Host>(&dh);
+    let mode = OutputMode { size: (1920, 1080).into(), refresh: 60_000 };
+    output.change_current_state(Some(mode), Some(Transform::Normal), Some(Scale::Integer(1)), Some((0, 0).into()));
+    output.set_preferred(mode);
+
+    let socket = ListeningSocketSource::new_auto()?;
+    let socket_name: OsString = socket.socket_name().to_os_string();
+    let handle = event_loop.handle();
+    handle
+        .insert_source(socket, |stream, _, host| {
+            if let Err(e) = host.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+                warn!("client insert failed: {e}");
+            }
+        })
+        .map_err(|e| e.error)?;
+    handle
+        .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, host| {
+            // SAFETY: the display is never dropped while the source is registered.
+            unsafe { display.get_mut().dispatch_clients(host).unwrap() };
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| e.error)?;
+    handle
+        .insert_source(from_net, |event, _, host| {
+            if let ChannelEvent::Msg(event) = event {
+                host.handle_net(event);
+            }
+        })
+        .map_err(|e| e.error)?;
+
+    let mut host = Host {
+        start: Instant::now(),
+        compositor_state: CompositorState::new::<Host>(&dh),
+        xdg_shell_state: XdgShellState::new::<Host>(&dh),
+        shm_state: ShmState::new::<Host>(&dh, vec![]),
+        data_device_state: DataDeviceState::new::<Host>(&dh),
+        display_handle: dh,
+        to_net,
+        attached: false,
+        input_seq: 0,
+        next_id: 1,
+        windows: Vec::new(),
+        output,
+        seat_state,
+        popups: PopupManager::default(),
+        seat,
+    };
+
+    info!(socket = ?socket_name, "compositor ready: run apps with WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
+    if let Some((program, args)) = command.split_first() {
+        match std::process::Command::new(program).args(args).env("WAYLAND_DISPLAY", &socket_name).env_remove("DISPLAY").spawn() {
+            Ok(child) => info!(pid = child.id(), %program, "launched"),
+            Err(e) => warn!(%program, "launch failed: {e}"),
+        }
+    }
+
+    event_loop.run(None, &mut host, |host| {
+        let _ = host.display_handle.flush_clients();
+    })?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ClientState {
+    compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {}
+
+impl CompositorHandler for Host {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        // Initial configure for toplevels and popups.
+        if let Some(window) = self.window_by_surface(surface)
+            && !window.toplevel.is_initial_configure_sent()
+        {
+            window.toplevel.send_configure();
+        }
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
+            && !popup.is_initial_configure_sent()
+        {
+            let _ = popup.send_configure();
+        }
+
+        let buffer = with_states(surface, |states| states.cached_state.get::<SurfaceAttributes>().current().buffer.take());
+        let new_buffer = match buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer),
+            _ => None,
+        };
+        // Spike: only root toplevel surfaces are captured (no subsurfaces or popups).
+        let frame = self
+            .window_by_surface(surface)
+            .map(|w| w.id)
+            .zip(new_buffer.as_ref().and_then(|b| Self::capture(b, self.input_seq)));
+        if let Some(buffer) = new_buffer {
+            buffer.release();
+        }
+        match frame {
+            // Its frame callbacks fire once the stream takes this frame.
+            Some((id, frame)) => {
+                let _ = self.to_net.send(HostEvent::Frame { id, frame });
+            }
+            // Nothing streamed for this commit, so don't hold the app back.
+            None if self.attached => self.send_frames(surface),
+            None => {}
+        }
+    }
+}
+
+impl BufferHandler for Host {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl ShmHandler for Host {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl XdgShellHandler for Host {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
+        let id = self.next_id;
+        self.next_id += 1;
+        toplevel.with_pending_state(|s| {
+            s.size = Some(INITIAL_SIZE.into());
+            s.states.set(xdg_toplevel::State::Activated);
+        });
+        let (title, app_id) = Self::toplevel_title(&toplevel);
+        info!(id, %title, %app_id, "window opened");
+        self.notify(HostMsg::WindowNew { id, title, app_id });
+        self.windows.push(Window { id, toplevel });
+    }
+
+    fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        if let Some(pos) = self.windows.iter().position(|w| w.toplevel == toplevel) {
+            let id = self.windows.remove(pos).id;
+            info!(id, "window closed");
+            self.notify(HostMsg::WindowClosed { id });
+        }
+    }
+
+    fn title_changed(&mut self, toplevel: ToplevelSurface) {
+        if let Some(id) = self.window_by_surface(toplevel.wl_surface()).map(|w| w.id) {
+            let (title, _) = Self::toplevel_title(&toplevel);
+            debug!(id, %title, "title changed");
+            self.notify(HostMsg::WindowTitle { id, title });
+        }
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        // Spike: popups are configured so clients don't stall, but not shown.
+        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+    }
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        surface.with_pending_state(|s| {
+            s.geometry = positioner.get_geometry();
+            s.positioner = positioner;
+        });
+        surface.send_repositioned(token);
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+}
+
+/// Viewers draw window chrome (design decision 4), so decorations are always server-side.
+impl XdgDecorationHandler for Host {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.request_mode(toplevel, DecorationMode::ServerSide);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        toplevel.with_pending_state(|s| s.decoration_mode = Some(DecorationMode::ServerSide));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.request_mode(toplevel, DecorationMode::ServerSide);
+    }
+}
+
+impl SeatHandler for Host {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Host> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        set_data_device_focus(&self.display_handle, seat, client);
+    }
+}
+
+impl SelectionHandler for Host {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Host {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for Host {}
+impl ServerDndGrabHandler for Host {}
+impl OutputHandler for Host {}
+
+delegate_compositor!(Host);
+delegate_shm!(Host);
+delegate_xdg_shell!(Host);
+delegate_xdg_decoration!(Host);
+delegate_seat!(Host);
+delegate_data_device!(Host);
+delegate_output!(Host);

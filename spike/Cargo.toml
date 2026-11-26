@@ -1,0 +1,26 @@
+# Stage 0 spike: THROWAWAY CODE. Its only job is to measure whether remote GUI
+# with per-window encoding feels good enough. Nothing here carries into Stage 1.
+[workspace]
+resolver = "3"
+members = ["proto", "host", "viewer", "netsim"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+quinn = "0.11"
+rcgen = "0.14"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zstd = "0.14"
+spike-proto = { path = "proto" }
+
+[profile.release]
+debug = 1
