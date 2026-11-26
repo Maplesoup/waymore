@@ -30,7 +30,8 @@ cargo build --release
 ./target/release/spike-netsim --listen 127.0.0.1:4434 --rtt-ms 150 --loss-pct 1 &
 ./target/release/spike-viewer --connect 127.0.0.1:4434 --headless --probe 100
 
-# Kernel-level emulation instead (root; prints the commands to run)
+# Kernel-level emulation instead (root; prints the commands to run).
+# Opens udp/4433 on the veth if ufw is active; `down` removes it again.
 sudo ./scripts/netem.sh up 150 1
 ```
 
@@ -51,15 +52,32 @@ Frame pacing: a window's frame callbacks fire when its stream takes the previous
 | Proxy | 50 ms | 1% | 55.6 ms | 57.6 ms | 188.5 ms | 0 |
 | Proxy | 150 ms | 1% | 155.5 ms | 159.5 ms | 242.5 ms | 3 |
 
+Kernel netem (`scripts/netem.sh`, network namespace + veth, same machine), same probe:
+
+| Kernel netem RTT | Loss | p50 | p95 | p99 | Max | Missed |
+| --- | --- | --- | --- | --- | --- | --- |
+| 50 ms | 0% | 53.1 ms | 54.7 ms | 55.1 ms | 55.3 ms | 0 |
+| 50 ms | 1% | 53.2 ms | 55.7 ms | 180.1 ms | 198.6 ms | 1 |
+| 150 ms | 0% | 153.2 ms | 154.6 ms | 155.9 ms | 157.3 ms | 0 |
+| 150 ms | 1% | 153.1 ms | 155.8 ms | 231.1 ms | 482.1 ms | 2 |
+
+The kernel netem numbers match `spike-netsim`, so the unprivileged proxy is a valid stand-in.
+
 Typing uses about 20 kbit/s. Encode is about 1.2 ms per frame and decode about 0.4–0.9 ms (1280×800, zstd level 1).
 
 **Findings:**
 
 1. **Overhead beyond the network round trip is about 5 ms at p50 and under 10 ms at p95**, well within the 16 ms budget.
-2. **The loss tail is real, and it's the problem.** At 1% loss, p99 jumps by roughly one extra round trip because a lost input or frame packet waits for QUIC retransmission. The proxy delivers in order, so the proxy isn't causing it. Options to test: sending input events redundantly or as QUIC datagrams, shorter loss-detection timers, and forward error correction for frames.
+2. **The loss tail is real, and it's the problem.** Without loss, even p99 stays within ~5 ms of the network RTT. With 1% loss, p99 jumps by roughly one extra round trip (+125 ms at 50 ms RTT, +75 ms at 150 ms) because a lost input or frame packet waits for QUIC retransmission. Kernel netem confirms it isn't a proxy artifact. Options to test: sending input events redundantly or as QUIC datagrams, shorter loss-detection timers, and forward error correction for frames.
 3. Detach is immediate on a clean close; an abrupt drop is detected within the 10 s idle timeout.
+4. **Hands-on with the windowed viewer (2026-11-26, one person, not blind):** `foot` on Hyprland, typing, scrolling, resizing via tiling, and detach/reattach.
+   - Direct: "works quite well".
+   - +50 ms / 1% loss: "some noticeable lag but working".
+   - +150 ms / 1% loss: "laggy but usable".
 
-Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling test with the windowed viewer, the VA-API hardware encoder, scrolling and video bandwidth, reattach-to-first-frame timing, and kernel netem runs.
+   This is a provisional pass of the Stage 0 usability bar. The formal exit still needs a blind A/B with more than one person.
+
+Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling test with more than one person, the VA-API hardware encoder, scrolling and video bandwidth, and reattach-to-first-frame timing.
 
 ## Known limitations (deliberate for a spike)
 
