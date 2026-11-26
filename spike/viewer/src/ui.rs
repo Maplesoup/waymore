@@ -4,7 +4,6 @@
 use std::{collections::HashMap, num::NonZeroU32, rc::Rc};
 
 use spike_proto::{HostMsg, ViewerMsg, WindowId};
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, warn};
 use winit::{
     application::ApplicationHandler,
@@ -15,7 +14,7 @@ use winit::{
     window::{Window, WindowId as WinitId},
 };
 
-use crate::net::UiEvent;
+use crate::net::{InputSender, UiEvent};
 
 struct RemoteWindow {
     window: Rc<Window>,
@@ -54,18 +53,18 @@ impl RemoteWindow {
 }
 
 pub struct Ui {
-    input: UnboundedSender<ViewerMsg>,
+    input: InputSender,
     context: Option<softbuffer::Context<OwnedDisplayHandle>>,
     windows: HashMap<WindowId, RemoteWindow>,
 }
 
 impl Ui {
-    pub fn new(input: UnboundedSender<ViewerMsg>) -> Self {
+    pub fn new(input: InputSender) -> Self {
         Self { input, context: None, windows: HashMap::new() }
     }
 
     fn send(&self, msg: ViewerMsg) {
-        let _ = self.input.send(msg);
+        self.input.send(msg);
     }
 
     fn remote_id(&self, winit_id: WinitId) -> Option<WindowId> {
@@ -136,7 +135,7 @@ impl ApplicationHandler<UiEvent> for Ui {
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 // The app does its own key repeat, so only real presses are forwarded.
                 if let Some(evdev) = event.physical_key.to_scancode() {
-                    self.send(ViewerMsg::Key { window: id, evdev, pressed: event.state.is_pressed(), seq: 0 });
+                    self.send(ViewerMsg::Key { window: id, evdev, pressed: event.state.is_pressed() });
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {

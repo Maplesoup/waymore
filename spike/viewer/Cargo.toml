@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes = "1"
 clap.workspace = true
 quinn.workspace = true
 spike-proto.workspace = true

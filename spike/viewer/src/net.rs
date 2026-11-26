@@ -1,8 +1,11 @@
 //! Viewer network side: connects, decodes window streams, and measures.
 //! Runs on a tokio runtime; hands decoded frames to the UI (if any) via a proxy.
+//!
+//! Both directions use a reliable stream plus an optional fast path of
+//! duplicated datagrams; receivers apply each item once, in sequence order.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -14,7 +17,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
-use spike_proto::{Decoder, FrameHeader, HostMsg, SERVER_NAME, ViewerMsg, WindowId, read_frame, read_msg, write_msg};
+use bytes::Bytes;
+use spike_proto::{
+    DatagramSender, Decoder, FIRST_INPUT_SEQ, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
+    WindowId, from_datagram, read_frame, read_msg, to_datagram, write_msg,
+};
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 use winit::event_loop::EventLoopProxy;
@@ -27,6 +34,28 @@ pub enum UiEvent {
     Disconnected(String),
 }
 
+/// Queues input for the host, numbering each event as it is queued. The UI and
+/// the probe share one; if their sends race, the host's reorder buffer sorts it out.
+#[derive(Clone)]
+pub struct InputSender {
+    tx: mpsc::UnboundedSender<InputEnvelope>,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl InputSender {
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<InputEnvelope>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx, next_seq: Arc::new(AtomicU64::new(FIRST_INPUT_SEQ)) }, rx)
+    }
+
+    /// Queues an event and returns its sequence number.
+    pub fn send(&self, msg: ViewerMsg) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Relaxed);
+        let _ = self.tx.send(InputEnvelope { seq, msg });
+        seq
+    }
+}
+
 pub struct Options {
     pub connect: SocketAddr,
     pub cert: PathBuf,
@@ -34,6 +63,8 @@ pub struct Options {
     pub probe_interval: Duration,
     pub dump: Option<PathBuf>,
     pub stats_interval: Duration,
+    /// Also send input as duplicated datagrams.
+    pub fast_path: bool,
     pub ui: Option<EventLoopProxy<UiEvent>>,
 }
 
@@ -43,39 +74,41 @@ struct Stats {
     bytes: AtomicU64,
     encode_us: AtomicU64,
     decode_us: AtomicU64,
+    /// Frames first delivered by a datagram rather than the stream.
+    fast_frames: AtomicU64,
 }
 
-/// The outstanding scripted keypress and the latencies measured so far.
+/// Scripted keypresses still waiting for their frame (by input seq), and the
+/// latencies measured so far. Any number can be in flight, so slow recoveries
+/// are always timed, whatever the gap between presses.
 #[derive(Default)]
 struct Probe {
-    pending: Option<(WindowId, u64, Instant)>,
+    pending: BTreeMap<u64, (WindowId, Instant)>,
     samples: Vec<Duration>,
-    missed: u32,
 }
 
-impl Probe {
-    /// Starts a new keypress measurement, counting an unanswered previous one as missed.
-    fn start(&mut self, pending: Option<(WindowId, u64, Instant)>) {
-        if self.pending.is_some() {
-            self.missed += 1;
-        }
-        self.pending = pending;
-    }
+/// A frame from either path, before ordering.
+struct IncomingFrame {
+    header: FrameHeader,
+    payload: Bytes,
+    fast: bool,
 }
 
 struct Shared {
     stats: Stats,
     probe: Mutex<Probe>,
     windows: Mutex<BTreeSet<WindowId>>,
+    /// Per-window frame queues, fed by that window's stream and by datagrams.
+    frame_queues: Mutex<HashMap<WindowId, mpsc::UnboundedSender<IncomingFrame>>>,
     /// Signalled on every decoded frame.
     frame_ready: Notify,
     dump: Option<PathBuf>,
     ui: Option<EventLoopProxy<UiEvent>>,
 }
 
-pub async fn run(opts: Options, out_tx: mpsc::UnboundedSender<ViewerMsg>, mut out_rx: mpsc::UnboundedReceiver<ViewerMsg>) -> Result<()> {
+pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedReceiver<InputEnvelope>) -> Result<()> {
     let (endpoint, conn) = connect(opts.connect, &opts.cert).await?;
-    info!(remote = %conn.remote_address(), rtt = ?conn.rtt(), "connected");
+    info!(remote = %conn.remote_address(), rtt = ?conn.rtt(), fast_path = opts.fast_path, "connected");
     let (mut ctl_send, mut ctl_recv) = conn.open_bi().await?;
     write_msg(&mut ctl_send, &ViewerMsg::Hello { name: "spike-viewer".into() }).await?;
 
@@ -86,18 +119,25 @@ pub async fn run(opts: Options, out_tx: mpsc::UnboundedSender<ViewerMsg>, mut ou
         stats: Stats::default(),
         probe: Mutex::default(),
         windows: Mutex::default(),
+        frame_queues: Mutex::default(),
         frame_ready: Notify::new(),
         dump: opts.dump,
         ui: opts.ui,
     });
 
-    // UI input and probe keypresses share one outgoing queue.
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            write_msg(&mut ctl_send, &msg).await?;
-        }
-        anyhow::Ok(())
-    });
+    // Every input event goes on the control stream; on the fast path also twice as a datagram.
+    let writer = {
+        let fast_path = opts.fast_path.then(|| DatagramSender::new(conn.clone()));
+        tokio::spawn(async move {
+            while let Some(envelope) = queued.recv().await {
+                if let Some(fast_path) = &fast_path {
+                    fast_path.send_twice(to_datagram(&envelope)?);
+                }
+                write_msg(&mut ctl_send, &envelope).await?;
+            }
+            anyhow::Ok(())
+        })
+    };
 
     let control = {
         let shared = shared.clone();
@@ -122,17 +162,35 @@ pub async fn run(opts: Options, out_tx: mpsc::UnboundedSender<ViewerMsg>, mut ou
         })
     };
 
-    // Stream acceptance ends with the connection, which `conn.closed()` reports.
+    // Stream and datagram acceptance end with the connection, which `conn.closed()` reports.
     {
         let (conn, shared) = (conn.clone(), shared.clone());
         tokio::spawn(async move {
             while let Ok(recv) = conn.accept_uni().await {
                 let shared = shared.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = read_window(recv, &shared).await {
+                    if let Err(e) = read_window_stream(recv, shared).await {
                         warn!("window stream: {e:#}");
                     }
                 });
+            }
+        });
+    }
+    {
+        let (conn, shared) = (conn.clone(), shared.clone());
+        tokio::spawn(async move {
+            while let Ok(datagram) = conn.read_datagram().await {
+                match from_datagram::<(FrameHeader, &[u8])>(&datagram) {
+                    Ok((header, payload)) => {
+                        let frame = IncomingFrame { header, payload: datagram.slice_ref(payload), fast: true };
+                        // A datagram that beats its window's first stream frame is dropped;
+                        // the stream copy follows.
+                        if let Some(queue) = shared.frame_queues.lock().unwrap().get(&frame.header.window) {
+                            let _ = queue.send(frame);
+                        }
+                    }
+                    Err(e) => warn!("bad frame datagram: {e:#}"),
+                }
             }
         });
     }
@@ -141,7 +199,7 @@ pub async fn run(opts: Options, out_tx: mpsc::UnboundedSender<ViewerMsg>, mut ou
 
     let probe_done = async {
         match opts.probe {
-            Some(count) => run_probe(&shared, &out_tx, count, opts.probe_interval).await,
+            Some(count) => run_probe(&shared, &input, count, opts.probe_interval).await,
             None => std::future::pending().await,
         }
     };
@@ -174,48 +232,77 @@ async fn connect(addr: SocketAddr, cert: &Path) -> Result<(quinn::Endpoint, quin
     Ok((endpoint, conn))
 }
 
-async fn read_window(mut recv: quinn::RecvStream, shared: &Shared) -> Result<()> {
-    let mut decoder = Decoder::default();
-    let mut payload = Vec::new();
-    let mut last_dump: Option<Instant> = None;
-    while let Some(header) = read_frame(&mut recv, &mut payload).await? {
-        let started = Instant::now();
-        let bgrx = tokio::task::block_in_place(|| decoder.decode(&header, &payload))?;
-        let decoded = Instant::now();
-        record(shared, &header, decoded, decoded - started);
-
-        if let Some(dir) = &shared.dump
-            && last_dump.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-        {
-            // Off the receive path, so dumping doesn't stall this stream.
-            let (path, frame) = (dir.join(format!("window-{}.ppm", header.window)), bgrx.to_vec());
-            let (width, height) = (header.width, header.height);
-            tokio::task::spawn_blocking(move || write_ppm(&path, width, height, &frame));
-            last_dump = Some(decoded);
-        }
-        if let Some(ui) = &shared.ui {
-            let frame = UiEvent::Frame { id: header.window, width: header.width, height: header.height, bgrx: bgrx.to_vec() };
-            let _ = ui.send_event(frame);
-        }
+/// Reads one window's reliable stream. The first frame registers the window's
+/// queue, so datagrams for it can be routed from then on.
+async fn read_window_stream(mut recv: quinn::RecvStream, shared: Arc<Shared>) -> Result<()> {
+    let mut queue: Option<mpsc::UnboundedSender<IncomingFrame>> = None;
+    while let Some((header, payload)) = read_frame(&mut recv).await? {
+        let queue = queue.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            shared.frame_queues.lock().unwrap().insert(header.window, tx.clone());
+            tokio::spawn(decode_window(rx, shared.clone()));
+            tx
+        });
+        let _ = queue.send(IncomingFrame { header, payload, fast: false });
     }
     Ok(())
 }
 
-/// Updates stats and closes the outstanding probe sample if this frame answers it.
-fn record(shared: &Shared, header: &FrameHeader, decoded: Instant, decode_time: Duration) {
+/// Decodes one window's frames exactly once, in `seq` order, whichever path
+/// delivered each first.
+async fn decode_window(mut frames: mpsc::UnboundedReceiver<IncomingFrame>, shared: Arc<Shared>) {
+    let mut decoder = Decoder::default();
+    let mut order = Reorder::new(0);
+    let mut last_dump: Option<Instant> = None;
+    while let Some(frame) = frames.recv().await {
+        for (_, frame) in order.push(frame.header.seq, frame) {
+            if let Err(e) = apply(&shared, &mut decoder, &frame, &mut last_dump) {
+                warn!(window = frame.header.window, "decode: {e:#}");
+            }
+        }
+    }
+}
+
+fn apply(shared: &Shared, decoder: &mut Decoder, frame: &IncomingFrame, last_dump: &mut Option<Instant>) -> Result<()> {
+    let header = &frame.header;
+    let started = Instant::now();
+    let bgrx = tokio::task::block_in_place(|| decoder.decode(header, &frame.payload))?;
+    let decoded = Instant::now();
+    record(shared, header, frame.fast, decoded, decoded - started);
+
+    if let Some(dir) = &shared.dump
+        && last_dump.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+    {
+        // Off the receive path, so dumping doesn't stall this window.
+        let (path, pixels) = (dir.join(format!("window-{}.ppm", header.window)), bgrx.to_vec());
+        let (width, height) = (header.width, header.height);
+        tokio::task::spawn_blocking(move || write_ppm(&path, width, height, &pixels));
+        *last_dump = Some(decoded);
+    }
+    if let Some(ui) = &shared.ui {
+        let event = UiEvent::Frame { id: header.window, width: header.width, height: header.height, bgrx: bgrx.to_vec() };
+        let _ = ui.send_event(event);
+    }
+    Ok(())
+}
+
+/// Updates stats and closes every outstanding probe keypress this frame answers.
+fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, decode_time: Duration) {
     let stats = &shared.stats;
     stats.frames.fetch_add(1, Relaxed);
+    stats.fast_frames.fetch_add(fast as u64, Relaxed);
     stats.bytes.fetch_add(header.payload_len as u64, Relaxed);
     stats.encode_us.fetch_add(header.encode_us as u64, Relaxed);
     stats.decode_us.fetch_add(decode_time.as_micros() as u64, Relaxed);
     let mut probe = shared.probe.lock().unwrap();
-    if let Some((window, seq, sent)) = probe.pending
-        && window == header.window
-        && header.input_seq >= seq
-    {
-        probe.samples.push(decoded - sent);
-        probe.pending = None;
-    }
+    let Probe { pending, samples } = &mut *probe;
+    pending.retain(|&seq, &mut (window, sent)| {
+        let answered = window == header.window && seq <= header.input_seq;
+        if answered {
+            samples.push(decoded - sent);
+        }
+        !answered
+    });
     drop(probe);
     shared.frame_ready.notify_one();
 }
@@ -234,18 +321,23 @@ fn write_ppm(path: &Path, width: u32, height: u32, bgrx: &[u8]) {
 async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.tick().await;
+    let mut wire = conn.stats().udp_rx.bytes;
     loop {
         tick.tick().await;
+        let now = conn.stats().udp_rx.bytes;
+        let wire_bytes = now - std::mem::replace(&mut wire, now);
         let s = &shared.stats;
         let frames = s.frames.swap(0, Relaxed);
+        let fast = s.fast_frames.swap(0, Relaxed);
         let bytes = s.bytes.swap(0, Relaxed);
         let (enc, dec) = (s.encode_us.swap(0, Relaxed), s.decode_us.swap(0, Relaxed));
         let secs = every.as_secs_f64();
         let avg = |us: u64| if frames > 0 { us as f64 / frames as f64 / 1000.0 } else { 0.0 };
         info!(
-            "{:.1} fps | {:.0} kbit/s | encode {:.2} ms | decode {:.2} ms | rtt {:?}",
+            "{:.1} fps ({fast} via fast path) | {:.0} kbit/s payload, {:.0} kbit/s on the wire | encode {:.2} ms | decode {:.2} ms | rtt {:?}",
             frames as f64 / secs,
             bytes as f64 * 8.0 / 1000.0 / secs,
+            wire_bytes as f64 * 8.0 / 1000.0 / secs,
             avg(enc),
             avg(dec),
             conn.rtt(),
@@ -257,7 +349,9 @@ async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Durati
 /// reports the time from sending each press to having decoded the first frame
 /// the host committed after applying it. This covers both network directions,
 /// the app's redraw, capture, encode and decode, but not display scanout.
-async fn run_probe(shared: &Shared, out: &mpsc::UnboundedSender<ViewerMsg>, count: u32, interval: Duration) -> Result<()> {
+async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration) -> Result<()> {
+    /// How long to wait after the last press for slow recoveries to land.
+    const DRAIN: Duration = Duration::from_secs(3);
     let window = loop {
         let first = shared.windows.lock().unwrap().first().copied();
         if let Some(id) = first {
@@ -265,31 +359,32 @@ async fn run_probe(shared: &Shared, out: &mpsc::UnboundedSender<ViewerMsg>, coun
         }
         shared.frame_ready.notified().await;
     };
-    out.send(ViewerMsg::Focus { window })?;
+    input.send(ViewerMsg::Focus { window });
     info!(window, count, ?interval, "probe: typing");
 
     const KEY_A: u32 = 30;
     const KEY_BACKSPACE: u32 = 14;
     for i in 0..count {
-        let seq = i as u64 + 1;
         let evdev = if i % 2 == 0 { KEY_A } else { KEY_BACKSPACE };
-        shared.probe.lock().unwrap().start(Some((window, seq, Instant::now())));
-        out.send(ViewerMsg::Key { window, evdev, pressed: true, seq })?;
-        out.send(ViewerMsg::Key { window, evdev, pressed: false, seq })?;
+        let sent = Instant::now();
+        let seq = input.send(ViewerMsg::Key { window, evdev, pressed: true });
+        shared.probe.lock().unwrap().pending.insert(seq, (window, sent));
+        input.send(ViewerMsg::Key { window, evdev, pressed: false });
         tokio::time::sleep(interval).await;
     }
-    tokio::time::sleep(interval).await;
+    tokio::time::sleep(DRAIN).await;
 
     let mut probe = shared.probe.lock().unwrap();
-    probe.start(None);
+    let missed = probe.pending.len();
     let mut samples = std::mem::take(&mut probe.samples);
     samples.sort();
     let pct = |p: f64| samples.get(((samples.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or_default();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let stall_threshold = pct(0.50) + Duration::from_millis(50);
+    let stalls = samples.iter().filter(|&&s| s > stall_threshold).count();
     info!(
-        "probe: {} samples, {} missed | p50 {:.1} ms | p95 {:.1} ms | p99 {:.1} ms | max {:.1} ms",
+        "probe: {} samples, {missed} missed, {stalls} stalls (>p50+50ms) | p50 {:.1} ms | p95 {:.1} ms | p99 {:.1} ms | max {:.1} ms",
         samples.len(),
-        probe.missed,
         ms(pct(0.50)),
         ms(pct(0.95)),
         ms(pct(0.99)),

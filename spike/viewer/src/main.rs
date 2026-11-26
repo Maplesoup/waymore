@@ -32,6 +32,9 @@ struct Args {
     /// Write the latest frame of each window as PPM into this directory (at most 1/s).
     #[arg(long)]
     dump: Option<PathBuf>,
+    /// Don't send input as duplicated datagrams (reliable stream only).
+    #[arg(long)]
+    no_fast_path: bool,
     /// Seconds between stats lines.
     #[arg(long, default_value_t = 5)]
     stats_secs: u64,
@@ -43,8 +46,8 @@ fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    // One outgoing queue: the UI and the probe both send through it.
-    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+    // One input queue: the UI and the probe both send through it.
+    let (input, queued) = net::InputSender::new();
     let mut opts = net::Options {
         connect: args.connect,
         cert: args.cert.unwrap_or_else(spike_proto::default_cert_path),
@@ -52,17 +55,18 @@ fn main() -> Result<()> {
         probe_interval: Duration::from_millis(args.probe_interval_ms),
         dump: args.dump,
         stats_interval: Duration::from_secs(args.stats_secs),
+        fast_path: !args.no_fast_path,
         ui: None,
     };
 
     if args.headless {
-        return rt.block_on(net::run(opts, out_tx, out_rx));
+        return rt.block_on(net::run(opts, input, queued));
     }
 
     let event_loop = EventLoop::<net::UiEvent>::with_user_event().build()?;
     opts.ui = Some(event_loop.create_proxy());
-    let net = rt.spawn(net::run(opts, out_tx.clone(), out_rx));
-    event_loop.run_app(&mut ui::Ui::new(out_tx))?;
+    let net = rt.spawn(net::run(opts, input.clone(), queued));
+    event_loop.run_app(&mut ui::Ui::new(input))?;
     net.abort();
     Ok(())
 }

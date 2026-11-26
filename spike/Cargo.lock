@@ -2334,6 +2334,7 @@ dependencies = [
  "postcard",
  "quinn",
  "serde",
+ "tokio",
  "zstd",
 ]
 
@@ -2342,6 +2343,7 @@ name = "spike-viewer"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "quinn",
  "softbuffer",

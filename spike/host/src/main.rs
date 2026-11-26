@@ -22,6 +22,9 @@ struct Args {
     /// Where to write the self-signed certificate the viewer pins.
     #[arg(long)]
     cert: Option<PathBuf>,
+    /// Don't send small frames as duplicated datagrams (reliable stream only).
+    #[arg(long)]
+    no_fast_path: bool,
     /// zstd compression level for the software codec.
     #[arg(long, default_value_t = 1)]
     zstd_level: i32,
@@ -44,6 +47,7 @@ fn main() -> Result<()> {
         listen: args.listen,
         cert_path: args.cert.unwrap_or_else(spike_proto::default_cert_path),
         zstd_level: args.zstd_level,
+        fast_path: !args.no_fast_path,
     };
     net::spawn(config, from_compositor, to_compositor);
     compositor::run(to_net, from_net, args.command)

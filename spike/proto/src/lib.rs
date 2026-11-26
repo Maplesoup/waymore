@@ -1,11 +1,13 @@
 //! Spike wire protocol and codec. THROWAWAY: postcard messages over QUIC,
-//! length-prefixed. The real protocol (Stage 1) is schema-first.
+//! length-prefixed on streams, one message per datagram. The real protocol
+//! (Stage 1) is schema-first.
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::{io::AsyncReadExt, sync::mpsc, time::Instant};
 
 pub const DEFAULT_PORT: u16 = 4433;
 /// TLS server name the viewer verifies against (the host cert is pinned).
@@ -29,14 +31,14 @@ pub enum HostMsg {
     WindowClosed { id: WindowId },
 }
 
-/// Viewer -> host, on the control stream.
+/// Viewer -> host. `Hello` opens the control stream; everything after it is an
+/// [`InputEnvelope`].
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum ViewerMsg {
     Hello { name: String },
     Focus { window: WindowId },
     /// `evdev` is a Linux evdev key code (spike only; Stage 1 uses W3C codes).
-    /// `seq` > 0 is echoed back in [`FrameHeader::input_seq`] for latency probing.
-    Key { window: WindowId, evdev: u32, pressed: bool, seq: u64 },
+    Key { window: WindowId, evdev: u32, pressed: bool },
     /// Surface-local logical coordinates.
     PointerMove { window: WindowId, x: f64, y: f64 },
     /// `button` is a Linux evdev button code (BTN_LEFT = 0x110).
@@ -53,17 +55,30 @@ pub enum Codec {
     ZstdDelta,
 }
 
-/// Header of one encoded window frame; `payload_len` bytes of payload follow it
-/// on that window's unidirectional stream.
+/// First input sequence number; 0 means "no input applied yet".
+pub const FIRST_INPUT_SEQ: u64 = 1;
+
+/// A sequenced input event. Each one is sent on the reliable control stream and,
+/// on the fast path, twice as a datagram; the host applies them once, in order.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct InputEnvelope {
+    pub seq: u64,
+    pub msg: ViewerMsg,
+}
+
+/// Header of one encoded window frame. On the window's stream, `payload_len`
+/// bytes of payload follow it; small frames are also sent as datagrams.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct FrameHeader {
     pub window: WindowId,
+    /// Per-window frame number, starting at 0 for each viewer session.
+    pub seq: u64,
     pub width: u32,
     pub height: u32,
     pub codec: Codec,
     /// Time the host spent encoding this frame.
     pub encode_us: u32,
-    /// Highest probe key `seq` the host had applied when this buffer was committed.
+    /// Highest input `seq` the host had applied when this buffer was committed.
     pub input_seq: u64,
     pub payload_len: u32,
 }
@@ -110,14 +125,91 @@ pub async fn write_frame(stream: &mut quinn::SendStream, header: &FrameHeader, p
     Ok(())
 }
 
-/// Reads a frame header and its payload into `payload` (reused across frames).
-pub async fn read_frame(stream: &mut quinn::RecvStream, payload: &mut Vec<u8>) -> Result<Option<FrameHeader>> {
+/// Reads a frame header and its payload. The payload is read straight into its
+/// own buffer (no zero-fill, no copy), so it can be handed off.
+pub async fn read_frame(stream: &mut quinn::RecvStream) -> Result<Option<(FrameHeader, Bytes)>> {
     let Some(header) = read_msg::<FrameHeader>(stream).await? else { return Ok(None) };
     let len = header.payload_len as usize;
     ensure!(len <= MAX_MSG, "payload of {len} bytes exceeds limit");
-    payload.resize(len, 0);
-    stream.read_exact(payload).await?;
-    Ok(Some(header))
+    let mut payload = BytesMut::with_capacity(len);
+    while payload.len() < len {
+        ensure!(stream.read_buf(&mut payload).await? > 0, "stream ended inside a frame");
+    }
+    Ok(Some((header, payload.freeze())))
+}
+
+/// Encodes one message as one datagram.
+pub fn to_datagram<T: Serialize>(msg: &T) -> Result<Bytes> {
+    Ok(postcard::to_stdvec(msg)?.into())
+}
+
+/// Decodes one datagram; borrowed fields (like a frame payload) point into it.
+pub fn from_datagram<'a, T: Deserialize<'a>>(datagram: &'a [u8]) -> Result<T> {
+    Ok(postcard::from_bytes(datagram)?)
+}
+
+/// Delay before the duplicate copy of a fast-path datagram, so one short loss
+/// burst doesn't take out both copies.
+pub const DUPLICATE_DELAY: Duration = Duration::from_millis(4);
+
+/// Sends each fast-path datagram now and a duplicate after [`DUPLICATE_DELAY`].
+/// One task per connection handles the delayed copies, in order. Datagrams are
+/// unreliable, so failures are ignored: the reliable stream copy is the backstop.
+#[derive(Clone)]
+pub struct DatagramSender {
+    conn: quinn::Connection,
+    delayed: mpsc::UnboundedSender<(Instant, Bytes)>,
+}
+
+impl DatagramSender {
+    pub fn new(conn: quinn::Connection) -> Self {
+        let (delayed, mut queue) = mpsc::unbounded_channel::<(Instant, Bytes)>();
+        let resend = conn.clone();
+        tokio::spawn(async move {
+            while let Some((due, datagram)) = queue.recv().await {
+                tokio::time::sleep_until(due).await;
+                let _ = resend.send_datagram(datagram);
+            }
+        });
+        Self { conn, delayed }
+    }
+
+    /// Whether `datagram` fits the path's current datagram size limit.
+    pub fn fits(&self, datagram: &[u8]) -> bool {
+        self.conn.max_datagram_size().is_some_and(|max| datagram.len() <= max)
+    }
+
+    pub fn send_twice(&self, datagram: Bytes) {
+        let _ = self.conn.send_datagram(datagram.clone());
+        let _ = self.delayed.send((Instant::now() + DUPLICATE_DELAY, datagram));
+    }
+}
+
+/// Delivers items exactly once and in sequence order, whichever path (reliable
+/// stream or datagram) brings each one first.
+pub struct Reorder<T> {
+    next: u64,
+    early: BTreeMap<u64, T>,
+}
+
+impl<T> Reorder<T> {
+    pub fn new(first: u64) -> Self {
+        Self { next: first, early: BTreeMap::new() }
+    }
+
+    /// Accepts an item and returns everything now deliverable, in order, with its seq.
+    pub fn push(&mut self, seq: u64, item: T) -> Vec<(u64, T)> {
+        if seq < self.next {
+            return Vec::new(); // duplicate
+        }
+        self.early.insert(seq, item);
+        let mut ready = Vec::new();
+        while let Some(item) = self.early.remove(&self.next) {
+            ready.push((self.next, item));
+            self.next += 1;
+        }
+        ready
+    }
 }
 
 fn xor_into(dst: &mut [u8], a: &[u8], b: &[u8]) {
@@ -192,6 +284,10 @@ impl Decoder {
 mod tests {
     use super::*;
 
+    fn header(seq: u64, codec: Codec, width: u32, height: u32, payload_len: usize) -> FrameHeader {
+        FrameHeader { window: 1, seq, width, height, codec, encode_us: 0, input_seq: 0, payload_len: payload_len as u32 }
+    }
+
     #[test]
     fn key_then_delta_round_trips() {
         let mut enc = Encoder::new(1).unwrap();
@@ -203,16 +299,25 @@ mod tests {
         for (input, prev, expected_codec) in [(&a, None, Codec::ZstdKey), (&b, Some(&a[..]), Codec::ZstdDelta)] {
             let (codec, payload) = enc.encode(input, prev).unwrap();
             assert_eq!(codec, expected_codec);
-            let header = FrameHeader {
-                window: 1,
-                width: w,
-                height: h,
-                codec,
-                encode_us: 0,
-                input_seq: 0,
-                payload_len: payload.len() as u32,
-            };
+            let header = header(0, codec, w, h, payload.len());
             assert_eq!(dec.decode(&header, &payload).unwrap(), &input[..]);
         }
+    }
+
+    #[test]
+    fn frame_datagram_borrows_payload() {
+        let payload = vec![7u8; 300];
+        let datagram = to_datagram(&(header(9, Codec::ZstdDelta, 1, 1, payload.len()), &payload[..])).unwrap();
+        let (parsed, body): (FrameHeader, &[u8]) = from_datagram(&datagram).unwrap();
+        assert_eq!((parsed.seq, body), (9, &payload[..]));
+    }
+
+    #[test]
+    fn reorder_delivers_once_in_order() {
+        let mut r = Reorder::new(1);
+        assert!(r.push(2, 'b').is_empty());
+        assert_eq!(r.push(1, 'a'), vec![(1, 'a'), (2, 'b')]);
+        assert!(r.push(2, 'b').is_empty(), "duplicate dropped");
+        assert_eq!(r.push(3, 'c'), vec![(3, 'c')]);
     }
 }

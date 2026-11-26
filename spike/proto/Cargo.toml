@@ -10,4 +10,5 @@ postcard.workspace = true
 quinn.workspace = true
 serde.workspace = true
 zstd.workspace = true
+tokio.workspace = true
 bytes = "1"

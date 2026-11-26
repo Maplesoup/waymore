@@ -76,7 +76,7 @@ pub struct Host {
     /// True while a viewer is connected. Surfaces whose frames aren't streamed
     /// get their frame callbacks immediately while attached.
     attached: bool,
-    /// Highest probe key sequence applied so far (stamped onto captured frames).
+    /// Sequence number of the last input event applied (stamped onto captured frames).
     input_seq: u64,
     next_id: WindowId,
     windows: Vec<Window>,
@@ -163,7 +163,10 @@ impl Host {
                     self.send_frames(&surface);
                 }
             }
-            NetEvent::Input(msg) => self.handle_input(msg),
+            NetEvent::Input { seq, msg } => {
+                self.handle_input(msg);
+                self.input_seq = seq;
+            }
         }
     }
 
@@ -192,9 +195,8 @@ impl Host {
         match msg {
             ViewerMsg::Hello { .. } => {}
             ViewerMsg::Focus { window } => self.focus(window, serial),
-            ViewerMsg::Key { window, evdev, pressed, seq } => {
+            ViewerMsg::Key { window, evdev, pressed } => {
                 self.focus(window, serial);
-                self.input_seq = self.input_seq.max(seq);
                 let state = if pressed { KeyState::Pressed } else { KeyState::Released };
                 let keyboard = self.seat.get_keyboard().unwrap();
                 // evdev -> xkb keycode is +8.
