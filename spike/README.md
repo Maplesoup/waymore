@@ -380,6 +380,18 @@ Same participant, third session: `CONDITIONS="local 150-1 150-1p" TASKS="scrolli
 37. **The browser's latency tail is probably a measurement artifact.** Browser trials had p95 of 400–830 ms against 171 ms for `less`, but scripted keystrokes into the same page measured 166 ms at p95. The latency metric times wheel events too, and a wheel event that changes nothing (scrolling up at the top of the page) is only "answered" by the next frame for any reason, possibly seconds later. Key and scroll latencies should be reported separately, and no-op scrolls excluded. (Done: the viewer now reports `input latency` for keys and `scroll latency` for scrolls whose answering frame scrolled, and the A/B CSV has both.)
 38. **Participant feedback: scrolling up felt better than scrolling down, and prediction overscrolled past line 1 then snapped back.** Both follow from remember: scrolling back over seen content is filled from remembered rows, scrolling into new content shows a strip of background, and the viewer didn't know where the document starts. Remember now shifts only as far as there are remembered rows next to the screen: instant over seen content, no prediction into new content, nothing past the start or end. Apps reporting their scroll position and range (now in decision 22) would let viewers stop at the ends even when drawing beyond.
 
+### Blind A/B: clamped scroll prediction (2026-11-27)
+
+Fourth session, scrolling only: `CONDITIONS="local 150-1 150-1p" TASKS=scrolling`, 6 trials. Raw data: `ab-results/20261127-143050-chris.csv`. Scroll latency now counts only scrolls whose answering frame scrolled.
+
+| Condition | Ratings | Usable | Guessed local | Scroll latency p50 (p95) | Predictions right / wrong |
+| --- | --- | --- | --- | --- | --- |
+| local | 5, 5 | 2/2 | 2/2 | — | — |
+| 150 ms, 1% loss | **5, 5** | 2/2 | **2/2** | 165 ms (170) | — |
+| 150 ms, 1% loss, predicted (clamped) | 4, 4 | 2/2 | 0/2 | 171 ms (416) | 506 / 17 |
+
+39. **Plain scrolling at 150 ms was taken for local; predicted scrolling never was.** Unpredicted, both trials scored 5 and were guessed local. With clamped prediction (no gaps, no overscroll) both scored 4 and were spotted. Over the last two sessions plain scrolling at 150 ms scored 4, 5, 5, 5 (three of four taken for local) and predicted 3, 4, 4, 4 (none). A likely reason: a steady 160 ms delay is hard to notice when scrolling, but prediction makes response uneven (instant scrolling back, delayed scrolling into new content, an occasional correction), and the unevenness gives it away. Scroll prediction should be off unless an app draws beyond the window. (The predicted trials' higher latency p95 comes from faster scrolling, 15 notches a second against 12, not from prediction: the latency is measured before anything is drawn.)
+
 ## Known limitations (deliberate for a spike)
 
 - **shm buffers only.** No linux-dmabuf, so GPU-rendering apps fall back to software rendering or may not start.
