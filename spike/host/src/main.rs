@@ -60,6 +60,10 @@ struct Args {
     repeat_delay: i32,
     #[arg(long, default_value_t = 25)]
     repeat_rate: i32,
+    /// Read GPU apps' dmabufs with the CPU instead of importing them through
+    /// VA-API (for comparing the two paths).
+    #[arg(long)]
+    no_gpu_import: bool,
     /// Launch the command when the first viewer attaches, not at start.
     #[arg(long)]
     launch_on_attach: bool,
@@ -98,6 +102,8 @@ fn main() -> Result<()> {
         repeat_delay: args.repeat_delay,
         repeat_rate: args.repeat_rate,
         launch_on_attach: args.launch_on_attach,
+        gpu_encode: matches!(args.codec, net::VideoCodec::H264),
+        gpu_import: !args.no_gpu_import,
     };
     compositor::run(to_net, from_net, args.command, options)
 }

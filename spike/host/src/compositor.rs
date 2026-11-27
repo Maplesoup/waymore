@@ -8,7 +8,7 @@ use std::{ffi::OsString, sync::Arc, time::Instant};
 use anyhow::Result;
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat,
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output, delegate_seat,
     delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, PopupManager, utils::send_frames_surface_tree},
     input::{
@@ -38,6 +38,7 @@ use smithay::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
             with_states,
         },
+        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
         output::{OutputHandler, OutputManagerState},
         selection::{
@@ -89,6 +90,11 @@ pub struct Options {
     /// Key repeat delay (ms) and rate (per second). Apps repeat keys themselves.
     pub repeat_delay: i32,
     pub repeat_rate: i32,
+    /// Frames go to the hardware encoder: GPU apps' dmabufs are converted on
+    /// the GPU and never read by the CPU. Otherwise they're downloaded.
+    pub gpu_encode: bool,
+    /// Import dmabufs through VA-API (else the CPU reads them).
+    pub gpu_import: bool,
     /// Launch the command when the first viewer attaches instead of at start
     /// (the blind A/B: the app should visibly start up, as a local one does).
     pub launch_on_attach: bool,
@@ -142,6 +148,16 @@ pub struct Host {
     popup_layers: Vec<PopupLayer>,
     /// The pointer is over a popup (so a click there doesn't dismiss it).
     pointer_on_popup: bool,
+    /// GPU buffers (linux-dmabuf), so GPU-rendered apps run.
+    dmabuf_state: DmabufState,
+    /// VA-API import of dmabufs (made on the first one), and whether frames
+    /// go to the hardware encoder.
+    gpu: Option<spike_video::GpuPipeline>,
+    gpu_encode: bool,
+    gpu_import: bool,
+    /// Each surface's latest dmabuf, held until its next commit: the GPU reads
+    /// it asynchronously after capture, so the app mustn't reuse it yet.
+    held_buffers: std::collections::HashMap<smithay::reexports::wayland_server::backend::ObjectId, WlBuffer>,
     /// A command waiting for the first viewer (`launch_on_attach`).
     pending_launch: Option<Vec<String>>,
     socket_name: OsString,
@@ -182,6 +198,9 @@ impl Host {
     /// Copies a committed shm buffer into a tightly packed BGRX frame.
     /// Copies the buffer, cropped to `crop` (buffer pixels: x, y, w, h) if given.
     fn capture(buffer: &WlBuffer, input_seq: u64, crop: Option<(usize, usize, usize, usize)>) -> Option<RawFrame> {
+        if get_dmabuf(buffer).is_ok() {
+            unreachable!("dmabufs are captured by Host::capture_gpu");
+        }
         let result = with_buffer_contents(buffer, |ptr, len, data| {
             if !matches!(data.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
                 warn!(format = ?data.format, "unsupported shm format");
@@ -203,7 +222,7 @@ impl Host {
                 let start = offset + row * stride + cx * 4;
                 bgrx.extend_from_slice(&pool[start..start + cw * 4]);
             }
-            Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx })
+            Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx, gpu: None })
         });
         result.ok().flatten()
     }
@@ -356,6 +375,21 @@ pub fn run(
     // Fractional scaling: apps draw at exactly the output scale (with a viewport
     // back to logical size), so their buffers are already in viewer pixels.
     let _fractional_scale_state = FractionalScaleManagerState::new::<Host>(&dh);
+    // linux-dmabuf v4 with default feedback naming the GPU's render node, so
+    // GPU-rendered apps (GTK 4, Chromium, mpv --vo=gpu) can share buffers.
+    // Spike phase A: only the linear layout is offered, so capture can read
+    // the buffer with the CPU (zero-copy encode from tiled buffers is phase B).
+    let mut dmabuf_state = DmabufState::new();
+    let _dmabuf_global = render_node_dev()
+        .and_then(|dev| {
+            use smithay::backend::allocator::{Format, Fourcc, Modifier};
+            let formats = [Fourcc::Argb8888, Fourcc::Xrgb8888].map(|code| Format { code, modifier: Modifier::Linear });
+            DmabufFeedbackBuilder::new(dev, formats).build().ok()
+        })
+        .map(|feedback| dmabuf_state.create_global_with_default_feedback::<Host>(&dh, &feedback));
+    if _dmabuf_global.is_none() {
+        warn!("no render node: GPU apps will fall back to shared memory");
+    }
     // Our own text-input-v3 (see text_input.rs): apps report their text caret.
     dh.create_global::<Host, ZwpTextInputManagerV3, _>(1, ());
 
@@ -428,6 +462,11 @@ pub fn run(
         scale: options.scale,
         text_inputs: TextInputs::default(),
         pending_launch: options.launch_on_attach.then(|| command.clone()),
+        dmabuf_state,
+        gpu: None,
+        gpu_encode: options.gpu_encode,
+        gpu_import: options.gpu_import,
+        held_buffers: std::collections::HashMap::new(),
         toplevel_frames: std::collections::HashMap::new(),
         popup_layers: Vec::new(),
         pointer_on_popup: false,
@@ -446,6 +485,62 @@ pub fn run(
         let _ = host.display_handle.flush_clients();
     })?;
     Ok(())
+}
+
+/// The GPU's render node device number, for dmabuf feedback.
+fn render_node_dev() -> Option<libc::dev_t> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/dri/renderD128").ok().map(|m| m.rdev() as libc::dev_t)
+}
+
+/// Reads a linear dmabuf with the CPU (spike phase A), cropped like a shm buffer.
+/// Times the read, since reading GPU-written memory is the cost being measured.
+fn capture_dmabuf(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf, input_seq: u64, crop: Option<(usize, usize, usize, usize)>) -> Option<RawFrame> {
+    use smithay::backend::allocator::{Buffer, Modifier};
+    use std::os::fd::AsRawFd;
+    let format = dmabuf.format();
+    if format.modifier != Modifier::Linear {
+        warn!(?format, "non-linear dmabuf: not readable by the CPU in the spike");
+        return None;
+    }
+    let (w, h) = (dmabuf.width() as usize, dmabuf.height() as usize);
+    let fd = dmabuf.handles().next()?;
+    let (offset, stride) = (dmabuf.offsets().next()? as usize, dmabuf.strides().next()? as usize);
+    let len = offset + stride * h;
+    let started = Instant::now();
+    // SAFETY: mapping the client's buffer read-only for the length it declared;
+    // unmapped below. DMA_BUF_IOCTL_SYNC brackets the read so the GPU has finished.
+    unsafe {
+        let ptr = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0);
+        if ptr == libc::MAP_FAILED {
+            warn!("mmap of dmabuf failed: {}", std::io::Error::last_os_error());
+            return None;
+        }
+        #[repr(C)]
+        struct DmaBufSync {
+            flags: u64,
+        }
+        const SYNC_READ: u64 = 1;
+        const SYNC_START: u64 = 0;
+        const SYNC_END: u64 = 4;
+        const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200; // _IOW('b', 0, u64)
+        let sync = |flags: u64| libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC, &DmaBufSync { flags });
+        sync(SYNC_START | SYNC_READ);
+        let pool = std::slice::from_raw_parts(ptr as *const u8, len);
+        let (cx, cy, cw, ch) = crop
+            .map(|(x, y, cw, ch)| (x.min(w - 1), y.min(h - 1), cw, ch))
+            .map(|(x, y, cw, ch)| (x, y, cw.min(w - x).max(1), ch.min(h - y).max(1)))
+            .unwrap_or((0, 0, w, h));
+        let mut bgrx = Vec::with_capacity(cw * ch * 4);
+        for row in cy..cy + ch {
+            let start = offset + row * stride + cx * 4;
+            bgrx.extend_from_slice(&pool[start..start + cw * 4]);
+        }
+        sync(SYNC_END | SYNC_READ);
+        libc::munmap(ptr, len);
+        debug!(width = cw, height = ch, read = ?started.elapsed(), "dmabuf captured");
+        Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx, gpu: None })
+    }
 }
 
 /// Starts the session's app, connected to this compositor.
@@ -525,14 +620,27 @@ impl CompositorHandler for Host {
         }
         // Toplevels are captured (subsurfaces aren't, in the spike); popups are
         // captured and drawn into their toplevel's frame.
-        let captured = new_buffer.as_ref().and_then(|b| Self::capture(b, self.input_seq, crop.map(|(_, c)| c)));
+        let crop_px = crop.map(|(_, c)| c);
+        let is_dmabuf = new_buffer.as_ref().is_some_and(|b| get_dmabuf(b).is_ok());
+        let captured = match &new_buffer {
+            Some(b) if is_dmabuf => self.capture_gpu(b, crop_px),
+            Some(b) => Self::capture(b, self.input_seq, crop_px),
+            None => None,
+        };
         let window = self.window_by_surface(surface).map(|w| w.id);
         let popup = match self.popups.find_popup(surface) {
             Some(PopupKind::Xdg(popup)) => Some(popup),
             _ => None,
         };
         if let Some(buffer) = new_buffer {
-            buffer.release();
+            if is_dmabuf {
+                // Release the previous one instead: the GPU may still be reading this one.
+                if let Some(previous) = self.held_buffers.insert(surface.id(), buffer) {
+                    previous.release();
+                }
+            } else {
+                buffer.release();
+            }
         }
         match (window, popup, captured) {
             // Its frame callbacks fire once the stream takes this frame.
@@ -699,7 +807,76 @@ impl ClientDndGrabHandler for Host {}
 impl ServerDndGrabHandler for Host {}
 impl OutputHandler for Host {}
 
+impl DmabufHandler for Host {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, _dmabuf: smithay::backend::allocator::dmabuf::Dmabuf, notifier: ImportNotifier) {
+        // Nothing to import into: capture maps the buffer when it's committed.
+        let _ = notifier.successful::<Host>();
+    }
+}
+
 impl Host {
+    /// Captures a dmabuf through VA-API: converted to an NV12 GPU frame for the
+    /// hardware encoder (no CPU copy), or downloaded for CPU codecs. Falls back
+    /// to reading it with the CPU if VA-API can't import it.
+    fn capture_gpu(&mut self, buffer: &WlBuffer, crop: Option<(usize, usize, usize, usize)>) -> Option<RawFrame> {
+        use smithay::backend::allocator::Buffer;
+        use std::os::fd::AsRawFd;
+        let dmabuf = get_dmabuf(buffer).ok()?;
+        if !self.gpu_import {
+            return capture_dmabuf(dmabuf, self.input_seq, crop);
+        }
+        if self.gpu.is_none() {
+            match spike_video::GpuPipeline::new() {
+                Ok(p) => self.gpu = Some(p),
+                Err(e) => warn!("VA-API import unavailable ({e:#}); reading dmabufs with the CPU"),
+            }
+        }
+        let format = dmabuf.format();
+        let desc = spike_video::DmabufDesc {
+            fd: dmabuf.handles().next()?.as_raw_fd(),
+            width: dmabuf.width() as u32,
+            height: dmabuf.height() as u32,
+            fourcc: format.code as u32,
+            modifier: u64::from(format.modifier),
+            offset: dmabuf.offsets().next()?,
+            pitch: dmabuf.strides().next()?,
+        };
+        let (input_seq, gpu_encode) = (self.input_seq, self.gpu_encode);
+        let Some(gpu) = self.gpu.as_mut() else { return capture_dmabuf(dmabuf, input_seq, crop) };
+        let frame = if gpu_encode {
+            // Spike: GPU frames aren't cropped to the window geometry.
+            gpu.convert(&desc).map(|f| RawFrame { width: desc.width, height: desc.height, input_seq, bgrx: Vec::new(), gpu: Some(Arc::new(f)) })
+        } else {
+            gpu.download(&desc).map(|bgrx| {
+                let (w, h) = (desc.width as usize, desc.height as usize);
+                let (cx, cy, cw, ch) = crop
+                    .map(|(x, y, cw, ch)| (x.min(w - 1), y.min(h - 1), cw, ch))
+                    .map(|(x, y, cw, ch)| (x, y, cw.min(w - x).max(1), ch.min(h - y).max(1)))
+                    .unwrap_or((0, 0, w, h));
+                let bgrx = if (cx, cy, cw, ch) == (0, 0, w, h) {
+                    bgrx
+                } else {
+                    (cy..cy + ch).flat_map(|row| bgrx[(row * w + cx) * 4..][..cw * 4].iter().copied()).collect()
+                };
+                RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx, gpu: None }
+            })
+        };
+        match frame {
+            Ok(frame) => {
+                debug!(gpu = gpu_encode, took = ?gpu.last, width = desc.width, height = desc.height, "dmabuf imported");
+                Some(frame)
+            }
+            Err(e) => {
+                warn!("VA-API import failed ({e:#}); reading with the CPU");
+                capture_dmabuf(dmabuf, input_seq, crop)
+            }
+        }
+    }
+
     /// Records a popup's new frame and redraws its toplevel. `popup_geo` is
     /// the popup's own window geometry origin in its surface (shadows).
     fn update_popup(&mut self, popup: PopupSurface, frame: RawFrame, popup_geo: (i32, i32)) {
@@ -737,7 +914,15 @@ impl Host {
     fn send_composite(&self, id: WindowId) {
         let Some(base) = self.toplevel_frames.get(&id) else { return };
         let layers: Vec<&PopupLayer> = self.popup_layers.iter().filter(|l| l.window == id).collect();
-        let mut frame = RawFrame { width: base.width, height: base.height, input_seq: base.input_seq, bgrx: base.bgrx.clone() };
+        let mut frame = RawFrame {
+            width: base.width,
+            height: base.height,
+            input_seq: base.input_seq,
+            bgrx: base.bgrx.clone(),
+            gpu: base.gpu.clone(),
+        };
+        // Spike: popups aren't drawn over GPU frames.
+        let layers = if frame.gpu.is_some() { Vec::new() } else { layers };
         if !layers.is_empty() {
             frame.input_seq = self.input_seq;
         }
@@ -833,3 +1018,4 @@ delegate_data_device!(Host);
 delegate_output!(Host);
 delegate_viewporter!(Host);
 delegate_fractional_scale!(Host);
+delegate_dmabuf!(Host);

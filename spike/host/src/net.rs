@@ -29,7 +29,11 @@ pub struct RawFrame {
     pub height: u32,
     /// Sequence number of the last input event applied before this buffer was committed.
     pub input_seq: u64,
+    /// Empty when the frame is on the GPU (`gpu`).
     pub bgrx: Vec<u8>,
+    /// An NV12 GPU frame converted from the app's dmabuf, for the hardware
+    /// encoder: no pixels ever reach the CPU.
+    pub gpu: Option<Arc<spike_video::GpuFrame>>,
 }
 
 /// Compositor -> network.
@@ -546,7 +550,8 @@ impl Drop for EncoderLease {
 enum WindowEncoder {
     Zstd { encoder: Encoder, prev: Option<Arc<RawFrame>> },
     /// Made on the first frame and remade whenever the window size changes.
-    H264 { options: EncoderOptions, encoder: Option<H264Encoder>, force_key: bool },
+    /// `gpu`: the encoder takes GPU frames (made for the pool of the frames it gets).
+    H264 { options: EncoderOptions, encoder: Option<H264Encoder>, force_key: bool, gpu: bool },
 }
 
 impl WindowEncoder {
@@ -557,6 +562,7 @@ impl WindowEncoder {
                 options: EncoderOptions { qp: config.h264_qp, device: None },
                 encoder: None,
                 force_key: false,
+                gpu: false,
             },
         })
     }
@@ -575,17 +581,27 @@ impl WindowEncoder {
                 *prev = Some(raw.clone());
                 out
             }
-            Self::H264 { options, encoder, force_key } => {
+            Self::H264 { options, encoder, force_key, gpu } => {
                 let size = (raw.width, raw.height);
+                let wants_gpu = raw.gpu.is_some();
                 let encoder = match encoder {
-                    Some(e) if e.size() == size => e,
+                    Some(e) if e.size() == size && *gpu == wants_gpu => e,
                     _ => {
-                        let e = encoder.insert(H264Encoder::new(raw.width, raw.height, options)?);
-                        info!(window = id, width = raw.width, height = raw.height, setup = ?e.setup, "H.264 encoder");
+                        let e = match &raw.gpu {
+                            Some(frame) => H264Encoder::new_gpu(raw.width, raw.height, options, frame)?,
+                            None => H264Encoder::new(raw.width, raw.height, options)?,
+                        };
+                        *gpu = wants_gpu;
+                        let e = encoder.insert(e);
+                        info!(window = id, width = raw.width, height = raw.height, gpu = wants_gpu, setup = ?e.setup, "H.264 encoder");
                         e
                     }
                 };
-                let (key, au) = encoder.encode(&raw.bgrx, std::mem::take(force_key))?;
+                let force = std::mem::take(force_key);
+                let (key, au) = match &raw.gpu {
+                    Some(frame) => encoder.encode_gpu(frame, force)?,
+                    None => encoder.encode(&raw.bgrx, force)?,
+                };
                 Ok((if key { Codec::H264Key } else { Codec::H264Delta }, au))
             }
         }

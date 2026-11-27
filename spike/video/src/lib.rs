@@ -20,7 +20,10 @@ use std::{
 use anyhow::{Result, anyhow, bail, ensure};
 use ffmpeg_sys_next as ff;
 
-fn check(ret: c_int, what: &str) -> Result<c_int> {
+mod gpu;
+pub use gpu::{DmabufDesc, GpuFrame, GpuPipeline};
+
+pub(crate) fn check(ret: c_int, what: &str) -> Result<c_int> {
     if ret < 0 { Err(anyhow!("{what}: {}", av_error(ret))) } else { Ok(ret) }
 }
 
@@ -32,12 +35,12 @@ fn av_error(code: c_int) -> String {
     }
 }
 
-fn even(n: u32) -> c_int {
+pub(crate) fn even(n: u32) -> c_int {
     (n + (n & 1)) as c_int
 }
 
 /// Frees an AVFrame when dropped.
-struct FrameGuard(*mut ff::AVFrame);
+pub(crate) struct FrameGuard(pub(crate) *mut ff::AVFrame);
 impl Drop for FrameGuard {
     fn drop(&mut self) {
         unsafe { ff::av_frame_free(&mut self.0) };
@@ -91,6 +94,16 @@ unsafe impl Send for H264Encoder {}
 
 impl H264Encoder {
     pub fn new(width: u32, height: u32, opts: &EncoderOptions) -> Result<Self> {
+        Self::build(width, height, opts, None)
+    }
+
+    /// An encoder fed GPU frames (NV12 VA-API surfaces from a [`GpuPipeline`],
+    /// in `frames`' pool): no CPU colour conversion or upload at all.
+    pub fn new_gpu(width: u32, height: u32, opts: &EncoderOptions, frame: &GpuFrame) -> Result<Self> {
+        Self::build(width, height, opts, Some(frame.frames_ctx()))
+    }
+
+    fn build(width: u32, height: u32, opts: &EncoderOptions, external: Option<*mut ff::AVBufferRef>) -> Result<Self> {
         ensure!(width > 0 && height > 0, "empty frame");
         let started = Instant::now();
         let (ew, eh) = (even(width), even(height));
@@ -109,6 +122,11 @@ impl H264Encoder {
         };
         // From here on, Drop frees whatever has been created if we bail.
         unsafe {
+          if let Some(frames) = external {
+            enc.frames = ff::av_buffer_ref(frames);
+            let fc = (*enc.frames).data as *mut ff::AVHWFramesContext;
+            enc.device = ff::av_buffer_ref((*fc).device_ref);
+          } else {
             let device = opts.device.as_deref().map(CString::new).transpose()?;
             check(
                 ff::av_hwdevice_ctx_create(
@@ -130,6 +148,7 @@ impl H264Encoder {
             (*fc).height = eh;
             (*fc).initial_pool_size = 4;
             check(ff::av_hwframe_ctx_init(enc.frames), "init VA-API frame pool")?;
+          }
 
             let codec = ff::avcodec_find_encoder_by_name(c"h264_vaapi".as_ptr());
             ensure!(!codec.is_null(), "FFmpeg has no h264_vaapi encoder");
@@ -155,6 +174,12 @@ impl H264Encoder {
             let ret = ff::avcodec_open2(enc.ctx, codec, &mut dict);
             ff::av_dict_free(&mut dict);
             check(ret, "open h264_vaapi")?;
+            enc.pkt = ff::av_packet_alloc();
+            ensure!(!enc.pkt.is_null(), "av_packet_alloc failed");
+            if external.is_some() {
+                enc.setup = started.elapsed();
+                return Ok(enc);
+            }
 
             enc.sw = ff::av_frame_alloc();
             ensure!(!enc.sw.is_null(), "av_frame_alloc failed");
@@ -177,8 +202,6 @@ impl H264Encoder {
                 ptr::null(),
             );
             ensure!(!enc.sws.is_null(), "sws_getContext BGR0 -> NV12 failed");
-            enc.pkt = ff::av_packet_alloc();
-            ensure!(!enc.pkt.is_null(), "av_packet_alloc failed");
         }
         enc.setup = started.elapsed();
         Ok(enc)
@@ -219,24 +242,45 @@ impl H264Encoder {
                 (*hw.0).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
             }
             check(ff::avcodec_send_frame(self.ctx, hw.0), "send frame to encoder")?;
-
-            let mut out = Vec::new();
-            let mut key = false;
-            loop {
-                let ret = ff::avcodec_receive_packet(self.ctx, self.pkt);
-                if ret == ff::AVERROR(libc::EAGAIN) || ret == ff::AVERROR_EOF {
-                    break;
-                }
-                check(ret, "receive packet")?;
-                let pkt = &*self.pkt;
-                out.extend_from_slice(slice::from_raw_parts(pkt.data, pkt.size as usize));
-                key |= pkt.flags & ff::AV_PKT_FLAG_KEY as c_int != 0;
-                ff::av_packet_unref(self.pkt);
-            }
-            ensure!(!out.is_empty(), "encoder held the frame back (would add a frame of latency)");
+            let (key, out) = self.receive()?;
             self.last = EncodeTimings { convert: t1 - t0, upload: t2 - t1, encode: t2.elapsed() };
             Ok((key, out))
         }
+    }
+
+    /// Encodes a GPU frame (from the pool this encoder was made with by [`H264Encoder::new_gpu`]).
+    pub fn encode_gpu(&mut self, frame: &GpuFrame, force_key: bool) -> Result<(bool, Vec<u8>)> {
+        let t0 = Instant::now();
+        unsafe {
+            let hw = FrameGuard(ff::av_frame_clone(frame.as_ptr()));
+            ensure!(!hw.0.is_null(), "av_frame_clone failed");
+            (*hw.0).pts = self.pts;
+            self.pts += 1;
+            (*hw.0).pict_type =
+                if force_key { ff::AVPictureType::AV_PICTURE_TYPE_I } else { ff::AVPictureType::AV_PICTURE_TYPE_NONE };
+            check(ff::avcodec_send_frame(self.ctx, hw.0), "send GPU frame to encoder")?;
+            let (key, out) = self.receive()?;
+            self.last = EncodeTimings { convert: Duration::ZERO, upload: Duration::ZERO, encode: t0.elapsed() };
+            Ok((key, out))
+        }
+    }
+
+    unsafe fn receive(&mut self) -> Result<(bool, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut key = false;
+        loop {
+            let ret = unsafe { ff::avcodec_receive_packet(self.ctx, self.pkt) };
+            if ret == ff::AVERROR(libc::EAGAIN) || ret == ff::AVERROR_EOF {
+                break;
+            }
+            check(ret, "receive packet")?;
+            let pkt = unsafe { &*self.pkt };
+            out.extend_from_slice(unsafe { slice::from_raw_parts(pkt.data, pkt.size as usize) });
+            key |= pkt.flags & ff::AV_PKT_FLAG_KEY as c_int != 0;
+            unsafe { ff::av_packet_unref(self.pkt) };
+        }
+        ensure!(!out.is_empty(), "encoder held the frame back (would add a frame of latency)");
+        Ok((key, out))
     }
 }
 

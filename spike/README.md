@@ -427,6 +427,22 @@ Measured with the spike to close gaps in Stage 0's checklist (see "Still to inve
 48. **Popups now show.** The host composites popups (menus, dropdowns) into their toplevel's frame, hit-tests the pointer against them, and dismisses them on a click outside; it also applies the positioner's constraints so they stay inside the window. A Chromium dropdown opened from the keyboard appears in place and follows the keyboard. This is a spike shortcut (the real host doesn't composite; viewers place popups), but it lets the A/B judge menus at 150 ms: the browser task now includes a dropdown and a right-click menu.
 49. **Desktop apps' accessibility trees are small; their churn isn't.** Over AT-SPI (`scripts/a11y-measure.py`): LibreOffice Writer with a 100 KB document has 2,147 nodes (most of them its menu structure) and 348 KB as JSON; VS Code with a 1,667-line file has 265 nodes and 63 KB (its editor is paginated for screen readers); Nautilus with 2,000 files has 231 nodes (GTK 4 virtualises lists). While typing they emit 30, 152 and 50 accessibility events a second. Browsers are the large case (50–60 K nodes, measured in `docs/design/accessibility-over-network.md`). VS Code needs `ACCESSIBILITY_ENABLED=1` to publish its tree on Linux.
 
+### GPU apps: dmabuf, and zero-copy encoding (2026-11-27)
+
+The host now advertises linux-dmabuf v4 with default feedback naming the render node (linear layout only, for now), so GPU-rendered apps run: mpv `--vo=gpu` and Chromium with GPU rendering both deliver every frame as a dmabuf. Two ways to get those frames to an encoder were measured on the same mpv video, at scale 1 so buffers are the full size:
+
+| Path | Size | fps | Capture per frame | Encode per frame | Host CPU |
+| --- | --- | --- | --- | --- | --- |
+| CPU reads the dmabuf, then CPU colour conversion (H.264) | 1920×1200 | 23 | 35.6 ms | 8.8 ms | 77% |
+| | 3840×2160 | 7.6 | 123 ms | 21.6 ms | 104% |
+| **Zero-copy: VA-API maps the dmabuf, GPU converts to NV12, hardware encodes (H.264)** | 1920×1200 | 24 | **0.25 ms** | 8.4 ms (on the GPU) | **2%** |
+| | 3840×2160 | 24 | **0.27 ms** | 13.9 ms (on the GPU) | **3%** |
+| VA-API download for the lossless codec | 1920×1200 | 24 | 6.1 ms | — | — |
+| | 3840×2160 | 7 | 15.6 ms | — | — |
+
+50. **GPU apps need zero-copy encoding, and it works.** Reading a GPU-written buffer with the CPU is slow: dmabufs map uncached, so reads crawl at 100–300 MB/s and 4K video drops to 7.6 fps on a full core. Mapping the dmabuf as a VA-API surface and converting colour with the GPU (`scale_vaapi`, BGRX to NV12) captures in a quarter of a millisecond and takes host CPU from 77–104% to 2–3%, with 4K at full frame rate (`spike-video::GpuPipeline`). The VCN still takes 14 ms to encode a 4K frame, over the proposed 8 ms budget; that's the encoder's own time with `async_depth=1`, and needs measuring on other GPUs before the budget is fixed. FFmpeg's `h264_vaapi` wouldn't take RGB input on this GPU ("No usable encoding profile found"), hence the separate GPU conversion. The host holds each dmabuf until the surface's next commit, since the GPU reads it after capture returns.
+51. **For the lossless codec, download through VA-API rather than mapping.** VA-API's copy is 3–8× faster than the CPU reading the buffer (6 ms against 18 ms at 1920×1200; 16 ms against 122 ms at 4K), but still too slow for 4K at 60 fps. Text in GPU apps wants either damage-limited downloads (only the changed rows) or a lossless codec that runs on the GPU. Spike limitations: only linear dmabufs are offered (apps render linear, a little slower; tiled modifiers need the import to declare them), and GPU frames aren't cropped to the window geometry or drawn under popups.
+
 ## Known limitations (deliberate for a spike)
 
 - **shm buffers only.** No linux-dmabuf, so GPU-rendering apps fall back to software rendering or may not start.
