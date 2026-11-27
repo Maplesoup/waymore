@@ -19,9 +19,10 @@ use anyhow::{Context, Result, anyhow};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
 use bytes::Bytes;
 use spike_proto::{
-    DatagramSender, Decoder, FIRST_INPUT_SEQ, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
+    Codec, Congestion, DatagramSender, Decoder, FIRST_INPUT_SEQ, FrameAck, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
     WindowId, from_datagram, read_frame, read_msg, to_datagram, write_msg,
 };
+use spike_video::H264Decoder;
 use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 use winit::event_loop::EventLoopProxy;
@@ -65,6 +66,7 @@ pub struct Options {
     pub stats_interval: Duration,
     /// Also send input as duplicated datagrams.
     pub fast_path: bool,
+    pub congestion: Congestion,
     pub ui: Option<EventLoopProxy<UiEvent>>,
 }
 
@@ -76,6 +78,8 @@ struct Stats {
     decode_us: AtomicU64,
     /// Frames first delivered by a datagram rather than the stream.
     fast_frames: AtomicU64,
+    /// When the last frame was decoded, and the gaps between decoded frames this interval.
+    gaps: Mutex<(Option<Instant>, Vec<Duration>)>,
 }
 
 /// Scripted keypresses still waiting for their frame (by input seq), and the
@@ -102,12 +106,14 @@ struct Shared {
     frame_queues: Mutex<HashMap<WindowId, mpsc::UnboundedSender<IncomingFrame>>>,
     /// Signalled on every decoded frame.
     frame_ready: Notify,
+    /// Frame acks for the host, written to the feedback stream.
+    acks: mpsc::UnboundedSender<FrameAck>,
     dump: Option<PathBuf>,
     ui: Option<EventLoopProxy<UiEvent>>,
 }
 
 pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedReceiver<InputEnvelope>) -> Result<()> {
-    let (endpoint, conn) = connect(opts.connect, &opts.cert).await?;
+    let (endpoint, conn) = connect(opts.connect, &opts.cert, opts.congestion).await?;
     info!(remote = %conn.remote_address(), rtt = ?conn.rtt(), fast_path = opts.fast_path, "connected");
     let (mut ctl_send, mut ctl_recv) = conn.open_bi().await?;
     write_msg(&mut ctl_send, &ViewerMsg::Hello { name: "spike-viewer".into() }).await?;
@@ -115,12 +121,21 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
     if let Some(dir) = &opts.dump {
         std::fs::create_dir_all(dir)?;
     }
+    let (acks, mut ack_rx) = mpsc::unbounded_channel::<FrameAck>();
+    let mut feedback_send = conn.open_uni().await?;
+    let feedback = tokio::spawn(async move {
+        while let Some(ack) = ack_rx.recv().await {
+            write_msg(&mut feedback_send, &ack).await?;
+        }
+        anyhow::Ok(())
+    });
     let shared = Arc::new(Shared {
         stats: Stats::default(),
         probe: Mutex::default(),
         windows: Mutex::default(),
         frame_queues: Mutex::default(),
         frame_ready: Notify::new(),
+        acks,
         dump: opts.dump,
         ui: opts.ui,
     });
@@ -209,6 +224,7 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
         e = conn.closed() => Err(anyhow!("connection closed: {e}")),
         r = writer => r?,
         r = control => r?,
+        r = feedback => r?,
     };
     if let (Err(e), Some(ui)) = (&result, &shared.ui) {
         let _ = ui.send_event(UiEvent::Disconnected(format!("{e:#}")));
@@ -219,12 +235,12 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
     result
 }
 
-async fn connect(addr: SocketAddr, cert: &Path) -> Result<(quinn::Endpoint, quinn::Connection)> {
+async fn connect(addr: SocketAddr, cert: &Path, congestion: Congestion) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let der = std::fs::read(cert).with_context(|| format!("reading host cert {}", cert.display()))?;
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der))?;
     let mut client = quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
-    client.transport_config(Arc::new(spike_proto::transport_config()));
+    client.transport_config(Arc::new(spike_proto::transport_config(congestion)));
     let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
     let mut endpoint = quinn::Endpoint::client(bind)?;
     endpoint.set_default_client_config(client);
@@ -251,7 +267,7 @@ async fn read_window_stream(mut recv: quinn::RecvStream, shared: Arc<Shared>) ->
 /// Decodes one window's frames exactly once, in `seq` order, whichever path
 /// delivered each first.
 async fn decode_window(mut frames: mpsc::UnboundedReceiver<IncomingFrame>, shared: Arc<Shared>) {
-    let mut decoder = Decoder::default();
+    let mut decoder = WindowDecoder::default();
     let mut order = Reorder::new(0);
     let mut last_dump: Option<Instant> = None;
     while let Some(frame) = frames.recv().await {
@@ -263,11 +279,34 @@ async fn decode_window(mut frames: mpsc::UnboundedReceiver<IncomingFrame>, share
     }
 }
 
-fn apply(shared: &Shared, decoder: &mut Decoder, frame: &IncomingFrame, last_dump: &mut Option<Instant>) -> Result<()> {
+/// Decodes whichever codec the host chose, frame by frame.
+#[derive(Default)]
+struct WindowDecoder {
+    zstd: Decoder,
+    h264: Option<H264Decoder>,
+}
+
+impl WindowDecoder {
+    fn decode(&mut self, header: &FrameHeader, payload: &[u8]) -> Result<&[u8]> {
+        match header.codec {
+            Codec::ZstdKey | Codec::ZstdDelta { .. } => self.zstd.decode(header, payload),
+            Codec::H264Key | Codec::H264Delta => {
+                // A keyframe starts a new stream (possibly at a new size): start a fresh decoder.
+                if header.codec == Codec::H264Key || self.h264.is_none() {
+                    self.h264 = Some(H264Decoder::new()?);
+                }
+                self.h264.as_mut().unwrap().decode(payload, header.width, header.height)
+            }
+        }
+    }
+}
+
+fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, last_dump: &mut Option<Instant>) -> Result<()> {
     let header = &frame.header;
     let started = Instant::now();
     let bgrx = tokio::task::block_in_place(|| decoder.decode(header, &frame.payload))?;
     let decoded = Instant::now();
+    let _ = shared.acks.send(FrameAck { window: header.window, seq: header.seq });
     record(shared, header, frame.fast, decoded, decoded - started);
 
     if let Some(dir) = &shared.dump
@@ -294,6 +333,12 @@ fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, d
     stats.bytes.fetch_add(header.payload_len as u64, Relaxed);
     stats.encode_us.fetch_add(header.encode_us as u64, Relaxed);
     stats.decode_us.fetch_add(decode_time.as_micros() as u64, Relaxed);
+    {
+        let (last, gaps) = &mut *stats.gaps.lock().unwrap();
+        if let Some(last) = last.replace(decoded) {
+            gaps.push(decoded - last);
+        }
+    }
     let mut probe = shared.probe.lock().unwrap();
     let Probe { pending, samples } = &mut *probe;
     pending.retain(|&seq, &mut (window, sent)| {
@@ -331,15 +376,20 @@ async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Durati
         let fast = s.fast_frames.swap(0, Relaxed);
         let bytes = s.bytes.swap(0, Relaxed);
         let (enc, dec) = (s.encode_us.swap(0, Relaxed), s.decode_us.swap(0, Relaxed));
+        let mut gaps = std::mem::take(&mut s.gaps.lock().unwrap().1);
+        gaps.sort();
+        let gap_ms = |p: f64| gaps.get(((gaps.len() as f64 - 1.0) * p).round() as usize).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
         let secs = every.as_secs_f64();
         let avg = |us: u64| if frames > 0 { us as f64 / frames as f64 / 1000.0 } else { 0.0 };
         info!(
-            "{:.1} fps ({fast} via fast path) | {:.0} kbit/s payload, {:.0} kbit/s on the wire | encode {:.2} ms | decode {:.2} ms | rtt {:?}",
+            "{:.1} fps ({fast} via fast path) | {:.0} kbit/s payload, {:.0} kbit/s on the wire | encode {:.2} ms | decode {:.2} ms | frame gap p99 {:.0} ms max {:.0} ms | rtt {:?}",
             frames as f64 / secs,
             bytes as f64 * 8.0 / 1000.0 / secs,
             wire_bytes as f64 * 8.0 / 1000.0 / secs,
             avg(enc),
             avg(dec),
+            gap_ms(0.99),
+            gap_ms(1.0),
             conn.rtt(),
         );
     }

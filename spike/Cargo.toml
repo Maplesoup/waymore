@@ -2,7 +2,7 @@
 # with per-window encoding feels good enough. Nothing here carries into Stage 1.
 [workspace]
 resolver = "3"
-members = ["proto", "host", "viewer", "netsim"]
+members = ["proto", "host", "viewer", "netsim", "video"]
 
 [workspace.package]
 edition = "2024"
@@ -21,6 +21,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = "0.14"
 spike-proto = { path = "proto" }
+spike-video = { path = "video" }
 
 [profile.release]
 debug = 1

@@ -35,6 +35,9 @@ struct Args {
     /// Don't send input as duplicated datagrams (reliable stream only).
     #[arg(long)]
     no_fast_path: bool,
+    /// QUIC congestion controller for viewer -> host traffic.
+    #[arg(long, value_enum, default_value = "bbr")]
+    congestion: spike_proto::Congestion,
     /// Seconds between stats lines.
     #[arg(long, default_value_t = 5)]
     stats_secs: u64,
@@ -56,6 +59,7 @@ fn main() -> Result<()> {
         dump: args.dump,
         stats_interval: Duration::from_secs(args.stats_secs),
         fast_path: !args.no_fast_path,
+        congestion: args.congestion,
         ui: None,
     };
 

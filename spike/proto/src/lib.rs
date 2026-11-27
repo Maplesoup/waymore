@@ -2,9 +2,14 @@
 //! length-prefixed on streams, one message per datagram. The real protocol
 //! (Stage 1) is schema-first.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{io::AsyncReadExt, sync::mpsc, time::Instant};
@@ -51,11 +56,28 @@ pub enum ViewerMsg {
 pub enum Codec {
     /// zstd of the raw BGRX frame.
     ZstdKey,
-    /// zstd of the frame XORed with the previous one (unchanged pixels become zero).
-    ZstdDelta,
+    /// zstd of the frame XORed with the previous one (unchanged pixels become
+    /// zero). The previous frame is first shifted up by `scroll` rows (down if
+    /// negative), so scrolled content also XORs to zero; rows the shift
+    /// uncovers keep their previous contents.
+    ZstdDelta { scroll: i32 },
+    /// H.264 IDR access unit (Annex B). The decoder starts afresh here.
+    H264Key,
+    /// H.264 access unit predicted from the previous ones.
+    H264Delta,
 }
 
 /// First input sequence number; 0 means "no input applied yet".
+/// Viewer -> host, on the viewer's feedback stream: every frame of `window` up
+/// to and including `seq` has been decoded. The host uses it to keep at most
+/// about a congestion window of frames unacknowledged, so frames are skipped
+/// at the source instead of queueing in the transport.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FrameAck {
+    pub window: WindowId,
+    pub seq: u64,
+}
+
 pub const FIRST_INPUT_SEQ: u64 = 1;
 
 /// A sequenced input event. Each one is sent on the reliable control stream and,
@@ -85,8 +107,21 @@ pub struct FrameHeader {
 
 /// QUIC transport settings shared by host and viewer: big windows for large
 /// keyframes, keepalives so idle sessions survive NAT timeouts.
-pub fn transport_config() -> quinn::TransportConfig {
+/// QUIC congestion controller (the sender's choice governs each direction).
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+pub enum Congestion {
+    /// quinn's default: loss-based, so random loss cuts throughput.
+    #[default]
+    Cubic,
+    /// Model-based (quinn's experimental BBRv1): random loss doesn't cut throughput.
+    Bbr,
+}
+
+pub fn transport_config(congestion: Congestion) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
+    if let Congestion::Bbr = congestion {
+        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     t.max_concurrent_uni_streams(1024u32.into())
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().expect("idle timeout")))
@@ -212,35 +247,80 @@ impl<T> Reorder<T> {
     }
 }
 
-fn xor_into(dst: &mut [u8], a: &[u8], b: &[u8]) {
-    for ((d, x), y) in dst.iter_mut().zip(a).zip(b) {
-        *d = x ^ y;
+/// Row `y` of the previous frame shifted up by `scroll` rows: the source row,
+/// or row `y` itself where the shift uncovers it.
+fn source_row(y: usize, scroll: i32, height: usize) -> usize {
+    let src = y as i64 + scroll as i64;
+    if (0..height as i64).contains(&src) { src as usize } else { y }
+}
+
+/// Cheap 64-bit hash of a pixel row, for scroll detection.
+fn row_hash(row: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for word in row.chunks_exact(8) {
+        h = (h ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(0x0100_0000_01b3);
     }
+    h
+}
+
+/// Finds how many rows the content moved up between two frames (negative:
+/// down), from rows whose hash is unique in the previous frame. Returns 0
+/// unless a shift explains more rows than leaving the frame in place does.
+fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
+    let mut seen: HashMap<u64, Option<usize>> = HashMap::with_capacity(prev.len());
+    for (y, &h) in prev.iter().enumerate() {
+        seen.entry(h).and_modify(|e| *e = None).or_insert(Some(y));
+    }
+    let mut votes: HashMap<i32, usize> = HashMap::new();
+    for (y, h) in cur.iter().enumerate() {
+        if let Some(Some(py)) = seen.get(h) {
+            *votes.entry(*py as i32 - y as i32).or_default() += 1;
+        }
+    }
+    let Some((&scroll, &count)) = votes.iter().filter(|(dy, _)| **dy != 0).max_by_key(|(_, n)| **n) else { return 0 };
+    let unchanged = cur.iter().zip(prev).filter(|(a, b)| a == b).count();
+    if count >= 8 && count > unchanged { scroll } else { 0 }
 }
 
 /// Per-window encoder. The caller keeps the previous frame, so the encoder
-/// never copies whole frames.
+/// never copies whole frames; it only remembers the previous frame's row hashes.
 pub struct Encoder {
     scratch: Vec<u8>,
+    hashes: Vec<u64>,
+    prev_hashes: Vec<u64>,
     zstd: zstd::bulk::Compressor<'static>,
 }
 
 impl Encoder {
     pub fn new(level: i32) -> Result<Self> {
-        Ok(Self { scratch: Vec::new(), zstd: zstd::bulk::Compressor::new(level)? })
+        Ok(Self { scratch: Vec::new(), hashes: Vec::new(), prev_hashes: Vec::new(), zstd: zstd::bulk::Compressor::new(level)? })
     }
 
-    /// Frames must be tightly packed BGRX (stride = width * 4). A delta is used
-    /// when `prev` has the same size, otherwise a keyframe.
-    pub fn encode(&mut self, frame: &[u8], prev: Option<&[u8]>) -> Result<(Codec, Vec<u8>)> {
-        match prev {
-            Some(prev) if prev.len() == frame.len() => {
+    /// Frames must be tightly packed BGRX (stride = width * 4), and `prev` must
+    /// be the frame passed to the previous call. A delta is used when `prev`
+    /// has the same size, otherwise a keyframe.
+    pub fn encode(&mut self, frame: &[u8], prev: Option<&[u8]>, width: u32) -> Result<(Codec, Vec<u8>)> {
+        let stride = width as usize * 4;
+        ensure!(stride > 0 && frame.len() % stride == 0, "frame is not whole rows of {width} pixels");
+        let height = frame.len() / stride;
+        self.hashes.clear();
+        self.hashes.extend(frame.chunks_exact(stride).map(row_hash));
+        let out = match prev {
+            Some(prev) if prev.len() == frame.len() && self.prev_hashes.len() == height => {
+                let scroll = detect_scroll(&self.hashes, &self.prev_hashes);
                 self.scratch.resize(frame.len(), 0);
-                xor_into(&mut self.scratch, prev, frame);
-                Ok((Codec::ZstdDelta, self.zstd.compress(&self.scratch)?))
+                for (y, (dst, cur)) in self.scratch.chunks_exact_mut(stride).zip(frame.chunks_exact(stride)).enumerate() {
+                    let src = source_row(y, scroll, height);
+                    for ((d, a), b) in dst.iter_mut().zip(cur).zip(&prev[src * stride..][..stride]) {
+                        *d = a ^ b;
+                    }
+                }
+                (Codec::ZstdDelta { scroll }, self.zstd.compress(&self.scratch)?)
             }
-            _ => Ok((Codec::ZstdKey, self.zstd.compress(frame)?)),
-        }
+            _ => (Codec::ZstdKey, self.zstd.compress(frame)?),
+        };
+        std::mem::swap(&mut self.hashes, &mut self.prev_hashes);
+        Ok(out)
     }
 }
 
@@ -255,23 +335,35 @@ pub struct Decoder {
 impl Decoder {
     /// Returns the full decoded BGRX frame.
     pub fn decode(&mut self, header: &FrameHeader, payload: &[u8]) -> Result<&[u8]> {
-        let expected = header.width as usize * header.height as usize * 4;
+        let stride = header.width as usize * 4;
+        let height = header.height as usize;
+        let expected = stride * height;
         let zstd = match &mut self.zstd {
             Some(z) => z,
             None => self.zstd.insert(zstd::bulk::Decompressor::new()?),
         };
         let target = match header.codec {
             Codec::ZstdKey => &mut self.current,
-            Codec::ZstdDelta => {
+            Codec::ZstdDelta { .. } => {
                 ensure!(self.current.len() == expected, "delta without matching keyframe");
                 &mut self.scratch
             }
+            Codec::H264Key | Codec::H264Delta => bail!("H.264 frames are decoded by spike-video"),
         };
         target.clear();
         target.reserve(expected);
         let n = zstd.decompress_to_buffer(payload, target).context("zstd decompress")?;
         ensure!(n == expected, "frame size mismatch");
-        if header.codec == Codec::ZstdDelta {
+        if let Codec::ZstdDelta { scroll } = header.codec {
+            // Shift in place, the same way the encoder read its reference rows.
+            let shift = scroll.unsigned_abs() as usize;
+            if shift > 0 && shift < height {
+                if scroll > 0 {
+                    self.current.copy_within(shift * stride.., 0);
+                } else {
+                    self.current.copy_within(..(height - shift) * stride, shift * stride);
+                }
+            }
             for (c, d) in self.current.iter_mut().zip(&self.scratch) {
                 *c ^= d;
             }
@@ -296,8 +388,8 @@ mod tests {
         let a: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
         let mut b = a.clone();
         b[100] ^= 0xff;
-        for (input, prev, expected_codec) in [(&a, None, Codec::ZstdKey), (&b, Some(&a[..]), Codec::ZstdDelta)] {
-            let (codec, payload) = enc.encode(input, prev).unwrap();
+        for (input, prev, expected_codec) in [(&a, None, Codec::ZstdKey), (&b, Some(&a[..]), Codec::ZstdDelta { scroll: 0 })] {
+            let (codec, payload) = enc.encode(input, prev, w).unwrap();
             assert_eq!(codec, expected_codec);
             let header = header(0, codec, w, h, payload.len());
             assert_eq!(dec.decode(&header, &payload).unwrap(), &input[..]);
@@ -305,9 +397,29 @@ mod tests {
     }
 
     #[test]
+    fn scroll_is_detected_and_round_trips() {
+        let (w, h) = (16u32, 64u32);
+        let stride = (w * 4) as usize;
+        // Distinct rows, like lines of text, plus a few identical blank rows.
+        let row = |i: u32| -> Vec<u8> { (0..stride).map(|x| if i % 10 == 9 { 0 } else { ((i * 31 + x as u32 * 7) % 251) as u8 }).collect() };
+        let frame = |first: u32| -> Vec<u8> { (first..first + h).flat_map(row).collect() };
+        for scroll in [5i32, -3, 40] {
+            let mut enc = Encoder::new(1).unwrap();
+            let mut dec = Decoder::default();
+            let a = frame(100);
+            let b = frame((100 + scroll) as u32);
+            let (codec, payload) = enc.encode(&a, None, w).unwrap();
+            dec.decode(&header(0, codec, w, h, payload.len()), &payload).unwrap();
+            let (codec, payload) = enc.encode(&b, Some(&a), w).unwrap();
+            assert_eq!(codec, Codec::ZstdDelta { scroll });
+            assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &b[..]);
+        }
+    }
+
+    #[test]
     fn frame_datagram_borrows_payload() {
         let payload = vec![7u8; 300];
-        let datagram = to_datagram(&(header(9, Codec::ZstdDelta, 1, 1, payload.len()), &payload[..])).unwrap();
+        let datagram = to_datagram(&(header(9, Codec::ZstdDelta { scroll: 0 }, 1, 1, payload.len()), &payload[..])).unwrap();
         let (parsed, body): (FrameHeader, &[u8]) = from_datagram(&datagram).unwrap();
         assert_eq!((parsed.seq, body), (9, &payload[..]));
     }

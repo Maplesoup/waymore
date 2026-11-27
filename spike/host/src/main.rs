@@ -25,9 +25,21 @@ struct Args {
     /// Don't send small frames as duplicated datagrams (reliable stream only).
     #[arg(long)]
     no_fast_path: bool,
-    /// zstd compression level for the software codec.
+    /// How window frames are encoded.
+    #[arg(long, value_enum, default_value = "zstd")]
+    codec: net::VideoCodec,
+    /// zstd compression level for the zstd codec.
     #[arg(long, default_value_t = 1)]
     zstd_level: i32,
+    /// Constant QP for the H.264 codec (lower is sharper and bigger).
+    #[arg(long, default_value_t = 22)]
+    h264_qp: u32,
+    /// QUIC congestion controller for host -> viewer traffic.
+    #[arg(long, value_enum, default_value = "bbr")]
+    congestion: spike_proto::Congestion,
+    /// Don't limit unacknowledged frames to the congestion window.
+    #[arg(long)]
+    no_backpressure: bool,
     /// Command to launch inside the session, e.g. `-- foot`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -46,8 +58,12 @@ fn main() -> Result<()> {
     let config = net::Config {
         listen: args.listen,
         cert_path: args.cert.unwrap_or_else(spike_proto::default_cert_path),
+        codec: args.codec,
         zstd_level: args.zstd_level,
+        h264_qp: args.h264_qp,
         fast_path: !args.no_fast_path,
+        congestion: args.congestion,
+        backpressure: !args.no_backpressure,
     };
     net::spawn(config, from_compositor, to_compositor);
     compositor::run(to_net, from_net, args.command)

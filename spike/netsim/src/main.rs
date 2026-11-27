@@ -3,8 +3,10 @@
 //!     spike-netsim --listen 127.0.0.1:4434 --upstream 127.0.0.1:4433 --rtt-ms 150 --loss-pct 1
 //!
 //! Point the viewer at --listen. Delay is split evenly between directions; loss
-//! is random (not bursty), independent and configurable per direction. Each direction is a FIFO queue, so the
-//! proxy never reorders packets. One client at a time. THROWAWAY.
+//! is random (not bursty), independent and configurable per direction. An
+//! optional rate limit models a bottleneck link with a drop-tail buffer. Each
+//! direction is a FIFO queue, so the proxy never reorders packets. One client
+//! at a time. THROWAWAY.
 
 use std::{
     net::SocketAddr,
@@ -37,6 +39,12 @@ struct Args {
     /// Override loss for host -> viewer (frames) only, in percent.
     #[arg(long)]
     loss_down_pct: Option<f64>,
+    /// Bottleneck bandwidth per direction in kbit/s (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    rate_kbps: u64,
+    /// Bottleneck buffer, as queueing delay in milliseconds; packets beyond it are dropped.
+    #[arg(long, default_value_t = 50)]
+    queue_ms: u64,
 }
 
 /// Small xorshift RNG: good enough for loss and jitter, no dependency.
@@ -54,18 +62,33 @@ struct Link {
     one_way: Duration,
     jitter_ms: u64,
     loss: f64,
-    rng: Mutex<Rng>,
+    rate_kbps: u64,
+    queue: Duration,
+    /// RNG, and when the bottleneck finishes sending what is already queued.
+    state: Mutex<(Rng, Instant)>,
 }
 
 impl Link {
-    /// Returns when a packet received now should be delivered, or None if it is dropped.
-    fn deadline(&self) -> Option<Instant> {
-        let mut rng = self.rng.lock().unwrap();
+    /// Returns when a packet of `len` bytes received now should be delivered,
+    /// or None if it is dropped (random loss, or the bottleneck buffer is full).
+    fn deadline(&self, len: usize) -> Option<Instant> {
+        let mut state = self.state.lock().unwrap();
+        let (rng, busy_until) = &mut *state;
         if rng.next_f64() < self.loss {
             return None;
         }
+        let now = Instant::now();
+        let mut departs = now;
+        if self.rate_kbps > 0 {
+            let start = (*busy_until).max(now);
+            if start - now > self.queue {
+                return None;
+            }
+            *busy_until = start + Duration::from_secs_f64(len as f64 * 8.0 / (self.rate_kbps as f64 * 1000.0));
+            departs = *busy_until;
+        }
         let jitter = Duration::from_secs_f64(rng.next_f64() * self.jitter_ms as f64 / 1000.0);
-        Some(Instant::now() + self.one_way + jitter)
+        Some(departs + self.one_way + jitter)
     }
 }
 
@@ -99,14 +122,16 @@ async fn main() -> Result<()> {
             one_way: Duration::from_millis(args.rtt_ms) / 2,
             jitter_ms: args.jitter_ms,
             loss: loss_pct / 100.0,
-            rng: Mutex::new(Rng(seed)),
+            rate_kbps: args.rate_kbps,
+            queue: Duration::from_millis(args.queue_ms),
+            state: Mutex::new((Rng(seed), Instant::now())),
         })
     };
     let (up, down) = (link(loss_up, 0x9e37_79b9_7f4a_7c15), link(loss_down, 0xd1b5_4a32_d192_ed03));
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
     eprintln!(
-        "netsim: {} -> {} | rtt +{} ms | jitter <= {} ms | loss up {}% down {}%",
-        args.listen, args.upstream, args.rtt_ms, args.jitter_ms, loss_up, loss_down
+        "netsim: {} -> {} | rtt +{} ms | jitter <= {} ms | loss up {}% down {}% | rate {} kbit/s, queue {} ms",
+        args.listen, args.upstream, args.rtt_ms, args.jitter_ms, loss_up, loss_down, args.rate_kbps, args.queue_ms
     );
 
     let to_client = spawn_queue(client_side.clone());
@@ -119,7 +144,7 @@ async fn main() -> Result<()> {
             let mut buf = vec![0u8; 65536];
             while let Ok(n) = upstream_side.recv(&mut buf).await {
                 let to = *client.lock().unwrap();
-                if let (Some(deadline), Some(to)) = (down.deadline(), to) {
+                if let (Some(deadline), Some(to)) = (down.deadline(n), to) {
                     let _ = to_client.send((deadline, buf[..n].to_vec(), Some(to)));
                 }
             }
@@ -131,7 +156,7 @@ async fn main() -> Result<()> {
     loop {
         let (n, from) = client_side.recv_from(&mut buf).await?;
         *client.lock().unwrap() = Some(from);
-        if let Some(deadline) = up.deadline() {
+        if let Some(deadline) = up.deadline(n) {
             let _ = to_upstream.send((deadline, buf[..n].to_vec(), None));
         }
     }

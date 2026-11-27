@@ -2,7 +2,7 @@
 //! unidirectional stream per window. Runs on its own tokio runtime thread.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -13,9 +13,10 @@ use anyhow::{Context, Result};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use smithay::reexports::calloop::channel::Sender as LoopSender;
 use spike_proto::{
-    DatagramSender, Encoder, FIRST_INPUT_SEQ, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
+    Codec, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, FrameAck, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
     WindowId, from_datagram, read_msg, to_datagram, write_frame, write_msg,
 };
+use spike_video::{EncoderOptions, H264Encoder};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
@@ -75,13 +76,30 @@ fn announce(tx: &mpsc::UnboundedSender<ViewerEvent>, id: WindowId, entry: &Windo
     let _ = tx.send(ViewerEvent::StreamWindow(id, slot));
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum VideoCodec {
+    /// Lossless: zstd keyframes and zstd of XOR deltas (CPU).
+    Zstd,
+    /// Lossy H.264 through VA-API (GPU), constant QP.
+    H264,
+}
+
 pub struct Config {
     pub listen: SocketAddr,
     pub cert_path: PathBuf,
+    pub codec: VideoCodec,
     pub zstd_level: i32,
+    pub h264_qp: u32,
     /// Also send small frames as duplicated datagrams.
     pub fast_path: bool,
+    pub congestion: Congestion,
+    /// Keep unacknowledged frames within the congestion window (skip frames
+    /// at the source rather than queue them in the transport).
+    pub backpressure: bool,
 }
+
+/// Highest decoded seq per window, from the viewer's frame acks.
+type AckSlots = Arc<Mutex<HashMap<WindowId, watch::Sender<Option<u64>>>>>;
 
 pub fn spawn(config: Config, events: mpsc::UnboundedReceiver<HostEvent>, to_compositor: LoopSender<NetEvent>) {
     std::thread::Builder::new()
@@ -100,8 +118,8 @@ async fn run(
     events: mpsc::UnboundedReceiver<HostEvent>,
     to_compositor: LoopSender<NetEvent>,
 ) -> Result<()> {
-    let endpoint = make_endpoint(config.listen, &config.cert_path)?;
-    info!(listen = %config.listen, cert = %config.cert_path.display(), fast_path = config.fast_path, "waiting for a viewer");
+    let endpoint = make_endpoint(config.listen, &config.cert_path, config.congestion)?;
+    info!(listen = %config.listen, cert = %config.cert_path.display(), codec = ?config.codec, fast_path = config.fast_path, congestion = ?config.congestion, backpressure = config.backpressure, "waiting for a viewer");
     let config = Arc::new(config);
     let hub = Arc::new(Mutex::new(Hub::default()));
     tokio::spawn(dispatch(hub.clone(), events));
@@ -198,6 +216,17 @@ async fn serve(
         }
         anyhow::Ok(())
     };
+    // Frame acks arrive on the viewer's feedback stream.
+    let acks: AckSlots = AckSlots::default();
+    let feedback = async {
+        let mut recv = conn.accept_uni().await?;
+        while let Some(ack) = read_msg::<FrameAck>(&mut recv).await? {
+            if let Some(slot) = acks.lock().unwrap().get(&ack.window) {
+                slot.send_replace(Some(ack.seq));
+            }
+        }
+        anyhow::Ok(())
+    };
     let fast_path = config.fast_path.then(|| DatagramSender::new(conn.clone()));
     let writer = async {
         while let Some(event) = rx.recv().await {
@@ -205,9 +234,12 @@ async fn serve(
                 ViewerEvent::Msg(msg) => write_msg(&mut ctl_send, &msg).await?,
                 ViewerEvent::StreamWindow(id, slot) => {
                     let (conn, to_compositor) = (conn.clone(), to_compositor.clone());
-                    let (fast_path, zstd_level) = (fast_path.clone(), config.zstd_level);
+                    let (fast_path, config) = (fast_path.clone(), config.clone());
+                    let (ack_tx, ack_rx) = watch::channel(None);
+                    acks.lock().unwrap().insert(id, ack_tx);
                     tokio::spawn(async move {
-                        if let Err(e) = stream_window(conn, id, slot, to_compositor, fast_path, zstd_level).await {
+                        let acks = config.backpressure.then_some(ack_rx);
+                        if let Err(e) = stream_window(conn, id, slot, acks, to_compositor, fast_path, &config).await {
                             warn!(window = id, "stream ended: {e:#}");
                         }
                     });
@@ -216,7 +248,7 @@ async fn serve(
         }
         anyhow::Ok(())
     };
-    let result = tokio::select! { r = reader => r, r = writer => r, r = datagrams => r };
+    let result = tokio::select! { r = reader => r, r = writer => r, r = datagrams => r, r = feedback => r };
     conn.close(0u32.into(), b"bye");
 
     let mut hub = hub.lock().unwrap();
@@ -234,24 +266,46 @@ async fn serve(
 /// Every frame goes on the reliable stream. Frames small enough for a datagram
 /// (typically typing and cursor updates) are also sent twice as datagrams, so a
 /// single lost packet doesn't cost a retransmission round trip.
+///
+/// With `acks`, a new frame is only taken while the bytes of unacknowledged
+/// frames fit in the congestion window. Otherwise writes return as soon as
+/// quinn has buffered the data, and on a slow link frames queue without bound.
 async fn stream_window(
     conn: quinn::Connection,
     id: WindowId,
     mut slot: FrameSlot,
+    mut acks: Option<watch::Receiver<Option<u64>>>,
     to_compositor: LoopSender<NetEvent>,
     fast_path: Option<DatagramSender>,
-    zstd_level: i32,
+    config: &Config,
 ) -> Result<()> {
     let mut send = conn.open_uni().await?;
-    let mut encoder = Encoder::new(zstd_level)?;
-    let mut prev: Option<Arc<RawFrame>> = None;
+    let mut encoder = WindowEncoder::new(config)?;
     let mut seq = 0;
-    while slot.changed().await.is_ok() {
+    // (seq, bytes) of frames sent but not yet acknowledged, oldest first.
+    let mut unacked: VecDeque<(u64, usize)> = VecDeque::new();
+    loop {
+        if let Some(acks) = &mut acks {
+            loop {
+                if let Some(acked) = *acks.borrow_and_update() {
+                    while unacked.front().is_some_and(|&(s, _)| s <= acked) {
+                        unacked.pop_front();
+                    }
+                }
+                let in_flight: usize = unacked.iter().map(|&(_, n)| n).sum();
+                if unacked.is_empty() || in_flight as u64 <= conn.stats().path.cwnd {
+                    break;
+                }
+                acks.changed().await?;
+            }
+        }
+        if slot.changed().await.is_err() {
+            break;
+        }
         let Some(raw) = slot.borrow_and_update().clone() else { continue };
         let _ = to_compositor.send(NetEvent::FrameTaken(id));
         let started = Instant::now();
-        let prev_bgrx = prev.as_ref().map(|p| p.bgrx.as_slice());
-        let (codec, payload) = tokio::task::block_in_place(|| encoder.encode(&raw.bgrx, prev_bgrx))?;
+        let (codec, payload) = tokio::task::block_in_place(|| encoder.encode(id, &raw))?;
         let header = FrameHeader {
             window: id,
             seq,
@@ -268,15 +322,57 @@ async fn stream_window(
                 fast_path.send_twice(datagram);
             }
         }
+        let bytes = payload.len();
         write_frame(&mut send, &header, payload.into()).await?;
-        prev = Some(raw);
+        unacked.push_back((seq, bytes));
         seq += 1;
     }
     let _ = send.finish();
     Ok(())
 }
 
-fn make_endpoint(listen: SocketAddr, cert_path: &Path) -> Result<quinn::Endpoint> {
+/// One window's encoder for one viewer, so every stream starts with a keyframe.
+enum WindowEncoder {
+    Zstd { encoder: Encoder, prev: Option<Arc<RawFrame>> },
+    /// Made on the first frame and remade whenever the window size changes.
+    H264 { options: EncoderOptions, encoder: Option<H264Encoder> },
+}
+
+impl WindowEncoder {
+    fn new(config: &Config) -> Result<Self> {
+        Ok(match config.codec {
+            VideoCodec::Zstd => Self::Zstd { encoder: Encoder::new(config.zstd_level)?, prev: None },
+            VideoCodec::H264 => {
+                Self::H264 { options: EncoderOptions { qp: config.h264_qp, device: None }, encoder: None }
+            }
+        })
+    }
+
+    fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>) -> Result<(Codec, Vec<u8>)> {
+        match self {
+            Self::Zstd { encoder, prev } => {
+                let out = encoder.encode(&raw.bgrx, prev.as_ref().map(|p| p.bgrx.as_slice()), raw.width);
+                *prev = Some(raw.clone());
+                out
+            }
+            Self::H264 { options, encoder } => {
+                let size = (raw.width, raw.height);
+                let encoder = match encoder {
+                    Some(e) if e.size() == size => e,
+                    _ => {
+                        let e = encoder.insert(H264Encoder::new(raw.width, raw.height, options)?);
+                        info!(window = id, width = raw.width, height = raw.height, setup = ?e.setup, "H.264 encoder");
+                        e
+                    }
+                };
+                let (key, au) = encoder.encode(&raw.bgrx, false)?;
+                Ok((if key { Codec::H264Key } else { Codec::H264Delta }, au))
+            }
+        }
+    }
+}
+
+fn make_endpoint(listen: SocketAddr, cert_path: &Path, congestion: Congestion) -> Result<quinn::Endpoint> {
     // Spike only: a fresh self-signed cert per run, pinned by the viewer. No device auth.
     let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])?;
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
@@ -287,6 +383,6 @@ fn make_endpoint(listen: SocketAddr, cert_path: &Path) -> Result<quinn::Endpoint
     std::fs::write(cert_path, &cert_der).with_context(|| format!("writing {}", cert_path.display()))?;
 
     let mut server = quinn::ServerConfig::with_single_cert(vec![cert_der], key_der.into())?;
-    server.transport_config(Arc::new(spike_proto::transport_config()));
+    server.transport_config(Arc::new(spike_proto::transport_config(congestion)));
     Ok(quinn::Endpoint::server(server, listen)?)
 }

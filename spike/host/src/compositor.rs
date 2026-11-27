@@ -9,7 +9,7 @@ use anyhow::Result;
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, PopupManager, utils::send_frames_surface_tree},
     input::{
         Seat, SeatHandler, SeatState,
@@ -251,6 +251,9 @@ pub fn run(to_net: UnboundedSender<HostEvent>, from_net: Channel<NetEvent>, comm
     // Globals that only need to stay alive for the life of the event loop.
     let _xdg_decoration_state = XdgDecorationState::new::<Host>(&dh);
     let _output_manager_state = OutputManagerState::new_with_xdg_output::<Host>(&dh);
+    // mpv's shm output requires it. Capture ignores viewports: apps that use it
+    // here (mpv) draw buffers at window size anyway.
+    let _viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Host>(&dh);
 
     let mut seat_state = SeatState::new();
     let mut seat: Seat<Host> = seat_state.new_wl_seat(&dh, "spike");
@@ -493,3 +496,4 @@ delegate_xdg_decoration!(Host);
 delegate_seat!(Host);
 delegate_data_device!(Host);
 delegate_output!(Host);
+delegate_viewporter!(Host);

@@ -10,6 +10,7 @@ bytes = "1"
 clap.workspace = true
 quinn.workspace = true
 spike-proto.workspace = true
+spike-video.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
