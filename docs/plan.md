@@ -238,7 +238,9 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 
 **Still to investigate before the Stage 1 schema** (the key decisions freeze at Stage 1, so these are cheapest to settle now):
 
-- [ ] GPU-rendered apps: dmabuf import and zero-copy hardware encode; gtk4-demo and Firefox with GPU rendering (the spike only took shared-memory frames).
+- [x] GPU-rendered apps: dmabuf import and zero-copy hardware encode; gtk4-demo and Firefox with GPU rendering (the spike only took shared-memory frames).
+
+  Done: GPU apps (mpv, Chromium) run on linux-dmabuf; zero-copy VA-API import and GPU colour conversion capture a 4K frame in 0.27 ms at 3% host CPU, against 123 ms and a full core reading with the CPU. The VCN takes 14 ms to encode a 4K frame, over the proposed 8 ms budget: measure other GPUs before fixing it. Firefox and gtk4-demo weren't installed; Chromium stood in.
 - [x] 4K: encode time and bandwidth for 3840×2160 windows (every Stage 0 number is at 1920×1200).
 
   Done: bandwidth fine (3–4 Mbit/s), encode 10–22 ms; damaged-region encoding and GPU colour conversion needed; 4K budget rows added.
