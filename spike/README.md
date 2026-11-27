@@ -362,6 +362,23 @@ Same participant, a second session: `CONDITIONS="local 150-1 150-1p 50-1p"`, 16 
 33. **First feedback on predictive scrolling: the movement is instant but the content isn't.** Scrolling into view only moves the rows already on screen; what's coming into view doesn't exist at the viewer until the app draws it, so a strip of background shows for a round trip. Remembering rows that scroll off screen fixes scrolling back: against `less` at 150 ms with 1% loss, 4,620 remembered rows came back on screen and every one matched the app's real row exactly. New content needs the app to draw ahead, which became decision 22 in the plan (per-app scroll modes: none, remember, beyond).
 34. **Browser typing at 150 ms is as slow as unpredicted terminal typing, and Chromium can report its caret.** With `--enable-wayland-ime --wayland-text-input-version=3` it uses text-input-v3, but sends its cursor rectangle only once the compositor acknowledges its commits with `done` (the host now does). Its caret is a thin bar and web text is proportional, so the terminal predictor can't place characters; predicting it needs the text style at the caret (font, size, colour), now part of decision 21.
 
+### Blind A/B: scrolling and the browser (2026-11-27)
+
+Same participant, third session: `CONDITIONS="local 150-1 150-1p" TASKS="scrolling browser"`, 12 trials, with remembered-row scrolling. Raw data: `ab-results/20261127-142133-chris.csv` (an earlier attempt, `20261127-135606-chris.csv`, stopped after three trials and prompted findings 33 and 34). Latency is the median of trials' p50 (p95).
+
+| Task | Condition | Ratings | Usable | Guessed local | Latency p50 (p95) | Scroll predictions right / wrong |
+| --- | --- | --- | --- | --- | --- | --- |
+| Scrolling (`less`) | local | 5, 5 | 2/2 | 2/2 | — | — |
+| | 150 ms, 1% loss | 4, 5 | 2/2 | 1/2 | 164 ms (171) | — |
+| | 150 ms, 1% loss, predicted | 3, 4 | 2/2 | 0/2 | 164 ms (171) | 695 / 61 |
+| Browser (Chromium) | local | 5, 5 | 2/2 | 2/2 | — | — |
+| | 150 ms, 1% loss | 3, 4 | 2/2 | 0/2 | 164 ms (524) | — |
+| | 150 ms, 1% loss, predicted | 3, 3 | 2/2 | 0/2 | 164 ms (499) | nothing predicted |
+
+35. **The browser at 150 ms is usable, so for this participant the whole Stage 0 exit criterion is met:** typing (with predictive echo) and scrolling in the terminal, and the browser, all at 150 ms with 1% loss. Browser typing isn't predicted (finding 34), so its "predicted" condition is effectively a repeat of the plain one.
+36. **Predictive scrolling didn't help, and may hurt.** Unpredicted scrolling at 150 ms got 4 and 5 (one trial taken for local); predicted got 3 and 4. Across all three sessions plain scrolling at 150 ms scored 3, 3, 3, 3, 4, 5, and nothing with prediction scored higher. In real use 8% of notches were mispredicted (61 of 756, against none in the scripted probe: real wheels spin in bursts and reach the end of the file), and the strip of background where new content will appear is visible. Two trials per cell is too few to call it worse, but there's no sign it's better: instant movement doesn't seem to matter much when scrolling, unlike typing, while visible artifacts do. Default to no prediction for apps that don't declare a mode, keep remember as opt-in, and look to beyond (app-drawn scroll layers) for a real gain.
+37. **The browser's latency tail is probably a measurement artifact.** Browser trials had p95 of 400–830 ms against 171 ms for `less`, but scripted keystrokes into the same page measured 166 ms at p95. The latency metric times wheel events too, and a wheel event that changes nothing (scrolling up at the top of the page) is only "answered" by the next frame for any reason, possibly seconds later. Key and scroll latencies should be reported separately, and no-op scrolls excluded.
+
 ## Known limitations (deliberate for a spike)
 
 - **shm buffers only.** No linux-dmabuf, so GPU-rendering apps fall back to software rendering or may not start.
