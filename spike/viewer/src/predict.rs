@@ -220,17 +220,29 @@ pub enum ScrollMode {
     Beyond,
 }
 
-/// Rows that scrolled off screen, by document row, so a predicted scroll back
-/// over them shows real content instead of a gap. Only rows leaving the
-/// screen are copied (a few per frame), placed using the scroll the codec
-/// found. Anything that breaks the row arithmetic (a keyframe, a codec that
-/// doesn't detect scrolling, a resize) forgets everything.
+/// Rows that scrolled out of a window's scrolling region, by document row, so
+/// a predicted scroll back over them shows real content instead of a gap.
+/// Only rows leaving the region are copied (a few per frame), placed using
+/// the scroll the codec found.
+///
+/// Each frame is checked against the previous one by row fingerprints, so the
+/// row arithmetic is never trusted blindly:
+/// - Rows that stay put while the rest scrolls (a pager's prompt, a status
+///   bar) are outside the scrolling region: never remembered, never shifted.
+/// - If most rows neither moved by the reported shift nor stayed put, the
+///   content was replaced (a jump: PageDown, `G`, a search) and everything
+///   remembered is forgotten. So is it on a keyframe, an unknown shift, a
+///   resize, or a change of scrolling region.
 #[derive(Default)]
 pub struct RowCache {
-    /// Document row of the frame's top row.
+    /// Document row of the scrolling region's top row.
     top: i64,
     width: usize,
     height: usize,
+    /// The scrolling region: frame rows `region.0..region.1`.
+    region: (usize, usize),
+    /// Row fingerprints of the latest frame.
+    hashes: Vec<u64>,
     rows: std::collections::BTreeMap<i64, Box<[u32]>>,
     /// Remembered rows that came back on screen and matched the app's real
     /// rows exactly, or didn't (how trustworthy the remembered content is).
@@ -239,61 +251,97 @@ pub struct RowCache {
 }
 
 impl RowCache {
-    /// Rows kept above and below the screen, in screens.
+    /// Rows kept above and below the region, in screens.
     const SCREENS: i64 = 4;
 
     /// A new frame (`current`, BGRX, `width` × `height`) replaces `previous`;
     /// its content moved up `shift` rows from it, if known.
     pub fn frame(&mut self, previous: Option<&[u8]>, current: &[u8], width: usize, height: usize, shift: Option<i32>) {
-        let (Some(previous), Some(shift)) = (previous, shift) else {
-            self.reset(width, height);
+        let hashes: Vec<u64> = current.chunks_exact(width * 4).map(spike_proto::row_hash).collect();
+        let usable = previous.is_some_and(|p| p.len() == width * height * 4)
+            && (width, height) == (self.width, self.height)
+            && self.hashes.len() == height;
+        let (Some(previous), Some(shift), true) = (previous, shift, usable) else {
+            self.reset(width, height, hashes);
             return;
         };
-        if (width, height) != (self.width, self.height) || previous.len() != width * height * 4 {
-            self.reset(width, height);
+        let h = height as i64;
+        let s = shift as i64;
+        let prev = std::mem::take(&mut self.hashes);
+        let moved = |y: i64| (0..h).contains(&(y + s)) && hashes[y as usize] == prev[(y + s) as usize];
+        let stayed = |y: i64| hashes[y as usize] == prev[y as usize];
+        // Content replaced (or the shift is wrong): what we remember doesn't belong here.
+        // (Only rows the scroll didn't expose can match.)
+        let consistent = (0..h).filter(|&y| moved(y) || stayed(y)).count() as i64;
+        if consistent * 2 < h - s.abs() {
+            self.reset(width, height, hashes);
             return;
         }
-        let shift = shift as i64;
-        let h = height as i64;
-        // Rows of the previous frame that are now off screen.
-        let gone = if shift > 0 { 0..shift.min(h) } else { (h + shift).max(0)..h };
+        if s == 0 {
+            self.hashes = hashes;
+            return;
+        }
+        // The scrolling region: rows that moved, plus the rows the scroll exposed.
+        let (Some(lo), Some(hi)) = ((0..h).find(|&y| moved(y) && !stayed(y)), (0..h).rev().find(|&y| moved(y) && !stayed(y))) else {
+            self.reset(width, height, hashes);
+            return;
+        };
+        let region = if s > 0 { (lo, (hi + 1 + s).min(h)) } else { ((lo + s).max(0), hi + 1) };
+        let region = (region.0 as usize, region.1 as usize);
+        if self.region != region {
+            // A new region means new document coordinates: forget what's
+            // remembered, and remember from this frame on.
+            self.rows.clear();
+            self.top = 0;
+            self.region = region;
+        }
+        let (r0, r1) = (region.0 as i64, region.1 as i64);
+        let len = r1 - r0;
+        // Rows of the previous frame that left the region.
+        let gone = if s > 0 { r0..(r0 + s).min(r1) } else { (r1 + s).max(r0)..r1 };
         for row in gone {
             let pixels = &previous[row as usize * width * 4..][..width * 4];
             let xrgb = pixels.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0])).collect();
-            self.rows.insert(self.top + row, xrgb);
+            self.rows.insert(self.top + row - r0, xrgb);
         }
-        self.top += shift;
-        // Rows back on screen: check what we remembered against the real thing.
-        for (&r, remembered) in self.rows.range(self.top..self.top + h) {
-            let real = &current[(r - self.top) as usize * width * 4..][..width * 4];
+        self.top += s;
+        // Rows back in the region: check what we remembered against the real thing.
+        for (&r, remembered) in self.rows.range(self.top..self.top + len) {
+            let real = &current[(r0 + r - self.top) as usize * width * 4..][..width * 4];
             let same = real.chunks_exact(4).zip(remembered.iter()).all(|(p, &x)| u32::from_le_bytes([p[0], p[1], p[2], 0]) == x);
             if same { self.matched += 1 } else { self.mismatched += 1 }
         }
-        // Rows back on screen come from the frame now; drop what's far away.
-        let (top, keep) = (self.top, Self::SCREENS * h);
-        self.rows.retain(|&r, _| (r < top || r >= top + h) && r >= top - keep && r < top + h + keep);
+        let (top, keep) = (self.top, Self::SCREENS * len);
+        self.rows.retain(|&r, _| (r < top || r >= top + len) && r >= top - keep && r < top + len + keep);
+        self.hashes = hashes;
     }
 
-    fn reset(&mut self, width: usize, height: usize) {
+    fn reset(&mut self, width: usize, height: usize, hashes: Vec<u64>) {
         let (matched, mismatched) = (self.matched, self.mismatched);
-        *self = Self { width, height, matched, mismatched, ..Self::default() };
+        *self = Self { width, height, region: (0, 0), hashes, matched, mismatched, ..Self::default() };
     }
 
-    /// A remembered off-screen row, by its position relative to the screen's top.
-    pub fn row(&self, screen_row: i64) -> Option<&[u32]> {
-        self.rows.get(&(self.top + screen_row)).map(|r| &r[..])
+    /// The scrolling region (frame rows), once a scroll has shown where it is.
+    pub fn region(&self) -> Option<(usize, usize)> {
+        (self.region.1 > self.region.0).then_some(self.region)
+    }
+
+    /// A remembered row, by its position relative to the region's top.
+    pub fn row(&self, region_row: i64) -> Option<&[u32]> {
+        self.rows.get(&(self.top + region_row)).map(|r| &r[..])
     }
 
     /// Clamps a predicted scroll (rows, + = content moves up) to the
-    /// remembered rows next to the screen, so a prediction only ever shows
+    /// remembered rows next to the region, so a prediction only ever shows
     /// content that exists: no strip of background where new content will
     /// appear, and no scrolling past the start or end of the document (there's
-    /// nothing remembered beyond it).
+    /// nothing remembered beyond it). Zero until the region is known.
     pub fn clamp(&self, offset: i64) -> i64 {
-        let h = self.height as i64;
+        let Some((r0, r1)) = self.region() else { return 0 };
+        let len = (r1 - r0) as i64;
         let run = |start: i64, step: i64, limit: i64| (0..limit).take_while(|i| self.rows.contains_key(&(start + i * step))).count() as i64;
         if offset > 0 {
-            offset.min(run(self.top + h, 1, offset))
+            offset.min(run(self.top + len, 1, offset))
         } else {
             offset.max(-run(self.top - 1, -1, -offset))
         }
@@ -402,39 +450,53 @@ mod tests {
         assert_eq!(p.offset(), None);
     }
 
+    /// BGRX frames whose pixels hold their document row number, with an
+    /// optional fixed last row (a pager's prompt) holding 255.
+    fn page(first: u8, rows: u8, prompt: bool) -> Vec<u8> {
+        (0..rows)
+            .flat_map(|i| {
+                let v = if prompt && i == rows - 1 { 255 } else { first + i };
+                [v, 0, 0, 0, v, 0, 0, 0]
+            })
+            .collect()
+    }
+
     #[test]
-    fn rows_scrolled_off_screen_are_remembered() {
-        // BGRX rows whose pixels all hold their row number in blue.
-        let frame = |first: u8| -> Vec<u8> { (first..first + 4).flat_map(|r| [r, 0, 0, 0, r, 0, 0, 0]).collect() };
+    fn remembered_rows_come_back_where_they_belong() {
         let mut c = RowCache::default();
-        c.frame(None, &frame(0), 2, 4, None);
-        // Scroll down two rows: rows 0 and 1 leave the top.
-        c.frame(Some(&frame(0)), &frame(2), 2, 4, Some(2));
+        c.frame(None, &page(0, 6, true), 2, 6, None);
+        // Scroll down 2 (content up): region is rows 0..5, prompt row 5 stays put.
+        c.frame(Some(&page(0, 6, true)), &page(2, 6, true), 2, 6, Some(2));
+        assert_eq!(c.region(), Some((0, 5)));
         assert_eq!(c.row(-2), Some(&[0, 0][..]));
         assert_eq!(c.row(-1), Some(&[1, 1][..]));
-        assert_eq!(c.row(0), None, "on screen: the frame has it");
-        // Back up one row: row 1 is on screen again, row 5 left the bottom.
-        c.frame(Some(&frame(2)), &frame(1), 2, 4, Some(-1));
-        assert_eq!((c.matched, c.mismatched), (1, 0), "row 1 came back as remembered");
-        assert_eq!(c.row(-1), Some(&[0, 0][..]));
-        assert_eq!(c.row(4), Some(&[5, 5][..]));
-        // A keyframe forgets everything.
-        c.frame(Some(&frame(1)), &frame(1), 2, 4, None);
+        // Up 1: row 1 is back (and matched); the prompt is never remembered.
+        c.frame(Some(&page(2, 6, true)), &page(1, 6, true), 2, 6, Some(-1));
+        assert_eq!((c.matched, c.mismatched), (1, 0));
+        assert_eq!(c.row(5), Some(&[6, 6][..]), "document row 6 left the region's bottom");
+        assert_eq!(c.row(4), None, "on screen");
+    }
+
+    #[test]
+    fn a_jump_forgets_everything() {
+        let mut c = RowCache::default();
+        c.frame(None, &page(0, 6, true), 2, 6, None);
+        c.frame(Some(&page(0, 6, true)), &page(2, 6, true), 2, 6, Some(2));
+        assert!(c.row(-1).is_some());
+        // `G`: entirely new content, and the codec found no scroll.
+        c.frame(Some(&page(2, 6, true)), &page(100, 6, true), 2, 6, Some(0));
         assert_eq!(c.row(-1), None);
+        assert_eq!(c.clamp(-3), 0);
     }
 
     #[test]
     fn predictions_only_reach_remembered_rows() {
-        let frame = |first: u8| -> Vec<u8> { (first..first + 4).flat_map(|r| [r, 0, 0, 0, r, 0, 0, 0]).collect() };
         let mut c = RowCache::default();
-        c.frame(None, &frame(0), 2, 4, None);
-        // At the top of the document: nothing above, nothing below seen yet.
-        assert_eq!((c.clamp(-3), c.clamp(3)), (0, 0));
-        // Scroll down 3: rows 0-2 remembered above.
-        c.frame(Some(&frame(0)), &frame(3), 2, 4, Some(3));
+        c.frame(None, &page(0, 4, false), 2, 4, None);
+        assert_eq!((c.clamp(-3), c.clamp(3)), (0, 0), "region not known yet");
+        c.frame(Some(&page(0, 4, false)), &page(3, 4, false), 2, 4, Some(3));
         assert_eq!((c.clamp(-5), c.clamp(2)), (-3, 0));
-        // Back up 2: rows 5-6 left the bottom, so 2 rows below are known.
-        c.frame(Some(&frame(3)), &frame(1), 2, 4, Some(-2));
+        c.frame(Some(&page(3, 4, false)), &page(1, 4, false), 2, 4, Some(-2));
         assert_eq!((c.clamp(-5), c.clamp(5)), (-1, 2));
     }
 }

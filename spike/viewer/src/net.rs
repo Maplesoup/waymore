@@ -797,7 +797,7 @@ async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: D
     Ok(())
 }
 
-/// Sends `count` wheel notches (ten down, ten up, ...) to the first window and
+/// Sends `count` wheel notches (ten down, six up, ...) to the first window and
 /// reports how often scroll prediction would have been right.
 async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration) -> Result<()> {
     let window = loop {
@@ -811,10 +811,22 @@ async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, inte
     // Wheel events go to the surface under the pointer.
     input.send(ViewerMsg::PointerMove { window, x: 300.0, y: 300.0 });
     for i in 0..count {
-        let dy = if (i / 10) % 2 == 0 { 15.0 } else { -15.0 };
+        // Uneven, like real scrolling: ten down, six up, so remembered rows come
+        // back at different positions from where they left.
+        // Step sizes vary like a high-resolution wheel's (a fifth to a whole notch).
+        let step = [15.0, 5.0, 10.0, 3.0, 15.0, 7.5][i as usize % 6];
+        let dy = if i % 16 < 10 { step } else { -step };
         let seq = input.send_timed(window, ViewerMsg::Scroll { window, dx: 0.0, dy });
         shared.scroll_probe.lock().unwrap().wheel(seq, dy);
-        tokio::time::sleep(interval).await;
+        // Now and then a jump (PageDown), which replaces the whole screen.
+        if i % 24 == 23 {
+            const KEY_PAGEDOWN: u32 = 109;
+            input.send(ViewerMsg::Key { window, evdev: KEY_PAGEDOWN, pressed: true });
+            input.send(ViewerMsg::Key { window, evdev: KEY_PAGEDOWN, pressed: false });
+        }
+        // In bursts, like a wheel spin: the app merges some notches into one
+        // frame, so steps come in different sizes.
+        tokio::time::sleep(if i % 3 == 2 { interval } else { Duration::from_millis(5) }).await;
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     let p = shared.scroll_probe.lock().unwrap();

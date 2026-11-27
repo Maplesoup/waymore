@@ -318,7 +318,8 @@ fn source_row(y: usize, scroll: i32, height: usize) -> usize {
 }
 
 /// Cheap 64-bit hash of a pixel row, for scroll detection.
-fn row_hash(row: &[u8]) -> u64 {
+/// A fast fingerprint of one row of pixels (FNV-style over 8-byte words).
+pub fn row_hash(row: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for word in row.chunks_exact(8) {
         h = (h ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(0x0100_0000_01b3);

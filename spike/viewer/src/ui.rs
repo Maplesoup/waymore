@@ -84,12 +84,15 @@ impl RemoteWindow {
             }
             _ => 0,
         };
+        // Only the scrolling region moves; fixed rows (a prompt, a status bar) stay put.
+        let (r0, r1) = self.rows.region().map_or((0, 0), |(a, b)| (a as isize, b as isize));
         for row in 0..bh {
             let dst = &mut buffer[row * bw..][..bw];
-            let src_row = row as isize + shift;
-            if shift != 0 && row < ch && !(0..fh as isize).contains(&src_row) {
-                // Remembered content if we've seen this row, else background.
-                match self.rows.row(src_row as i64) {
+            let in_region = (r0..r1).contains(&(row as isize));
+            let src_row = if in_region { row as isize + shift } else { row as isize };
+            if in_region && shift != 0 && row < ch && !(r0..r1).contains(&src_row) {
+                // Clamping means this row was seen before; background only as a fallback.
+                match self.rows.row((src_row - r0) as i64) {
                     Some(remembered) if remembered.len() >= cw => dst[..cw].copy_from_slice(&remembered[..cw]),
                     _ => dst[..cw].fill(fill),
                 }
