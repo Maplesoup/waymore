@@ -45,15 +45,17 @@ win    = create_window(conn, { title, app_id, icon, role: normal|dialog|popup, p
 loop:
   ev = next_event(conn)
     configure   { size, scale, input_kind: pointer|touch|keyboard }
-    input       { pointer, key, touch, text (already-composed text from the input method) }
+    input       { pointer, relative_motion, key, touch, text (already-composed text from the input method) }
     attachment  { live | throttled | detached }
     close
   submit(win, frame, damage)
 
-set_metadata(win, { title, actions, size_hints, placement_hint: near_parent|restore|none })
+set_metadata(win, { title, actions, size_hints, placement_hint: near_parent|relative_to_parent{x,y}|restore|none })
+pointer_lock(win, on) / pointer_warp(win, x, y) / inhibit_shortcuts(win, on)   // only while focused
 publish_a11y(win, tree_delta)          // optional for apps to provide
 clipboard_offer(mime_types) / clipboard_request(mime_type)
 request(capability)                    // screen_capture | global_shortcut | notify | file_pick
+                                       // | input_injection | window_control | a11y_read
 ```
 
 Candidates that may earn a core slot (open questions): a low-latency / direct-scanout flag on `submit`, compressed-video passthrough as a frame payload, and keeping the capability list short and fixed per version.
@@ -64,10 +66,10 @@ Candidates that may earn a core slot (open questions): a low-latency / direct-sc
 
 | Today | New design |
 |---|---|
-| Apps setting absolute window positions | Placement hints only; the viewer decides |
+| Apps setting absolute window positions | Placement hints, including a position relative to the parent for dialogs and tool windows; the viewer decides |
 | Client-side vs server-side decorations debate | Viewers draw chrome; apps supply title, icon, actions |
 | Bars, docks, lock screens as special clients (layer-shell) | Viewer features via the shell API |
-| Global keyboard grabs, xdotool | `request(global_shortcut)`; automation via the a11y tree with permission |
+| Global keyboard grabs, xdotool, wmctrl, xkill | `request(global_shortcut)`, `input_injection`, `window_control`, `a11y_read`; one `hostctl` CLI on every host |
 | Apps reading other windows or the screen | `request(screen_capture)` only |
 | Compositor-specific protocols | Gone: either core or bridge/viewer |
 
@@ -120,6 +122,23 @@ Most bugs are caught in fast layers: protocol and conformance tests in-process, 
 
 The main lever is `WAYLAND_DISPLAY`: point an app at the bridge socket and it runs in the host, unset it and it's back in Hyprland. Compositors move over in four optional steps: coexist (guest viewer, no changes), integrate (viewer SDK as a Hyprland plugin), become a viewer (hand the app-facing Wayland server to our bridge, keep config, keybinds and IPC), go native (shell kit widgets replace layer-shell clients). Full table, requirements and tests are in `plan.md`. This moved the local VP transport from Stage 5 to Stage 3.
 
+## 11. Lessons from the X11 holdouts (November 2026)
+
+We looked at what people use instead of Wayland, and why. Nobody has built a mainstream alternative: the options are X11 kept alive (the **XLibre** fork of the Xorg server, adopted by Artix, PeppermintOS and GhostBSD; **Wayback**, Alpine's rootful Xwayland on a minimal compositor; **Phoenix**, a subset X server written in Zig) and **Arcan**, the only independent stack. Arcan's A12 network protocol and its bridges for legacy apps make it the closest prior art to ours.
+
+Why people stay on X11 (forum and community sources, so anecdotal):
+
+1. Their desktop or window manager has no mature Wayland session (Xfce, MATE, Cinnamon, i3, openbox, dwm). Wayland made every window manager a full compositor, which small projects could not afford.
+2. Missing tools: xdotool, xkill, wmctrl, colour pickers, global hotkeys. Wayland refused them, then each compositor rebuilt them with its own IPC.
+3. Apps that need X11: KiCad declines Wayland bug reports; multi-window apps cannot place dialogs and tool windows.
+4. `ssh -X` just works.
+5. Old GPUs, VMs and NVIDIA.
+6. Inertia, and resentment at being pushed: GNOME and Kubuntu dropped X11 sessions before parity, and XLibre forked partly in protest.
+
+The common thread is that Wayland's core design was rarely the problem. What broke was moving over: no cheap way to bring a desktop across, abilities forbidden instead of gated, and old paths removed before the new one worked. Plan changes (see "Lessons from the Wayland transition" in `plan.md`): decisions 14 to 17 (gate power instead of forbidding it, one control interface, parent-relative placement, a fixed protocol cadence); a wider capability list; pointer lock and shortcut inhibit in AP v0; a software path with no GPU requirement; X11 desktops on the migration path (guest viewer on X11, rootful X11 desktop mode); `hostrun --ssh`; a workflow parity suite that gates Stage 7; legacy bridges that retire on evidence, never on a schedule.
+
+Sources: [Hackaday](https://hackaday.com/2025/07/28/wayland-will-never-be-ready-for-every-x11-user), [It's FOSS: projects keeping X11 alive](https://itsfoss.com/projects-keeping-x11-alive/), [The Register: GhostBSD and XLibre](https://www.theregister.com/2026/02/24/ghostbsd_plans_to_adopt_xlibre/), [Alpine wiki: Wayback](https://wiki.alpinelinux.org/wiki/Wayback), [Linuxiac: Phoenix](https://linuxiac.com/phoenix-emerges-as-a-modern-x-server-written-from-scratch-in-zig/), [Arcan wiki](https://www.github.com/letoram/arcan/wiki/Engine-Display-Server), [KDE on Plasma's X11 session](https://planet.kde.org/nate-graham-2025-06-21-about-plasmas-x11-session).
+
 ## Prior art to study
 
-xpra (persistent X sessions), NX/NoMachine, RDP RemoteApp, Arcan and its A12 network protocol, Plan 9 rio, Mosh (predictive local echo), waypipe, WSLg.
+xpra (persistent X sessions), NX/NoMachine, RDP RemoteApp, Arcan and its A12 network protocol, Plan 9 rio, Mosh (predictive local echo), waypipe, WSLg, Wayback (rootful Xwayland desktops), XLibre and Phoenix (what X11 holdouts value).

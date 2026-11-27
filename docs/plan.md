@@ -1,6 +1,6 @@
 # Post-Wayland Display Stack — Architecture & Staged Plan
 
-> Snapshot of the canonical doc, taken 2026-11-26: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC (read or edit it with the Claude Docs connector). If they differ, the live doc wins. The doc's two drawn diagrams appear here as ASCII.
+> Snapshot of the canonical doc, taken 2026-11-27: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC (read or edit it with the Claude Docs connector). If they differ, the live doc wins. The doc's two drawn diagrams appear here as ASCII.
 
 ## Summary
 
@@ -99,12 +99,16 @@ These decisions are fixed from Stage 1. Changing one later means a new protocol 
 | 5 | **Per-window encoding**, not whole-desktop. | Viewers can rearrange windows, and each window gets the right codec (lossless for text, video codecs for motion). |
 | 6 | **Whole-protocol versioning**, no extensions. Hosts implement 100% of a version; apps use any subset. | Prevents Wayland-style fragmentation. |
 | 7 | **No file descriptors, paths or platform types in the protocol.** Keys are W3C codes, clipboard is MIME types, geometry is logical pixels plus scale. | OS-neutral from day one. |
-| 8 | **Capabilities are a fixed list per version** (screen capture, global shortcut, notify, file pick). | Stops the capability mechanism becoming an extension system. |
+| 8 | **Capabilities are a fixed list per version** (screen capture, global shortcut, notify, file pick, input injection, window control, accessibility read). Grants are per app, remembered and revocable, with a visible indicator while in use. | Stops the capability mechanism becoming an extension system. |
 | 9 | **Local VP passes GPU buffer handles; remote VP encodes.** Same messages either way. | Local performance must match a Wayland compositor (see budgets). |
 | 10 | **Spec first.** The schema is the source of truth; Rust and C bindings are generated. | Third parties can implement either side without reading our code. |
 | 11 | **Two viewer modes over one session layout.** Per-window mode shows each remote window as a native window under the local window manager. Desktop mode runs full-screen (or as the display server on bare Linux) and mirrors a session layout record: workspaces, window membership, a tile tree with relative splits, floating geometry in logical pixels, and focus. One viewer at a time is the layout authority (in Stage 6, Hyprland as a viewer publishes its own layout); the others mirror it. The host stores the record but still does not composite. | Desktop mode works on machines with no compositor (bare Linux, browser, phone) and gives the same desktop everywhere; per-window mode mixes remote apps with local ones. Both keep per-window encoding, so windows on hidden workspaces can be paused and cost nothing. |
 | 12 | **One theme record per session, readable by every app and viewer.** It holds mode (light/dark, contrast, reduced motion, text scale), colour roles (background, surface, foreground, muted, accent, border, selection, link, status colours, 16 terminal colours, cursor), fonts by role (interface, document, monospace: family, size, weight, grayscale antialiasing by default), shape (corner radius, border width, density, gaps) and assets (icon and cursor theme, background image). Apps get it on connect and a change event on every switch; each uses any subset or none, and its own settings always win. Fonts are named, never shipped: the host makes sure they're installed. The theme is session-wide; a viewer may opt in to pushing its device's light/dark setting when it becomes the active viewer. | One place to set colours and fonts for the whole system, applied live, without forcing any app. Colour roles rather than a fixed palette let each app map the theme onto its own UI. Legacy apps get it through adapters, so the core doesn't grow. |
 | 13 | **Ports and adapters, as a modular monolith.** Each component is one process made of modules. A module exposes ports (Rust traits plus plain data types) and hides everything else; adapters implement ports for one technology; each binary's main only wires modules to adapters. Module logic is pure, with no side effects; a thin shell around each core does the I/O. See Code structure. | Modules can be understood, replaced and tested against fakes on their own. Technology choices (quinn, VA-API, Smithay) stay swappable and out of the core. One process keeps the local path fast: no IPC between modules. Pure cores can be tested and proved in isolation, and every bug replays exactly. |
+| 14 | **Gate power, never forbid it.** Everything X11 allowed and Wayland refused (synthetic input, controlling other apps' windows, reading the screen or other apps' accessibility trees, global shortcuts) is possible, behind a capability the user grants once per app (decision 8). | Missing X11-era tools were a top reason people stayed on X11. Automation, assistive technology and power-user scripts need these abilities; the danger is unconsented use, not the ability itself. |
+| 15 | **One control interface on every host.** VP carries a control channel, with a hostctl CLI on top: list, focus, move, resize, close and force-quit windows; workspaces; screenshots; colour pick; scripted input (with the capability). Same commands on every host and viewer. | Replaces xdotool, wmctrl and xkill, and avoids per-compositor IPC (hyprctl, swaymsg) that scripts cannot share. |
+| 16 | **Child windows may ask for a position relative to their parent,** in logical pixels. Floating layouts honour it by default; tiling layouts and viewers may override it. Absolute screen positions stay out of the protocol. | Multi-window apps (KiCad, GIMP, CAD, audio tools) broke on Wayland without it. A position relative to the parent means the same thing on every viewer; an absolute one does not. |
+| 17 | **Protocol versions ship on a fixed cadence** (every 6 months), from proposals decided within 60 days. Experiments go into a preview version that only development builds accept. | With no extensions, a new version is the only way to add a feature, so versions must arrive predictably. Slow consensus is what pushed people to fork Xorg and to write compositor-private Wayland protocols. |
 
 ## Roadmap overview
 
@@ -144,6 +148,8 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 4. **Reversibility everywhere:** per-app opt-in and opt-out, a global toggle, and uninstalling the host returns a plain Hyprland setup.
 5. **Two SDK routes:** Rust for Smithay-based compositors (niri, COSMIC), C ABI for C and C++ compositors (Hyprland, sway and other wlroots compositors, KWin, Mutter).
 
+**X11 desktops get the same path.** Xfce, MATE, Cinnamon and X11 window managers (i3, openbox, awesome, dwm) are where people held out longest against Wayland, so they get two routes that need no porting. The guest viewer runs as an ordinary X11 client (winit's X11 backend), so steps 1 and 2 work on an X11 desktop. The X11 bridge also has a rootful mode that runs a whole X desktop as one host window, as Wayback and xpra's desktop mode do, so an existing desktop gains persistence and remote access on day one. Nested-desktop CI covers Xfce and i3 alongside the Wayland compositors.
+
 **How the bridge maps common Wayland protocols:**
 
 | Wayland protocol | In the new model |
@@ -170,6 +176,24 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - **Performance:** step 1 adds at most 2 ms p99 locally over running the app directly; step 2 must meet the 0.5 ms local budget.
 
 **Plan change:** step 2 needs local VP before the shell exists, so the local VP transport moves from Stage 5 to Stage 3. Start talking to compositor maintainers at Stage 1 by sharing the draft specs, but don't depend on them: the guest viewer and a Hyprland plugin need no upstream approval.
+
+## Lessons from the Wayland transition
+
+People did not stay on X11 because of Wayland's core design. They stayed, or moved to XLibre, Wayback and Phoenix, because tools and desktops they relied on broke or vanished, and because distributions pushed them before the replacement was ready. Each lesson below is now a change in this plan.
+
+| What kept people off Wayland | Lesson | What we do | Where |
+| --- | --- | --- | --- |
+| Xfce, MATE, Cinnamon and X11 window managers (i3, openbox, dwm, xmonad) had no Wayland session for years, because every window manager had to become a whole compositor | Moving a desktop over must be cheap, or it won't happen | Guest viewer runs on X11 desktops too; rootful X11 desktop mode runs a whole X desktop as one host window; a tiling window manager on the shell kit is a small program, not a compositor | Migration path, Stages 2 and 5 |
+| xdotool, xkill, wmctrl, colour pickers and global hotkeys were refused on security grounds, then rebuilt per compositor (hyprctl, swaymsg) | Gate power, never forbid it; one interface, not one per compositor | Capabilities for input injection, window control and reading other apps' accessibility trees, granted once per app; one `hostctl` control interface on every host | Decisions 8, 14, 15; Stage 2 |
+| Apps could not place dialogs and tool windows; KiCad tells Linux users to run X11 | Multi-window apps need parent-relative placement | Child windows may ask for a position relative to their parent | Decision 16, Stage 1 |
+| Games, VM and remote-desktop clients needed pointer lock, relative motion and keyboard grabs, which arrived late as optional protocols | What games and VMs need is core from v0 | Pointer lock, relative motion, pointer warp and shortcut inhibit in AP v0, active only while focused, with a viewer escape combo | Stage 1 |
+| `ssh -X host app` is one command with no setup | Remote must be as easy as `ssh -X` | `hostrun --ssh user@box app`: SSH authenticates and bootstraps, then QUIC carries the session | Stage 2 |
+| Old GPUs, VMs and NVIDIA were rough, so X11 stayed the safe fallback | Never require a GPU feature to get a picture | A software path end to end (shared-memory buffers, software encode and decode); an old GPU and a VM in the lab | Stages 1 and 5 |
+| Screen sharing broke per compositor portal backend (Zoom, Slack, OBS) | One implementation, not one per desktop | Already covered: one host, one portal backend (Migration path, item 3) | — |
+| GNOME and Kubuntu dropped X11 sessions before parity; XLibre forked in protest | Never remove a path before people's workflows work on the new one | A workflow parity suite gates Stage 7; legacy bridges retire on evidence, never on a schedule; every step stays reversible | Testing strategy, Stage 7 |
+| Window positioning ("zones") took 2+ years and 620+ comments; people forked or wrote private protocols instead | No extensions only works if versions arrive on time | A fixed protocol release cadence, time-boxed proposals, preview versions for experiments | Decision 17 |
+
+Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hackaday.com/2025/07/28/wayland-will-never-be-ready-for-every-x11-user), [It's FOSS: projects keeping X11 alive](https://itsfoss.com/projects-keeping-x11-alive/), [The Register: GhostBSD adopts XLibre](https://www.theregister.com/2026/02/24/ghostbsd_plans_to_adopt_xlibre/), [Alpine wiki: Wayback](https://wiki.alpinelinux.org/wiki/Wayback), [Hackaday: window positioning](https://hackaday.com/2025/11/11/waylands-never-ending-opposition-to-multi-window-positioning/).
 
 ## Stage 0 — Spike (throwaway)
 
@@ -201,11 +225,11 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 
 **Build:**
 
-- AP v0 and VP v0 schemas, plus codegen for Rust and C.
+- AP v0 and VP v0 schemas, plus codegen for Rust and C. AP v0 carries pointer lock, relative pointer motion, pointer warp and keyboard-shortcut inhibit (each active only while the window has focus, with a viewer escape combo) and parent-relative placement for child windows (decision 16). VP v0 carries the control channel (decision 15).
 - Session layout record in VP v0 (decision 11): workspaces, window membership, tile tree, floating geometry and focus, stored by the host, read and written by viewers. Apps never see it. Viewers in per-window mode may ignore it, but the schema carries it from the start so desktop mode isn't a retrofit.
 - Theme record in AP v0 (decision 12), delivered on connect with change events. The VP frame format carries an alpha channel, so viewers can show transparent windows and blur behind them (H.264 needs a separately encoded alpha plane). Both are costly to add later.
 - Module skeleton for the host and the viewer SDK before features land: module APIs, adapters, composition roots, port fakes and contract tests, the CI dependency and purity checks, and the property-test, Kani and simulation harnesses (decision 13).
-- Host core: window model, AP server, VP server (remote transport only), per-window encoder pipeline.
+- Host core: window model, AP server, VP server (remote transport only), per-window encoder pipeline, including a software path that needs no GPU features (shared-memory buffers, software encode and decode).
 - **Wayland bridge as a separate process** that speaks AP to the host. Existing Wayland apps run through it.
 - Reference windowed viewer for Linux (a guest window on an existing desktop), built on a first cut of the viewer SDK.
 - Testkit v0: headless host, fake app, fake viewer, netem harness, golden-image diffing, CI perf harness.
@@ -239,6 +263,9 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - Clipboard broker and capability/permission broker.
 - Device identity: per-device keys, pairing, view-only vs control roles, revocation, end-to-end encryption.
 - Connection migration: survive IP changes (Wi-Fi to mobile) without a visible reconnect.
+- Control channel and the hostctl CLI (decision 15), with the new capabilities (input injection, window control, accessibility read) wired to the permission broker. Grants persist per app.
+- One-command remote: hostrun --ssh user@box app starts or reuses the host on box, launches the app there and attaches a local viewer. SSH carries authentication and key exchange, then QUIC carries the session; no pairing step.
+- Rootful X11 desktop mode: a whole X desktop (Xfce, MATE, i3) runs as one host window, through rootful Xwayland in the Wayland bridge until Stage 7's direct X11 bridge replaces it.
 
 **Prove it works:**
 
@@ -246,6 +273,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - **Multi-viewer scripts:** two viewers at different sizes typing into the same session, focus handoff, conflicting input.
 - **Security:** unpaired device rejected, revoked key rejected mid-session, view-only device cannot inject input. Fuzz the auth handshake. External review of the crypto design before Stage 2 exits.
 - **Soak:** 72-hour session with scripted activity and repeated attach/detach.
+- Workflow parity suite v0 runs nightly through the bridges (see Testing strategy), so gaps show up years before Stage 7 depends on them.
 
 **Prove it performs:**
 
@@ -326,12 +354,15 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - Shell kit v1: DRM/KMS output, libinput, libseat, scene graph, damage tracking, direct scanout, VRR, HDR and color management, multi-monitor with mixed DPI and refresh rates, lock screen, idle and power.
 - Reference shell viewer with tiling and floating layouts, launchable from a login manager session entry. Desktop mode is its default: it renders the session layout and draws its own bar and launcher from session state (workspace names, window titles), so a machine with nothing but the viewer installed gets the whole desktop.
 - The shell viewer draws chrome, background, bar, launcher and lock screen from the theme record, and restyles live when it changes.
+- Window managers as small programs: the shell kit's layout API lets a tiling window manager be written in under 1,000 lines of Rust or C, with an i3-style manager as the shipped example. Config importers bring keybindings and window rules over from i3, sway and Hyprland.
 
 **Prove it works:**
 
 - Hardware lab (Intel, AMD and NVIDIA GPUs; laptop and desktop): boot, hotplug monitors, suspend and resume, lock and unlock, mixed-DPI multi-monitor, fullscreen games with direct scanout.
 - NixOS VM tests for session startup and login-manager integration.
 - Daily-driver gate: the team uses the shell as their main desktop for 4 weeks, with bugs triaged weekly.
+- Software path: the shell runs on an old GPU without modern buffer modifiers and in a VM with virtio-gpu or llvmpipe, slower but fully working.
+- The example i3-style window manager stays under 1,000 lines and passes conformance.
 
 **Prove it performs** (compared against sway, niri and Hyprland on the same machines):
 
@@ -380,7 +411,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 1. **Direct X11 bridge.** Replace the XWayland path with an xpra-style bridge: a headless X server (Xvfb or Xorg with a dummy driver), per-window capture via XComposite and XDamage, input via XTest. X11 apps no longer need Wayland.
 2. **Bridge split.** Move the Wayland bridge to its own package and repository. It is not installed by default; the host offers to install it the first time an unported Wayland app is launched.
 3. **Repository-wide gate.** Extend the `cargo-deny` ban to every default-install crate, including the shell kit and reference viewers (except the guest viewer for foreign desktops).
-4. **Optional retirement.** Archive the Wayland bridge, or hand it to community maintenance, once the corpus dashboard shows near-zero dependence.
+4. **Optional retirement.** Hand the Wayland bridge to community maintenance only when field data shows near-zero use, with at least a year's notice: retirement follows evidence, never a schedule. The X11 bridge is never retired; Wine and old X11 apps will outlive this plan.
 
 **Prove it works:**
 
@@ -393,7 +424,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - Direct X11 bridge vs old XWayland path: latency, CPU and bandwidth equal or better.
 - Full performance suite re-run on the Wayland-free install with no regressions against Stage 5 and 6 results.
 
-**Exit criteria:** every point of the Wayland-free definition holds and is checked automatically in CI.
+**Exit criteria:** every point of the Wayland-free definition holds and is checked automatically in CI, and the workflow parity suite passes on the Wayland-free install.
 
 **Wayland status:** none in the default install. Optional bridge package only.
 
@@ -415,6 +446,7 @@ Most bugs are caught in the fast layers. VMs and real hardware cover only what t
 | Hardware lab | GPU paths, hardware codecs, scanout, VRR, HDR, power, real latency | Physical Intel, AMD, NVIDIA and Apple machines | Nightly perf, weekly full matrix | 0 (manual), 5 (automated) |
 | App corpus | Real-world compatibility, native vs bridged status | Dedicated runner | Nightly | 6 |
 | Manual UX checklists + daily driving | Things automation misses: feel, polish, workflow breakage | People | Per release | 4 |
+| Workflow parity suite | Workflows people cite for staying on X11: xdotool-style scripts, force-quit, global hotkeys, colour pick, screenshots, screen sharing in Zoom, Slack and OBS, multi-window apps (KiCad, GIMP), pointer lock in Wine games, keyboard grab in VM clients, screen readers, one-command SSH remote, X11 desktops in rootful mode | Dedicated runner | Nightly | 2 |
 
 **Regression rule:** a p95 performance regression over 5% on any budgeted metric fails the build on the perf runners.
 
@@ -457,6 +489,10 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 | NVIDIA driver quirks | 5 | Lab failures on NVIDIA only | Dedicated NVIDIA lab machines from Stage 0; track driver versions |
 | Toolkits will not accept backends upstream | 6 | Upstream declines | Maintain backends out of tree; the bridge covers the gap |
 | Corpus stalls below 90% native | 6 | Dashboard flat for two months | Keep the Wayland bridge in the default install longer; Stage 7 step 2 waits |
+| Small desktops and window managers don't move over | 5 | No third-party window manager on the shell kit by Stage 6 | Rootful X11 desktop mode and the guest viewer on X11 cover them meanwhile; port one popular X11 window manager ourselves |
+| Forced-migration backlash, or a fork | 7 | Users or distributions keep the Wayland bridge or their old desktop by choice; public pushback | Removal waits for the workflow parity suite and field data; every step stays reversible; bridges never retire on a schedule |
+| Spec process stalls | 1 onward | A proposal past its 60-day limit, or a missed cadence release | The spec owner decides at the deadline; the release ships with what is ready (decision 17) |
+| Powerful capabilities abused | 2 | Malware uses a granted input-injection or window-control capability | Per-app grants, a visible indicator while in use, one-click revoke, an audit log in hostctl; view-only devices can never grant |
 
 **Open questions**
 
@@ -468,3 +504,4 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 - [ ] Telemetry for the corpus dashboard: local-only lab data, or opt-in field data?
 - [ ] Hardware lab budget and location (minimum: one Intel, one AMD, one NVIDIA machine, one Apple Silicon Mac).
 - [ ] App-specific theme keys: a namespaced section (btop.\*, nvim.\*) that hosts pass through uninterpreted and only the named app reads (recommended), or colour roles only?
+- [ ] Who owns the spec and decides proposals at the deadline (decision 17): a small core team, a foundation, or one maintainer?

@@ -301,7 +301,26 @@ Before these changes, at 150 ms: idle text 315 ms (zstd) and 341 ms (H.264), scr
 21. **A round-trip stuck timer was tried and reverted.** Waiting a full RTT (instead of 50 ms) before NACKing a frame whose symbols stopped arriving was meant to spare frames queued behind a shrunken congestion window after reattach. It didn't reduce those gaps (worst 500 ms), and it added 7 stalls to H.264 scrolling at 1% loss: a frame lost beyond repair holds back the next one through backpressure, so the timer is the only way out and must stay short. The reattach gaps need the fix in quinn's BBR (finding 18).
 22. **A blind test needs the remote window to match the local one in everything but latency.** On this desktop (4K at 1.5 scale, `gb` layout, 250 ms / 40 Hz repeat), the host's defaults would have given it away at a glance: text two-thirds the size, US symbols, slower key repeat, and a strip at the bottom where foot snapped an untiled window to whole character rows. The host now takes scale (with fractional scaling, so foot renders at exactly 1.5×), keymap and repeat from the viewer's desktop and tiles its windows; the viewer copies foot's app id so window rules match. Remaining tells: the remote cursor is always a text cursor, and a window can show a black margin for a frame while a resize catches up.
 
-Still to do for the Stage 0 exit criteria: run the blind A/B (`scripts/ab-test.sh`) with everyone on the team, then record the results here.
+### Blind A/B, first participant (2026-11-27)
+
+`scripts/ab-test.sh` with the defaults: foot, typing (copying a sentence) and scrolling (`less` on a long file), two trials per task and condition, 16 in a random order, 12–26 s each. One participant (the project lead, who knows the system), on a 4K 1.5× display. Raw data: `ab-results/20261127-130010-chris.csv`. Rating is 1 (unusable) to 5 (like local); "usable" is "could you work like this all day?"; latency is the viewer's measured key or scroll to decoded frame, median of the trials' p50 (p95).
+
+| Task | Condition | Ratings | Usable | Guessed local | Latency p50 (p95) |
+| --- | --- | --- | --- | --- | --- |
+| Typing | local | 4, 5 | 2/2 | 1/2 | — |
+| | lan (proxy, no delay) | 5, 5 | 2/2 | 2/2 | 11 ms (16) |
+| | 50 ms, 1% loss | 4, 4 | 2/2 | 0/2 | 63 ms (68) |
+| | **150 ms, 1% loss** | **2, 3** | **0/2** | 0/2 | 162 ms (167) |
+| Scrolling | local | 5, 4 | 2/2 | 2/2 | — |
+| | lan | 5, 5 | 2/2 | 2/2 | 18 ms (29) |
+| | 50 ms, 1% loss | 3, 4 | 2/2 | 0/2 | 67 ms (79) |
+| | 150 ms, 1% loss | 3, 3 | 2/2 | 0/2 | 165 ms (172) |
+
+**Verdict: the Stage 0 exit criterion is not met.** Scrolling at 150 ms was judged usable; typing at 150 ms was not (2 and 3 out of 5, not all-day usable). With one participant out of "everyone on the team", more runs can't change that verdict, only confirm it.
+
+23. **Without network delay, remote is indistinguishable from local.** Through the proxy with no added delay, every trial was rated 5 and guessed local (local itself got 4–5, and one local typing trial was guessed remote). Overhead beyond the network is 11 ms for typing and 18 ms for scrolling at p50: app redraw, capture, encode, transport, decode.
+24. **Every remote trial with delay was spotted, and typing degrades much faster than scrolling.** At 50 ms both are usable (typing 4/5, scrolling 3–4) but always guessed remote. At 150 ms scrolling stays usable (3/5) while typing drops to 2–3 and isn't usable. The measured latency is the RTT plus the same ~12 ms overhead, with no loss tail (p95 within 6 ms of p50), so transport work is finished here: nothing left to cut is anywhere near the ~110 ms that typing at 150 ms would need.
+25. **Next, per the plan's kill-or-pivot rule: local prediction before any pivot.** The rule says to evaluate scene-level remoting only if typing at 150 ms is unusable *even with a locally drawn cursor*, which hasn't been tried. The candidate is mosh-style predictive echo: the app reports its text caret (foot already speaks `text-input-v3`, whose cursor rectangle gives the position, and the theme record gives font and size), the viewer draws each typed character at the caret at once, and the real frame replaces it a round trip later. Then repeat this test with prediction on and off.
 
 ## Known limitations (deliberate for a spike)
 

@@ -1,0 +1,17 @@
+participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds
+chris,1,scrolling,150-1,3,y,r,193,164.0,171.3,22.6
+chris,2,scrolling,local,5,y,l,,,,18.3
+chris,3,typing,local,4,y,r,,,,26.4
+chris,4,typing,150-1,2,n,r,46,161.5,167.0,15.6
+chris,5,scrolling,local,4,y,l,,,,17.6
+chris,6,typing,50-1,4,y,r,49,63.4,69.0,17.4
+chris,7,typing,local,5,y,l,,,,13.7
+chris,8,typing,50-1,4,y,r,52,62.1,67.2,18.5
+chris,9,typing,150-1,3,n,r,43,162.1,166.9,12.4
+chris,10,scrolling,50-1,3,y,r,256,67.5,80.9,14.9
+chris,11,scrolling,lan,5,y,l,159,17.1,26.9,13.3
+chris,12,scrolling,lan,5,y,l,285,19.1,31.9,19.6
+chris,13,typing,lan,5,y,l,43,10.9,15.6,13.9
+chris,14,scrolling,150-1,3,y,r,214,166.1,173.1,13.5
+chris,15,scrolling,50-1,4,y,r,279,67.2,77.5,20.3
+chris,16,typing,lan,5,y,l,40,11.0,15.6,14.5
