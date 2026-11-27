@@ -6,6 +6,8 @@
 
 We build a persistent, reattachable GUI session system in Rust that ends with a Linux desktop containing no Wayland code in its core. Apps keep running in an always-on **session host**; any number of **viewers** (desktop, laptop, phone, browser, bare-metal Linux shell) attach and detach, locally or over the internet. This is tmux/Rex for graphical apps.
 
+**Accessibility is a key goal of the system, not a feature.** Blind, low-vision, deaf and motor-impaired people must be able to use every part of it, from the login screen to a remote session on a phone, with the assistive technology they already use. Every stage has accessibility exit criteria, and assistive-technology users and developers review the spec from Stage 1 (decisions 18 to 20).
+
 The plan has 8 stages. Each ends when its exit criteria pass, not on a date. Wayland is used early as scaffolding (Smithay, existing apps) and removed step by step: first from the host core (Stage 1), then from the local display path (Stage 5), then from the X11 path and the default install (Stage 7).
 
 **Definition of "Wayland-free"** (all must hold, checked in CI where possible):
@@ -51,13 +53,13 @@ There are two protocols and seven Rust deliverables. Each deliverable is a crate
 
 | Component | What it does | Built on | Wayland in it? |
 | --- | --- | --- | --- |
-| **App protocol (AP)** | The spec apps speak to the host: about a dozen messages (windows, frames, input, attachment state, metadata, a11y, clipboard, capabilities). Defined in a language-neutral schema. | Schema + codegen | Never |
+| **App protocol (AP)** | The spec apps speak to the host: about a dozen messages (windows, frames, input, attachment state, metadata, a11y, audio, clipboard, capabilities). Defined in a language-neutral schema. | Schema + codegen | Never |
 | **Viewer protocol (VP)** | The spec viewers speak to the host. Two transports with identical semantics: local (socket + GPU buffer handles) and remote (QUIC + encoded streams). | Schema + codegen | Never |
-| **Host** | Always-on session server. Holds window state, metadata, a11y trees, clipboard, permissions and persistence. Arbitrates focus and input across viewers. Encodes per window, per viewer. Does not composite. | calloop, quinn, rustls, codec crate | Never (bridges are separate processes) |
+| **Host** | Always-on session server. Holds window state, metadata, a11y trees, accessibility settings, clipboard, permissions and persistence. Routes each app's audio to the viewers that should play it. Arbitrates focus and input across viewers. Encodes per window, per viewer. Does not composite. | calloop, quinn, rustls, codec crate | Never (bridges are separate processes) |
 | **App library (libap)** | What apps and toolkits link against. Stable C ABI via cbindgen, plus a Rust crate. Hides IPC and buffer sharing (dmabuf / D3D shared textures / IOSurface). | Rust + C ABI | Never |
-| **Viewer SDK** | Everything every viewer needs: connection and auth, state mirror, hardware decode, input translation, clipboard sync, native-window-per-remote-window, a11y passthrough. C ABI too. | winit, wgpu, AccessKit, codec crate | Never |
+| **Viewer SDK** | Everything every viewer needs: connection and auth, state mirror, hardware decode, input translation, clipboard sync, native-window-per-remote-window, a11y passthrough to the device's own screen reader, audio playback and capture, input and visual accessibility aids (decision 18). C ABI too. | winit, wgpu, AccessKit, codec crate | Never |
 | **Shell kit** | For viewers that drive bare-metal Linux displays: DRM/KMS output, libinput, scene graph, damage tracking, layout primitives (tiling, floating, scrolling), lock, idle, HDR. | Smithay backend modules with its Wayland frontend feature disabled, libinput, libseat | Never |
-| **Bridges** | Separate processes that look like AP clients to the host. Wayland bridge (Smithay compositor), X11 bridge, later Windows and macOS native-app bridges. | Smithay, xwayland-satellite (early), Xvfb + XComposite (late) | Wayland bridge only, opt-in |
+| **Bridges** | Separate processes that look like AP clients to the host. Wayland bridge (Smithay compositor), X11 bridge, audio bridge (a PipeWire sink per session), later Windows and macOS native-app bridges. Each also translates its apps' AT-SPI accessibility trees into the AP tree format. | Smithay, xwayland-satellite (early), Xvfb + XComposite (late) | Wayland bridge only, opt-in |
 | **Testkit** | Headless host, scripted fake apps and viewers, netem harness, golden-image diffing, conformance suite, perf harness. Shipped for third parties. | Rust | Never |
 
 Shared standalone crates: `codec` (one API over NVENC, VA-API, VideoToolbox, Media Foundation, WebCodecs), `keymap` (W3C codes, xkb, Windows virtual keys, macOS key codes), `clipmap` (MIME, UTI, Windows formats), `a11y-wire` (tree diff and serialization).
@@ -99,7 +101,7 @@ These decisions are fixed from Stage 1. Changing one later means a new protocol 
 | 5 | **Per-window encoding**, not whole-desktop. | Viewers can rearrange windows, and each window gets the right codec (lossless for text, video codecs for motion). |
 | 6 | **Whole-protocol versioning**, no extensions. Hosts implement 100% of a version; apps use any subset. | Prevents Wayland-style fragmentation. |
 | 7 | **No file descriptors, paths or platform types in the protocol.** Keys are W3C codes, clipboard is MIME types, geometry is logical pixels plus scale. | OS-neutral from day one. |
-| 8 | **Capabilities are a fixed list per version** (screen capture, global shortcut, notify, file pick, input injection, window control, accessibility read). Grants are per app, remembered and revocable, with a visible indicator while in use. | Stops the capability mechanism becoming an extension system. |
+| 8 | **Capabilities are a fixed list per version** (screen capture, global shortcut, notify, file pick, input injection, window control, assistive technology (decision 19), microphone). Grants are per app, remembered and revocable, with a visible indicator while in use. | Stops the capability mechanism becoming an extension system. |
 | 9 | **Local VP passes GPU buffer handles; remote VP encodes.** Same messages either way. | Local performance must match a Wayland compositor (see budgets). |
 | 10 | **Spec first.** The schema is the source of truth; Rust and C bindings are generated. | Third parties can implement either side without reading our code. |
 | 11 | **Two viewer modes over one session layout.** Per-window mode shows each remote window as a native window under the local window manager. Desktop mode runs full-screen (or as the display server on bare Linux) and mirrors a session layout record: workspaces, window membership, a tile tree with relative splits, floating geometry in logical pixels, and focus. One viewer at a time is the layout authority (in Stage 6, Hyprland as a viewer publishes its own layout); the others mirror it. The host stores the record but still does not composite. | Desktop mode works on machines with no compositor (bare Linux, browser, phone) and gives the same desktop everywhere; per-window mode mixes remote apps with local ones. Both keep per-window encoding, so windows on hidden workspaces can be paused and cost nothing. |
@@ -109,6 +111,9 @@ These decisions are fixed from Stage 1. Changing one later means a new protocol 
 | 15 | **One control interface on every host.** VP carries a control channel, with a hostctl CLI on top: list, focus, move, resize, close and force-quit windows; workspaces; screenshots; colour pick; scripted input (with the capability). Same commands on every host and viewer. | Replaces xdotool, wmctrl and xkill, and avoids per-compositor IPC (hyprctl, swaymsg) that scripts cannot share. |
 | 16 | **Child windows may ask for a position relative to their parent,** in logical pixels. Floating layouts honour it by default; tiling layouts and viewers may override it. Absolute screen positions stay out of the protocol. | Multi-window apps (KiCad, GIMP, CAD, audio tools) broke on Wayland without it. A position relative to the parent means the same thing on every viewer; an absolute one does not. |
 | 17 | **Protocol versions ship on a fixed cadence** (every 6 months), from proposals decided within 60 days. Experiments go into a preview version that only development builds accept. | With no extensions, a new version is the only way to add a feature, so versions must arrive predictably. Slow consensus is what pushed people to fork Xorg and to write compositor-private Wayland protocols. |
+| 18 | **Accessibility is a core goal with its own gates.** Everything works with assistive technology from the first screen: login, lock, permission prompts and first-run setup. Accessibility trees are core data, carried ahead of video, and a viewer may subscribe to them alone. Accessibility settings (input aids, cursor size, magnifier, colour filters, visual alerts for sounds) are session state like the theme record, so they follow the user to every viewer. Input aids (sticky, slow and bounce keys, mouse keys, dwell click, key repeat, on-screen keyboard) and visual aids (magnifier that follows focus and the text cursor, colour filters, large cursors) are built once in the viewer SDK. | Wayland lost screen-reader, on-screen-keyboard and magnifier users for years because accessibility was retrofitted per desktop; GNOME's fix (Newton) is still unmerged. Remote desktops send only pixels, so blind users run a second screen reader on the remote machine. Our viewers already receive the tree, so the device's own screen reader can read remote apps natively. |
+| 19 | **Assistive technology is a core role.** One grant gives an assistive tool every app's tree, focus and text-cursor events, first look at key events with the right to consume them, and actions on any app (focus, click, set value, scroll). Screen readers, voice control, switch access and eye tracking use it the same way on every host. It can be granted at setup or before login without a visual prompt. | A screen reader must hear keys first and act on other apps; Wayland's security model blocked both, so Orca stayed unreliable. A blind user cannot answer a prompt their screen reader cannot read. |
+| 20 | **Audio is core.** Apps send audio streams through AP; the host routes them to viewers (PCM locally, Opus over QUIC remotely), timestamped against the window's frames for sync. By default audio plays on the viewer the user is driving; others stay muted unless they opt in. Microphone input is a capability. Legacy apps reach the host through an audio bridge: a per-session PipeWire sink that maps each stream to its app. | Sound cues and speech are accessibility needs, and calls, video and games need audio too. A session that keeps running with no viewer must keep its audio routable on reattach. |
 
 ## Roadmap overview
 
@@ -192,6 +197,7 @@ People did not stay on X11 because of Wayland's core design. They stayed, or mov
 | Screen sharing broke per compositor portal backend (Zoom, Slack, OBS) | One implementation, not one per desktop | Already covered: one host, one portal backend (Migration path, item 3) | — |
 | GNOME and Kubuntu dropped X11 sessions before parity; XLibre forked in protest | Never remove a path before people's workflows work on the new one | A workflow parity suite gates Stage 7; legacy bridges retire on evidence, never on a schedule; every step stays reversible | Testing strategy, Stage 7 |
 | Window positioning ("zones") took 2+ years and 620+ comments; people forked or wrote private protocols instead | No extensions only works if versions arrive on time | A fixed protocol release cadence, time-boxed proposals, preview versions for experiments | Decision 17 |
+| Screen readers, on-screen keyboards, sticky keys and magnifiers broke or stalled for years; GNOME's Newton fix is still unmerged | Accessibility cannot be retrofitted per desktop | Accessibility is a key goal: trees and audio in v0, an assistive technology role, aids built once in the viewer SDK, accessibility gates in every stage | Summary, decisions 18 to 20, Stages 1 to 6 |
 
 Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hackaday.com/2025/07/28/wayland-will-never-be-ready-for-every-x11-user), [It's FOSS: projects keeping X11 alive](https://itsfoss.com/projects-keeping-x11-alive/), [The Register: GhostBSD adopts XLibre](https://www.theregister.com/2026/02/24/ghostbsd_plans_to_adopt_xlibre/), [Alpine wiki: Wayback](https://wiki.alpinelinux.org/wiki/Wayback), [Hackaday: window positioning](https://hackaday.com/2025/11/11/waylands-never-ending-opposition-to-multi-window-positioning/).
 
@@ -225,7 +231,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 
 **Build:**
 
-- AP v0 and VP v0 schemas, plus codegen for Rust and C. AP v0 carries pointer lock, relative pointer motion, pointer warp and keyboard-shortcut inhibit (each active only while the window has focus, with a viewer escape combo) and parent-relative placement for child windows (decision 16). VP v0 carries the control channel (decision 15).
+- AP v0 and VP v0 schemas, plus codegen for Rust and C. AP v0 carries pointer lock, relative pointer motion, pointer warp and keyboard-shortcut inhibit (each active only while the window has focus, with a viewer escape combo) and parent-relative placement for child windows (decision 16). VP v0 carries the control channel (decision 15). Both carry accessibility trees and audio from v0 (decisions 18 and 20): tree deltas and audio travel on their own streams ahead of video, and a viewer may subscribe to trees alone.
 - Session layout record in VP v0 (decision 11): workspaces, window membership, tile tree, floating geometry and focus, stored by the host, read and written by viewers. Apps never see it. Viewers in per-window mode may ignore it, but the schema carries it from the start so desktop mode isn't a retrofit.
 - Theme record in AP v0 (decision 12), delivered on connect with change events. The VP frame format carries an alpha channel, so viewers can show transparent windows and blur behind them (H.264 needs a separately encoded alpha plane). Both are costly to add later.
 - Module skeleton for the host and the viewer SDK before features land: module APIs, adapters, composition roots, port fakes and contract tests, the CI dependency and purity checks, and the property-test, Kani and simulation harnesses (decision 13).
@@ -240,6 +246,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - Golden-image tests: a fixed set of Wayland apps rendered through bridge, host and fake viewer match reference screenshots.
 - Protocol parsers fuzzed with `cargo-fuzz` in CI.
 - `cargo-deny` gate: no `wayland-*` crate in `host/`, `proto/` or `sdk/`.
+- Accessibility trees and focus events from a fake app reach a fake viewer within the accessibility budget, and audio arrives in sync with its window's frames.
 
 **Prove it performs:**
 
@@ -263,9 +270,12 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - Clipboard broker and capability/permission broker.
 - Device identity: per-device keys, pairing, view-only vs control roles, revocation, end-to-end encryption.
 - Connection migration: survive IP changes (Wi-Fi to mobile) without a visible reconnect.
-- Control channel and the hostctl CLI (decision 15), with the new capabilities (input injection, window control, accessibility read) wired to the permission broker. Grants persist per app.
+- Control channel and the hostctl CLI (decision 15), with the new capabilities (input injection, window control, assistive technology, microphone) wired to the permission broker. Grants persist per app.
 - One-command remote: hostrun --ssh user@box app starts or reuses the host on box, launches the app there and attaches a local viewer. SSH carries authentication and key exchange, then QUIC carries the session; no pairing step.
 - Rootful X11 desktop mode: a whole X desktop (Xfce, MATE, i3) runs as one host window, through rootful Xwayland in the Wayland bridge until Stage 7's direct X11 bridge replaces it.
+- Accessible legacy apps: the Wayland and X11 bridges translate each app's AT-SPI tree into the AP tree format, so bridged apps are as accessible as native ones, locally and remotely.
+- Audio bridge and routing (decision 20): a per-session PipeWire sink maps legacy streams to their apps; audio follows the viewer the user is driving and resumes on reattach. Microphone capture behind its capability.
+- Assistive technology role in the permission broker (decision 19), grantable at setup or from the login screen without a visual prompt. Accessibility settings stored as session state alongside the theme record.
 
 **Prove it works:**
 
@@ -274,6 +284,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - **Security:** unpaired device rejected, revoked key rejected mid-session, view-only device cannot inject input. Fuzz the auth handshake. External review of the crypto design before Stage 2 exits.
 - **Soak:** 72-hour session with scripted activity and repeated attach/detach.
 - Workflow parity suite v0 runs nightly through the bridges (see Testing strategy), so gaps show up years before Stage 7 depends on them.
+- Accessibility: Orca on the guest viewer's desktop reads a bridged GTK app and a bridged X11 app, with focus, text cursor and key echo working; audio survives reattach and moves with the active viewer.
 
 **Prove it performs:**
 
@@ -299,6 +310,8 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - **Local VP transport** (Unix socket plus dmabuf handles, no encoding), moved here from Stage 5 so compositors can integrate early (see Migration path).
 - Guest viewer and portal backend hardened for migration step 2, plus a Hyprland plugin prototype.
 - Theme adapters for legacy apps, generated from the theme record: portal Settings (colour scheme, accent), gsettings fonts and GTK CSS; a Qt/KDE colour scheme; config files for terminals and CLI tools (foot, kitty, alacritty, btop, nvim). Base16 import and export, so existing theme collections carry over.
+- Audio in libap, with SDL and winit audio backends.
+- Accessibility lint in CI for every first-party app: every control has a name, a role and keyboard focus. An app that fails does not ship.
 
 **Prove it works:**
 
@@ -306,6 +319,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - The same SDL and winit test apps run both natively and through the Wayland bridge, with identical golden images.
 - ABI checks: `cargo-semver-checks` on the Rust crate and an ABI diff on the C header in CI. Any unplanned break fails the build.
 - An accessibility tree round-trip test: a published tree arrives intact at a fake viewer.
+- Screen-reader scripts: Orca, driven through the assistive technology role, reads and operates every first-party app end to end.
 
 **Prove it performs:**
 
@@ -327,6 +341,9 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - Native window per remote window, viewer-drawn native chrome, `actions` metadata mapped to the macOS menu bar and Windows jump lists.
 - Input mapping (Cmd/Ctrl, Option/Alt, input methods) and clipboard type mapping via the `keymap` and `clipmap` crates.
 - Mobile viewers (iOS, Android) may start here or slip to Stage 6.
+- Screen-reader passthrough on every viewer: remote windows expose their trees through UI Automation (NVDA, Narrator, JAWS), the macOS and iOS accessibility APIs (VoiceOver), Android's (TalkBack) and, in the browser, a hidden DOM tree with ARIA roles. The device's own screen reader reads remote apps; no second screen reader on the host.
+- A non-visual viewer: accessibility trees, input and audio with no video, for screen-reader and braille users on poor links.
+- Input and visual aids in the viewer SDK (decision 18): sticky, slow and bounce keys, mouse keys, dwell click, key repeat, on-screen keyboard; magnifier that follows focus and the text cursor and asks the app for a higher scale so zoomed text stays sharp; colour filters, large cursors and visual alerts for sounds.
 
 **Prove it works:**
 
@@ -334,13 +351,14 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - **Input mapping tables:** every shortcut and modifier combination is tested per OS against expected key events at the app.
 - **Clipboard round-trips:** text, rich text, images and files in both directions on each OS.
 - **Manual UX checklist per OS:** Alt-Tab, Mission Control, snapping, taskbar or Dock, multi-monitor, scaling.
+- Screen-reader checklist per OS, run by screen-reader users: NVDA, Narrator, VoiceOver, TalkBack, Orca and a browser screen reader each read and operate the reference app set through the viewer, at LAN and at 150 ms RTT.
 
 **Prove it performs:**
 
 - Decode latency per platform hardware decoder (VideoToolbox, Media Foundation, WebCodecs) within the decode budget, on real hardware rather than VMs.
 - Glass-to-glass latency from each OS to the same Linux host matches the Linux viewer within 2 ms.
 
-**Exit criteria:** VM matrix green, UX checklist signed off per OS, latency parity with the Linux viewer.
+**Exit criteria:** VM matrix green, UX checklist signed off per OS, latency parity with the Linux viewer, and the screen-reader checklist passes on every OS.
 
 **Wayland status:** unchanged. Windows, macOS and web viewers contain no Wayland.
 
@@ -355,6 +373,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - Reference shell viewer with tiling and floating layouts, launchable from a login manager session entry. Desktop mode is its default: it renders the session layout and draws its own bar and launcher from session state (workspace names, window titles), so a machine with nothing but the viewer installed gets the whole desktop.
 - The shell viewer draws chrome, background, bar, launcher and lock screen from the theme record, and restyles live when it changes.
 - Window managers as small programs: the shell kit's layout API lets a tiling window manager be written in under 1,000 lines of Rust or C, with an i3-style manager as the shipped example. Config importers bring keybindings and window rules over from i3, sway and Hyprland.
+- Accessible from power-on: the login greeter, lock screen and first-run setup work with a screen reader, which starts before login from a documented shortcut. Orca runs on the bare-metal shell through the assistive technology role; magnifier and colour filters run in the shell's renderer.
 
 **Prove it works:**
 
@@ -363,6 +382,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - Daily-driver gate: the team uses the shell as their main desktop for 4 weeks, with bugs triaged weekly.
 - Software path: the shell runs on an old GPU without modern buffer modifiers and in a VM with virtio-gpu or llvmpipe, slower but fully working.
 - The example i3-style window manager stays under 1,000 lines and passes conformance.
+- The daily-driver gate includes at least one screen-reader user and one low-vision user, from login to shutdown.
 
 **Prove it performs** (compared against sway, niri and Hyprland on the same machines):
 
@@ -387,6 +407,7 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - Viewer SDK and shell kit 1.0 with stable C ABIs, documentation and examples.
 - Public conformance suite and testkit that third-party viewers, hosts and backends can run in their own CI.
 - An agreed **app corpus**: the top 100 Linux desktop apps (browsers, editors, office, chat, creative, games).
+- Toolkit backends carry GTK's and Qt's accessibility straight into the AP tree (no AT-SPI hop) and route audio through libap. Corpus accessibility checks gate an app's native status.
 
 **Prove it works:**
 
@@ -447,6 +468,7 @@ Most bugs are caught in the fast layers. VMs and real hardware cover only what t
 | App corpus | Real-world compatibility, native vs bridged status | Dedicated runner | Nightly | 6 |
 | Manual UX checklists + daily driving | Things automation misses: feel, polish, workflow breakage | People | Per release | 4 |
 | Workflow parity suite | Workflows people cite for staying on X11: xdotool-style scripts, force-quit, global hotkeys, colour pick, screenshots, screen sharing in Zoom, Slack and OBS, multi-window apps (KiCad, GIMP), pointer lock in Wine games, keyboard grab in VM clients, screen readers, one-command SSH remote, X11 desktops in rootful mode | Dedicated runner | Nightly | 2 |
+| Accessibility | Unnamed or unfocusable controls (tree lint), screen-reader regressions (scripted Orca on Linux; NVDA, Narrator and VoiceOver in the VM matrix), key pre-filter for assistive tools, magnifier tracking, accessible login and prompts | Any CI runner (lint), VM matrix (scripts), people (checklists) | Every commit (lint), nightly (scripts), per release (screen-reader users) | 1 |
 
 **Regression rule:** a p95 performance regression over 5% on any budgeted metric fails the build on the perf runners.
 
@@ -472,6 +494,10 @@ These are proposed starting targets, not measurements. Stage 0 records real base
 | Memory growth over 72 h soak | No upward trend | RSS sampled every minute, linear fit | Stage 2 |
 | Native vs bridged app | Equal or better on every metric | Same app, both paths, side by side | Stage 3 |
 | Laptop power, added vs reference compositor | ≤ 5% idle and video playback | Battery discharge rate or RAPL | Stage 5 |
+| Focus change to the screen reader's event at the viewer | ≤ 10 ms p95 local; ≤ RTT + 50 ms p95 remote | Tracing spans: app tree update to platform accessibility event | Stage 2 |
+| Bandwidth: non-visual viewer while typing | ≤ 20 kbit/s | Byte counters, scripted typing | Stage 4 |
+| Audio latency added beyond network RTT | ≤ 40 ms p95 | Loopback click test: app emits a tone, viewer timestamps it, minus RTT | Stage 2 |
+| Audio and video sync | Within ±40 ms | Reference clip with flash and beep, measured at the viewer | Stage 2 |
 
 Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion for micro-benchmarks (codecs, serialization), and a results store that plots every metric per commit.
 
@@ -493,6 +519,9 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 | Forced-migration backlash, or a fork | 7 | Users or distributions keep the Wayland bridge or their old desktop by choice; public pushback | Removal waits for the workflow parity suite and field data; every step stays reversible; bridges never retire on a schedule |
 | Spec process stalls | 1 onward | A proposal past its 60-day limit, or a missed cadence release | The spec owner decides at the deadline; the release ships with what is ready (decision 17) |
 | Powerful capabilities abused | 2 | Malware uses a granted input-injection or window-control capability | Per-app grants, a visible indicator while in use, one-click revoke, an audit log in hostctl; view-only devices can never grant |
+| Assistive-tool developers don't adopt the assistive technology role | 2 | Orca or voice-control tools need custom glue nobody writes | We write the Orca adapter ourselves (an AT-SPI facade over the role) and contribute to AccessKit; remote passthrough uses each OS's own accessibility API, so local screen readers need no changes |
+| Accessibility trees too heavy remotely | 2 | Browsers or IDEs blow the accessibility budget | Send subtrees on demand around focus, prioritise tree streams over video, compress diffs |
+| Audio drift or echo in calls | 2 | Sync out of budget; echo when speaker and microphone are on the same device | Timestamp audio against frames on the host clock; echo cancellation in the viewer SDK |
 
 **Open questions**
 
@@ -505,3 +534,5 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 - [ ] Hardware lab budget and location (minimum: one Intel, one AMD, one NVIDIA machine, one Apple Silicon Mac).
 - [ ] App-specific theme keys: a namespaced section (btop.\*, nvim.\*) that hosts pass through uninterpreted and only the named app reads (recommended), or colour roles only?
 - [ ] Who owns the spec and decides proposals at the deadline (decision 17): a small core team, a foundation, or one maintainer?
+- [ ] Is camera input a capability in v1, alongside the microphone (video calls in remote sessions need it)?
+- [ ] Which assistive-technology users and developers (Orca, NVDA, AccessKit maintainers) review the Stage 1 spec, and how are they paid for their time?

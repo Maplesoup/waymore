@@ -52,10 +52,11 @@ loop:
 
 set_metadata(win, { title, actions, size_hints, placement_hint: near_parent|relative_to_parent{x,y}|restore|none })
 pointer_lock(win, on) / pointer_warp(win, x, y) / inhibit_shortcuts(win, on)   // only while focused
-publish_a11y(win, tree_delta)          // optional for apps to provide
+publish_a11y(win, tree_delta)          // optional for apps to provide; carried ahead of video
+audio_open(conn, { channels, rate }) / audio_submit(stream, pcm, frame_ts)   // synced to the window's frames
 clipboard_offer(mime_types) / clipboard_request(mime_type)
 request(capability)                    // screen_capture | global_shortcut | notify | file_pick
-                                       // | input_injection | window_control | a11y_read
+                                       // | input_injection | window_control | assistive_technology | microphone
 ```
 
 Candidates that may earn a core slot (open questions): a low-latency / direct-scanout flag on `submit`, compressed-video passthrough as a frame payload, and keeping the capability list short and fixed per version.
@@ -69,7 +70,7 @@ Candidates that may earn a core slot (open questions): a low-latency / direct-sc
 | Apps setting absolute window positions | Placement hints, including a position relative to the parent for dialogs and tool windows; the viewer decides |
 | Client-side vs server-side decorations debate | Viewers draw chrome; apps supply title, icon, actions |
 | Bars, docks, lock screens as special clients (layer-shell) | Viewer features via the shell API |
-| Global keyboard grabs, xdotool, wmctrl, xkill | `request(global_shortcut)`, `input_injection`, `window_control`, `a11y_read`; one `hostctl` CLI on every host |
+| Global keyboard grabs, xdotool, wmctrl, xkill | `request(global_shortcut)`, `input_injection`, `window_control`, `assistive_technology`; one `hostctl` CLI on every host |
 | Apps reading other windows or the screen | `request(screen_capture)` only |
 | Compositor-specific protocols | Gone: either core or bridge/viewer |
 
@@ -92,7 +93,8 @@ Two rules: the protocol is defined by a spec, not by Rust types; the app library
 |---|---|
 | Session host + Wayland bridge | Smithay (used by niri and COSMIC). Chosen over wlroots. |
 | X11 bridge (early) | xwayland-satellite |
-| Accessibility | AccessKit (maps to UIA, AX, AT-SPI) |
+| Accessibility | AccessKit (maps to UIA, AX, AT-SPI); atspi crate for the bridges' AT-SPI translation |
+| Audio | Opus for remote streams; pipewire-rs for the audio bridge and the Linux viewers |
 | Transport | quinn (QUIC) + rustls |
 | Viewer windows | winit + wgpu |
 | Video | gstreamer-rs or ffmpeg bindings; VA-API, NVENC, VideoToolbox, Media Foundation |
@@ -139,6 +141,24 @@ The common thread is that Wayland's core design was rarely the problem. What bro
 
 Sources: [Hackaday](https://hackaday.com/2025/07/28/wayland-will-never-be-ready-for-every-x11-user), [It's FOSS: projects keeping X11 alive](https://itsfoss.com/projects-keeping-x11-alive/), [The Register: GhostBSD and XLibre](https://www.theregister.com/2026/02/24/ghostbsd_plans_to_adopt_xlibre/), [Alpine wiki: Wayback](https://wiki.alpinelinux.org/wiki/Wayback), [Linuxiac: Phoenix](https://linuxiac.com/phoenix-emerges-as-a-modern-x-server-written-from-scratch-in-zig/), [Arcan wiki](https://www.github.com/letoram/arcan/wiki/Engine-Display-Server), [KDE on Plasma's X11 session](https://planet.kde.org/nate-graham-2025-06-21-about-plasmas-x11-session).
 
+## 12. Accessibility and audio as key goals (November 2026)
+
+The user set accessibility as a key goal of the whole system, not a feature. Wayland is the cautionary tale: Orca has been unreliable on Wayland for years because a screen reader must see every key first and act on other apps, and Wayland's security model blocked both. GNOME's fix, Newton, is still unmerged branches across wayland-protocols, AccessKit, Mutter, Orca and GTK. Sticky, slow and bounce keys, mouse keys, on-screen keyboards and magnifiers were lost or rebuilt per desktop. Remote desktops are worse: RDP and VNC send pixels only, so blind users run a second screen reader on the remote machine, and NVDA needs add-ons such as RDAccess to cope.
+
+Our architecture is unusually well placed, because the host already holds every app's accessibility tree and the viewer already receives it. What follows from that (decisions 18 to 20 in `plan.md`):
+
+1. **The device's own screen reader reads remote apps.** Viewers expose remote trees through UI Automation, the macOS and iOS accessibility APIs, Android's, and ARIA in the browser. This is a headline feature no RDP or VNC setup has.
+2. **Trees are core data, ahead of video,** and a viewer can subscribe to them alone: a non-visual viewer needs a few kbit/s and can drive a braille display.
+3. **Assistive technology is one core role,** not a pile of permissions: every tree, focus and text-cursor events, first look at keys with the right to consume them, and actions on any app. Grantable before login and without a visual prompt.
+4. **Bridges translate AT-SPI,** so the bridged majority of apps is accessible until toolkits go native.
+5. **Aids are built once in the viewer SDK** (input aids, magnifier following focus and caret, colour filters, visual alerts), and **accessibility settings are session state**, so they follow the user to every device.
+6. **Accessible from power-on:** greeter, lock screen, prompts and first-run setup work with a screen reader.
+7. **Gates and people:** tree lint on first-party apps, scripted screen readers in CI and the VM matrix, screen-reader checklists per OS, screen-reader and low-vision users in the daily-driver gate, and assistive-technology users and developers reviewing the spec from Stage 1.
+
+Audio was missing from the plan entirely. It is now core (decision 20): apps send PCM through AP, the host routes it (Opus remotely) with timestamps against the window's frames, it plays on the viewer the user is driving, microphone is a capability, and legacy apps reach the host through a per-session PipeWire audio bridge. Sound cues and speech are accessibility needs as much as media.
+
+Sources: [GNOME a11y blog: Newton](https://blogs.gnome.org/a11y/), [LWN: Newton](https://lwn.net/Articles/971541), [GNOME wiki: Accessibility + Wayland](https://wiki.gnome.org/Accessibility/Wayland), [GNOME wiki: GTK accessibility](https://wiki.gnome.org/Projects/GTK/Accessibility), [KDAB: Plasma Wayland accessibility](https://www.kdab.com/enhancing-accessibility-and-creative-tools-in-kde-plasma-wayland/), [WebAIM: RDP and VNC carry no accessibility](https://webaim.org/discussion/mail_message?id=45136), [NVDA RDAccess](https://github.com/nvdaaddons/rdAccess).
+
 ## Prior art to study
 
-xpra (persistent X sessions), NX/NoMachine, RDP RemoteApp, Arcan and its A12 network protocol, Plan 9 rio, Mosh (predictive local echo), waypipe, WSLg, Wayback (rootful Xwayland desktops), XLibre and Phoenix (what X11 holdouts value).
+xpra (persistent X sessions), NX/NoMachine, RDP RemoteApp, Arcan and its A12 network protocol, Plan 9 rio, Mosh (predictive local echo), waypipe, WSLg, Wayback (rootful Xwayland desktops), XLibre and Phoenix (what X11 holdouts value), GNOME's Newton (Wayland-native accessibility), NVDA Remote and RDAccess (screen readers over remote desktop).

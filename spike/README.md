@@ -329,6 +329,26 @@ Before these changes, at 150 ms: idle text 315 ms (zstd) and 341 ms (H.264), scr
 24. **Every remote trial with delay was spotted, and typing degrades much faster than scrolling.** At 50 ms both are usable (typing 4/5, scrolling 3–4) but always guessed remote. At 150 ms scrolling stays usable (3/5) while typing drops to 2–3 and isn't usable. The measured latency is the RTT plus the same ~12 ms overhead, with no loss tail (p95 within 6 ms of p50), so transport work is finished here: nothing left to cut is anywhere near the ~110 ms that typing at 150 ms would need.
 25. **Next, per the plan's kill-or-pivot rule: local prediction before any pivot.** The rule says to evaluate scene-level remoting only if typing at 150 ms is unusable *even with a locally drawn cursor*, which hasn't been tried. The candidate is mosh-style predictive echo: the app reports its text caret (foot already speaks `text-input-v3`, whose cursor rectangle gives the position, and the theme record gives font and size), the viewer draws each typed character at the caret at once, and the real frame replaces it a round trip later. Then repeat this test with prediction on and off.
 
+### Blind A/B with predictive echo (2026-11-27)
+
+Same participant, a second session: `CONDITIONS="local 150-1 150-1p 50-1p"`, 16 trials (`p` = predictive echo on). Raw data: `ab-results/20261127-133340-chris.csv`. Predicted shows keystrokes confirmed / mispredicted.
+
+| Task | Condition | Ratings | Usable | Guessed local | Latency p50 | Predicted |
+| --- | --- | --- | --- | --- | --- | --- |
+| Typing | local | 4, 5 | 2/2 | 1/2 | — | — |
+| | 150 ms, 1% loss | 3, 3 | 2/2 | 0/2 | 162 ms | — |
+| | **150 ms, 1% loss, predicted** | **5, 5** | **2/2** | **2/2** | 162 ms | 94 / 0 |
+| | 50 ms, 1% loss, predicted | 5, 5 | 2/2 | 2/2 | 61 ms | 81 / 0 |
+| Scrolling | local | 5, 5 | 2/2 | 2/2 | — | — |
+| | 150 ms, 1% loss | 3, 3 | 2/2 | 0/2 | 165 ms | — |
+| | 150 ms, 1% loss, predicted | 4, 3 | 2/2 | 0/2 | 164 ms | 0 / 0 |
+| | 50 ms, 1% loss, predicted | 4, 4 | 2/2 | 0/2 | 66 ms | 0 / 0 |
+
+26. **With predictive echo, typing at 150 ms was rated 5/5 and taken for local, both times.** Without it, the same condition got 3 and 3 (2 and 3 in the first session). The participant guessed local for every predicted typing trial at 150 and 50 ms, more often than for local foot itself (1 of 2, in both sessions). Every timed keystroke but the first of each trial (or after an Enter) was drawn by prediction: 175 confirmed, none mispredicted. The measured frame latency is unchanged (162 ms); what changed is that the character is on screen at once.
+27. **For this participant, the Stage 0 exit criterion is met, with prediction.** Typing at 150 ms (predicted) and scrolling at 150 ms are both judged usable. The kill-or-pivot rule is not triggered: no need for scene-level remoting. Still open: everyone else on the team, and the browser half of "a local terminal and browser".
+28. **Prediction stayed out of the way where it can't help.** In the scrolling task (`less`, mostly the mouse wheel) it predicted nothing and mispredicted nothing. Scrolling at 150 ms stays at 3–4: the next candidate is the same idea for scrolling, shifting the current frame locally on each wheel event (the scroll-aware codec already finds the shift) until the real frame arrives.
+29. **The real protocol needs the caret.** Prediction works because foot reports its text caret through text-input-v3. Stage 1's app protocol should carry the caret (rectangle and input generation) for every app that has text input, as part of its IME support, and the viewer SDK should offer predictive echo to every viewer.
+
 ## Known limitations (deliberate for a spike)
 
 - **shm buffers only.** No linux-dmabuf, so GPU-rendering apps fall back to software rendering or may not start.

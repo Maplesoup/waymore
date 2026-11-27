@@ -1,0 +1,17 @@
+participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss
+chris,1,scrolling,150-1,3,y,r,121,164.3,170.4,15.1,,
+chris,2,scrolling,50-1p,4,y,r,131,64.7,72.6,9.3,0,0
+chris,3,typing,150-1,3,y,r,64,161.5,167.8,20.0,,
+chris,4,typing,150-1p,5,y,l,54,161.6,167.8,18.3,53,0
+chris,5,typing,150-1p,5,y,l,44,162.6,170.4,13.5,41,0
+chris,6,scrolling,150-1p,4,y,r,94,163.5,169.5,14.0,0,0
+chris,7,scrolling,local,5,y,l,,,,8.3,,
+chris,8,scrolling,local,5,y,l,,,,9.3,,
+chris,9,typing,50-1p,5,y,l,36,61.2,65.7,13.7,32,0
+chris,10,typing,150-1,3,y,r,43,161.5,166.6,11.5,,
+chris,11,typing,50-1p,5,y,l,51,61.4,66.9,14.8,49,0
+chris,12,typing,local,4,y,r,,,,15.2,,
+chris,13,scrolling,150-1,3,y,r,102,164.9,174.7,8.6,,
+chris,14,typing,local,5,y,l,,,,11.2,,
+chris,15,scrolling,50-1p,4,y,r,78,68.1,75.8,8.2,0,0
+chris,16,scrolling,150-1p,3,y,r,69,165.2,170.2,5.6,0,0
