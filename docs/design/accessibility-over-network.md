@@ -55,7 +55,15 @@ There are almost no published tree sizes. We measured headless Chromium 155 with
 | Hacker News front page | 1,466 | n/a | ~4 KB | 29 KB / 6 KB |
 | BBC News front page | 1,894 | n/a | ~12 KB | 49 KB / 12 KB |
 
-Electron IDEs (VS Code) are Chromium trees. VS Code's editor uses "a strategy based on text pagination" for screen readers, so only a page of the file is in the tree at once. LibreOffice and native IDEs are unmeasured; that stays a Stage 0 item.
+Desktop apps measured over AT-SPI (`spike/scripts/a11y-measure.py`, apps running inside the spike host at 1920×1200, 2026-11-27). "JSON" is each node as JSON (role, name, description, states, bounds, full text), summed; events were counted while the spike's probe typed into the app at about 6.7 keys a second.
+
+| App | Nodes | Text in tree | JSON | Events while typing | Mostly |
+|---|---|---|---|---|---|
+| LibreOffice Writer, 100 KB document | 2,147 (781 menu items: the whole menu structure is exposed) | 12 K characters (visible pages only) | 348 KB | 30/s (≈4.5 per key) | state, text, caret, selection changes |
+| VS Code (Electron), 1,667-line file | 265 (editor paginated) | 45 K characters | 63 KB | 152/s (≈23 per key) | state changes (99/s) |
+| Nautilus (GTK 4), folder of 2,000 files | 231 (list virtualised: visible rows only) | — | 33 KB | 50/s (typing filters the view) | children and state changes |
+
+Desktop apps keep their trees small by exposing only what's visible (LibreOffice pages, VS Code's paginated editor, GTK 4's virtualised lists); browsers are the outlier at 50–60 K nodes. The cost to design for is churn: tens to 150 events per second while typing, most of them state changes that a per-frame, property-level diff would coalesce. VS Code's editor uses "a strategy based on text pagination" for screen readers, so only a page of the file is in the tree at once.
 
 - **Initial load.** A large page's tree takes under 0.5 s at 10 Mbit/s but 2 to 4 minutes at 20 kbit/s.
 - **Typing with whole-node updates.** AccessKit stores positions and widths as `f32`. Resending a 100-character run costs about 1.1 KB per keystroke, or about 70 kbit/s at 8 keys/s. That is 3.5 times the budget.
