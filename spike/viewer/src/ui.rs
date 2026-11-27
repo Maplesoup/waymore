@@ -374,3 +374,31 @@ impl ApplicationHandler<UiEvent> for Ui {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The windowed viewer's per-frame CPU conversion (BGRX to the softbuffer's
+    /// XRGB words), at 1920x1200 and 3840x2160:
+    /// cargo test --release -p spike-viewer blit_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn blit_cost() {
+        for (w, h) in [(1920usize, 1200usize), (3840, 2160)] {
+            let frame = vec![0x40u8; w * h * 4];
+            let mut buffer = vec![0u32; w * h];
+            let runs = 30;
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                for row in 0..h {
+                    let dst = &mut buffer[row * w..][..w];
+                    let src = &frame[row * w * 4..][..w * 4];
+                    for (d, p) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        *d = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+                    }
+                }
+                std::hint::black_box(&buffer);
+            }
+            println!("{w}x{h}: {:.2} ms per frame", started.elapsed().as_secs_f64() * 1000.0 / runs as f64);
+        }
+    }
+}

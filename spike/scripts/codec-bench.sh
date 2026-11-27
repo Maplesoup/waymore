@@ -7,6 +7,8 @@
 # Per cell: delivered fps, payload and on-the-wire kbit/s, mean encode and decode
 # time per frame, worst frame gaps, and host and viewer CPU (% of one core) over
 # the measured window. NET="--rtt-ms 150 --loss-pct 1" routes through spike-netsim.
+# SIZE=3840x2160 sizes the window (physical pixels) and SCALE=1.5 sets the
+# session scale, so apps render text as on a 4K screen at 1.5x.
 set -euo pipefail
 
 SECS=${1:-15}
@@ -20,6 +22,10 @@ TMP=$(mktemp -d)
 TICK=$(getconf CLK_TCK)
 
 NET=${NET:-}
+SIZE=${SIZE:-}
+SCALE=${SCALE:-1}
+viewer_size=()
+[[ -n $SIZE ]] && viewer_size=(--resize "$SIZE")
 stop_all() { pkill -x spike-viewer 2>/dev/null || true; pkill -x spike-netsim 2>/dev/null || true; pkill -x spike-host 2>/dev/null || true; }
 cleanup() { stop_all; rm -rf "$TMP"; }
 trap cleanup EXIT
@@ -40,10 +46,10 @@ for workload in $WORKLOADS; do
     *) echo "unknown workload $workload" >&2; exit 1 ;;
   esac
   for codec in $CODECS; do
-    "$BIN/spike-host" --listen 127.0.0.1:4433 --codec "$codec" --h264-qp "$QP" -- "${app[@]}" >"$TMP/host.log" 2>&1 &
+    "$BIN/spike-host" --listen 127.0.0.1:4433 --codec "$codec" --h264-qp "$QP" --scale "$SCALE" -- "${app[@]}" >"$TMP/host.log" 2>&1 &
     host=$!
     sleep 2
-    "$BIN/spike-viewer" --connect "$connect" --headless --stats-secs 5 >"$TMP/viewer.log" 2>&1 &
+    "$BIN/spike-viewer" --connect "$connect" --headless --stats-secs 5 "${viewer_size[@]}" >"$TMP/viewer.log" 2>&1 &
     viewer=$!
     sleep 6 # skip the first stats interval (startup and keyframe)
     h0=$(cpu_ticks $host); v0=$(cpu_ticks $viewer)

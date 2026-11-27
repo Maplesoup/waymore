@@ -50,6 +50,12 @@ struct Args {
     /// Bottleneck buffer, as queueing delay in milliseconds; packets beyond it are dropped.
     #[arg(long, default_value_t = 50)]
     queue_ms: u64,
+    /// After this many seconds, switch to a new upstream socket (new source
+    /// port): to the host, the viewer's address changes mid-session, as with
+    /// NAT rebinding or moving from Wi-Fi to mobile. Packets the host still
+    /// sends to the old address are lost.
+    #[arg(long)]
+    rebind_after_secs: Option<f64>,
 }
 
 /// Small xorshift RNG: good enough for loss and jitter, no dependency.
@@ -162,19 +168,36 @@ async fn main() -> Result<()> {
     );
 
     let to_client = spawn_queue(client_side.clone());
-    let to_upstream = spawn_queue(upstream_side.clone());
 
-    // Host -> viewer.
-    {
-        let client = client.clone();
+    // Host -> viewer, from whichever upstream socket is current (and, after a
+    // rebind, still from the old one: the host keeps using it until it notices).
+    let spawn_downstream = {
+        let (client, down, to_client) = (client.clone(), down.clone(), to_client.clone());
+        move |sock: Arc<UdpSocket>| {
+        let (client, down, to_client) = (client.clone(), down.clone(), to_client.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
-            while let Ok(n) = upstream_side.recv(&mut buf).await {
+            while let Ok(n) = sock.recv(&mut buf).await {
                 let to = *client.lock().unwrap();
                 if let (Some(deadline), Some(to)) = (down.deadline(n), to) {
                     let _ = to_client.send((deadline, buf[..n].to_vec(), Some(to)));
                 }
             }
+        });
+        }
+    };
+    spawn_downstream(upstream_side.clone());
+    let to_upstream = Arc::new(Mutex::new(spawn_queue(upstream_side)));
+    if let Some(after) = args.rebind_after_secs {
+        let (to_upstream, upstream, spawn_downstream) = (to_upstream.clone(), args.upstream, spawn_downstream.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(after)).await;
+            let bind = if upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let sock = Arc::new(UdpSocket::from_std(spike_proto::udp_socket(bind.parse().unwrap()).unwrap()).unwrap());
+            sock.connect(upstream).await.unwrap();
+            eprintln!("netsim: rebound upstream to {:?}", sock.local_addr());
+            spawn_downstream(sock.clone());
+            *to_upstream.lock().unwrap() = spawn_queue(sock);
         });
     }
 
@@ -184,7 +207,7 @@ async fn main() -> Result<()> {
         let (n, from) = client_side.recv_from(&mut buf).await?;
         *client.lock().unwrap() = Some(from);
         if let Some(deadline) = up.deadline(n) {
-            let _ = to_upstream.send((deadline, buf[..n].to_vec(), None));
+            let _ = to_upstream.lock().unwrap().send((deadline, buf[..n].to_vec(), None));
         }
     }
 }

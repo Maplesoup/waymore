@@ -1,0 +1,120 @@
+# Keyboard input, layouts and input methods
+
+Design note, 2026-11-27. Answers the open question in `docs/plan.md` on keyboard layouts and input methods.
+
+## Recommendation
+
+The viewer device owns the keyboard. Its own OS applies the layout, dead keys, compose and the input method (IME), as it does for local apps. The viewer then sends the host two streams. Key events carry the W3C `code` (physical key) plus the layout-resolved W3C `key` value and modifiers. Text events carry committed text, preedit (text still being composed) and edits relative to the caret. The host holds no keymap and runs no IME. Apps type from text events, match shortcuts on `key` (with a Latin fallback), and use `code` only for positional input such as games. The focused text field publishes its caret, purpose and a bounded window of surrounding text through AP. The host mirrors this to the driving viewer, so phone keyboards, autocorrect and candidate windows work locally with no round trip. This combines RDP's Unicode mode with VNC's keysym-plus-keycode event, and adds a text-field mirror that neither has.
+
+## Why the viewer, not the host
+
+- **Phones send no key events.** Android's default soft keyboard "will never send any key event" to modern apps.
+- **Browsers can't read the layout.** A web viewer gets `key` for each event. `getLayoutMap()` gives only the unmodified level, and only in Chrome.
+- **Host layouts must be matched by hand.** RDP's scancode mode uses the remote session's layout, and some Mac layouts have no Windows match. NoMachine says the client layout must match the server's. A host keymap is also shared state that two viewers with different layouts would fight over.
+- **A host IME costs a round trip per keystroke**, for every pinyin letter and candidate pick.
+
+## The model
+
+| Message | Direction | Fields |
+|---|---|---|
+| `key` | viewer→host→app | `code`; `key` (after modifiers, e.g. `"é"`, `"Enter"`, `"Dead"`); `shortcut_key` (the same key in the user's Latin layout); modifiers; down, up or repeat; `composing`; input sequence number |
+| `text` | viewer→host→app | `commit {text, delete_before, delete_after}` or `preedit {text, cursor, segments}`, plus the field revision it was made against |
+| `text_field` | app→host→driving viewer | enabled; purpose and hints (normal, terminal, password, email, number, URL; sensitive, no suggestions, multiline); the caret from decision 21; surrounding text (up to 1,024 characters each side) with selection; revision |
+| `keyboard_layout` | viewer→host→app | Optional table mapping `code` to key values at four levels (none, Shift, AltGr, Shift+AltGr), with dead keys marked. Sent on attach and on change. |
+| `at_keys` | host→viewer | Key combinations an assistive tool may consume (decision 19) |
+
+Rules:
+
+- **Offsets count Unicode scalar values**, never bytes or UTF-16 units. text-input-v3 counts bytes, and at FOSDEM 2026 IMEs and apps were shown disagreeing over how many bytes to delete in "buła".
+- **Lag is normal.** Each edit names the revision it was made against. If that revision is stale, the app applies the edit relative to its current caret and publishes a new revision. text-input-v3's serial handshake "fails on lags" (FOSDEM 2026).
+- **Plain typing sends a key event and a commit**, as browsers send `keydown` then `input`. Apps insert text only from commits.
+- **Every physical key reaches the host**, even when the viewer's IME used it. Such keys are marked `composing`, like UI Events' `isComposing`. Apps take no text from them, but assistive tools still hear them.
+- **Only the viewer generates key repeat.** A host repeating keys runs on when a key-up arrives late (xpra's `--no-keyboard-sync`).
+- **Preedit is dropped when focus moves.** If the viewer's OS commits text on blur (Korean-style input), the viewer sends that commit before the focus change.
+- **The layout table is plain data** (W3C codes and strings), so rule 2 holds. Bridges compile it into XKB keymaps. Apps can use it for key labels.
+
+## Scenarios
+
+| Scenario | Viewer sends | Result |
+|---|---|---|
+| Mac with French AZERTY drives a Linux app | Key labelled A: `code KeyQ`, `key "a"`, commit `"a"` | A native app inserts "a". In the bridge, the layout table becomes an `fr` keymap, so the keycode yields `a` too. |
+| GB Linux viewer and AZERTY Mac attached at once | Each event carries its own `key` and text | Native apps need no shared state. The bridge sends a new `wl_keyboard.keymap` when the viewer typing changes. |
+| GB layout with a compose key; dead keys | Linux: xkbcommon compose in the viewer reads `~/.XCompose`. Multi_key, `e`, `'` (or a dead key) arrive as composing keys, then commit `"é"`. | Matches local behaviour. Mac and Windows lack compose, so the viewer SDK offers it as an opt-in input aid that follows the user. |
+| Ctrl+Z on AZERTY | `code KeyW`, `key "z"`, Ctrl | Undo, on the key labelled Z, as AZERTY users expect. On a Russian layout, `key` is `"я"` and `shortcut_key` is `"z"`. Games use `code`, so WASD stays physical (ZQSD on AZERTY). |
+| Cmd on a Mac viewer | Cmd sent as Ctrl in shortcuts (a setting) | Windows App maps common Cmd shortcuts the same way. |
+| Pinyin, Japanese or Korean | Preedit as the user types, then a commit | The device's IME runs; the viewer draws preedit at the caret at once; the OS candidate window is placed from the caret rectangle. |
+| Emoji picker, dictation, handwriting | Commit only | Chrome Remote Desktop's `TextEvent` is the precedent. |
+| Phone soft keyboard | Edits made against the mirrored field | The viewer implements Android's `InputConnection` or iOS's `UITextInput` against its local copy; both query text around the caret on demand. Password fields send no surrounding text and turn suggestions off. |
+| Browser viewer | `EditContext` where supported (not Baseline), else a hidden text field | Layout table is base level only; the bridge relies on text-input for the rest. |
+
+## Wayland bridge mapping
+
+| Viewer event | Wayland side |
+|---|---|
+| Key, not composing | `wl_keyboard.key`, through a keymap compiled from the sending viewer's layout table; its commit is dropped when the keymap yields the same text |
+| Key, composing | Not forwarded (fcitx works the same way when it holds the keyboard) |
+| Other commits, preedit | text-input-v3 `commit_string` or `preedit_string` if the client enabled it (GTK 3 and 4, Qt 6.7+, Chromium since 2025, winit) |
+| Commit, client has no text-input | A temporary keymap containing the keysym, then the key (the virtual-keyboard technique). Legacy fallback only. |
+
+## Decisions 7, 19 and 21
+
+**Decision 7** should read: "Keys are the W3C `code` plus the layout-resolved `key`. Text and composition are separate events from the viewer's own input method. The host holds no keymap." The protocol stays platform-neutral.
+
+**Decision 19.** A host-side assistive tool (Orca through the AT role) gets each key event before the app and may consume it, unless it is composing (the viewer's IME already used it). Device-side tools (VoiceOver, TalkBack, NVDA) already see keys first from their own OS. Host tools publish the combinations they may consume, plus a "capture all" mode, and viewers don't predict those keys. This key filter plus text commits would also allow a host-side IME later without a new role.
+
+**Decision 21.** Prediction becomes exact: the viewer draws the text its own OS produced instead of guessing from keycodes, so AZERTY, compose and CJK commits predict as well as ASCII. Local preedit is itself a prediction, confirmed when the frame shows the app's inline preedit. The spike's approach (host loads the viewer's XKB layout, viewer sends evdev codes) goes away.
+
+## What others did
+
+| System | Key model | Who applies the layout | IME |
+|---|---|---|---|
+| Wayland core | Evdev keycode plus one XKB keymap fd per `wl_keyboard` | Client, with the compositor's keymap | Separate protocols |
+| Wayland input methods | text-input v1 (Weston, Electron), v2 (KWin, old Qt; never upstream), v3 (GTK, Mutter, sway); input-method v2 and virtual-keyboard from wlroots, absent in Mutter and KWin | n/a | Surrounding text capped at 4,000 bytes, byte offsets, sync breaks under lag; virtual keyboards must upload a keymap; per-toolkit env vars |
+| RDP | Scancode, or one 16-bit Unicode unit | Remote (scancode) or client (Unicode) | Local IME needs Unicode mode; RemoteApp syncs the client's language profile and IME state with the server |
+| Chrome Remote Desktop | USB HID code, plus `TextEvent` for soft keyboards | Host, which sends the client a per-key character table | Client, as text |
+| Parsec SDK | USB HID usage plus modifiers, no text message | Host | None in the SDK |
+| VNC (RFB) | X keysym ("a complex area"). The QEMU extension adds the XT keycode. | Client (keysym); the server fakes Shift | None |
+| NoMachine | Keys | Host; client layout must match | n/a |
+| xpra | The client's keymap, mirrored on the server | Both ends | "Input methods don't work by default" |
+| waypipe | Proxies Wayland messages to the local compositor | Local compositor (inferred) | Local, through Wayland's protocols |
+
+Wayland's lessons: text was bolted on as optional protocols in competing versions, a character can only be sent as a keycode plus a keymap, and the edit handshake assumes no lag. Text in core AP v0, implemented by every host (rule 1), fixes all three.
+
+## Open risks
+
+- Apps may match shortcuts wrongly; libap should ship one matcher (`key`, then `shortcut_key`).
+- Clients without text-input (XWayland apps, Electron with only v1) depend on keymap swapping, which can race, especially with two viewers typing into one client.
+- A bare-metal shell-kit viewer must host ibus or fcitx itself, as GNOME Shell does over D-Bus.
+- Surrounding text crosses the network: driving viewer only, never for sensitive fields. Whether it should come from the accessibility tree's text nodes instead is undecided.
+- A host AT's first look adds latency to every key; it needs a budget and a timeout.
+- The Cmd-to-Ctrl default and the 1,024-character mirror need user testing.
+
+## Sources
+
+- text-input-unstable-v3: https://wayland.app/protocols/text-input-unstable-v3
+- input-method-unstable-v2: https://wayland.app/protocols/input-method-unstable-v2
+- virtual-keyboard-unstable-v1: https://wayland.app/protocols/virtual-keyboard-unstable-v1
+- `wl_keyboard` in wayland.xml: https://gitlab.freedesktop.org/wayland/wayland/-/raw/main/protocol/wayland.xml
+- Using Fcitx 5 on Wayland: https://fcitx-im.org/wiki/Using_Fcitx_5_on_Wayland
+- dcz, "Wayland input method wrap up", FOSDEM 2026: https://archive.fosdem.org/2026/schedule/event/MVVELP-wayland_input_method_wrap_up/ (slides: https://archive.fosdem.org/2026/events/attachments/MVVELP-wayland_input_method_wrap_up/slides/267653/prez_qqcdtrx.pdf)
+- sway-input(5): https://man.archlinux.org/man/sway-input.5.en
+- Windows App keyboard modes and IME: https://learn.microsoft.com/en-us/windows-app/input-keyboard-mouse-touch-pen
+- MS-RDPBCGR Unicode Keyboard Event: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/551b9903-8fb9-4d00-b3ac-a187431efb86
+- MS-RDPBCGR Set Keyboard IME Status PDU: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+- MS-RDPERP Language Profile Information PDU: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/f09de18b-902c-413c-bbd7-4560a4493d2a
+- Chrome Remote Desktop `event.proto` and `control.proto`: https://chromium.googlesource.com/chromium/src/+/main/remoting/proto/event.proto, https://chromium.googlesource.com/chromium/src/+/main/remoting/proto/control.proto
+- Parsec SDK header (community mirror; the official repository is gone): https://github.com/MalfoyJW/parsec-sdk/blob/master/sdk/parsec.h
+- RFC 6143 §7.5.4 KeyEvent: https://www.rfc-editor.org/rfc/rfc6143#section-7.5.4
+- RFB community spec, QEMU Extended Key Event: https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst
+- xpra keyboard docs: https://github.com/Xpra-org/xpra/blob/master/docs/Features/Keyboard.md
+- waypipe(1): https://man.archlinux.org/man/extra/waypipe/waypipe.1.en
+- NoMachine KB, Android keyboard layout: https://kb.nomachine.com/?p=10309
+- Citrix Linux VDA dynamic keyboard layout sync: https://docs.citrix.com/en-us/linux-virtual-delivery-agent/current-release/configuration/dynamic-keyboard-layout-synchronization.html
+- W3C UI Events KeyboardEvent code values: https://www.w3.org/TR/uievents-code/
+- W3C UI Events: https://www.w3.org/TR/uievents/
+- WICG Keyboard Map: https://wicg.github.io/keyboard-map/
+- Android `InputConnection`: https://developer.android.com/reference/android/view/inputmethod/InputConnection
+- Android `KeyEvent`: https://developer.android.com/reference/android/view/KeyEvent
+- Apple `UITextInput`: https://developer.apple.com/documentation/uikit/uitextinput
+- MDN EditContext API: https://developer.mozilla.org/en-US/docs/Web/API/EditContext_API
+- xkbcommon Compose API: https://xkbcommon.org/doc/current/group__compose.html

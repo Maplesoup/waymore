@@ -94,6 +94,21 @@ pub struct Options {
     pub launch_on_attach: bool,
 }
 
+/// A popup (menu, dropdown, tooltip) drawn into its toplevel's frame.
+/// Spike shortcut: the real host doesn't composite (viewers place popups,
+/// see the plan), but this is enough to judge menus in the blind A/B.
+struct PopupLayer {
+    popup: PopupSurface,
+    window: WindowId,
+    /// Top-left in the toplevel's (cropped) frame, buffer pixels.
+    pos: (i32, i32),
+    frame: RawFrame,
+    /// The popup's window, logical pixels relative to the toplevel's window geometry.
+    rect: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    /// Where the popup surface's (0, 0) sits in toplevel surface coordinates.
+    surface_origin: (f64, f64),
+}
+
 struct Window {
     id: WindowId,
     toplevel: ToplevelSurface,
@@ -122,6 +137,11 @@ pub struct Host {
     scale: f64,
     /// Where each app's text caret is, for viewers' predicted keystrokes.
     text_inputs: TextInputs,
+    /// Each window's latest frame without popups, and the popups drawn over it.
+    toplevel_frames: std::collections::HashMap<WindowId, RawFrame>,
+    popup_layers: Vec<PopupLayer>,
+    /// The pointer is over a popup (so a click there doesn't dismiss it).
+    pointer_on_popup: bool,
     /// A command waiting for the first viewer (`launch_on_attach`).
     pending_launch: Option<Vec<String>>,
     socket_name: OsString,
@@ -262,13 +282,29 @@ impl Host {
                 let pointer = self.seat.get_pointer().unwrap();
                 let origin = self.windows.iter().find(|w| w.id == window).map_or((0, 0), |w| w.origin);
                 let location = (x / self.scale + origin.0 as f64, y / self.scale + origin.1 as f64);
+                // Topmost popup under the pointer, else the toplevel.
+                let (wx, wy) = ((x / self.scale) as i32, (y / self.scale) as i32);
+                let hit = self
+                    .popup_layers
+                    .iter()
+                    .rev()
+                    .find(|l| l.window == window && l.rect.contains((wx, wy)))
+                    .map(|l| (l.popup.wl_surface().clone(), l.surface_origin));
+                self.pointer_on_popup = hit.is_some();
+                let focus = hit.unwrap_or((surface, (0.0, 0.0)));
                 let event = MotionEvent { location: location.into(), serial, time };
-                pointer.motion(self, Some((surface, (0.0, 0.0).into())), &event);
+                pointer.motion(self, Some((focus.0, focus.1.into())), &event);
                 pointer.frame(self);
             }
             ViewerMsg::PointerButton { window, button, pressed } => {
                 if pressed {
                     self.focus(window, serial);
+                    // A click outside a window's popups dismisses them, as a desktop does.
+                    if !self.pointer_on_popup {
+                        for layer in self.popup_layers.iter().filter(|l| l.window == window) {
+                            layer.popup.send_popup_done();
+                        }
+                    }
                 }
                 let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
                 let pointer = self.seat.get_pointer().unwrap();
@@ -392,6 +428,9 @@ pub fn run(
         scale: options.scale,
         text_inputs: TextInputs::default(),
         pending_launch: options.launch_on_attach.then(|| command.clone()),
+        toplevel_frames: std::collections::HashMap::new(),
+        popup_layers: Vec::new(),
+        pointer_on_popup: false,
         socket_name: socket_name.clone(),
         seat_state,
         popups: PopupManager::default(),
@@ -484,22 +523,33 @@ impl CompositorHandler for Host {
             info!(id, %title, %app_id, "window opened");
             self.notify(HostMsg::WindowNew { id, title, app_id });
         }
-        // Spike: only root toplevel surfaces are captured (no subsurfaces or popups).
-        let frame = self
-            .window_by_surface(surface)
-            .map(|w| w.id)
-            .zip(new_buffer.as_ref().and_then(|b| Self::capture(b, self.input_seq, crop.map(|(_, c)| c))));
+        // Toplevels are captured (subsurfaces aren't, in the spike); popups are
+        // captured and drawn into their toplevel's frame.
+        let captured = new_buffer.as_ref().and_then(|b| Self::capture(b, self.input_seq, crop.map(|(_, c)| c)));
+        let window = self.window_by_surface(surface).map(|w| w.id);
+        let popup = match self.popups.find_popup(surface) {
+            Some(PopupKind::Xdg(popup)) => Some(popup),
+            _ => None,
+        };
         if let Some(buffer) = new_buffer {
             buffer.release();
         }
-        match frame {
+        match (window, popup, captured) {
             // Its frame callbacks fire once the stream takes this frame.
-            Some((id, frame)) => {
-                let _ = self.to_net.send(HostEvent::Frame { id, frame });
+            (Some(id), _, Some(frame)) => {
+                self.toplevel_frames.insert(id, frame);
+                self.send_composite(id);
+            }
+            (None, Some(popup), Some(frame)) => {
+                let popup_geo = crop.map_or((0, 0), |(origin, _)| origin);
+                self.update_popup(popup, frame, popup_geo);
+                if self.attached {
+                    self.send_frames(surface);
+                }
             }
             // Nothing streamed for this commit, so don't hold the app back.
-            None if self.attached => self.send_frames(surface),
-            None => {}
+            _ if self.attached => self.send_frames(surface),
+            _ => {}
         }
     }
 }
@@ -558,9 +608,30 @@ impl XdgShellHandler for Host {
         }
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        // Spike: popups are configured so clients don't stall, but not shown.
-        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        // Keep popups inside their toplevel (flip, slide, resize): the spike
+        // draws them into the toplevel's frame, so anything outside is lost.
+        // (The real design has viewers place popups against the screen.)
+        let kind = PopupKind::Xdg(surface.clone());
+        let parent_offset = smithay::desktop::get_popup_toplevel_coords(&kind);
+        let window_size = smithay::desktop::find_popup_root_surface(&kind)
+            .ok()
+            .and_then(|root| self.windows.iter().find(|w| *w.toplevel.wl_surface() == root))
+            .and_then(|w| w.toplevel.current_state().size)
+            .unwrap_or_else(|| INITIAL_SIZE.into());
+        let target = smithay::utils::Rectangle::new((-parent_offset.x, -parent_offset.y).into(), window_size);
+        let geometry = positioner.get_unconstrained_geometry(target);
+        debug!(?geometry, ?target, "popup created");
+        surface.with_pending_state(|s| s.geometry = geometry);
+        let _ = self.popups.track_popup(kind);
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        if let Some(pos) = self.popup_layers.iter().position(|l| l.popup == surface) {
+            let layer = self.popup_layers.remove(pos);
+            self.pointer_on_popup = false;
+            self.send_composite(layer.window);
+        }
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
@@ -629,6 +700,67 @@ impl ServerDndGrabHandler for Host {}
 impl OutputHandler for Host {}
 
 impl Host {
+    /// Records a popup's new frame and redraws its toplevel. `popup_geo` is
+    /// the popup's own window geometry origin in its surface (shadows).
+    fn update_popup(&mut self, popup: PopupSurface, frame: RawFrame, popup_geo: (i32, i32)) {
+        let kind = PopupKind::Xdg(popup.clone());
+        let Some((id, origin)) = smithay::desktop::find_popup_root_surface(&kind)
+            .ok()
+            .and_then(|root| self.windows.iter().find(|w| *w.toplevel.wl_surface() == root).map(|w| (w.id, w.origin)))
+        else {
+            return;
+        };
+        // The popup's position relative to its parent (from the positioner, as committed).
+        let placed = with_states(popup.wl_surface(), |states| {
+            states.data_map.get::<smithay::wayland::shell::xdg::XdgPopupSurfaceData>().unwrap().lock().unwrap().current.geometry
+        });
+        let loc = smithay::desktop::get_popup_toplevel_coords(&kind) + placed.loc;
+        let size = placed.size;
+        debug!(window = id, ?loc, ?size, width = frame.width, height = frame.height, "popup frame");
+        let px = |v: i32| (v as f64 * self.scale).round() as i32;
+        let layer = PopupLayer {
+            popup: popup.clone(),
+            window: id,
+            pos: (px(loc.x), px(loc.y)),
+            frame,
+            rect: smithay::utils::Rectangle::new(loc, size),
+            surface_origin: ((origin.0 + loc.x - popup_geo.0) as f64, (origin.1 + loc.y - popup_geo.1) as f64),
+        };
+        match self.popup_layers.iter_mut().find(|l| l.popup == popup) {
+            Some(existing) => *existing = layer,
+            None => self.popup_layers.push(layer),
+        }
+        self.send_composite(id);
+    }
+
+    /// Sends a window's latest frame with its popups drawn over it.
+    fn send_composite(&self, id: WindowId) {
+        let Some(base) = self.toplevel_frames.get(&id) else { return };
+        let layers: Vec<&PopupLayer> = self.popup_layers.iter().filter(|l| l.window == id).collect();
+        let mut frame = RawFrame { width: base.width, height: base.height, input_seq: base.input_seq, bgrx: base.bgrx.clone() };
+        if !layers.is_empty() {
+            frame.input_seq = self.input_seq;
+        }
+        let (fw, fh) = (frame.width as i32, frame.height as i32);
+        for layer in layers {
+            let (pw, ph) = (layer.frame.width as i32, layer.frame.height as i32);
+            for row in 0..ph {
+                let y = layer.pos.1 + row;
+                if !(0..fh).contains(&y) {
+                    continue;
+                }
+                let x0 = layer.pos.0.max(0);
+                let x1 = (layer.pos.0 + pw).min(fw);
+                if x1 <= x0 {
+                    continue;
+                }
+                let src = &layer.frame.bgrx[((row * pw + (x0 - layer.pos.0)) * 4) as usize..][..((x1 - x0) * 4) as usize];
+                frame.bgrx[((y * fw + x0) * 4) as usize..][..src.len()].copy_from_slice(src);
+            }
+        }
+        let _ = self.to_net.send(HostEvent::Frame { id, frame });
+    }
+
     /// Tells the viewer where the window's text caret is now, in physical
     /// pixels, stamped with the last input applied.
     fn caret_changed(&self, surface: &WlSurface, change: CaretChange) {

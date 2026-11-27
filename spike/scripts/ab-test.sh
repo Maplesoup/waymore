@@ -68,8 +68,9 @@ paras = "".join(
 open(sys.argv[1], "w").write(f'''<!doctype html><html><head><meta charset="utf-8"><title>Reading test</title>
 <style>body{{font-family:sans-serif;max-width:46em;margin:2em auto;line-height:1.5;padding:0 1em}}
 textarea{{width:100%;height:4em;font-size:1em}}</style></head><body><h1>Reading test</h1>
-<p>Click the box and type the sentence from the terminal, then scroll down through the article.</p>
-<textarea autofocus></textarea>{paras}</body></html>''')
+<p>Click the box and type the sentence from the terminal. Then pick a fruit from the menu, right-click this text, and scroll down through the article.</p>
+<textarea autofocus></textarea>
+<p><select style="font-size:1em"><option>Apple</option><option>Banana</option><option>Cherry</option><option>Damson</option><option>Elderberry</option></select></p>{paras}</body></html>''')
 PY
 browser_cmd=("$BROWSER" --ozone-platform=wayland --user-data-dir="$WORK/browser-profile" --no-first-run
   --no-default-browser-check --disable-gpu --disable-extensions --disable-features=Translate "file://$WORK/page.html")
@@ -132,7 +133,7 @@ for i in "${!TRIALS[@]}"; do
     browser)
       sentence=${SENTENCES[RANDOM % ${#SENTENCES[@]}]}
       app=("${browser_cmd[@]}")
-      what="in the browser, click the box and type: \"$sentence\", then scroll down the article" ;;
+      what="in the browser, click the box and type: \"$sentence\", pick a fruit from the menu, right-click the text, then scroll down the article" ;;
     *) echo "unknown task $task" >&2; exit 1 ;;
   esac
   echo "  Trial $((i + 1)) of $N: $what."

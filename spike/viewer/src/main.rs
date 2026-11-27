@@ -35,6 +35,18 @@ struct Args {
     /// Seconds to wait after the first window appears before probing (skips session startup).
     #[arg(long, default_value_t = 0.0)]
     probe_warmup_secs: f64,
+    /// Headless: size every window to WIDTHxHEIGHT physical pixels (e.g. 3840x2160).
+    #[arg(long, value_parser = parse_size)]
+    resize: Option<(u32, u32)>,
+    /// Headless: press these evdev key codes, comma-separated, after the first window appears.
+    #[arg(long, value_delimiter = ',')]
+    send_keys: Vec<u32>,
+    /// Switch to a new UDP socket this many seconds in (tests connection migration).
+    #[arg(long)]
+    migrate_after_secs: Option<f64>,
+    /// With --probe: drag a text selection instead of typing (times pointer drags).
+    #[arg(long)]
+    probe_drag: bool,
     /// With --probe: send wheel notches instead of keypresses (checks scroll prediction).
     #[arg(long)]
     probe_scroll: bool,
@@ -107,6 +119,10 @@ fn main() -> Result<()> {
         probe_interval: Duration::from_millis(args.probe_interval_ms),
         probe_warmup: Duration::from_secs_f64(args.probe_warmup_secs),
         probe_scroll: args.probe_scroll,
+        probe_drag: args.probe_drag,
+        resize: args.resize,
+        send_keys: args.send_keys,
+        migrate_after: args.migrate_after_secs.map(Duration::from_secs_f64),
         dump: args.dump,
         stats_interval: Duration::from_secs(args.stats_secs),
         fast_path: !args.no_fast_path,
@@ -153,4 +169,9 @@ fn main() -> Result<()> {
     tracing::info!("input latency: {}", input.latency_summary());
     tracing::info!("scroll latency: {}", input.scroll_latency_summary());
     Ok(())
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+    Ok((w.parse().map_err(|e| format!("{e}"))?, h.parse().map_err(|e| format!("{e}"))?))
 }

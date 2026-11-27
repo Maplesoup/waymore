@@ -114,6 +114,16 @@ pub struct Options {
     pub probe_warmup: Duration,
     /// Scripted wheel events instead of keypresses: check scroll prediction headless.
     pub probe_scroll: bool,
+    /// Scripted drags (a text selection) instead of keypresses: time pointer
+    /// motion with a button held to the frame that shows it.
+    pub probe_drag: bool,
+    /// Headless: ask the host to size each window to this (physical pixels).
+    pub resize: Option<(u32, u32)>,
+    /// Headless: press these evdev keys (once each, a second apart) after the first window appears.
+    pub send_keys: Vec<u32>,
+    /// Move to a new local UDP socket (new port) this long into the session,
+    /// as a network change (Wi-Fi to mobile, NAT rebinding) looks to the host.
+    pub migrate_after: Option<Duration>,
     pub dump: Option<PathBuf>,
     pub stats_interval: Duration,
     /// Also send input as duplicated datagrams.
@@ -349,11 +359,27 @@ async fn session(
 
     let control = {
         let shared = shared.clone();
+        let (input, resize, send_keys) = (input.clone(), opts.resize, opts.send_keys.clone());
         tokio::spawn(async move {
             while let Some(msg) = read_msg::<HostMsg>(&mut ctl_recv).await? {
                 match &msg {
                     HostMsg::WindowNew { id, title, app_id } => {
                         info!(id, %title, %app_id, "window");
+                        if let Some((width, height)) = resize {
+                            input.send(ViewerMsg::Resize { window: *id, width, height });
+                        }
+                        if !send_keys.is_empty() {
+                            let (input, keys, window) = (input.clone(), send_keys.clone(), *id);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                input.send(ViewerMsg::Focus { window });
+                                for evdev in keys {
+                                    input.send(ViewerMsg::Key { window, evdev, pressed: true });
+                                    input.send(ViewerMsg::Key { window, evdev, pressed: false });
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                }
+                            });
+                        }
                         shared.windows.lock().unwrap().insert(*id);
                         {
                             let mut attach = shared.attach.lock().unwrap();
@@ -406,10 +432,22 @@ async fn session(
     }
 
     tokio::spawn(print_stats(shared.clone(), conn.clone(), opts.stats_interval));
+    if let Some(after) = opts.migrate_after {
+        let (endpoint, conn, addr) = (endpoint.clone(), conn.clone(), opts.connect);
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+            match spike_proto::udp_socket(bind).and_then(|s| Ok(endpoint.rebind(s)?)) {
+                Ok(()) => info!(local = ?endpoint.local_addr().ok(), rtt = ?conn.rtt(), "migrated to a new socket"),
+                Err(e) => warn!("migration failed: {e:#}"),
+            }
+        });
+    }
 
     let probe_done = async {
         match opts.probe {
             Some(count) if opts.probe_scroll => run_scroll_probe(&shared, &input, count, opts.probe_interval).await,
+            Some(count) if opts.probe_drag => run_drag_probe(&shared, &input, count, opts.probe_interval).await,
             Some(count) => run_probe(&shared, &input, count, opts.probe_interval, opts.probe_warmup).await,
             None => std::future::pending().await,
         }
@@ -839,5 +877,34 @@ async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, inte
         rows.mismatched,
         input.scroll_latency_summary()
     );
+    Ok(())
+}
+
+/// Drags across the first window `count` times (press, 20 moves of 20 px,
+/// release), timing each move from sending to the first frame the host
+/// committed after applying it (a text selection redraws on every move).
+async fn run_drag_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration) -> Result<()> {
+    const BTN_LEFT: u32 = 0x110;
+    let window = loop {
+        let first = shared.windows.lock().unwrap().first().copied();
+        if let Some(id) = first {
+            break id;
+        }
+        shared.frame_ready.notified().await;
+    };
+    input.send(ViewerMsg::Focus { window });
+    for drag in 0..count {
+        let y = 60.0 + (drag % 10) as f64 * 40.0;
+        input.send(ViewerMsg::PointerMove { window, x: 40.0, y });
+        input.send(ViewerMsg::PointerButton { window, button: BTN_LEFT, pressed: true });
+        for step in 1..=20 {
+            input.send_timed(window, ViewerMsg::PointerMove { window, x: 40.0 + step as f64 * 20.0, y: y + (step % 2) as f64 });
+            tokio::time::sleep(interval).await;
+        }
+        input.send(ViewerMsg::PointerButton { window, button: BTN_LEFT, pressed: false });
+        tokio::time::sleep(interval * 3).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    info!("drag probe: {}", input.latency_summary());
     Ok(())
 }

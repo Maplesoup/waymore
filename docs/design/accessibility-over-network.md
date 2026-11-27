@@ -1,0 +1,107 @@
+# Accessibility over the network
+
+Design note, 2026-11-27. Answers the plan's open question on two screen readers and part of the Stage 0 tree-size item; touches decisions 18 and 19 and the Stage 1 schema.
+
+## Recommendation
+
+Stretch Chromium's and Firefox's cross-process design across the network: the viewer mirrors each remote window's tree and answers every synchronous screen-reader query from it. Actions (click, set value, select text, scroll, expand) go to the app asynchronously and return "accepted" at once. Use AccessKit's node, role and action vocabulary for the AP/VP tree schema and feed AccessKit's platform adapters on each viewer. Its `TreeUpdate` is serde-serialisable, and since January 2026 it grafts subtrees from separate producers. Don't copy its whole-node replacement onto the wire, though. Use property-level diffs, a stateful serializer per viewer on the host, and windowed text geometry, or large apps break the 20 kbit/s budget. When the driving viewer runs its own screen reader, that reader speaks and gets keys first. Host-side Orca then stays silent for that viewer and skips its key filter. Host Orca speaks only for viewers that have no screen reader of their own.
+
+## What the mirror holds, and what round-trips
+
+Chromium dropped proxying platform calls to the renderer (deadlocks, latency) and answers them "using solely the information in that cache". Firefox's Cache the World rewrite did the same, and got up to 20 times faster on huge tables. At 150 ms RTT, with dozens of calls per utterance, there is no alternative.
+
+| Answered locally from the mirror | How |
+|---|---|
+| Role, name, description, value, states, relations, actions offered | Node properties (AccessKit `Node`) |
+| Text by offset, character, word and line | `TextRun` children with `character_lengths` and `word_lengths`. Line = run. |
+| Bounding box of any text range | Run bounds plus `character_positions` and `character_widths`, as Chromium does with inline text boxes |
+| Text attributes, spelling errors | Font, size, weight, colours, decorations and `is_spelling_error` on runs |
+| Element bounds, offscreen state | Bounds relative to an offset container, plus scroll and transform, so a scroll resends one node |
+| Tables, lists, levels | Row and column counts, indices, spans and headers; position in set; level |
+| Live regions | `live` politeness, atomic flag, and the diff itself as the change |
+| Hit test (touch, mouse) | Answer from bounds, then ask the app for an exact hit test; later points inside the exact box reuse it (Chromium's method) |
+
+| Round-trips to the app | Viewer behaviour |
+|---|---|
+| Click/invoke, focus, set value, set or replace text selection, increment/decrement, expand/collapse, scroll (by page, into view, to point), context menu, tooltips, custom actions | Return success if the node offers the action, as Chromium does. Apply focus and selection changes to the mirror optimistically and reconcile when the delta arrives. |
+| Mirror tiers not yet sent (below) | Answer with what is held, and request the rest |
+
+**AccessKit fit.** AccessKit's schema is derived from Chromium's. A `TreeUpdate` carries changed nodes, a `tree_id` and the focus. Adapters keep the whole tree (`accesskit_consumer::Tree`) and answer from it, including hit tests (`node_at_point`). `ActionRequest`s come back for the viewer to forward over VP. Nothing requires the producer to be in the same process. A maintainer points to a Unity game that sends JSON tree updates across FFI (#523), and multi-tree support (PR #655) targets separate producers. The viewer's chrome (decision 5) becomes the root tree, with the remote window grafted under it as a subtree, so IDs never collide. Gaps: no "rich text or hypertext" yet, the web adapter is only planned, AT-SPI relations such as `embeds` are missing (#778), updates replace whole nodes, and malformed updates panic.
+
+## Two screen readers: one speaker per viewer
+
+All the prior art runs a second reader on the remote machine. JAWS remote access needs copies on client and server, and the remote copy sends output to the local one over TCP. NVDA's RDAccess must be in NVDA "on both the client and the server" (RDP, Citrix, Horizon). Microsoft's Cloud PC guide starts Narrator inside the session. In macOS 26 Screen Sharing, VoiceOver is "temporarily enabled on the remote device" and is silent there by default, and the local VoiceOver "changes its pitch" while you're on the remote Mac. UIA Remote Operations and macOS's `NSAccessibilityRemoteUIElement` only batch or proxy calls on one machine.
+
+Rule, per viewer:
+
+| Driving viewer | Who speaks | Who sees keys first | Host Orca (AT role) |
+|---|---|---|---|
+| Device screen reader on | Device reader, from the mirror | Device reader (its OS hooks run first), then viewer, then host, then app | Muted for this viewer: its speech isn't routed here, and it doesn't pre-filter keys from this viewer |
+| No device reader (thin viewer, a browser without one, bare-metal shell) | Host Orca, its speech routed to this viewer as audio (decision 20) | Host Orca via the AT role | Active |
+| User opts into host Orca on a device that has a reader | Host Orca | User toggles the device reader's pass-through | Active. The viewer shows a one-node tree ("remote window, host screen reader active") so the device reader has nothing to read twice. |
+
+The viewer reports `screen_reader: on | off | unknown` in VP attach state and updates it live. Each OS has a query: `SPI_GETSCREENREADER`, `NSWorkspace.isVoiceOverEnabled`, `UIAccessibility.isVoiceOverRunning`, `AccessibilityManager.isTouchExplorationEnabled`, and AT-SPI's `ScreenReaderEnabled`. Browsers can't detect a screen reader, so there it's a user setting. Host Orca's speech is an audio stream tagged `assistive`, so routing can drop it per viewer. Non-driving viewers' readers read their own mirrors.
+
+**Login and prompts.** A remote viewer authenticates in its own native UI, which the device reader already handles. Host-made prompts (permission broker, lock screen, first-run) are published as trees by a host-internal AP client, with a `system` flag apps cannot set. Viewers announce them distinctly ("System: ...") so apps can't spoof them. A device reader never needs decision 19's grant, since it reads only what the viewer may already show. The pre-login grant matters only for host-side AT, such as Orca on the bare-metal shell.
+
+## Sizes and bandwidth
+
+There are almost no published tree sizes. We measured headless Chromium 155 with `getFullAXTree`. "Compact" is a rough binary encoding: about 15 bytes of structure per node, text stored once, one byte per character offset, then zstd. Bounds were zero-filled, so real data will compress worse, perhaps twice as large.
+
+| Page | Nodes | Of which inline text boxes | Unique text | Compact, raw / zstd |
+|---|---|---|---|---|
+| Wikipedia "United States" | 52,360 | 19,173 | ~270 KB | ~1.3 MB / ~0.28 MB |
+| Rust `Vec` docs | 60,111 | 30,357 | ~230 KB | ~1.4 MB / ~0.22 MB |
+| Hacker News front page | 1,466 | n/a | ~4 KB | 29 KB / 6 KB |
+| BBC News front page | 1,894 | n/a | ~12 KB | 49 KB / 12 KB |
+
+Electron IDEs (VS Code) are Chromium trees. VS Code's editor uses "a strategy based on text pagination" for screen readers, so only a page of the file is in the tree at once. LibreOffice and native IDEs are unmeasured; that stays a Stage 0 item.
+
+- **Initial load.** A large page's tree takes under 0.5 s at 10 Mbit/s but 2 to 4 minutes at 20 kbit/s.
+- **Typing with whole-node updates.** AccessKit stores positions and widths as `f32`. Resending a 100-character run costs about 1.1 KB per keystroke, or about 70 kbit/s at 8 keys/s. That is 3.5 times the budget.
+- **Typing with splice diffs.** About 30 bytes per keystroke plus about 50 bytes of IP, UDP and QUIC framing per packet, coalesced per frame, comes to about 6 kbit/s.
+- **Speech is slow.** At 500 words a minute a reader consumes about 0.4 kbit/s of text, so prefetching for "read all" is cheap.
+
+Mirror tiers keep large apps in budget. Chromium does the same: `AXMode` makes inline text boxes optional, loadable "on-demand, asynchronously" per node (`kLoadInlineTextBoxes`).
+
+| Tier | Contents | When |
+|---|---|---|
+| Skeleton | Every node in every window: role, name, states, structure, bounds | Always |
+| Focus closure | Focused node, its ancestors, siblings and the active dialog, with full properties | Pushed in the same message as every focus change |
+| Text | Full text of the focused document, no per-character geometry | After focus settles |
+| Geometry | Runs with per-character metrics, positions quantised to u16 in 1/8 px | Visible region plus about one screen either side, or on request |
+
+A stateful serializer per viewer (like Chromium's `AXTreeSerializer`) knows what each mirror holds, so the focus closure costs tens of bytes and meets RTT + 50 ms. A lost packet on a reliable stream adds an RTT, so also send focus changes and announcements as duplicated datagrams, as the spike does for input.
+
+## Suggested changes
+
+- **Decision 18.** Replace "carried ahead of video" with the mirror contract: viewers answer every synchronous platform query locally, actions are async, and trees arrive in the tiers above. Add host-made prompts as `system` trees.
+- **Decision 19.** Add the one-speaker rule. The AT role's key pre-filter applies per input path, not globally, and is skipped for viewers that report an active screen reader. AT speech is a tagged audio stream.
+- **Stage 1 schema:**
+  - AccessKit's roles, properties and actions as the vocabulary, versioned with the protocol.
+  - Property-level diffs, with splices for text and number arrays. Integer, relative coordinates (offset container, scroll, transform).
+  - `a11y_subscribe(window, tier)` and `a11y_request(node, tier | text_range | hit_test)`.
+  - Action requests with IDs and async results, failures included.
+  - Explicit announcements (UIA notifications and their equivalents).
+  - `screen_reader` in viewer attach state; `system` flag on host trees.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| AccessKit lacks rich text and hypertext, which documents and browsers need | Contribute upstream and log it in `docs/upstream.md`; Stage 2 gate on a browser page |
+| A malformed update panics AccessKit's consumer, and apps are untrusted | The host validates every app update. Upstream a fallible `update`. |
+| AccessKit's Windows adapter is UIA-only. NVDA and JAWS read web-style documents best through IAccessible2. | Test browser content with NVDA and JAWS early |
+| The browser viewer has no AccessKit adapter, and a hidden ARIA DOM can't give caret-level geometry | Build the DOM mapper ourselves; accept a weaker experience there |
+| AT-SPI bridges must crawl a pull API with patchy events | Crawl the focus closure eagerly and re-crawl on focus |
+| Memory for 50,000-node mirrors on phones | Tiers; evict off-screen geometry |
+
+## Sources
+
+- AccessKit: [repository and README](https://github.com/AccessKit/accesskit), plus `ARCHITECTURE.md` and `accesskit/src/lib.rs` at commit 0977e03 (2026-11-22); [PR #655, multiple tree support](https://github.com/AccessKit/accesskit/pull/655); [issue #523, serialisation](https://github.com/AccessKit/accesskit/issues/523); [issue #778, embeds](https://github.com/AccessKit/accesskit/issues/778); [docs.rs](https://docs.rs/accesskit/latest/accesskit/)
+- Chromium: [accessibility overview](https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/overview.md); [How Chrome Accessibility Works, part 2](https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/browser/how_a11y_works_2.md) and [part 3](https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/browser/how_a11y_works_3.md); [`ax_mode.h`](https://chromium.googlesource.com/chromium/src/+/main/ui/accessibility/ax_mode.h); [`ax_enums.mojom`](https://chromium.googlesource.com/chromium/src/+/main/ui/accessibility/ax_enums.mojom); [`remote_accessibility_api.h`](https://chromium.googlesource.com/chromium/src/+/HEAD/ui/base/cocoa/remote_accessibility_api.h) (macOS's private `NSAccessibilityRemoteUIElement`, a same-machine token proxy)
+- Mozilla: [Cache the World wiki](https://wiki.mozilla.org/Accessibility/CacheTheWorld); [Firefox 113 accessibility performance](https://blog.mozilla.org/accessibility/firefox-113-accessibility-performance/)
+- Microsoft: [Microsoft-UI-UIAutomation (Remote Operations)](https://github.com/microsoft/Microsoft-UI-UIAutomation), which batches cross-process UIA calls on one machine; [NVDA commit on remote operations for WDAG and RAIL](https://app.semanticdiff.com/gh/nvaccess/nvda/commit/7e31f30f57bf0f0e04e7a65dec9acffb4b88ec18); [screen reader with a Cloud PC](https://support.microsoft.com/en-us/accessibility/windows/use-a-screen-reader-to-initiate-connection-to-a-cloud-pc)
+- [RDAccess](https://github.com/nvdaaddons/rdAccess); [JAWS remote access setup (SAST)](https://sastltd.zohodesk.eu/portal/en/kb/articles/remote-access-information-for-jaws); [NVDA user guide](https://download.nvaccess.org/documentation/userGuide.html) (Remote Access introduction only)
+- [Apple: VoiceOver with Screen Sharing](https://support.apple.com/guide/voiceover/vodff6b84a32/mac)
+- Our measurement: headless Chromium (`--force-renderer-accessibility`, 1280x900), CDP `Accessibility.getFullAXTree`, 2026-11-27
