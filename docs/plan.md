@@ -229,6 +229,17 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 
 **Results so far (2026-11-27, one participant, blind A/B in foot):** remote with no added delay was indistinguishable from local (all 5 of 5, all guessed local), with 11 to 18 ms added beyond the network. At 150 ms RTT and 1% loss, scrolling was usable (3 of 5) but typing was not (2 to 3 of 5): latency was the RTT plus 12 ms with no loss tail, so no transport work could close the gap. With predictive local echo (decision 21) typing at 150 ms was rated 5 of 5 and guessed local in every trial, with 175 keystrokes predicted and none wrong. The exit criterion is met for this participant; the rest of the team and the browser half are still to run. The kill-or-pivot rule is not triggered.
 
+**Still to investigate before the Stage 1 schema** (the key decisions freeze at Stage 1, so these are cheapest to settle now):
+
+- [ ] GPU-rendered apps: dmabuf import and zero-copy hardware encode; gtk4-demo and Firefox with GPU rendering (the spike only took shared-memory frames).
+- [ ] 4K: encode time and bandwidth for 3840×2160 windows (every Stage 0 number is at 1920×1200).
+- [ ] Glass-to-glass latency (to the pixel on screen, not to decode) and dragging (selections, sliders, drag-and-drop).
+- [ ] Host CPU and GPU per window, and idle bandwidth; then revise the performance budgets from the Stage 0 baselines.
+- [ ] Popups and menus: shown in the spike at all, positioned by the viewer at screen edges, and judged in the blind A/B at 150 ms.
+- [ ] Accessibility trees for real apps (Chromium, an IDE, LibreOffice): nodes, bytes and updates per second while typing and scrolling; what a screen reader asks synchronously that the viewer's mirror must answer.
+- [ ] Network migration: an IP change mid-session with no reconnect and no lost input.
+- [ ] Design write-ups: keyboard layouts and input methods; fonts on the viewer for predictive echo; one window at several viewer scales; screen sharing in a host that doesn't composite; popup positioning; two screen readers at once; clipboard that outlives its app; focus stealing; primary selection; codec licensing for the software path; a budget for launching an app remotely.
+
 ## Stage 1 — Foundations
 
 **Goal:** the real architecture, with Wayland pushed out of the host core on day one.
@@ -543,3 +554,9 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 - [ ] Who owns the spec and decides proposals at the deadline (decision 17): a small core team, a foundation, or one maintainer?
 - [ ] Is camera input a capability in v1, alongside the microphone (video calls in remote sessions need it)?
 - [ ] Which assistive-technology users and developers (Orca, NVDA, AccessKit maintainers) review the Stage 1 spec, and how are they paid for their time?
+- [ ] Keyboard layouts and input methods: who applies the layout (viewer or host), two viewers with different layouts, where CJK composition and phone keyboards (autocorrect, suggestions) run, and how that meets predictive echo and the screen reader's first look at keys?
+- [ ] Fonts for predictive echo: decision 12 says fonts are named, never shipped, but a viewer without the app's exact font can't predict seamlessly. Does VP carry font files to viewers (cached by hash), and what do font licences allow?
+- [ ] One window, several viewer scales: what scale does the app render at when a 3× phone and a 1× monitor are attached, and how does the magnifier's request for a higher scale fit?
+- [ ] Screen sharing in a host that doesn't composite: when an app asks for the whole screen, does the host composite a virtual desktop only for capture, ask the active viewer, or offer windows only?
+- [ ] Two screen readers at once (Orca on the host, VoiceOver on the viewer device): who speaks and who gets keys first?
+- [ ] Codec for the software path: H.264 needs patent licensing for software encoders and decoders; is AV1 (royalty-free) the software default?
