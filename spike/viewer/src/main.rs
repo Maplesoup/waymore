@@ -74,6 +74,12 @@ struct Args {
     /// at once (mosh-style), confirmed or corrected by the real frame.
     #[arg(long)]
     predict: bool,
+    /// Scroll prediction for one app: `<app id>=<none|remember|beyond>`, repeatable.
+    #[arg(long, value_name = "APP=MODE")]
+    scroll_mode: Vec<String>,
+    /// Scroll prediction for apps without a --scroll-mode.
+    #[arg(long, value_enum, default_value = "remember")]
+    scroll_default: predict::ScrollMode,
     /// fontconfig pattern for the font predictions are drawn in (foot's default).
     #[arg(long, default_value = "monospace")]
     predict_font: String,
@@ -125,7 +131,13 @@ fn main() -> Result<()> {
     let glyphs = if args.predict { Some(echo::Glyphs::load(&args.predict_font)?) } else { None };
     let net = rt.spawn(net::run(opts, input.clone(), queued));
     let cursor = if args.blind_cursor == "text" { ui::CursorIcon::Text } else { ui::CursorIcon::Default };
-    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, cursor, glyphs);
+    let mut scroll_modes = std::collections::HashMap::new();
+    for spec in &args.scroll_mode {
+        let (app, mode) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("--scroll-mode wants APP=MODE, got {spec}"))?;
+        let mode = <predict::ScrollMode as clap::ValueEnum>::from_str(mode, true).map_err(anyhow::Error::msg)?;
+        scroll_modes.insert(app.to_owned(), mode);
+    }
+    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, cursor, glyphs, scroll_modes, args.scroll_default);
     event_loop.run_app(&mut ui)?;
     net.abort();
     if let Some(summary) = ui.prediction_summary() {

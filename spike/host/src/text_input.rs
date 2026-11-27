@@ -32,6 +32,8 @@ struct Instance {
     object: ZwpTextInputV3,
     pending: Pending,
     enabled: bool,
+    /// Commits received; `done` echoes it, as the protocol asks.
+    commits: u32,
 }
 
 #[derive(Default)]
@@ -47,12 +49,13 @@ impl TextInputs {
     }
 
     pub fn add(&mut self, object: ZwpTextInputV3) {
+        tracing::debug!(focused = self.focus.is_some(), "text-input created");
         if let Some(focus) = &self.focus
             && object.id().same_client_as(&focus.id())
         {
             object.enter(focus);
         }
-        self.instances.push(Instance { object, pending: Pending::default(), enabled: false });
+        self.instances.push(Instance { object, pending: Pending::default(), enabled: false, commits: 0 });
     }
 
     pub fn remove(&mut self, object: &ZwpTextInputV3) {
@@ -83,6 +86,7 @@ impl TextInputs {
     /// The focused surface, if text input on it just changed.
     pub fn request(&mut self, object: &ZwpTextInputV3, request: zwp_text_input_v3::Request) -> Option<(WlSurface, CaretChange)> {
         let instance = self.instances.iter_mut().find(|i| i.object == *object)?;
+        tracing::debug!(?request, "text-input request");
         match request {
             zwp_text_input_v3::Request::Enable => instance.pending.enable = Some(true),
             zwp_text_input_v3::Request::Disable => instance.pending.enable = Some(false),
@@ -90,6 +94,10 @@ impl TextInputs {
                 instance.pending.rect = Some(Rectangle::new((x, y).into(), (width, height).into()));
             }
             zwp_text_input_v3::Request::Commit => {
+                // Acknowledge every commit: some clients (Chromium) send their
+                // cursor rectangle only once the compositor has.
+                instance.commits = instance.commits.wrapping_add(1);
+                instance.object.done(instance.commits);
                 let pending = std::mem::take(&mut instance.pending);
                 let was_enabled = instance.enabled;
                 if let Some(enable) = pending.enable {

@@ -1,0 +1,4 @@
+participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss
+chris,1,browser,local,5,y,l,,,,28.2,,,,
+chris,2,scrolling,150-1p,3,y,r,266,164.3,172.6,16.2,0,0,242,18
+chris,3,scrolling,local,5,y,l,,,,7.5,,,,

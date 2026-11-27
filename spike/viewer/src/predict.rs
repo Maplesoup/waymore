@@ -206,6 +206,85 @@ impl ScrollPredictor {
     }
 }
 
+/// How a window's scrolling is predicted. Real apps will declare which they
+/// support (see the plan); in the spike the viewer picks per app id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ScrollMode {
+    /// No scroll prediction.
+    None,
+    /// Shift the frame at once; fill uncovered rows from rows seen before
+    /// (background where nothing was seen yet).
+    Remember,
+    /// The app draws beyond the window and the viewer scrolls that locally.
+    /// No app in the spike can, so this behaves like Remember.
+    Beyond,
+}
+
+/// Rows that scrolled off screen, by document row, so a predicted scroll back
+/// over them shows real content instead of a gap. Only rows leaving the
+/// screen are copied (a few per frame), placed using the scroll the codec
+/// found. Anything that breaks the row arithmetic (a keyframe, a codec that
+/// doesn't detect scrolling, a resize) forgets everything.
+#[derive(Default)]
+pub struct RowCache {
+    /// Document row of the frame's top row.
+    top: i64,
+    width: usize,
+    height: usize,
+    rows: std::collections::BTreeMap<i64, Box<[u32]>>,
+    /// Remembered rows that came back on screen and matched the app's real
+    /// rows exactly, or didn't (how trustworthy the remembered content is).
+    pub matched: u64,
+    pub mismatched: u64,
+}
+
+impl RowCache {
+    /// Rows kept above and below the screen, in screens.
+    const SCREENS: i64 = 4;
+
+    /// A new frame (`current`, BGRX, `width` × `height`) replaces `previous`;
+    /// its content moved up `shift` rows from it, if known.
+    pub fn frame(&mut self, previous: Option<&[u8]>, current: &[u8], width: usize, height: usize, shift: Option<i32>) {
+        let (Some(previous), Some(shift)) = (previous, shift) else {
+            self.reset(width, height);
+            return;
+        };
+        if (width, height) != (self.width, self.height) || previous.len() != width * height * 4 {
+            self.reset(width, height);
+            return;
+        }
+        let shift = shift as i64;
+        let h = height as i64;
+        // Rows of the previous frame that are now off screen.
+        let gone = if shift > 0 { 0..shift.min(h) } else { (h + shift).max(0)..h };
+        for row in gone {
+            let pixels = &previous[row as usize * width * 4..][..width * 4];
+            let xrgb = pixels.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0])).collect();
+            self.rows.insert(self.top + row, xrgb);
+        }
+        self.top += shift;
+        // Rows back on screen: check what we remembered against the real thing.
+        for (&r, remembered) in self.rows.range(self.top..self.top + h) {
+            let real = &current[(r - self.top) as usize * width * 4..][..width * 4];
+            let same = real.chunks_exact(4).zip(remembered.iter()).all(|(p, &x)| u32::from_le_bytes([p[0], p[1], p[2], 0]) == x);
+            if same { self.matched += 1 } else { self.mismatched += 1 }
+        }
+        // Rows back on screen come from the frame now; drop what's far away.
+        let (top, keep) = (self.top, Self::SCREENS * h);
+        self.rows.retain(|&r, _| (r < top || r >= top + h) && r >= top - keep && r < top + h + keep);
+    }
+
+    fn reset(&mut self, width: usize, height: usize) {
+        let (matched, mismatched) = (self.matched, self.mismatched);
+        *self = Self { width, height, matched, mismatched, ..Self::default() };
+    }
+
+    /// A remembered off-screen row, by its position relative to the screen's top.
+    pub fn row(&self, screen_row: i64) -> Option<&[u32]> {
+        self.rows.get(&(self.top + screen_row)).map(|r| &r[..])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +385,26 @@ mod tests {
         assert_eq!(p.mispredicted, 1);
         p.wheel(5, 15.0);
         assert_eq!(p.offset(), None);
+    }
+
+    #[test]
+    fn rows_scrolled_off_screen_are_remembered() {
+        // BGRX rows whose pixels all hold their row number in blue.
+        let frame = |first: u8| -> Vec<u8> { (first..first + 4).flat_map(|r| [r, 0, 0, 0, r, 0, 0, 0]).collect() };
+        let mut c = RowCache::default();
+        c.frame(None, &frame(0), 2, 4, None);
+        // Scroll down two rows: rows 0 and 1 leave the top.
+        c.frame(Some(&frame(0)), &frame(2), 2, 4, Some(2));
+        assert_eq!(c.row(-2), Some(&[0, 0][..]));
+        assert_eq!(c.row(-1), Some(&[1, 1][..]));
+        assert_eq!(c.row(0), None, "on screen: the frame has it");
+        // Back up one row: row 1 is on screen again, row 5 left the bottom.
+        c.frame(Some(&frame(2)), &frame(1), 2, 4, Some(-1));
+        assert_eq!((c.matched, c.mismatched), (1, 0), "row 1 came back as remembered");
+        assert_eq!(c.row(-1), Some(&[0, 0][..]));
+        assert_eq!(c.row(4), Some(&[5, 5][..]));
+        // A keyframe forgets everything.
+        c.frame(Some(&frame(1)), &frame(1), 2, 4, None);
+        assert_eq!(c.row(-1), None);
     }
 }

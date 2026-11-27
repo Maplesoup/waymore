@@ -98,6 +98,9 @@ struct Window {
     /// in the surface, in logical pixels. Frames are cropped to it, and
     /// pointer positions from the viewer are relative to it.
     origin: (i32, i32),
+    /// Announced to viewers. Apps set their title and app id after creating
+    /// the toplevel, so a window is announced with its first frame.
+    announced: bool,
 }
 
 pub struct Host {
@@ -455,6 +458,14 @@ impl CompositorHandler for Host {
         if let (Some((origin, _)), Some(w)) = (crop, self.windows.iter_mut().find(|w| w.toplevel.wl_surface() == surface)) {
             w.origin = origin;
         }
+        if new_buffer.is_some()
+            && let Some(w) = self.windows.iter_mut().find(|w| w.toplevel.wl_surface() == surface && !w.announced)
+        {
+            w.announced = true;
+            let (id, (title, app_id)) = (w.id, Self::toplevel_title(&w.toplevel));
+            info!(id, %title, %app_id, "window opened");
+            self.notify(HostMsg::WindowNew { id, title, app_id });
+        }
         // Spike: only root toplevel surfaces are captured (no subsurfaces or popups).
         let frame = self
             .window_by_surface(surface)
@@ -508,22 +519,21 @@ impl XdgShellHandler for Host {
                 s.states.set(edge);
             }
         });
-        let (title, app_id) = Self::toplevel_title(&toplevel);
-        info!(id, %title, %app_id, "window opened");
-        self.notify(HostMsg::WindowNew { id, title, app_id });
-        self.windows.push(Window { id, toplevel, origin: (0, 0) });
+        self.windows.push(Window { id, toplevel, origin: (0, 0), announced: false });
     }
 
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
         if let Some(pos) = self.windows.iter().position(|w| w.toplevel == toplevel) {
-            let id = self.windows.remove(pos).id;
-            info!(id, "window closed");
-            self.notify(HostMsg::WindowClosed { id });
+            let window = self.windows.remove(pos);
+            info!(id = window.id, "window closed");
+            if window.announced {
+                self.notify(HostMsg::WindowClosed { id: window.id });
+            }
         }
     }
 
     fn title_changed(&mut self, toplevel: ToplevelSurface) {
-        if let Some(id) = self.window_by_surface(toplevel.wl_surface()).map(|w| w.id) {
+        if let Some(id) = self.window_by_surface(toplevel.wl_surface()).filter(|w| w.announced).map(|w| w.id) {
             let (title, _) = Self::toplevel_title(&toplevel);
             debug!(id, %title, "title changed");
             self.notify(HostMsg::WindowTitle { id, title });

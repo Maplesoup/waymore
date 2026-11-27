@@ -24,7 +24,7 @@ pub use winit::window::CursorIcon;
 use crate::{
     echo::{Glyphs, Style, refine},
     net::{InputSender, UiEvent},
-    predict::{Edit, Predictor, ScrollPredictor},
+    predict::{Edit, Predictor, RowCache, ScrollMode, ScrollPredictor},
 };
 
 struct RemoteWindow {
@@ -38,6 +38,9 @@ struct RemoteWindow {
     predictor: Predictor,
     style: Option<Style>,
     scroll: ScrollPredictor,
+    /// How this window's scrolling is predicted, and rows remembered for it.
+    mode: ScrollMode,
+    rows: RowCache,
 }
 
 impl RemoteWindow {
@@ -59,7 +62,8 @@ impl RemoteWindow {
 
     fn redraw(&mut self, glyphs: Option<&mut Glyphs>) {
         // Predictive scrolling: show the frame shifted by the scroll still in flight.
-        let shift = glyphs.as_ref().and(self.scroll.offset()).unwrap_or(0) as isize;
+        let predicting = glyphs.is_some() && self.mode != ScrollMode::None;
+        let shift = if predicting { self.scroll.offset().unwrap_or(0) } else { 0 } as isize;
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if let Err(e) = self.surface.resize(w, h) {
@@ -84,7 +88,11 @@ impl RemoteWindow {
             let dst = &mut buffer[row * bw..][..bw];
             let src_row = row as isize + shift;
             if shift != 0 && row < ch && !(0..fh as isize).contains(&src_row) {
-                dst[..cw].fill(fill);
+                // Remembered content if we've seen this row, else background.
+                match self.rows.row(src_row as i64) {
+                    Some(remembered) if remembered.len() >= cw => dst[..cw].copy_from_slice(&remembered[..cw]),
+                    _ => dst[..cw].fill(fill),
+                }
                 dst[cw..].fill(0);
                 continue;
             }
@@ -115,6 +123,9 @@ pub struct Ui {
     /// Blind A/B mode: windows look like local ones (this app id, plain titles,
     /// a text cursor), so only latency can tell them apart.
     blind_app_id: Option<String>,
+    /// Scroll prediction per app id, and for apps not listed.
+    scroll_modes: HashMap<String, ScrollMode>,
+    scroll_default: ScrollMode,
     /// The pointer shown over windows in blind mode (the spike doesn't forward
     /// apps' cursor shapes): a text cursor for terminals, the arrow otherwise.
     blind_cursor: CursorIcon,
@@ -128,8 +139,25 @@ pub struct Ui {
 const MODIFIERS: [u32; 9] = [29, 97, 42, 54, 56, 100, 125, 126, 58];
 
 impl Ui {
-    pub fn new(input: InputSender, blind_app_id: Option<String>, blind_cursor: CursorIcon, glyphs: Option<Glyphs>) -> Self {
-        Self { input, context: None, windows: HashMap::new(), blind_app_id, blind_cursor, glyphs, modifiers: ModifiersState::empty() }
+    pub fn new(
+        input: InputSender,
+        blind_app_id: Option<String>,
+        blind_cursor: CursorIcon,
+        glyphs: Option<Glyphs>,
+        scroll_modes: HashMap<String, ScrollMode>,
+        scroll_default: ScrollMode,
+    ) -> Self {
+        Self {
+            input,
+            context: None,
+            windows: HashMap::new(),
+            scroll_modes,
+            scroll_default,
+            blind_app_id,
+            blind_cursor,
+            glyphs,
+            modifiers: ModifiersState::empty(),
+        }
     }
 
     /// Predictions confirmed and missed, over all windows.
@@ -137,11 +165,13 @@ impl Ui {
         self.glyphs.as_ref()?;
         let sum = |f: fn(&RemoteWindow) -> u64| self.windows.values().map(f).sum::<u64>();
         Some(format!(
-            "{} keystrokes confirmed, {} keystrokes mispredicted; {} scrolls confirmed, {} scrolls mispredicted",
+            "{} keystrokes confirmed, {} keystrokes mispredicted; {} scrolls confirmed, {} scrolls mispredicted; {} remembered rows matched, {} differed",
             sum(|w| w.predictor.confirmed),
             sum(|w| w.predictor.mispredicted),
             sum(|w| w.scroll.confirmed),
             sum(|w| w.scroll.mispredicted),
+            sum(|w| w.rows.matched),
+            sum(|w| w.rows.mismatched),
         ))
     }
 
@@ -157,7 +187,9 @@ impl Ui {
         self.windows.iter().find(|(_, rw)| rw.window.id() == winit_id).map(|(id, _)| *id)
     }
 
-    fn open(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: &str) {
+    fn open(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: &str, app_id: &str) {
+        let mode = self.scroll_modes.get(app_id).copied().unwrap_or(self.scroll_default);
+        tracing::info!(id, app_id, ?mode, "scroll prediction");
         let blind = self.blind_app_id.is_some().then_some(self.blind_cursor);
         let title = self.title(id, title);
         let app_id = self.blind_app_id.clone();
@@ -186,6 +218,8 @@ impl Ui {
             predictor: Predictor::default(),
             style: None,
             scroll: ScrollPredictor::default(),
+            mode,
+            rows: RowCache::default(),
         };
         self.windows.insert(id, rw);
     }
@@ -218,7 +252,7 @@ impl ApplicationHandler<UiEvent> for Ui {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         match event {
-            UiEvent::Host(HostMsg::WindowNew { id, title, .. }) => self.open(event_loop, id, &title),
+            UiEvent::Host(HostMsg::WindowNew { id, title, app_id }) => self.open(event_loop, id, &title, &app_id),
             UiEvent::Host(HostMsg::WindowTitle { id, title }) => {
                 if let Some(rw) = self.windows.get(&id) {
                     rw.window.set_title(&self.title(id, &title));
@@ -229,6 +263,10 @@ impl ApplicationHandler<UiEvent> for Ui {
             }
             UiEvent::Frame { id, width, height, bgrx, input_seq, shift } => {
                 if let Some(rw) = self.windows.get_mut(&id) {
+                    if rw.mode != ScrollMode::None {
+                        let previous = rw.frame.as_ref().map(|(_, _, p)| p.as_slice());
+                        rw.rows.frame(previous, &bgrx, width as usize, height as usize, shift);
+                    }
                     rw.frame = Some((width, height, bgrx));
                     rw.frame_shown(input_seq);
                     rw.scroll.frame(input_seq, shift);
@@ -304,6 +342,7 @@ impl ApplicationHandler<UiEvent> for Ui {
                 let seq = self.input.send_timed(id, ViewerMsg::Scroll { window: id, dx, dy });
                 if self.glyphs.is_some()
                     && let Some(rw) = self.windows.get_mut(&id)
+                    && rw.mode != ScrollMode::None
                 {
                     rw.scroll.wheel(seq, dy);
                     rw.window.request_redraw();

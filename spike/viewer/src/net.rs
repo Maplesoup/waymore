@@ -189,10 +189,14 @@ struct Shared {
     attached: Notify,
     /// Scroll prediction fed by the scroll probe (headless check).
     scroll_probe: Mutex<crate::predict::ScrollPredictor>,
+    /// Remembered rows for the scroll probe, and the previous frame (BGRX).
+    row_probe: Mutex<(crate::predict::RowCache, Option<Vec<u8>>)>,
     /// Acks and NACKs for the host, written to the feedback stream.
     feedback: mpsc::UnboundedSender<Feedback>,
     dump: Option<PathBuf>,
     ui: Option<EventLoopProxy<UiEvent>>,
+    /// The scroll probe is running: check remembered rows too.
+    probe_scroll: bool,
 }
 
 pub async fn run(opts: Options, input: InputSender, queued: mpsc::UnboundedReceiver<InputEnvelope>) -> Result<()> {
@@ -309,9 +313,11 @@ async fn session(
         }),
         attached: Notify::new(),
         scroll_probe: Mutex::default(),
+        row_probe: Mutex::default(),
         feedback: feedback_tx,
         dump: opts.dump.clone(),
         ui: opts.ui.clone(),
+        probe_scroll: opts.probe.is_some() && opts.probe_scroll,
     });
 
     // Every input event goes on the control stream; on the fast path also twice as a datagram.
@@ -595,6 +601,11 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
     let started = Instant::now();
     let bgrx = tokio::task::block_in_place(|| decoder.decode(header, &frame.payload))?;
     let decoded = Instant::now();
+    if shared.probe_scroll {
+        let (rows, previous) = &mut *shared.row_probe.lock().unwrap();
+        rows.frame(previous.as_deref(), bgrx, header.width as usize, header.height as usize, scroll_shift(header.codec));
+        *previous = Some(bgrx.to_vec());
+    }
     let _ = shared.feedback.send(Feedback::Ack { window: header.window, seq: header.seq });
     record(shared, header, frame.fast, decoded, decoded - started);
 
@@ -790,6 +801,14 @@ async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, inte
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     let p = shared.scroll_probe.lock().unwrap();
-    info!("scroll probe: {} confirmed, {} mispredicted | latency {}", p.confirmed, p.mispredicted, input.latency_summary());
+    let rows = &shared.row_probe.lock().unwrap().0;
+    info!(
+        "scroll probe: {} confirmed, {} mispredicted | remembered rows {} matched, {} differed | latency {}",
+        p.confirmed,
+        p.mispredicted,
+        rows.matched,
+        rows.mismatched,
+        input.latency_summary()
+    );
     Ok(())
 }
