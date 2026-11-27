@@ -93,7 +93,7 @@ PY
 )
 N=${#TRIALS[@]}
 
-echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss,scroll_samples,scroll_p50_ms,scroll_p95_ms" >"$OUT"
+echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss,scroll_samples,scroll_p50_ms,scroll_p95_ms,appeared_ms" >"$OUT"
 cat <<INTRO
 
   Blind A/B: $N trials of about ${TRIAL_SECS}s, typing and scrolling in a terminal.
@@ -104,6 +104,19 @@ cat <<INTRO
   Scale $SCALE, keyboard ${KB_LAYOUT:-us}, repeat ${REPEAT_DELAY:-?} ms / ${REPEAT_RATE:-?} per s, seed $SEED.
 
 INTRO
+
+# How long remote windows take to appear after Enter (ms), so local windows
+# can be held back the same: the session is started before the prompt, so
+# Enter only attaches the viewer (connect, resize round trip, first frame).
+APPEARED=()
+local_delay() {
+  python3 - "${APPEARED[@]}" <<'PY'
+import statistics, sys
+times = [int(t) for t in sys.argv[1:]]
+# Before any remote trial: a guess; after: the median, minus ~150 ms for foot's own start-up.
+print(max(0.0, (statistics.median(times) if times else 600) - 150) / 1000)
+PY
+}
 
 ask() { # ask <prompt> <regex> -> REPLY
   while :; do
@@ -129,21 +142,16 @@ for i in "${!TRIALS[@]}"; do
     *) echo "unknown task $task" >&2; exit 1 ;;
   esac
   echo "  Trial $((i + 1)) of $N: $what."
-  [[ $AB_DRY == 1 ]] || read -rp "  Press Enter to start. " _ </dev/tty
-  started=$(date +%s.%N)
   latency=""
   scrolling=""
   prediction=""
+  appeared=""
   viewer_flags=(--blind-app-id foot --blind-cursor text)
   [[ $task == browser ]] && viewer_flags=(--blind-app-id "$BROWSER" --blind-cursor default)
   net=$cond
   if [[ $cond != local && $cond == *p ]]; then net=${cond%p}; viewer_flags+=(--predict); fi
-  if [[ $cond == local ]]; then
-    [[ $AB_DRY == 1 ]] && { echo "  (dry run: skipping the local window)"; } || {
-      sleep 2 # remote trials take about this long to appear
-      timeout "$TRIAL_SECS" "${app[@]}" >/dev/null 2>&1 || true
-    }
-  else
+  if [[ $cond != local ]]; then
+    # Start the session while the participant reads: Enter only attaches.
     rtt=0 loss=0
     if [[ $net != lan ]]; then rtt=${net%%-*}; [[ $net == *-* ]] && loss=${net#*-}; fi
     "$BIN/spike-host" "${host_flags[@]}" -- "${app[@]}" >"$WORK/host.log" 2>&1 &
@@ -152,6 +160,16 @@ for i in "${!TRIALS[@]}"; do
     PIDS+=($!)
     for _ in $(seq 50); do grep -q "waiting for a viewer" "$WORK/host.log" 2>/dev/null && break; sleep 0.1; done
     sleep 1 # let the app start inside the host
+    [[ $task == browser ]] && sleep 3 # a browser takes longer
+  fi
+  [[ $AB_DRY == 1 ]] || read -rp "  Press Enter to start. " _ </dev/tty
+  started=$(date +%s.%N)
+  if [[ $cond == local ]]; then
+    [[ $AB_DRY == 1 ]] && { echo "  (dry run: skipping the local window)"; } || {
+      sleep "$(local_delay)" # as long as remote windows take to appear
+      timeout "$TRIAL_SECS" "${app[@]}" >/dev/null 2>&1 || true
+    }
+  else
     if [[ $AB_DRY == 1 ]]; then
       "$BIN/spike-viewer" --connect 127.0.0.1:4434 --headless --probe 20 --probe-interval-ms 150 --stats-secs 3600 >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "probe: .*" | sed 's/^probe: //' || true)
@@ -159,6 +177,8 @@ for i in "${!TRIALS[@]}"; do
       "$BIN/spike-viewer" --connect 127.0.0.1:4434 --exit-after-secs "$TRIAL_SECS" "${viewer_flags[@]}" >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "input latency: .*" | sed 's/^input latency: //' || true)
       scrolling=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "scroll latency: .*" | sed 's/^scroll latency: //' || true)
+      appeared=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "window presented [0-9]+ ms" | head -1 | grep -oE "[0-9]+" || true)
+      [[ -n $appeared ]] && APPEARED+=("$appeared")
       prediction=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "prediction: .*" || true)
     fi
     stop_trial
@@ -179,7 +199,7 @@ for i in "${!TRIALS[@]}"; do
   count() { grep -oE "[0-9]+ $1" <<<"$prediction" | head -1 | cut -d' ' -f1 || true; }
   pred_ok=$(count "keystrokes confirmed"); pred_miss=$(count "keystrokes mispredicted")
   scroll_ok=$(count "scrolls confirmed"); scroll_miss=$(count "scrolls mispredicted")
-  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-},${scroll_ok:-},${scroll_miss:-},$(grep -oE "^[0-9]+ samples" <<<"$scrolling" | cut -d' ' -f1 || true),$(grep -oE "p50 [0-9.]+" <<<"$scrolling" | cut -d' ' -f2 || true),$(grep -oE "p95 [0-9.]+" <<<"$scrolling" | cut -d' ' -f2 || true)" >>"$OUT"
+  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-},${scroll_ok:-},${scroll_miss:-},$(grep -oE "^[0-9]+ samples" <<<"$scrolling" | cut -d' ' -f1 || true),$(grep -oE "p50 [0-9.]+" <<<"$scrolling" | cut -d' ' -f2 || true),$(grep -oE "p95 [0-9.]+" <<<"$scrolling" | cut -d' ' -f2 || true),${appeared:-}" >>"$OUT"
   echo
 done
 

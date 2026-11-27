@@ -83,6 +83,9 @@ impl RemoteWindow {
                 return;
             }
             self.presented = true;
+            // Measured by the blind A/B harness, to time local windows the same.
+            let ms = crate::STARTED.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+            tracing::info!("window presented {ms} ms after start");
         }
         let Ok(mut buffer) = self.surface.buffer_mut() else { return };
         // The host frame may lag a resize by a frame or two: blit top-left,
