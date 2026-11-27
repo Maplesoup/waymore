@@ -398,6 +398,8 @@ async fn stream_window(
     let mut loss = fec::LossEstimate::starting_at(initial_loss);
     // Off while measured loss says the path is congested (see fec::MAX_FEC_LOSS).
     let mut use_fec = true;
+    // The previous frame's repair count, if it went out as datagrams.
+    let mut prev_r = fec::NO_PREV;
     let mut last_log = Instant::now();
     loop {
         let stats = conn.stats();
@@ -468,13 +470,15 @@ async fn stream_window(
                     (Some(fast_path), Some(max)) if use_fec && payload.len() <= fec::MAX_FEC_FRAME => {
                         // Losing a keyframe costs the most: protect it ten times harder.
                         let target = if codec.is_key() { config.fec_target / 10.0 } else { config.fec_target };
-                        let (sources, repairs) = fec::encode(&header, &payload, max, loss_rate, target)?;
+                        let (sources, repairs) = fec::encode(&header, &payload, max, loss_rate, target, prev_r)?;
+                        prev_r = repairs.len() as u16;
                         let bytes = sources.iter().chain(&repairs).map(Bytes::len).sum();
                         sources.into_iter().for_each(|d| fast_path.send_now(d));
                         repairs.into_iter().for_each(|d| fast_path.send_later(d));
                         Sent { header, bytes, at: Instant::now(), payload: Some(payload.into()), received: false }
                     }
                     _ => {
+                        prev_r = fec::NO_PREV;
                         let bytes = payload.len();
                         write_frame(&mut send, &header, payload.into()).await?;
                         Sent { header, bytes, at: Instant::now(), payload: None, received: false }

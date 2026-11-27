@@ -8,8 +8,8 @@ use std::{ffi::OsString, sync::Arc, time::Instant};
 use anyhow::Result;
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat,
+    delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, PopupManager, utils::send_frames_surface_tree},
     input::{
         Seat, SeatHandler, SeatState,
@@ -38,6 +38,7 @@ use smithay::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
             with_states,
         },
+        fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
         output::{OutputHandler, OutputManagerState},
         selection::{
             SelectionHandler,
@@ -61,8 +62,23 @@ use tracing::{debug, info, warn};
 
 use crate::net::{HostEvent, NetEvent, RawFrame};
 
-/// Size offered to new windows until a viewer resizes them.
+/// Size offered to new windows until a viewer resizes them (logical pixels).
 const INITIAL_SIZE: (i32, i32) = (1280, 800);
+
+/// How the session presents itself to apps. A blind A/B against local apps
+/// needs these to match the viewer's desktop: scale (text size), keyboard
+/// layout and key repeat.
+pub struct Options {
+    /// Output scale. Apps that support fractional scaling (foot, GTK4) draw
+    /// buffers at exactly this scale, which the viewer shows pixel for pixel.
+    pub scale: f64,
+    pub kb_layout: String,
+    pub kb_variant: String,
+    pub kb_options: Option<String>,
+    /// Key repeat delay (ms) and rate (per second). Apps repeat keys themselves.
+    pub repeat_delay: i32,
+    pub repeat_rate: i32,
+}
 
 struct Window {
     id: WindowId,
@@ -81,6 +97,8 @@ pub struct Host {
     next_id: WindowId,
     windows: Vec<Window>,
     output: Output,
+    /// Output scale: viewers send physical pixels, apps work in logical ones.
+    scale: f64,
 
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
@@ -208,7 +226,7 @@ impl Host {
                 let Some(surface) = self.surface(window) else { return };
                 // Every window sits at the global origin; the viewer sends surface-local coords.
                 let pointer = self.seat.get_pointer().unwrap();
-                let event = MotionEvent { location: (x, y).into(), serial, time };
+                let event = MotionEvent { location: (x / self.scale, y / self.scale).into(), serial, time };
                 pointer.motion(self, Some((surface, (0.0, 0.0).into())), &event);
                 pointer.frame(self);
             }
@@ -235,7 +253,9 @@ impl Host {
             }
             ViewerMsg::Resize { window, width, height } => {
                 if let Some(w) = self.windows.iter().find(|w| w.id == window) {
-                    w.toplevel.with_pending_state(|s| s.size = Some((width as i32, height as i32).into()));
+                    // The viewer sends physical pixels; apps are configured in logical ones.
+                    let logical = |px: u32| (px as f64 / self.scale).round() as i32;
+                    w.toplevel.with_pending_state(|s| s.size = Some((logical(width), logical(height)).into()));
                     w.toplevel.send_pending_configure();
                 }
             }
@@ -243,7 +263,12 @@ impl Host {
     }
 }
 
-pub fn run(to_net: UnboundedSender<HostEvent>, from_net: Channel<NetEvent>, command: Vec<String>) -> Result<()> {
+pub fn run(
+    to_net: UnboundedSender<HostEvent>,
+    from_net: Channel<NetEvent>,
+    command: Vec<String>,
+    options: Options,
+) -> Result<()> {
     let mut event_loop: EventLoop<Host> = EventLoop::try_new()?;
     let display: Display<Host> = Display::new()?;
     let dh = display.handle();
@@ -254,10 +279,25 @@ pub fn run(to_net: UnboundedSender<HostEvent>, from_net: Channel<NetEvent>, comm
     // mpv's shm output requires it. Capture ignores viewports: apps that use it
     // here (mpv) draw buffers at window size anyway.
     let _viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Host>(&dh);
+    // Fractional scaling: apps draw at exactly the output scale (with a viewport
+    // back to logical size), so their buffers are already in viewer pixels.
+    let _fractional_scale_state = FractionalScaleManagerState::new::<Host>(&dh);
 
     let mut seat_state = SeatState::new();
     let mut seat: Seat<Host> = seat_state.new_wl_seat(&dh, "spike");
-    seat.add_keyboard(XkbConfig::default(), 200, 25)?;
+    let xkb = XkbConfig {
+        layout: &options.kb_layout,
+        variant: &options.kb_variant,
+        options: options.kb_options.clone(),
+        ..XkbConfig::default()
+    };
+    let (delay, rate) = (options.repeat_delay, options.repeat_rate);
+    if let Err(e) = seat.add_keyboard(xkb, delay, rate) {
+        // Desktop-specific xkb options may not exist here: drop them, keep the layout.
+        warn!("keymap with options {:?} failed ({e}); retrying without options", options.kb_options);
+        let xkb = XkbConfig { layout: &options.kb_layout, variant: &options.kb_variant, ..XkbConfig::default() };
+        seat.add_keyboard(xkb, delay, rate)?;
+    }
     seat.add_pointer();
 
     // A virtual 1080p output so clients have a scale and refresh to work with.
@@ -267,7 +307,8 @@ pub fn run(to_net: UnboundedSender<HostEvent>, from_net: Channel<NetEvent>, comm
     );
     let _output_global = output.create_global::<Host>(&dh);
     let mode = OutputMode { size: (1920, 1080).into(), refresh: 60_000 };
-    output.change_current_state(Some(mode), Some(Transform::Normal), Some(Scale::Integer(1)), Some((0, 0).into()));
+    let scale = if options.scale == 1.0 { Scale::Integer(1) } else { Scale::Fractional(options.scale) };
+    output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
     output.set_preferred(mode);
 
     let socket = ListeningSocketSource::new_auto()?;
@@ -308,6 +349,7 @@ pub fn run(to_net: UnboundedSender<HostEvent>, from_net: Channel<NetEvent>, comm
         next_id: 1,
         windows: Vec::new(),
         output,
+        scale: options.scale,
         seat_state,
         popups: PopupManager::default(),
         seat,
@@ -403,6 +445,17 @@ impl XdgShellHandler for Host {
         toplevel.with_pending_state(|s| {
             s.size = Some(INITIAL_SIZE.into());
             s.states.set(xdg_toplevel::State::Activated);
+            // Tiled on every edge: the viewer decides the size, so apps should fill
+            // it exactly. Otherwise foot snaps to whole character cells and leaves a
+            // strip the viewer has to clear (and a blind A/B can spot).
+            for edge in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                s.states.set(edge);
+            }
         });
         let (title, app_id) = Self::toplevel_title(&toplevel);
         info!(id, %title, %app_id, "window opened");
@@ -489,6 +542,13 @@ impl ClientDndGrabHandler for Host {}
 impl ServerDndGrabHandler for Host {}
 impl OutputHandler for Host {}
 
+impl FractionalScaleHandler for Host {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.scale;
+        with_states(&surface, |states| with_fractional_scale(states, |fs| fs.set_preferred_scale(scale)));
+    }
+}
+
 delegate_compositor!(Host);
 delegate_shm!(Host);
 delegate_xdg_shell!(Host);
@@ -497,3 +557,4 @@ delegate_seat!(Host);
 delegate_data_device!(Host);
 delegate_output!(Host);
 delegate_viewporter!(Host);
+delegate_fractional_scale!(Host);

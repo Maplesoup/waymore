@@ -55,6 +55,13 @@ struct Args {
     /// Reattach as a newly started viewer would: no TLS session resumption (0-RTT) or address token.
     #[arg(long)]
     cold: bool,
+    /// Blind A/B mode: give windows this Wayland app id (the local app's, so the
+    /// desktop treats them alike), plain titles and a text cursor.
+    #[arg(long)]
+    blind_app_id: Option<String>,
+    /// Windowed: close after this many seconds (still reporting input latency).
+    #[arg(long)]
+    exit_after_secs: Option<f64>,
     /// Seconds between stats lines.
     #[arg(long, default_value_t = 5)]
     stats_secs: u64,
@@ -92,8 +99,17 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::<net::UiEvent>::with_user_event().build()?;
     opts.ui = Some(event_loop.create_proxy());
+    if let Some(secs) = args.exit_after_secs {
+        let proxy = event_loop.create_proxy();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+            let _ = proxy.send_event(net::UiEvent::Quit);
+        });
+    }
     let net = rt.spawn(net::run(opts, input.clone(), queued));
-    event_loop.run_app(&mut ui::Ui::new(input))?;
+    event_loop.run_app(&mut ui::Ui::new(input.clone(), args.blind_app_id))?;
     net.abort();
+    // Key presses and scrolls, from sending to the frame that showed them.
+    tracing::info!("input latency: {}", input.latency_summary());
     Ok(())
 }

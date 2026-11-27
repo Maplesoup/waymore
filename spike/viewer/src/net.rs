@@ -34,6 +34,8 @@ pub enum UiEvent {
     /// Decoded, tightly packed BGRX.
     Frame { id: WindowId, width: u32, height: u32, bgrx: Vec<u8> },
     Disconnected(String),
+    /// Time's up (`--exit-after-secs`): close like the user closed a window.
+    Quit,
 }
 
 /// Queues input for the host, numbering each event as it is queued. The UI and
@@ -42,12 +44,14 @@ pub enum UiEvent {
 pub struct InputSender {
     tx: mpsc::UnboundedSender<InputEnvelope>,
     next_seq: Arc<AtomicU64>,
+    /// Timed events still waiting for their frame, and latencies measured.
+    probe: Arc<Mutex<Probe>>,
 }
 
 impl InputSender {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<InputEnvelope>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx, next_seq: Arc::new(AtomicU64::new(FIRST_INPUT_SEQ)) }, rx)
+        (Self { tx, next_seq: Arc::new(AtomicU64::new(FIRST_INPUT_SEQ)), probe: Arc::default() }, rx)
     }
 
     /// Queues an event and returns its sequence number.
@@ -56,6 +60,39 @@ impl InputSender {
         let _ = self.tx.send(InputEnvelope { seq, msg });
         seq
     }
+
+    /// Queues an event and times it: the first frame of `window` the host
+    /// committed after applying it ends the measurement.
+    pub fn send_timed(&self, window: WindowId, msg: ViewerMsg) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Relaxed);
+        self.probe.lock().unwrap().pending.insert(seq, (window, Instant::now()));
+        let _ = self.tx.send(InputEnvelope { seq, msg });
+        seq
+    }
+
+    /// Latency of the timed events so far, in the probe's format.
+    pub fn latency_summary(&self) -> String {
+        let mut probe = self.probe.lock().unwrap();
+        let missed = probe.pending.len();
+        summarize(&mut probe.samples, missed)
+    }
+}
+
+/// "N samples, M missed, S stalls (>p50+50ms) | p50 … | p95 … | p99 … | max …".
+fn summarize(samples: &mut [Duration], missed: usize) -> String {
+    samples.sort();
+    let pct = |p: f64| samples.get(((samples.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or_default();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let stall_threshold = pct(0.50) + Duration::from_millis(50);
+    let stalls = samples.iter().filter(|&&s| s > stall_threshold).count();
+    format!(
+        "{} samples, {missed} missed, {stalls} stalls (>p50+50ms) | p50 {:.1} ms | p95 {:.1} ms | p99 {:.1} ms | max {:.1} ms",
+        samples.len(),
+        ms(pct(0.50)),
+        ms(pct(0.95)),
+        ms(pct(0.99)),
+        ms(samples.last().copied().unwrap_or_default()),
+    )
 }
 
 pub struct Options {
@@ -135,7 +172,8 @@ struct IncomingFrame {
 
 struct Shared {
     stats: Stats,
-    probe: Mutex<Probe>,
+    /// Shared with the input sender, which starts the measurements.
+    probe: Arc<Mutex<Probe>>,
     windows: Mutex<BTreeSet<WindowId>>,
     /// Per-window input queues, fed by that window's stream and by datagrams.
     frame_queues: Mutex<HashMap<WindowId, mpsc::UnboundedSender<WindowInput>>>,
@@ -252,7 +290,7 @@ async fn session(
     });
     let shared = Arc::new(Shared {
         stats: Stats::default(),
-        probe: Mutex::default(),
+        probe: input.probe.clone(),
         windows: Mutex::default(),
         frame_queues: Mutex::default(),
         frame_ready: Notify::new(),
@@ -436,7 +474,12 @@ const NACK_TICK: Duration = Duration::from_millis(2);
 const REORDER_GRACE: Duration = Duration::from_millis(3);
 /// How long an incomplete frame may go without a new symbol before it counts
 /// as lost. Only matters for the newest frame: earlier ones are caught as soon
-/// as a later frame's repair symbols arrive.
+/// as a later frame's symbols prove it. Kept short on purpose: when a frame is
+/// lost beyond repair, backpressure can hold back the next frame, so nothing
+/// later arrives to prove the loss and this timer is the only way out. (Raising
+/// it to one round trip, to spare frames that are merely queued behind a
+/// shrunken congestion window, added stalls to H.264 scrolling at 1% loss and
+/// didn't help reattach.)
 const STUCK_AFTER: Duration = Duration::from_millis(50);
 
 /// Rebuilds one window's frames from FEC symbols, decodes every frame exactly
@@ -470,7 +513,7 @@ async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<Win
             },
             _ = tick.tick() => {
                 let now = Instant::now();
-                for seq in assembler.lost_before_latest_repair() {
+                for seq in assembler.proven_lost() {
                     if !order.has(seq) {
                         lost_since.entry(seq).or_insert(now);
                     }
@@ -689,29 +732,11 @@ async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: D
     const KEY_BACKSPACE: u32 = 14;
     for i in 0..count {
         let evdev = if i % 2 == 0 { KEY_A } else { KEY_BACKSPACE };
-        let sent = Instant::now();
-        let seq = input.send(ViewerMsg::Key { window, evdev, pressed: true });
-        shared.probe.lock().unwrap().pending.insert(seq, (window, sent));
+        input.send_timed(window, ViewerMsg::Key { window, evdev, pressed: true });
         input.send(ViewerMsg::Key { window, evdev, pressed: false });
         tokio::time::sleep(interval).await;
     }
     tokio::time::sleep(DRAIN).await;
-
-    let mut probe = shared.probe.lock().unwrap();
-    let missed = probe.pending.len();
-    let mut samples = std::mem::take(&mut probe.samples);
-    samples.sort();
-    let pct = |p: f64| samples.get(((samples.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or_default();
-    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    let stall_threshold = pct(0.50) + Duration::from_millis(50);
-    let stalls = samples.iter().filter(|&&s| s > stall_threshold).count();
-    info!(
-        "probe: {} samples, {missed} missed, {stalls} stalls (>p50+50ms) | p50 {:.1} ms | p95 {:.1} ms | p99 {:.1} ms | max {:.1} ms",
-        samples.len(),
-        ms(pct(0.50)),
-        ms(pct(0.95)),
-        ms(pct(0.99)),
-        ms(samples.last().copied().unwrap_or_default()),
-    );
+    info!("probe: {}", input.latency_summary());
     Ok(())
 }

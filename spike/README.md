@@ -15,6 +15,7 @@ This code exists to answer one question: **does remote GUI with per-window encod
 | `scripts/codec-bench.sh` | Bandwidth, frame rate, encode/decode time and CPU per codec, on scrolling text and real video (`NET="..."` adds netsim). |
 | `scripts/scroll-latency.sh` | Typing latency while a window scrolls or plays video, over a delayed, lossy, bursty or rate-limited link: congestion controller × backpressure × FEC. |
 | `scripts/reattach.sh` | Reattach to first full frame, cold (new viewer) and warm (reconnecting viewer), on an idle text window, a scrolling one, or video, at several RTTs. |
+| `scripts/ab-test.sh` | Blind A/B for the Stage 0 exit criterion: typing and scrolling trials in foot under hidden conditions (local, or remote at a given RTT and loss), rated by the participant, with measured key-to-frame latency. `scripts/ab-typing.sh` is its typing task. |
 | `scripts/scroll-text.sh` | The scrolling workload: about 60 varied lines a second in `foot`. |
 | `scripts/static-text.sh` | The idle workload: a screenful of syntax-highlighted code in `foot`. |
 | `scripts/netem.sh` | Kernel netem setup in a network namespace (needs root). |
@@ -54,6 +55,10 @@ RATE=3000 ./scripts/scroll-latency.sh 50 0 zstd    # typing while scrolling over
 ./scripts/reattach.sh "0 50 150" 10                    # the matrix, idle text window
 WORKLOAD=video CODECS=h264 ./scripts/reattach.sh 150   # or scroll
 
+# Blind A/B (opens windows on this desktop; about 15 minutes per person)
+./scripts/ab-test.sh alice                                         # local, lan, 50 ms and 150 ms with 1% loss
+CONDITIONS="local 150 150-1" REPS=3 ./scripts/ab-test.sh bob       # fewer conditions, more repeats
+
 # Kernel-level emulation instead (root; prints the commands to run).
 # Opens udp/4433 on the veth if ufw is active; `down` removes it again.
 sudo ./scripts/netem.sh up 150 1
@@ -67,10 +72,11 @@ Frame pacing: a window's frame callbacks fire when its stream takes the previous
 
 **Fast path** (on by default; `--no-fast-path` on host and viewer turns it off, putting everything on reliable streams).
 - *Input:* every event goes on the control stream and also twice as a QUIC datagram, 4 ms apart. The host applies each event once, in order, whichever copy arrives first.
-- *Frames:* every frame up to 256 KB goes out only as datagrams, with forward error correction. The frame is cut into K equal symbols that each fit a datagram, plus R Reed-Solomon repair symbols; any K of the K+R rebuild it. Source symbols go at once, repair symbols 4 ms later (short bursts). R is the fewest that keeps the chance of an unrecoverable frame under `--fec-target` (default 1 in 1000), using the loss rate measured from quinn's counters: at least one, 10× stricter for keyframes, starting from an assumed 2% and sized for at most 5% loss.
-- *Recovery:* the viewer NACKs a frame on its feedback stream as soon as it's provably lost (a later frame's repair symbol has arrived, so all of this frame's symbols were sent; 3 ms of slack for reordering), or after 50 ms without new symbols. The host resends it on the reliable stream, and also resends anything unacknowledged after 2×RTT + 50 ms in case every symbol was lost. The viewer reports frames that arrive behind a gap, so they aren't counted as in flight or resent.
+- *Frames:* every frame up to 256 KB goes out only as datagrams, with forward error correction. The frame is cut into K equal symbols that each fit a datagram, plus R Reed-Solomon repair symbols; any K of the K+R rebuild it. Source symbols go at once, repair symbols 4 ms later (short bursts). R is the fewest (possibly none) that keeps the chance of an unrecoverable frame under `--fec-target` (default 1 in 1000), using the loss rate measured from quinn's counters: 10× stricter for keyframes, starting from an assumed 2% (or the last session's rate) and sized for between 0.01% and 5% loss.
+- *Recovery:* the viewer NACKs a frame on its feedback stream as soon as it's provably lost (a later frame's repair symbol has arrived, so all of this frame's symbols were sent; 3 ms of slack for reordering), or after a round trip (at least 50 ms) without new symbols: a sender waiting on its congestion window can pause that long. The host resends it on the reliable stream, and also resends anything unacknowledged after 2×RTT + 50 ms in case every symbol was lost. The viewer reports frames that arrive behind a gap, so they aren't counted as in flight or resent.
 - *Congestion:* when measured loss rises above 5% the host stops using FEC and sends frames on the reliable stream, returning below 2%. Loss that high is mostly a full bottleneck queue, where repair data makes things worse.
 - Frames bigger than 256 KB (lossless video keyframes) always use the reliable stream.
+- On a clean link (measured loss at the 0.01% floor), frames of 2–10 symbols get no repairs and larger ones get one. Single-symbol frames (typically a keypress's answer) always get one: they're cheap, and often nothing follows them to prove them lost. Each symbol carries the previous frame's repair count, so a frame sent without repairs is known to be lost as soon as any symbol of a later frame arrives.
 
 **Codecs** (`--codec`, host only; the viewer follows the stream).
 - `zstd` (default) is lossless: a keyframe, then zstd of each frame XORed with the previous one. Before the XOR, the host looks for a vertical scroll by matching row hashes between the two frames, and if one explains more rows than leaving the frame in place, it XORs against the previous frame shifted by that many rows. Scrolled content then costs nothing, whatever the distance; only new rows are sent.
@@ -82,6 +88,13 @@ Frame pacing: a window's frame callbacks fire when its stream takes the previous
 - *Warm encoders:* each window's encoder outlives viewer sessions and is restarted with a keyframe on attach, so a reattach doesn't pay ~14 ms of VA-API setup again.
 - *First picture:* the host sends the window's latest frame at once, even if it's stale (apps stop drawing while no viewer is attached), and the app's fresh frame follows. When most rows changed between the two, the lossless codec sends a keyframe if that's smaller than the delta.
 - UDP sockets get 4 MB kernel buffers. The 208 KB default overflowed during a resumed window's opening burst.
+
+**Blind A/B** (`scripts/ab-test.sh`). Each trial opens a foot window with a task (copy a sentence, or scroll a few thousand lines of code in `less`) under a hidden condition, in a seeded random order: `local` runs foot natively on this desktop; `lan` and `<rtt>[-<loss>]` run it in spike-host and show it through spike-netsim in the windowed viewer. Remote windows are made indistinguishable except for latency:
+- The host takes this Hyprland session's monitor scale (`--scale`, with `wp_fractional_scale_v1`, so foot renders at exactly 1.5× and the viewer shows those pixels 1:1), keyboard layout and options, and key repeat.
+- The viewer (`--blind-app-id foot`) uses foot's app id, so the same window rules apply, plain titles and a text cursor.
+- Local trials wait as long before opening as remote ones take.
+
+After each trial the participant rates responsiveness (1–5), says whether they could work like that all day, and guesses local or remote. The viewer times every key press and scroll to the frame that shows it (`input latency:` on exit; `--exit-after-secs` ends a timed trial). The summary, printed at the end with conditions revealed, gives per task and condition the mean rating, % usable, % guessed local and the median latency, plus whether every 150 ms trial was judged usable (the exit criterion). Results go to `ab-results/<time>-<participant>.csv`.
 
 **Congestion control and backpressure.** QUIC uses BBR by default (`--congestion cubic` for quinn's default, on host and viewer). The viewer acknowledges every decoded frame on a feedback stream, and the host only takes a new frame from a window while its unacknowledged frames fit in the congestion window (`--no-backpressure` turns this off). Without it, writes return as soon as quinn has buffered the data, so on a link slower than the app, frames queue in the transport without limit instead of being skipped.
 
@@ -243,7 +256,7 @@ Typing alone (`scripts/loss-matrix.sh 150 1`, 200 presses) is unchanged with FEC
 
 **More findings:**
 
-10. **FEC removes the random-loss tail for text and scrolling, and most of it for video.** At 150 ms / 1%, scrolling has zero stalls on both codecs, typing p99 is within ~8 ms of p50, and frame gaps stay at the frame interval (zstd 24 ms p99 against 188 ms). Video goes from 12 stalls to 2: its frames are ~40 KB (K≈35), so at a 1-in-1000 target a frame needs a NACK every ~40 s. It costs 15–45% more bandwidth (fewer on big frames, more on small ones), including on a clean link, because every frame gets at least one repair symbol. Making that adaptive is a cheap next step.
+10. **FEC removes the random-loss tail for text and scrolling, and most of it for video.** At 150 ms / 1%, scrolling has zero stalls on both codecs, typing p99 is within ~8 ms of p50, and frame gaps stay at the frame interval (zstd 24 ms p99 against 188 ms). Video goes from 12 stalls to 2: its frames are ~40 KB (K≈35), so at a 1-in-1000 target a frame needs a NACK every ~40 s. It cost 15–45% more bandwidth (fewer on big frames, more on small ones), including on a clean link, because every frame got at least one repair symbol. (Since made adaptive: finding 20.)
 11. **Burst loss is only partly covered.** With 1% loss in bursts of four packets, FEC halves the zstd stalls (4 → 2) but barely helps H.264 (10 → 7). A burst of four packets lasts ~4 ms at these rates and takes out more symbols of one frame than it has repairs; each such frame costs a NACK round trip (p99 ≈ p50 + RTT). Spreading repair symbols further in time, or interleaving them across frames, trades recovery latency for burst tolerance.
 12. **FEC must not respond to congestion loss.** At a 3 Mbit/s bottleneck with a 50 ms drop-tail buffer, sizing repairs from measured loss spiralled: congestion drops raised the estimate, more repair data filled the link, and measured loss reached 55% with 100% overhead. Capping the sized-for loss at 5% wasn't enough, because frames that do get lost wait for their resend behind quinn's datagram queue. Falling back to the reliable stream when loss exceeds 5% fixed it (p50 58 ms, zero stalls). quinn's BBRv1 makes this worse: its congestion window settled at 78–119 KB on a path with a 20 KB bandwidth-delay product, so a shallow buffer overflows constantly.
 13. **Session startup now costs the most.** In the first second, BBR is still ramping up while the opening keyframe (~70 KB H.264) goes out: frame gaps up to ~120 ms, and typing during that second can stall. Steady state after that is clean. This matters for reattach, which the Stage 0 exit criteria time. (Addressed for returning viewers below: findings 15–17.)
@@ -282,7 +295,13 @@ Before these changes, at 150 ms: idle text 315 ms (zstd) and 341 ms (H.264), scr
 18. **quinn's BBR can collapse its window for an application-limited sender.** Even without loss, once BBR believes it has reached full bandwidth it sizes the window from bandwidth samples that measure our frame rate, not the path, and drops it (seen: 830 KB → 47 KB). A frame queued behind it then trips the viewer's 50 ms "no new symbols" timer, gets NACKed and resent on the stream, which explains the occasional 250–500 ms gap after a video reattach. The fix belongs in the congestion controller; meanwhile the stuck timer could take the RTT into account.
 19. **Test details that mattered.** 0-RTT failed on every third attach until sessions stayed open after their first frame: the host's new session tickets arrive at two round trips, and each 0-RTT attach uses one up (real viewers stay connected). And the 208 KB default UDP buffers overflowed during resumed bursts (kernel `RcvbufErrors`); the host, viewer and netsim now ask for 4 MB.
 
-Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling test with more than one person.
+### Adaptive FEC and the A/B harness (2026-11-27)
+
+20. **FEC now costs about 1% on a clean link, down from 40%.** Multi-symbol frames may go without repairs when measured loss is at the new 0.01% floor, and each symbol carries the previous frame's repair count, so a frame sent without repairs is known lost as soon as anything later arrives. Scrolling (zstd, 150 ms, no loss) settles at 1,446 kbit/s against 1,430 without FEC, after ~15 s while the estimate falls from its 2% start (reattaches start from the remembered rate). At 1% loss nothing changed: zero stalls for zstd and H.264 scrolling, typing p99 ≤ 161.5 ms in every direction. Single-symbol frames keep one repair: without it, typing at 1% loss got 4 stalls per 100 presses, because a session that started from a remembered clean path left keystroke frames unprotected until the slow-moving estimate caught up, and nothing followed a lost one to prove it lost.
+21. **A round-trip stuck timer was tried and reverted.** Waiting a full RTT (instead of 50 ms) before NACKing a frame whose symbols stopped arriving was meant to spare frames queued behind a shrunken congestion window after reattach. It didn't reduce those gaps (worst 500 ms), and it added 7 stalls to H.264 scrolling at 1% loss: a frame lost beyond repair holds back the next one through backpressure, so the timer is the only way out and must stay short. The reattach gaps need the fix in quinn's BBR (finding 18).
+22. **A blind test needs the remote window to match the local one in everything but latency.** On this desktop (4K at 1.5 scale, `gb` layout, 250 ms / 40 Hz repeat), the host's defaults would have given it away at a glance: text two-thirds the size, US symbols, slower key repeat, and a strip at the bottom where foot snapped an untiled window to whole character rows. The host now takes scale (with fractional scaling, so foot renders at exactly 1.5×), keymap and repeat from the viewer's desktop and tiles its windows; the viewer copies foot's app id so window rules match. Remaining tells: the remote cursor is always a text cursor, and a window can show a black margin for a frame while a resize catches up.
+
+Still to do for the Stage 0 exit criteria: run the blind A/B (`scripts/ab-test.sh`) with everyone on the team, then record the results here.
 
 ## Known limitations (deliberate for a spike)
 
@@ -302,7 +321,7 @@ Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling te
 
 1. Automatic codec choice per window: scroll-aware zstd while the content is text-like, H.264 when it's video-like (judged from delta size), with rate control from the congestion window when demand exceeds capacity.
 2. GPU colour conversion (encode from RGB surfaces, or VA-API VPP) to cut 1.5 ms from H.264 encode, then dmabuf import so GPU apps (GTK4, Firefox) run and capture becomes zero-copy.
-3. Adaptive FEC overhead: no repair symbols for multi-symbol frames on a clean link, and burst-aware spreading when measured loss is bursty (findings 10–11).
+3. Burst-aware FEC: spread or interleave repair symbols when measured loss is bursty (finding 11).
 4. quinn: stream/datagram scheduling (finding 14), BBR with shallow buffers and app-limited senders (findings 12 and 18), and careful resume in the congestion controller (finding 16), measured and taken upstream.
 5. Persist TLS session tickets (and the host's ticket keys) across viewer and host restarts, so a newly started viewer also gets 0-RTT. rustls keeps them in memory only.
 6. Blind A/B sessions with the windowed viewer.

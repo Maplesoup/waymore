@@ -44,6 +44,21 @@ struct Args {
     /// Don't limit unacknowledged frames to the congestion window.
     #[arg(long)]
     no_backpressure: bool,
+    /// Output scale offered to apps (match the viewer's monitor, e.g. 1.5).
+    #[arg(long, default_value_t = 1.0)]
+    scale: f64,
+    /// XKB keyboard layout, variant and options (match the viewer's desktop).
+    #[arg(long, default_value = "us")]
+    kb_layout: String,
+    #[arg(long, default_value = "")]
+    kb_variant: String,
+    #[arg(long)]
+    kb_options: Option<String>,
+    /// Key repeat delay in ms and rate per second.
+    #[arg(long, default_value_t = 200)]
+    repeat_delay: i32,
+    #[arg(long, default_value_t = 25)]
+    repeat_rate: i32,
     /// Command to launch inside the session, e.g. `-- foot`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -71,5 +86,13 @@ fn main() -> Result<()> {
         backpressure: !args.no_backpressure,
     };
     net::spawn(config, from_compositor, to_compositor);
-    compositor::run(to_net, from_net, args.command)
+    let options = compositor::Options {
+        scale: args.scale,
+        kb_layout: args.kb_layout,
+        kb_variant: args.kb_variant,
+        kb_options: args.kb_options.filter(|o| !o.is_empty()),
+        repeat_delay: args.repeat_delay,
+        repeat_rate: args.repeat_rate,
+    };
+    compositor::run(to_net, from_net, args.command, options)
 }
