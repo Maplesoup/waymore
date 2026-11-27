@@ -41,6 +41,12 @@ struct RemoteWindow {
     /// How this window's scrolling is predicted, and rows remembered for it.
     mode: ScrollMode,
     rows: RowCache,
+    /// Nothing is presented until a frame fits the window (or a second has
+    /// passed): on Wayland a window appears with its first buffer, so it then
+    /// appears once, filled, like a local app does, instead of showing the
+    /// app's start-up size with black around it until the resize round trip.
+    presented: bool,
+    opened: std::time::Instant,
 }
 
 impl RemoteWindow {
@@ -69,8 +75,16 @@ impl RemoteWindow {
         if let Err(e) = self.surface.resize(w, h) {
             return warn!("surface resize: {e}");
         }
-        let Ok(mut buffer) = self.surface.buffer_mut() else { return };
         let (bw, bh) = (size.width as usize, size.height as usize);
+        if !self.presented {
+            // Within a few pixels: sizes round through logical pixels at fractional scales.
+            let fits = self.frame.as_ref().is_some_and(|(fw, fh, _)| (*fw as i64 - bw as i64).abs() <= 2 && (*fh as i64 - bh as i64).abs() <= 2);
+            if !fits && self.opened.elapsed() < std::time::Duration::from_secs(1) {
+                return;
+            }
+            self.presented = true;
+        }
+        let Ok(mut buffer) = self.surface.buffer_mut() else { return };
         // The host frame may lag a resize by a frame or two: blit top-left,
         // clipped, and clear only the uncovered margins.
         let (fw, fh) = self.frame.as_ref().map_or((0, 0), |(fw, fh, _)| (*fw as usize, *fh as usize));
@@ -223,6 +237,8 @@ impl Ui {
             scroll: ScrollPredictor::default(),
             mode,
             rows: RowCache::default(),
+            presented: false,
+            opened: std::time::Instant::now(),
         };
         self.windows.insert(id, rw);
     }

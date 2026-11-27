@@ -406,6 +406,7 @@ Fifth session, scrolling only, same conditions as the fourth. Raw data: `ab-resu
 | 150 ms, 1% loss, remember | 5, 5 | 2/2 | 2/2 | 167 ms (261) | 462 / 11 |
 
 41. **With the region and jump fixes, every trial scored 5 and was taken for local, predicted or not.** The artifact from finding 40 is gone, and remember no longer gives itself away (in the previous two sessions it scored 3, 4, 4, 4 and was always spotted). 2% of notches were mispredicted, and confirmation kept those from showing. At 150 ms, scrolling with 1% loss is indistinguishable from local for this participant either way; remember earns its place by making scrolling back instant, at no visible cost, which supports keeping it as the default.
+42. **Start-up gave remote windows away.** A remote window appeared showing the app's start-up size (1280×800) in the corner of its tile with black around it, then filled the tile a round trip later, after the viewer's resize reached the app. A local app never shows that: on Wayland a window appears with its first buffer, drawn at the size the compositor already offered. The viewer now presents nothing until a frame fits the window (within 2 px, for rounding at fractional scales; or after a second, as a fallback), so a remote window appears once, filled, a round trip later than it otherwise would. This relies on the compositor offering the tile size before the window appears, which Hyprland does.
 
 ## Known limitations (deliberate for a spike)
 
