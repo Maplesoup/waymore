@@ -105,22 +105,12 @@ cat <<INTRO
 
 INTRO
 
-# How long remote windows take to appear after Enter (ms), per task, so local
-# windows can be held back the same. The host is started before the prompt
-# but launches the app only when the viewer attaches, so on Enter both kinds
-# of trial visibly start the app; the remote one also connects and makes a
-# resize round trip. Local trials wait the remote median less the app's own
-# start-up (it's part of both).
-declare -A APPEARED=()
-declare -A STARTUP_MS=([typing]=150 [scrolling]=150 [browser]=1200)
-local_delay() { # local_delay <task>
-  python3 - "${STARTUP_MS[$1]}" ${APPEARED[$1]:-} <<'PY'
-import statistics, sys
-startup, times = int(sys.argv[1]), [int(t) for t in sys.argv[2:]]
-# Before any remote trial of this task: a guess.
-print(max(0.0, (statistics.median(times) if times else startup + 450) - startup) / 1000)
-PY
-}
+# No masking: local apps open the moment Enter is pressed. Remote apps open
+# later (connect, launch, resize round trip, first frame); that difference is
+# real, so it's recorded (appeared_ms), not hidden. The host is started before
+# the prompt because a real session host is always running, but it launches
+# the app only when the viewer attaches, which is when a real remote launch
+# request would arrive.
 
 ask() { # ask <prompt> <regex> -> REPLY
   while :; do
@@ -155,7 +145,7 @@ for i in "${!TRIALS[@]}"; do
   net=$cond
   if [[ $cond != local && $cond == *p ]]; then net=${cond%p}; viewer_flags+=(--predict); fi
   if [[ $cond != local ]]; then
-    # Start the session while the participant reads: Enter only attaches.
+    # The session host is always running in a real setup; the app starts on attach.
     rtt=0 loss=0
     if [[ $net != lan ]]; then rtt=${net%%-*}; [[ $net == *-* ]] && loss=${net#*-}; fi
     "$BIN/spike-host" "${host_flags[@]}" --launch-on-attach -- "${app[@]}" >"$WORK/host.log" 2>&1 &
@@ -168,7 +158,6 @@ for i in "${!TRIALS[@]}"; do
   started=$(date +%s.%N)
   if [[ $cond == local ]]; then
     [[ $AB_DRY == 1 ]] && { echo "  (dry run: skipping the local window)"; } || {
-      sleep "$(local_delay "$task")" # as long as remote windows take to appear
       timeout "$TRIAL_SECS" "${app[@]}" >/dev/null 2>&1 || true
     }
   else
@@ -180,7 +169,6 @@ for i in "${!TRIALS[@]}"; do
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "input latency: .*" | sed 's/^input latency: //' || true)
       scrolling=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "scroll latency: .*" | sed 's/^scroll latency: //' || true)
       appeared=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "window presented [0-9]+ ms" | head -1 | grep -oE "[0-9]+" || true)
-      [[ -n $appeared ]] && APPEARED[$task]="${APPEARED[$task]:-} $appeared"
       prediction=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "prediction: .*" || true)
     fi
     stop_trial
