@@ -2427,6 +2427,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "spike-proto",
  "tokio",
 ]
 
@@ -2441,7 +2442,9 @@ dependencies = [
  "quinn",
  "reed-solomon-simd",
  "serde",
+ "socket2",
  "tokio",
+ "tracing",
  "zstd",
 ]
 

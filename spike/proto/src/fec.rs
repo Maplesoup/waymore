@@ -84,6 +84,11 @@ impl Default for LossEstimate {
 }
 
 impl LossEstimate {
+    /// Starts from a loss rate measured earlier on this path.
+    pub fn starting_at(rate: f64) -> Self {
+        Self { last: None, rate: rate.clamp(LOSS_FLOOR, MAX_FEC_LOSS) }
+    }
+
     pub fn update(&mut self, stats: &quinn::ConnectionStats) -> f64 {
         let now = (stats.path.lost_packets, stats.path.sent_packets);
         match self.last {

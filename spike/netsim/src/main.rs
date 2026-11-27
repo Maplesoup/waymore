@@ -137,8 +137,10 @@ fn spawn_queue(sock: Arc<UdpSocket>) -> mpsc::UnboundedSender<Queued> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let client_side = Arc::new(UdpSocket::bind(args.listen).await?);
-    let upstream_side = Arc::new(UdpSocket::bind(if args.upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?);
+    // Big kernel buffers, so the proxy itself doesn't drop bursts.
+    let client_side = Arc::new(UdpSocket::from_std(spike_proto::udp_socket(args.listen)?)?);
+    let upstream_bind = if args.upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let upstream_side = Arc::new(UdpSocket::from_std(spike_proto::udp_socket(upstream_bind.parse()?)?)?);
     upstream_side.connect(args.upstream).await?;
     let (loss_up, loss_down) = (args.loss_up_pct.unwrap_or(args.loss_pct), args.loss_down_pct.unwrap_or(args.loss_pct));
     let link = |loss_pct: f64, seed: u64| {

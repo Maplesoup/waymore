@@ -131,9 +131,27 @@ impl Codec {
 }
 
 pub fn transport_config(congestion: Congestion) -> quinn::TransportConfig {
+    transport_config_with_window(congestion, None)
+}
+
+/// [`transport_config`] with the congestion controller's initial window set
+/// (bytes), for resuming a path whose capacity was measured before.
+pub fn transport_config_with_window(congestion: Congestion, initial_window: Option<u64>) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    if let Congestion::Bbr = congestion {
-        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    match (congestion, initial_window) {
+        (Congestion::Bbr, window) => {
+            let mut bbr = quinn::congestion::BbrConfig::default();
+            if let Some(window) = window {
+                bbr.initial_window(window);
+            }
+            t.congestion_controller_factory(Arc::new(bbr));
+        }
+        (Congestion::Cubic, Some(window)) => {
+            let mut cubic = quinn::congestion::CubicConfig::default();
+            cubic.initial_window(window);
+            t.congestion_controller_factory(Arc::new(cubic));
+        }
+        (Congestion::Cubic, None) => {}
     }
     t.max_concurrent_uni_streams(1024u32.into())
         .keep_alive_interval(Some(Duration::from_secs(2)))
@@ -338,7 +356,9 @@ impl Encoder {
 
     /// Frames must be tightly packed BGRX (stride = width * 4), and `prev` must
     /// be the frame passed to the previous call. A delta is used when `prev`
-    /// has the same size, otherwise a keyframe.
+    /// has the same size, otherwise a keyframe. When most rows changed (the
+    /// content was replaced, not edited or scrolled), the XOR delta is mostly
+    /// noise and can come out bigger than a keyframe, so both are tried.
     pub fn encode(&mut self, frame: &[u8], prev: Option<&[u8]>, width: u32) -> Result<(Codec, Vec<u8>)> {
         let stride = width as usize * 4;
         ensure!(stride > 0 && frame.len().is_multiple_of(stride), "frame is not whole rows of {width} pixels");
@@ -355,7 +375,13 @@ impl Encoder {
                         *d = a ^ b;
                     }
                 }
-                (Codec::ZstdDelta { scroll }, self.zstd.compress(&self.scratch)?)
+                let delta = self.zstd.compress(&self.scratch)?;
+                let matching = (0..height).filter(|&y| self.hashes[y] == self.prev_hashes[source_row(y, scroll, height)]).count();
+                if matching < height / 2 && let key = self.zstd.compress(frame)? && key.len() < delta.len() {
+                    (Codec::ZstdKey, key)
+                } else {
+                    (Codec::ZstdDelta { scroll }, delta)
+                }
             }
             _ => (Codec::ZstdKey, self.zstd.compress(frame)?),
         };
@@ -457,6 +483,26 @@ mod tests {
     }
 
     #[test]
+    fn replaced_content_falls_back_to_a_keyframe() {
+        let (w, h) = (64u32, 64u32);
+        let len = (w * h * 4) as usize;
+        // Noise, then a flat colour: the XOR delta is all noise, the keyframe tiny.
+        let mut x = 1u32;
+        let noise: Vec<u8> = (0..len).map(|_| { x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345); (x >> 16) as u8 }).collect();
+        let flat = vec![0x40u8; len];
+        let mut enc = Encoder::new(1).unwrap();
+        let mut dec = Decoder::default();
+        let (codec, payload) = enc.encode(&noise, None, w).unwrap();
+        dec.decode(&header(0, codec, w, h, payload.len()), &payload).unwrap();
+        let (codec, payload) = enc.encode(&flat, Some(&noise), w).unwrap();
+        assert_eq!(codec, Codec::ZstdKey);
+        assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &flat[..]);
+        // And deltas resume against the keyframe.
+        let (codec, _) = enc.encode(&flat, Some(&flat), w).unwrap();
+        assert_eq!(codec, Codec::ZstdDelta { scroll: 0 });
+    }
+
+    #[test]
     fn frame_datagram_borrows_payload() {
         let payload = vec![7u8; 300];
         let datagram = to_datagram(&(header(9, Codec::ZstdDelta { scroll: 0 }, 1, 1, payload.len()), &payload[..])).unwrap();
@@ -472,4 +518,32 @@ mod tests {
         assert!(r.push(2, 'b').is_empty(), "duplicate dropped");
         assert_eq!(r.push(3, 'c'), vec![(3, 'c')]);
     }
+}
+
+/// Socket buffer size asked for; Linux caps it at `net.core.rmem_max` /
+/// `wmem_max` (often 4 MB, sometimes only 208 KB).
+pub const SOCKET_BUFFER: usize = 4 << 20;
+
+/// A UDP socket with big kernel buffers. With the 208 KB default, a burst at
+/// the start of a session (a keyframe plus the frames behind it, sent within
+/// a resumed congestion window) overflows the receiver's buffer and the
+/// kernel drops packets (`RcvbufErrors` in /proc/net/snmp).
+pub fn udp_socket(bind: std::net::SocketAddr) -> Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    // Best effort: the kernel clamps to its maximum rather than failing.
+    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
+    socket.bind(&bind.into()).with_context(|| format!("binding {bind}"))?;
+    socket.set_nonblocking(true)?;
+    let (recv, send) = (socket.recv_buffer_size()?, socket.send_buffer_size()?);
+    if recv < SOCKET_BUFFER {
+        tracing::warn!(recv, send, "UDP socket buffers capped by the kernel (raise net.core.rmem_max / wmem_max)");
+    }
+    Ok(socket.into())
+}
+
+/// A quinn endpoint on a [`udp_socket`].
+pub fn endpoint(bind: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
+    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), server, udp_socket(bind)?, Arc::new(quinn::TokioRuntime))?)
 }

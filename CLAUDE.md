@@ -2,7 +2,7 @@
 
 Working name (no codename yet) for a persistent, reattachable GUI session system written in Rust. Think tmux/Rex for graphical apps: apps run in an always-on **session host**; any number of **viewers** (Linux shell, Windows, macOS, browser, mobile) attach and detach, locally or over the internet. The end goal is a Linux desktop with **no Wayland in its core**, reached in stages.
 
-Status: **Stage 0 spike in progress** (throwaway, in `spike/`; see `spike/README.md` for how to run it, results so far and next steps). Working: Smithay headless host, per-window lossless scroll-aware codec and VA-API H.264, quinn QUIC with BBR, frame-ack backpressure, Reed-Solomon FEC on datagram frames with NACK resends (and duplicated input datagrams), winit viewer, latency probe, netsim proxy with loss, burst loss and bandwidth limits. Next: reattach/startup timing, automatic per-window codec choice with rate control, adaptive FEC overhead, blind A/B with the windowed viewer.
+Status: **Stage 0 spike in progress** (throwaway, in `spike/`; see `spike/README.md` for how to run it, results so far and next steps). Working: Smithay headless host, per-window lossless scroll-aware codec and VA-API H.264, quinn QUIC with BBR, frame-ack backpressure, Reed-Solomon FEC on datagram frames with NACK resends (and duplicated input datagrams), 0-RTT reattach with remembered path state and warm encoders (reattach within budget: ≤ 23 ms LAN, ≤ 211 ms warm / 357 ms cold at 150 ms RTT), winit viewer, latency and reattach probes, netsim proxy with loss, burst loss and bandwidth limits. Next: automatic per-window codec choice with rate control, adaptive FEC overhead, quinn upstream work (BBR, careful resume, datagram scheduling), blind A/B with the windowed viewer.
 
 ## Read these first
 

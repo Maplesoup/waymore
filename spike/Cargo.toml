@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = "0.14"
+socket2 = "0.6"
 spike-proto = { path = "proto" }
 spike-video = { path = "video" }
 

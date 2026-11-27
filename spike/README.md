@@ -14,7 +14,9 @@ This code exists to answer one question: **does remote GUI with per-window encod
 | `scripts/loss-matrix.sh` | Typing latency under loss, fast path off vs on, per direction (unprivileged). `CODEC=h264` for H.264. |
 | `scripts/codec-bench.sh` | Bandwidth, frame rate, encode/decode time and CPU per codec, on scrolling text and real video (`NET="..."` adds netsim). |
 | `scripts/scroll-latency.sh` | Typing latency while a window scrolls or plays video, over a delayed, lossy, bursty or rate-limited link: congestion controller × backpressure × FEC. |
+| `scripts/reattach.sh` | Reattach to first full frame, cold (new viewer) and warm (reconnecting viewer), on an idle text window, a scrolling one, or video, at several RTTs. |
 | `scripts/scroll-text.sh` | The scrolling workload: about 60 varied lines a second in `foot`. |
+| `scripts/static-text.sh` | The idle workload: a screenful of syntax-highlighted code in `foot`. |
 | `scripts/netem.sh` | Kernel netem setup in a network namespace (needs root). |
 
 ## Run it
@@ -46,6 +48,12 @@ cargo build --release
 ./scripts/codec-bench.sh 15 22                     # scroll and video, zstd vs h264
 RATE=3000 ./scripts/scroll-latency.sh 50 0 zstd    # typing while scrolling over a 3 Mbit/s link
 
+# Reattach 20 times (headless) and report time to first full frame
+./target/release/spike-viewer --reattach 20            # warm: keeps TLS tickets (0-RTT)
+./target/release/spike-viewer --reattach 20 --cold     # a fresh viewer each time
+./scripts/reattach.sh "0 50 150" 10                    # the matrix, idle text window
+WORKLOAD=video CODECS=h264 ./scripts/reattach.sh 150   # or scroll
+
 # Kernel-level emulation instead (root; prints the commands to run).
 # Opens udp/4433 on the veth if ufw is active; `down` removes it again.
 sudo ./scripts/netem.sh up 150 1
@@ -67,6 +75,13 @@ Frame pacing: a window's frame callbacks fire when its stream takes the previous
 **Codecs** (`--codec`, host only; the viewer follows the stream).
 - `zstd` (default) is lossless: a keyframe, then zstd of each frame XORed with the previous one. Before the XOR, the host looks for a vertical scroll by matching row hashes between the two frames, and if one explains more rows than leaving the frame in place, it XORs against the previous frame shifted by that many rows. Scrolled content then costs nothing, whatever the distance; only new rows are sent.
 - `h264` is VA-API hardware H.264, constant QP (`--h264-qp`, default 22), High profile, no B-frames, keyframes only when a stream starts or the window size changes. BGRX is converted to NV12 with swscale on the CPU, then uploaded. The viewer decodes with libavcodec in software.
+
+**Attach and reattach.**
+- *0-RTT:* a viewer that connected before keeps the host's TLS session tickets and address-validation tokens. It sends its Hello as 0-RTT data in the first packet, and the host starts serving as soon as the Hello arrives, so windows go out as 0.5-RTT data. A returning viewer sees its windows one round trip sooner. Input waits for the handshake to finish, because 0-RTT data can be replayed. A newly started viewer has no ticket and takes two round trips (handshake, then Hello).
+- *Path memory:* the host remembers each viewer address's last RTT, loss rate and congestion window. A new session from that address starts with that RTT (not quinn's 333 ms default), half that window (careful resume's rule, never below quinn's 240 KB default or above 4 MB), and that loss rate for sizing FEC.
+- *Warm encoders:* each window's encoder outlives viewer sessions and is restarted with a keyframe on attach, so a reattach doesn't pay ~14 ms of VA-API setup again.
+- *First picture:* the host sends the window's latest frame at once, even if it's stale (apps stop drawing while no viewer is attached), and the app's fresh frame follows. When most rows changed between the two, the lossless codec sends a keyframe if that's smaller than the delta.
+- UDP sockets get 4 MB kernel buffers. The 208 KB default overflowed during a resumed window's opening burst.
 
 **Congestion control and backpressure.** QUIC uses BBR by default (`--congestion cubic` for quinn's default, on host and viewer). The viewer acknowledges every decoded frame on a feedback stream, and the host only takes a new frame from a window while its unacknowledged frames fit in the congestion window (`--no-backpressure` turns this off). Without it, writes return as soon as quinn has buffered the data, so on a link slower than the app, frames queue in the transport without limit instead of being skipped.
 
@@ -231,10 +246,43 @@ Typing alone (`scripts/loss-matrix.sh 150 1`, 200 presses) is unchanged with FEC
 10. **FEC removes the random-loss tail for text and scrolling, and most of it for video.** At 150 ms / 1%, scrolling has zero stalls on both codecs, typing p99 is within ~8 ms of p50, and frame gaps stay at the frame interval (zstd 24 ms p99 against 188 ms). Video goes from 12 stalls to 2: its frames are ~40 KB (K≈35), so at a 1-in-1000 target a frame needs a NACK every ~40 s. It costs 15–45% more bandwidth (fewer on big frames, more on small ones), including on a clean link, because every frame gets at least one repair symbol. Making that adaptive is a cheap next step.
 11. **Burst loss is only partly covered.** With 1% loss in bursts of four packets, FEC halves the zstd stalls (4 → 2) but barely helps H.264 (10 → 7). A burst of four packets lasts ~4 ms at these rates and takes out more symbols of one frame than it has repairs; each such frame costs a NACK round trip (p99 ≈ p50 + RTT). Spreading repair symbols further in time, or interleaving them across frames, trades recovery latency for burst tolerance.
 12. **FEC must not respond to congestion loss.** At a 3 Mbit/s bottleneck with a 50 ms drop-tail buffer, sizing repairs from measured loss spiralled: congestion drops raised the estimate, more repair data filled the link, and measured loss reached 55% with 100% overhead. Capping the sized-for loss at 5% wasn't enough, because frames that do get lost wait for their resend behind quinn's datagram queue. Falling back to the reliable stream when loss exceeds 5% fixed it (p50 58 ms, zero stalls). quinn's BBRv1 makes this worse: its congestion window settled at 78–119 KB on a path with a 20 KB bandwidth-delay product, so a shallow buffer overflows constantly.
-13. **Session startup now costs the most.** In the first second, BBR is still ramping up while the opening keyframe (~70 KB H.264) goes out: frame gaps up to ~120 ms, and typing during that second can stall. Steady state after that is clean. This matters for reattach, which the Stage 0 exit criteria time.
+13. **Session startup now costs the most.** In the first second, BBR is still ramping up while the opening keyframe (~70 KB H.264) goes out: frame gaps up to ~120 ms, and typing during that second can stall. Steady state after that is clean. This matters for reattach, which the Stage 0 exit criteria time. (Addressed for returning viewers below: findings 15–17.)
 14. **quinn sends every queued datagram before any stream data.** A NACK resend on the stream waits for the whole datagram backlog (one took 229 ms instead of ~75 ms). Limiting our own datagram backlog fought BBR's pacing and made things worse, so the right fix is in quinn: a way to schedule stream data alongside datagrams.
 
-Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling test with more than one person, and reattach-to-first-frame timing (finding 13).
+### Reattach (2026-11-27)
+
+`scripts/reattach.sh "0 50 150" 10`: one viewer attaches 10 times to a 1280×800 window, each time until the window has a decoded frame, then stays a second. "Cold" is a new viewer each time (full handshake); "warm" keeps its TLS session (0-RTT; the first attach, which has no ticket yet, is left out). The host remembers the address's path from the previous attach in both cases, except before the first one. Full frame is p50 (max) ms from starting to connect; gap is the worst gap between frames in the second after it, p50 (max) over attaches. Budget: ≤ 300 ms LAN, ≤ 1 s at 150 ms RTT.
+
+| Window | Codec | RTT | Cold: full frame | Warm: full frame | Warm: gap after |
+| --- | --- | --- | --- | --- | --- |
+| Idle text (24 KB key) | zstd | 0 | 4.0 (9.7) | 3.5 (4.5) | idle |
+| | | 50 | 111.7 (114.9) | 58.7 (60.6) | idle |
+| | | 150 | 314.3 (316.6) | 167.4 (169.3) | idle |
+| Idle text (29 KB key) | h264 | 0 | 12.0 (43.2) | 11.4 (12.9) | idle |
+| | | 150 | 327.9 (356.7) | 169.8 (176.4) | idle |
+| Scrolling (62 KB key) | zstd | 0 | 4.9 (9.9) | 4.1 (4.6) | 18.9 (19.1) |
+| | | 50 | 117.2 (119.1) | 64.2 (65.6) | 18.9 (19.5) |
+| | | 150 | 329.7 (333.9) | 175.4 (178.7) | 23.8 (28.6) |
+| Scrolling (157 KB key) | h264 | 0 | 23.1 (43.7) | 21.8 (22.9) | 19.7 (21.0) |
+| | | 50 | 136.0 (148.4) | 81.7 (84.2) | 19.8 (21.7) |
+| | | 150 | 356.2 (377.2) | 203.5 (209.8) | 20.2 (25.2) |
+| Video, 30 fps (~155 KB key) | h264 | 0 | 18.7 (52.0) | 18.8 (22.0) | 44.8 (80.2) |
+| | | 50 | 128.8 (317.2) | 74.5 (81.3) | 44.8 (84.4) |
+| | | 150 | 357.3 (442.7) | 210.5 (248.6) | 52.1 (356.4) |
+
+At 150 ms with 1% random loss: idle text 315 / 168 ms (zstd) and 329 / 173 ms (H.264) cold / warm; video 416 (1,022) / 209 (238) ms, with gaps afterwards of 155 (396) ms cold and 101 (685) ms warm.
+
+Before these changes, at 150 ms: idle text 315 ms (zstd) and 341 ms (H.264), scrolling H.264 416 ms cold and 471 ms warm with gaps of 196–280 ms after attach, video 410–457 ms. A 0-RTT attach was then slower than a cold one, because its first frames were paced as if the RTT were 333 ms.
+
+**More findings:**
+
+15. **Reattach is within budget everywhere, and round trips are most of it.** The worst p50 is 357 ms at 150 ms RTT for a new viewer and 211 ms for a returning one, against 1 s; on a LAN it's 4–23 ms against 300 ms. A new viewer needs two round trips before the first byte of a frame (handshake, then Hello); 0-RTT makes it one. What's left is transfer (~20 ms for a 60 KB keyframe, ~50 ms for 155 KB at 150 ms), H.264 encode (4–7 ms with a warm encoder; ~14 ms more without), and decode. The one miss is the very first attach with video under 1% loss (1,022 ms): no path memory yet, and a lost keyframe symbol costs a NACK round trip.
+16. **A resumed connection must also resume its path state.** A 0-RTT attach sends its first frames before the handshake has measured the RTT, so quinn paced them at its 333 ms default; and BBR's fixed 240 KB initial window couldn't hold a 160 KB H.264 keyframe plus the frames behind it, so backpressure waited a round trip for acks. Starting from the last session's RTT and half its window (careful resume's rule) took H.264 scrolling at 150 ms from 471 to 203 ms and its worst gap after attach from ~200 to 20 ms. The real host should key this by device and validate it, as careful resume does.
+17. **The first picture should be the stale one, but the next must not be a delta against it.** Apps stop drawing while detached, so the host's latest frame is old; sending it at once gives a picture in one transfer. The app's fresh frame then differs in most rows, and its XOR delta (178 KB) was nearly three times a keyframe (62 KB). Trying a keyframe whenever most rows changed fixed it. H.264 handles this itself.
+18. **quinn's BBR can collapse its window for an application-limited sender.** Even without loss, once BBR believes it has reached full bandwidth it sizes the window from bandwidth samples that measure our frame rate, not the path, and drops it (seen: 830 KB → 47 KB). A frame queued behind it then trips the viewer's 50 ms "no new symbols" timer, gets NACKed and resent on the stream, which explains the occasional 250–500 ms gap after a video reattach. The fix belongs in the congestion controller; meanwhile the stuck timer could take the RTT into account.
+19. **Test details that mattered.** 0-RTT failed on every third attach until sessions stayed open after their first frame: the host's new session tickets arrive at two round trips, and each 0-RTT attach uses one up (real viewers stay connected). And the 208 KB default UDP buffers overflowed during resumed bursts (kernel `RcvbufErrors`); the host, viewer and netsim now ask for 4 MB.
+
+Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling test with more than one person.
 
 ## Known limitations (deliberate for a spike)
 
@@ -247,13 +295,14 @@ Still to do for the Stage 0 exit criteria: the blind A/B typing and scrolling te
 - One viewer at a time; a new viewer replaces the old one.
 - Raw evdev key codes, Linux viewers only. Stage 1 uses W3C key codes.
 - No clipboard, cursor shapes, IME or scaling beyond 1:1.
-- Security is only a per-run self-signed certificate that the viewer pins. There's no device authentication.
+- Security is only a per-run self-signed certificate that the viewer pins. There's no device authentication. The host serves a 0-RTT Hello before the handshake finishes; with device auth, that's only safe because a resumed session carries the earlier authentication.
+- Path memory is keyed by IP address and trusted without checking that the path still matches.
 
 ## Next steps
 
-1. Reattach-to-first-frame timing, and a faster startup (finding 13): send the first keyframe at lower quality and refine it, or start from a larger initial congestion window.
-2. Automatic codec choice per window: scroll-aware zstd while the content is text-like, H.264 when it's video-like (judged from delta size), with rate control from the congestion window when demand exceeds capacity.
-3. GPU colour conversion (encode from RGB surfaces, or VA-API VPP) to cut 1.5 ms from H.264 encode, then dmabuf import so GPU apps (GTK4, Firefox) run and capture becomes zero-copy.
-4. Adaptive FEC overhead: no repair symbols for multi-symbol frames on a clean link, and burst-aware spreading when measured loss is bursty (findings 10–11).
-5. quinn: stream/datagram scheduling (finding 14) and BBR's behaviour with shallow buffers (finding 12), measured and taken upstream.
+1. Automatic codec choice per window: scroll-aware zstd while the content is text-like, H.264 when it's video-like (judged from delta size), with rate control from the congestion window when demand exceeds capacity.
+2. GPU colour conversion (encode from RGB surfaces, or VA-API VPP) to cut 1.5 ms from H.264 encode, then dmabuf import so GPU apps (GTK4, Firefox) run and capture becomes zero-copy.
+3. Adaptive FEC overhead: no repair symbols for multi-symbol frames on a clean link, and burst-aware spreading when measured loss is bursty (findings 10–11).
+4. quinn: stream/datagram scheduling (finding 14), BBR with shallow buffers and app-limited senders (findings 12 and 18), and careful resume in the congestion controller (finding 16), measured and taken upstream.
+5. Persist TLS session tickets (and the host's ticket keys) across viewer and host restarts, so a newly started viewer also gets 0-RTT. rustls keeps them in memory only.
 6. Blind A/B sessions with the windowed viewer.

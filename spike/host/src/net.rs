@@ -2,8 +2,9 @@
 //! unidirectional stream per window. Runs on its own tokio runtime thread.
 
 use std::{
+    future::Future,
     collections::{BTreeMap, HashMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -49,23 +50,62 @@ pub enum NetEvent {
 
 type FrameSlot = watch::Receiver<Option<Arc<RawFrame>>>;
 
+/// A window's encoder, kept between viewer sessions so a reattach doesn't pay
+/// for encoder setup again (~14 ms for VA-API H.264). A session's stream task
+/// takes it out and puts it back when it ends.
+type EncoderSlot = Arc<Mutex<Option<WindowEncoder>>>;
+
 struct WindowEntry {
     title: String,
     app_id: String,
     /// Latest frame only: a slow link skips stale frames instead of queueing them.
     frames: watch::Sender<Option<Arc<RawFrame>>>,
+    encoder: EncoderSlot,
 }
 
 enum ViewerEvent {
     Msg(HostMsg),
-    StreamWindow(WindowId, FrameSlot),
+    StreamWindow(WindowId, FrameSlot, EncoderSlot),
 }
 
 #[derive(Default)]
 struct Hub {
     windows: BTreeMap<WindowId, WindowEntry>,
     viewer: Option<mpsc::UnboundedSender<ViewerEvent>>,
+    /// What the last session from each address measured about its path.
+    paths: HashMap<IpAddr, PathMemory>,
 }
+
+/// Path state carried from one session to the next session from the same
+/// address, a simple form of careful resume
+/// (draft-ietf-tsvwg-careful-resume). A 0-RTT attach sends its first frames
+/// before the handshake has measured the RTT; without this, quinn paces them
+/// as if the RTT were 333 ms (RFC 9002's default), about 0.9 MB/s. The loss
+/// rate seeds FEC so the first frames get the repairs the path needs.
+/// (Spike: keyed by address; the real host keys it by device and checks that
+/// the RTT it measures still matches before trusting it.)
+///
+/// The congestion window resumes at half what the last session ended with
+/// (careful resume's rule), never below quinn's default or above
+/// [`MAX_RESUMED_WINDOW`]. Without it, a reattach's keyframe plus the frames
+/// behind it overflow BBR's fixed 240 KB initial window, and frame
+/// backpressure waits a round trip for acks.
+#[derive(Clone, Copy, Debug)]
+struct PathMemory {
+    rtt: Duration,
+    loss: f64,
+    cwnd: u64,
+}
+
+const MAX_RESUMED_WINDOW: u64 = 4 << 20;
+
+/// Floor for a remembered RTT used as the initial RTT, so a viewer that moved
+/// from a LAN to a slower network isn't paced at LAN speed before its first RTT
+/// sample. The congestion window still bounds the burst.
+const MIN_RESUMED_RTT: Duration = Duration::from_millis(20);
+
+/// quinn's BBR initial window (200 packets of 1200 bytes).
+const DEFAULT_INITIAL_WINDOW: u64 = 200 * 1200;
 
 /// Tells a viewer about a window and starts streaming it. `fresh` marks the
 /// current frame unseen, so a reattaching viewer gets a picture immediately.
@@ -75,7 +115,7 @@ fn announce(tx: &mpsc::UnboundedSender<ViewerEvent>, id: WindowId, entry: &Windo
     if fresh {
         slot.mark_changed();
     }
-    let _ = tx.send(ViewerEvent::StreamWindow(id, slot));
+    let _ = tx.send(ViewerEvent::StreamWindow(id, slot, entry.encoder.clone()));
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -123,7 +163,7 @@ async fn run(
     events: mpsc::UnboundedReceiver<HostEvent>,
     to_compositor: LoopSender<NetEvent>,
 ) -> Result<()> {
-    let endpoint = make_endpoint(config.listen, &config.cert_path, config.congestion)?;
+    let (endpoint, server_config) = make_endpoint(config.listen, &config.cert_path, config.congestion)?;
     info!(listen = %config.listen, cert = %config.cert_path.display(), codec = ?config.codec, fast_path = config.fast_path, congestion = ?config.congestion, backpressure = config.backpressure, "waiting for a viewer");
     let config = Arc::new(config);
     let hub = Arc::new(Mutex::new(Hub::default()));
@@ -131,8 +171,9 @@ async fn run(
 
     while let Some(incoming) = endpoint.accept().await {
         let (hub, to_compositor, config) = (hub.clone(), to_compositor.clone(), config.clone());
+        let server_config = server_config.clone();
         tokio::spawn(async move {
-            match serve(incoming, hub, to_compositor, config).await {
+            match serve(incoming, server_config, hub, to_compositor, config).await {
                 Ok(()) => info!("viewer session ended"),
                 Err(e) => info!("viewer session ended: {e:#}"),
             }
@@ -152,7 +193,7 @@ async fn dispatch(hub: Arc<Mutex<Hub>>, mut events: mpsc::UnboundedReceiver<Host
                 }
             }
             HostEvent::Window(HostMsg::WindowNew { id, title, app_id }) => {
-                let entry = WindowEntry { title, app_id, frames: watch::channel(None).0 };
+                let entry = WindowEntry { title, app_id, frames: watch::channel(None).0, encoder: EncoderSlot::default() };
                 if let Some(tx) = &hub.viewer {
                     announce(tx, id, &entry, false);
                 }
@@ -179,14 +220,41 @@ async fn dispatch(hub: Arc<Mutex<Hub>>, mut events: mpsc::UnboundedReceiver<Host
 
 async fn serve(
     incoming: quinn::Incoming,
+    server_config: quinn::ServerConfig,
     hub: Arc<Mutex<Hub>>,
     to_compositor: LoopSender<NetEvent>,
     config: Arc<Config>,
 ) -> Result<()> {
-    let conn = incoming.await?;
+    // Start serving as soon as the viewer's Hello arrives, without waiting for
+    // the handshake to finish. A viewer resuming an earlier TLS session sends
+    // Hello as 0-RTT data, so its windows go out as 0.5-RTT data and arrive one
+    // round trip sooner. That's safe to send early: only the holder of the
+    // resumed session's keys can read it. (Spike: no device auth yet; with it,
+    // the resumed session carries the earlier authentication.) A viewer that
+    // validated its address before (a NEW_TOKEN from an earlier connection)
+    // isn't held to QUIC's 3x anti-amplification limit meanwhile.
+    let validated = incoming.remote_address_validated();
+    let ip = incoming.remote_address().ip();
+    let memory = hub.lock().unwrap().paths.get(&ip).copied();
+    let connecting = match memory {
+        Some(memory) => {
+            let window = (memory.cwnd / 2).min(MAX_RESUMED_WINDOW);
+            let window = (window > DEFAULT_INITIAL_WINDOW).then_some(window);
+            let mut transport = spike_proto::transport_config_with_window(config.congestion, window);
+            transport.initial_rtt(memory.rtt.max(MIN_RESUMED_RTT));
+            let mut resumed = server_config;
+            resumed.transport_config(Arc::new(transport));
+            incoming.accept_with(Arc::new(resumed))?
+        }
+        None => incoming.accept()?,
+    };
+    let (conn, handshake) = connecting.into_0rtt().map_err(|_| anyhow::anyhow!("server 0-RTT"))?;
+    let accepted = Instant::now();
     let (mut ctl_send, mut ctl_recv) = conn.accept_bi().await?;
     let hello = read_msg::<ViewerMsg>(&mut ctl_recv).await?;
-    info!(remote = %conn.remote_address(), ?hello, "viewer attached");
+    let early = !handshake_done(handshake);
+    info!(remote = %conn.remote_address(), ?hello, early, validated, ?memory, after = ?accepted.elapsed(), "viewer attached");
+    let initial_loss = memory.map_or(fec::INITIAL_LOSS, |m| m.loss);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     {
@@ -238,13 +306,13 @@ async fn serve(
         while let Some(event) = rx.recv().await {
             match event {
                 ViewerEvent::Msg(msg) => write_msg(&mut ctl_send, &msg).await?,
-                ViewerEvent::StreamWindow(id, slot) => {
+                ViewerEvent::StreamWindow(id, slot, encoder) => {
                     let (conn, to_compositor) = (conn.clone(), to_compositor.clone());
                     let (fast_path, config) = (fast_path.clone(), config.clone());
                     let (route, feedback) = mpsc::unbounded_channel();
                     routes.lock().unwrap().insert(id, route);
                     tokio::spawn(async move {
-                        if let Err(e) = stream_window(conn, id, slot, feedback, to_compositor, fast_path, &config).await {
+                        if let Err(e) = stream_window(conn, id, slot, encoder, feedback, to_compositor, fast_path, initial_loss, &config).await {
                             warn!(window = id, "stream ended: {e:#}");
                         }
                     });
@@ -257,6 +325,15 @@ async fn serve(
     conn.close(0u32.into(), b"bye");
 
     let mut hub = hub.lock().unwrap();
+    // The whole session's loss rate, unless it was too short to measure.
+    let stats = conn.stats();
+    let loss = if stats.path.sent_packets >= 300 {
+        stats.path.lost_packets as f64 / stats.path.sent_packets as f64
+    } else {
+        initial_loss
+    };
+    hub.paths.insert(ip, PathMemory { rtt: conn.rtt(), loss, cwnd: stats.path.cwnd });
+    tracing::debug!(sent = stats.path.sent_packets, lost = stats.path.lost_packets, congestion_events = stats.path.congestion_events, cwnd = stats.path.cwnd, "session path stats");
     if hub.viewer.as_ref().is_some_and(|current| current.same_channel(&tx)) {
         hub.viewer = None;
         let _ = to_compositor.send(NetEvent::Detached);
@@ -286,8 +363,8 @@ impl Sent {
     }
 }
 
-/// Encodes and sends one window's frames. Each task owns its encoder and
-/// previous frame, so every new viewer starts from a keyframe. Taking a frame
+/// Encodes and sends one window's frames. Each task borrows the window's
+/// encoder and restarts it, so every new viewer starts from a keyframe. Taking a frame
 /// releases the app's frame callbacks, so the network paces the app.
 ///
 /// With the fast path, frames up to [`fec::MAX_FEC_FRAME`] go out only as
@@ -301,21 +378,24 @@ impl Sent {
 /// unacknowledged frames fit in the congestion window. Otherwise sends return
 /// as soon as quinn has buffered the data, and on a slow link frames queue
 /// without bound.
+#[allow(clippy::too_many_arguments)] // spike: one call site
 async fn stream_window(
     conn: quinn::Connection,
     id: WindowId,
     mut slot: FrameSlot,
+    encoder_slot: EncoderSlot,
     mut feedback: mpsc::UnboundedReceiver<Feedback>,
     to_compositor: LoopSender<NetEvent>,
     fast_path: Option<DatagramSender>,
+    initial_loss: f64,
     config: &Config,
 ) -> Result<()> {
     let mut send = conn.open_uni().await?;
-    let mut encoder = WindowEncoder::new(config)?;
+    let mut encoder = EncoderLease::take(encoder_slot, config)?;
     let mut seq = 0;
     let mut unacked: VecDeque<Sent> = VecDeque::new();
     let (mut nack_resends, mut timeout_resends) = (0u64, 0u64);
-    let mut loss = fec::LossEstimate::default();
+    let mut loss = fec::LossEstimate::starting_at(initial_loss);
     // Off while measured loss says the path is congested (see fec::MAX_FEC_LOSS).
     let mut use_fec = true;
     let mut last_log = Instant::now();
@@ -400,6 +480,7 @@ async fn stream_window(
                         Sent { header, bytes, at: Instant::now(), payload: None, received: false }
                     }
                 };
+                tracing::debug!(window = id, seq = sent.header.seq, bytes = sent.bytes, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rtt = ?stats.path.rtt, "frame sent");
                 unacked.push_back(sent);
             }
         }
@@ -409,21 +490,77 @@ async fn stream_window(
     Ok(())
 }
 
-/// One window's encoder for one viewer, so every stream starts with a keyframe.
+/// Whether the handshake has finished (without waiting for it).
+fn handshake_done(handshake: quinn::ZeroRttAccepted) -> bool {
+    let waker = std::task::Waker::noop();
+    std::pin::pin!(handshake).poll(&mut std::task::Context::from_waker(waker)).is_ready()
+}
+
+/// A window's encoder, borrowed from its slot for one viewer session and
+/// returned when the session's stream ends, however it ends.
+struct EncoderLease {
+    encoder: Option<WindowEncoder>,
+    slot: EncoderSlot,
+}
+
+impl EncoderLease {
+    /// Takes the window's encoder, or makes one if it has none (first viewer,
+    /// or another session still holds it). Either way the next frame is a keyframe.
+    fn take(slot: EncoderSlot, config: &Config) -> Result<Self> {
+        let encoder = match slot.lock().unwrap().take() {
+            Some(mut encoder) => {
+                encoder.restart();
+                encoder
+            }
+            None => WindowEncoder::new(config)?,
+        };
+        Ok(Self { encoder: Some(encoder), slot })
+    }
+}
+
+impl std::ops::Deref for EncoderLease {
+    type Target = WindowEncoder;
+    fn deref(&self) -> &WindowEncoder {
+        self.encoder.as_ref().expect("encoder present until drop")
+    }
+}
+
+impl std::ops::DerefMut for EncoderLease {
+    fn deref_mut(&mut self) -> &mut WindowEncoder {
+        self.encoder.as_mut().expect("encoder present until drop")
+    }
+}
+
+impl Drop for EncoderLease {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap() = self.encoder.take();
+    }
+}
+
+/// One window's encoder. [`WindowEncoder::restart`] makes the next frame a keyframe.
 enum WindowEncoder {
     Zstd { encoder: Encoder, prev: Option<Arc<RawFrame>> },
     /// Made on the first frame and remade whenever the window size changes.
-    H264 { options: EncoderOptions, encoder: Option<H264Encoder> },
+    H264 { options: EncoderOptions, encoder: Option<H264Encoder>, force_key: bool },
 }
 
 impl WindowEncoder {
     fn new(config: &Config) -> Result<Self> {
         Ok(match config.codec {
             VideoCodec::Zstd => Self::Zstd { encoder: Encoder::new(config.zstd_level)?, prev: None },
-            VideoCodec::H264 => {
-                Self::H264 { options: EncoderOptions { qp: config.h264_qp, device: None }, encoder: None }
-            }
+            VideoCodec::H264 => Self::H264 {
+                options: EncoderOptions { qp: config.h264_qp, device: None },
+                encoder: None,
+                force_key: false,
+            },
         })
+    }
+
+    fn restart(&mut self) {
+        match self {
+            Self::Zstd { prev, .. } => *prev = None,
+            Self::H264 { force_key, .. } => *force_key = true,
+        }
     }
 
     fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>) -> Result<(Codec, Vec<u8>)> {
@@ -433,7 +570,7 @@ impl WindowEncoder {
                 *prev = Some(raw.clone());
                 out
             }
-            Self::H264 { options, encoder } => {
+            Self::H264 { options, encoder, force_key } => {
                 let size = (raw.width, raw.height);
                 let encoder = match encoder {
                     Some(e) if e.size() == size => e,
@@ -443,14 +580,16 @@ impl WindowEncoder {
                         e
                     }
                 };
-                let (key, au) = encoder.encode(&raw.bgrx, false)?;
+                let (key, au) = encoder.encode(&raw.bgrx, std::mem::take(force_key))?;
                 Ok((if key { Codec::H264Key } else { Codec::H264Delta }, au))
             }
         }
     }
 }
 
-fn make_endpoint(listen: SocketAddr, cert_path: &Path, congestion: Congestion) -> Result<quinn::Endpoint> {
+/// The endpoint, and its server config (per-connection variants keep its TLS
+/// config, so session tickets stay valid).
+fn make_endpoint(listen: SocketAddr, cert_path: &Path, congestion: Congestion) -> Result<(quinn::Endpoint, quinn::ServerConfig)> {
     // Spike only: a fresh self-signed cert per run, pinned by the viewer. No device auth.
     let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])?;
     let cert_der: CertificateDer<'static> = certified.cert.der().clone();
@@ -462,5 +601,5 @@ fn make_endpoint(listen: SocketAddr, cert_path: &Path, congestion: Congestion) -
 
     let mut server = quinn::ServerConfig::with_single_cert(vec![cert_der], key_der.into())?;
     server.transport_config(Arc::new(spike_proto::transport_config(congestion)));
-    Ok(quinn::Endpoint::server(server, listen)?)
+    Ok((spike_proto::endpoint(listen, Some(server.clone()))?, server))
 }

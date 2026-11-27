@@ -2,6 +2,7 @@
 //!
 //!     spike-viewer                          # windowed, localhost
 //!     spike-viewer --headless --probe 100   # measure typing latency, no windows
+//!     spike-viewer --reattach 20            # measure reattach to first full frame
 
 mod net;
 mod ui;
@@ -41,6 +42,19 @@ struct Args {
     /// QUIC congestion controller for viewer -> host traffic.
     #[arg(long, value_enum, default_value = "bbr")]
     congestion: spike_proto::Congestion,
+    /// Attach N times in a row (headless), each until every window has a
+    /// decoded frame, and report reattach-to-first-full-frame times.
+    #[arg(long)]
+    reattach: Option<u32>,
+    /// Milliseconds to stay detached between reattaches.
+    #[arg(long, default_value_t = 1000)]
+    reattach_pause_ms: u64,
+    /// Milliseconds to stay attached after each full frame (measuring frame gaps meanwhile).
+    #[arg(long, default_value_t = 1000)]
+    reattach_linger_ms: u64,
+    /// Reattach as a newly started viewer would: no TLS session resumption (0-RTT) or address token.
+    #[arg(long)]
+    cold: bool,
     /// Seconds between stats lines.
     #[arg(long, default_value_t = 5)]
     stats_secs: u64,
@@ -67,6 +81,11 @@ fn main() -> Result<()> {
         ui: None,
     };
 
+    if let Some(count) = args.reattach {
+        let pause = Duration::from_millis(args.reattach_pause_ms);
+        let linger = Duration::from_millis(args.reattach_linger_ms);
+        return rt.block_on(net::measure_reattach(opts, count, pause, linger, args.cold));
+    }
     if args.headless {
         return rt.block_on(net::run(opts, input, queued));
     }

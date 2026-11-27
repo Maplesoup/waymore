@@ -72,6 +72,34 @@ pub struct Options {
     pub ui: Option<EventLoopProxy<UiEvent>>,
 }
 
+/// How long one attach took, from starting to connect.
+#[derive(Default, Clone)]
+pub struct AttachTimes {
+    /// QUIC handshake done.
+    pub connected: Option<Duration>,
+    /// Hello went out as 0-RTT data and the host accepted it.
+    pub zero_rtt: bool,
+    /// First window announced on the control stream.
+    pub announced: Option<Duration>,
+    /// First frame of the first window decoded, with its codec, size and host encode time.
+    pub first_frame: Option<(Duration, Codec, u32, Duration)>,
+    /// Every announced window has a decoded frame.
+    pub full_frame: Option<Duration>,
+    /// Frames decoded after the full frame while the session lingered, and the
+    /// longest gap between frames meanwhile (how smooth the stream starts).
+    pub frames_after: u32,
+    pub max_gap_after: Duration,
+}
+
+struct Attach {
+    started: Instant,
+    times: AttachTimes,
+    /// Windows with a decoded frame, until every window has one.
+    shown: BTreeSet<WindowId>,
+    /// When the last frame was decoded, once every window has one.
+    last: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Stats {
     frames: AtomicU64,
@@ -113,17 +141,103 @@ struct Shared {
     frame_queues: Mutex<HashMap<WindowId, mpsc::UnboundedSender<WindowInput>>>,
     /// Signalled on every decoded frame.
     frame_ready: Notify,
+    attach: Mutex<Attach>,
+    /// Signalled once every announced window has a decoded frame.
+    attached: Notify,
     /// Acks and NACKs for the host, written to the feedback stream.
     feedback: mpsc::UnboundedSender<Feedback>,
     dump: Option<PathBuf>,
     ui: Option<EventLoopProxy<UiEvent>>,
 }
 
-pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedReceiver<InputEnvelope>) -> Result<()> {
-    let (endpoint, conn) = connect(opts.connect, &opts.cert, opts.congestion).await?;
-    info!(remote = %conn.remote_address(), rtt = ?conn.rtt(), fast_path = opts.fast_path, "connected");
+pub async fn run(opts: Options, input: InputSender, queued: mpsc::UnboundedReceiver<InputEnvelope>) -> Result<()> {
+    let client = client_config(&opts.cert, opts.congestion)?;
+    session(&opts, &client, input, queued, None).await.map(drop)
+}
+
+/// Attaches `count` times in a row, each time until every window has a
+/// decoded frame, and reports how long that took. `cold` makes a fresh client
+/// config for each attach, as a newly started viewer would have (no TLS session
+/// ticket, so no 0-RTT, and no address validation token).
+///
+/// Each session stays attached for `linger` after its full frame, as a real
+/// viewer would: long enough to get the host's new session tickets (each
+/// 0-RTT attach uses one up), and to see how smoothly frames flow at first.
+pub async fn measure_reattach(opts: Options, count: u32, pause: Duration, linger: Duration, cold: bool) -> Result<()> {
+    let mut client = client_config(&opts.cert, opts.congestion)?;
+    let mut all = Vec::new();
+    for i in 0..count {
+        if cold && i > 0 {
+            client = client_config(&opts.cert, opts.congestion)?;
+        }
+        let (input, queued) = InputSender::new();
+        let t = session(&opts, &client, input, queued, Some(linger)).await?;
+        let ms = |d: Option<Duration>| d.map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0);
+        let (first, codec, bytes, encode) = t.first_frame.unwrap_or((Duration::ZERO, Codec::ZstdKey, 0, Duration::ZERO));
+        info!(
+            "attach {i}: connected {:.1} ms (0-RTT {}) | announced {:.1} ms | first frame {:.1} ms ({codec:?}, {bytes} bytes, host encode {:.1} ms) | full frame {:.1} ms | then {} frames, max gap {:.1} ms",
+            ms(t.connected),
+            t.zero_rtt,
+            ms(t.announced),
+            ms(Some(first)),
+            ms(Some(encode)),
+            ms(t.full_frame),
+            t.frames_after,
+            ms(Some(t.max_gap_after)),
+        );
+        all.push(t);
+        tokio::time::sleep(pause).await;
+    }
+    // The first attach of a warm run has no session ticket yet, so it's left out of the warm summary.
+    let skip = usize::from(!cold && all.len() > 1);
+    let summary = |f: fn(&AttachTimes) -> Option<Duration>| {
+        let mut v: Vec<f64> = all[skip..].iter().filter_map(f).map(|d| d.as_secs_f64() * 1000.0).collect();
+        v.sort_by(f64::total_cmp);
+        let pct = |p: f64| v.get(((v.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
+        format!("p50 {:.1} max {:.1}", pct(0.5), pct(1.0))
+    };
+    info!(
+        "reattach ({}, {} attaches, {} 0-RTT): connected {} | announced {} | full frame {} | then max gap {} ms",
+        if cold { "cold" } else { "warm" },
+        all.len() - skip,
+        all[skip..].iter().filter(|t| t.zero_rtt).count(),
+        summary(|t| t.connected),
+        summary(|t| t.announced),
+        summary(|t| t.full_frame),
+        summary(|t| (t.frames_after > 0).then_some(t.max_gap_after)),
+    );
+    Ok(())
+}
+
+/// One viewer session. With `linger` it ends that long after every window has
+/// a decoded frame.
+async fn session(
+    opts: &Options,
+    client: &quinn::ClientConfig,
+    input: InputSender,
+    mut queued: mpsc::UnboundedReceiver<InputEnvelope>,
+    linger: Option<Duration>,
+) -> Result<AttachTimes> {
+    let started = Instant::now();
+    let hello = ViewerMsg::Hello { name: "spike-viewer".into() };
+    let (endpoint, conn, zero_rtt) = connect(opts.connect, client).await?;
+    // With a session ticket from an earlier connection, Hello goes out in the
+    // first flight as 0-RTT data and the host answers a round trip sooner.
+    // 0-RTT data can be replayed, so input waits for the handshake to finish.
     let (mut ctl_send, mut ctl_recv) = conn.open_bi().await?;
-    write_msg(&mut ctl_send, &ViewerMsg::Hello { name: "spike-viewer".into() }).await?;
+    write_msg(&mut ctl_send, &hello).await?;
+    let tried = zero_rtt.is_some();
+    let early = match zero_rtt {
+        Some(accepted) => accepted.await,
+        None => false,
+    };
+    if tried && !early {
+        // Rejected (say the host restarted): the 0-RTT stream is gone, so open it again.
+        (ctl_send, ctl_recv) = conn.open_bi().await?;
+        write_msg(&mut ctl_send, &hello).await?;
+    }
+    let connected = started.elapsed();
+    info!(remote = %conn.remote_address(), rtt = ?conn.rtt(), fast_path = opts.fast_path, zero_rtt = early, "connected");
 
     if let Some(dir) = &opts.dump {
         std::fs::create_dir_all(dir)?;
@@ -142,9 +256,16 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
         windows: Mutex::default(),
         frame_queues: Mutex::default(),
         frame_ready: Notify::new(),
+        attach: Mutex::new(Attach {
+            started,
+            times: AttachTimes { connected: Some(connected), zero_rtt: early, ..Default::default() },
+            shown: BTreeSet::new(),
+            last: None,
+        }),
+        attached: Notify::new(),
         feedback: feedback_tx,
-        dump: opts.dump,
-        ui: opts.ui,
+        dump: opts.dump.clone(),
+        ui: opts.ui.clone(),
     });
 
     // Every input event goes on the control stream; on the fast path also twice as a datagram.
@@ -169,6 +290,12 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
                     HostMsg::WindowNew { id, title, app_id } => {
                         info!(id, %title, %app_id, "window");
                         shared.windows.lock().unwrap().insert(*id);
+                        {
+                            let mut attach = shared.attach.lock().unwrap();
+                            let at = attach.started.elapsed();
+                            attach.times.announced.get_or_insert(at);
+                        }
+                        check_attached(&shared, None);
                     }
                     HostMsg::WindowClosed { id } => {
                         info!(id, "window closed");
@@ -223,6 +350,7 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
 
     let result = tokio::select! {
         r = probe_done => r,
+        _ = async { shared.attached.notified().await; tokio::time::sleep(linger.unwrap_or_default()).await }, if linger.is_some() => Ok(()),
         e = conn.closed() => Err(anyhow!("connection closed: {e}")),
         r = writer => r?,
         r = control => r?,
@@ -232,22 +360,41 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
         let _ = ui.send_event(UiEvent::Disconnected(format!("{e:#}")));
     }
     conn.close(0u32.into(), b"bye");
+    // Each decode task holds `shared`, and `shared` holds the task's queue:
+    // dropping the queues ends the tasks.
+    shared.frame_queues.lock().unwrap().clear();
     // Let the close reach the host so it detaches now, not after the idle timeout.
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
-    result
+    let times = shared.attach.lock().unwrap().times.clone();
+    result.map(|()| times)
 }
 
-async fn connect(addr: SocketAddr, cert: &Path, congestion: Congestion) -> Result<(quinn::Endpoint, quinn::Connection)> {
+/// Pins the host's certificate. Keeping one config across attaches keeps its
+/// TLS session tickets and address validation tokens.
+fn client_config(cert: &Path, congestion: Congestion) -> Result<quinn::ClientConfig> {
     let der = std::fs::read(cert).with_context(|| format!("reading host cert {}", cert.display()))?;
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der))?;
     let mut client = quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
     client.transport_config(Arc::new(spike_proto::transport_config(congestion)));
+    Ok(client)
+}
+
+/// Connects, returning at once with a 0-RTT connection if the config holds a
+/// session ticket for the host (then the future says whether the host accepted
+/// 0-RTT), or after the handshake otherwise.
+async fn connect(
+    addr: SocketAddr,
+    client: &quinn::ClientConfig,
+) -> Result<(quinn::Endpoint, quinn::Connection, Option<quinn::ZeroRttAccepted>)> {
     let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
-    endpoint.set_default_client_config(client);
-    let conn = endpoint.connect(addr, SERVER_NAME)?.await?;
-    Ok((endpoint, conn))
+    let mut endpoint = spike_proto::endpoint(bind, None)?;
+    endpoint.set_default_client_config(client.clone());
+    let connecting = endpoint.connect(addr, SERVER_NAME)?;
+    Ok(match connecting.into_0rtt() {
+        Ok((conn, accepted)) => (endpoint, conn, Some(accepted)),
+        Err(connecting) => (endpoint, connecting.await?, None),
+    })
 }
 
 /// What reaches a window's decode task: a whole frame from the stream, or one
@@ -439,7 +586,37 @@ fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, d
         !answered
     });
     drop(probe);
+    check_attached(shared, Some((header, decoded)));
     shared.frame_ready.notify_one();
+}
+
+/// Notes a decoded frame (if any) for attach timing, and signals once every
+/// announced window has one. Frames may decode before their window's
+/// announcement arrives, so announcements check too.
+fn check_attached(shared: &Shared, frame: Option<(&FrameHeader, Instant)>) {
+    let mut attach = shared.attach.lock().unwrap();
+    let now = frame.map_or_else(Instant::now, |(_, t)| t);
+    if attach.times.full_frame.is_some() {
+        if frame.is_some()
+            && let Some(last) = attach.last.replace(now)
+        {
+            attach.times.frames_after += 1;
+            attach.times.max_gap_after = attach.times.max_gap_after.max(now - last);
+        }
+        return;
+    }
+    let at = now - attach.started;
+    if let Some((header, _)) = frame {
+        attach.shown.insert(header.window);
+        let encode = Duration::from_micros(header.encode_us.into());
+        attach.times.first_frame.get_or_insert((at, header.codec, header.payload_len, encode));
+    }
+    let windows = shared.windows.lock().unwrap();
+    if !windows.is_empty() && windows.iter().all(|w| attach.shown.contains(w)) {
+        attach.times.full_frame = Some(at);
+        attach.last = Some(now);
+        shared.attached.notify_one();
+    }
 }
 
 fn write_ppm(path: &Path, width: u32, height: u32, bgrx: &[u8]) {
@@ -458,7 +635,10 @@ async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Durati
     tick.tick().await;
     let mut wire = conn.stats().udp_rx.bytes;
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = conn.closed() => return,
+        }
         let now = conn.stats().udp_rx.bytes;
         let wire_bytes = now - std::mem::replace(&mut wire, now);
         let s = &shared.stats;
