@@ -283,6 +283,21 @@ impl RowCache {
     pub fn row(&self, screen_row: i64) -> Option<&[u32]> {
         self.rows.get(&(self.top + screen_row)).map(|r| &r[..])
     }
+
+    /// Clamps a predicted scroll (rows, + = content moves up) to the
+    /// remembered rows next to the screen, so a prediction only ever shows
+    /// content that exists: no strip of background where new content will
+    /// appear, and no scrolling past the start or end of the document (there's
+    /// nothing remembered beyond it).
+    pub fn clamp(&self, offset: i64) -> i64 {
+        let h = self.height as i64;
+        let run = |start: i64, step: i64, limit: i64| (0..limit).take_while(|i| self.rows.contains_key(&(start + i * step))).count() as i64;
+        if offset > 0 {
+            offset.min(run(self.top + h, 1, offset))
+        } else {
+            offset.max(-run(self.top - 1, -1, -offset))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +421,20 @@ mod tests {
         // A keyframe forgets everything.
         c.frame(Some(&frame(1)), &frame(1), 2, 4, None);
         assert_eq!(c.row(-1), None);
+    }
+
+    #[test]
+    fn predictions_only_reach_remembered_rows() {
+        let frame = |first: u8| -> Vec<u8> { (first..first + 4).flat_map(|r| [r, 0, 0, 0, r, 0, 0, 0]).collect() };
+        let mut c = RowCache::default();
+        c.frame(None, &frame(0), 2, 4, None);
+        // At the top of the document: nothing above, nothing below seen yet.
+        assert_eq!((c.clamp(-3), c.clamp(3)), (0, 0));
+        // Scroll down 3: rows 0-2 remembered above.
+        c.frame(Some(&frame(0)), &frame(3), 2, 4, Some(3));
+        assert_eq!((c.clamp(-5), c.clamp(2)), (-3, 0));
+        // Back up 2: rows 5-6 left the bottom, so 2 rows below are known.
+        c.frame(Some(&frame(3)), &frame(1), 2, 4, Some(-2));
+        assert_eq!((c.clamp(-5), c.clamp(5)), (-1, 2));
     }
 }

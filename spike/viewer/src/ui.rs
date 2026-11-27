@@ -63,7 +63,7 @@ impl RemoteWindow {
     fn redraw(&mut self, glyphs: Option<&mut Glyphs>) {
         // Predictive scrolling: show the frame shifted by the scroll still in flight.
         let predicting = glyphs.is_some() && self.mode != ScrollMode::None;
-        let shift = if predicting { self.scroll.offset().unwrap_or(0) } else { 0 } as isize;
+        let shift = if predicting { self.rows.clamp(self.scroll.offset().unwrap_or(0) as i64) } else { 0 } as isize;
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if let Err(e) = self.surface.resize(w, h) {

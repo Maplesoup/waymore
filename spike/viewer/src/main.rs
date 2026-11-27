@@ -143,7 +143,8 @@ fn main() -> Result<()> {
     if let Some(summary) = ui.prediction_summary() {
         tracing::info!("prediction: {summary}");
     }
-    // Key presses and scrolls, from sending to the frame that showed them.
+    // Key presses, and scrolls that scrolled, from sending to the frame that showed them.
     tracing::info!("input latency: {}", input.latency_summary());
+    tracing::info!("scroll latency: {}", input.scroll_latency_summary());
     Ok(())
 }

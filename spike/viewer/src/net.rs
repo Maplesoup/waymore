@@ -68,16 +68,24 @@ impl InputSender {
     /// committed after applying it ends the measurement.
     pub fn send_timed(&self, window: WindowId, msg: ViewerMsg) -> u64 {
         let seq = self.next_seq.fetch_add(1, Relaxed);
-        self.probe.lock().unwrap().pending.insert(seq, (window, Instant::now()));
+        let scroll = matches!(msg, ViewerMsg::Scroll { .. });
+        self.probe.lock().unwrap().pending.insert(seq, (window, Instant::now(), scroll));
         let _ = self.tx.send(InputEnvelope { seq, msg });
         seq
     }
 
-    /// Latency of the timed events so far, in the probe's format.
+    /// Latency of the timed key presses so far, in the probe's format.
     pub fn latency_summary(&self) -> String {
         let mut probe = self.probe.lock().unwrap();
-        let missed = probe.pending.len();
+        let missed = probe.pending.values().filter(|p| !p.2).count();
         summarize(&mut probe.samples, missed)
+    }
+
+    /// Latency of the timed scrolls that visibly scrolled.
+    pub fn scroll_latency_summary(&self) -> String {
+        let mut probe = self.probe.lock().unwrap();
+        let missed = probe.pending.values().filter(|p| p.2).count();
+        summarize(&mut probe.scroll_samples, missed)
     }
 }
 
@@ -164,8 +172,13 @@ struct Stats {
 /// are always timed, whatever the gap between presses.
 #[derive(Default)]
 struct Probe {
-    pending: BTreeMap<u64, (WindowId, Instant)>,
+    /// Timed events by input seq: window, when sent, and whether it's a scroll.
+    pending: BTreeMap<u64, (WindowId, Instant, bool)>,
     samples: Vec<Duration>,
+    /// Scrolls, kept apart: a scroll that changes nothing (at the top of a
+    /// page) is answered only by some later frame, which says nothing about
+    /// latency, so only scrolls whose answering frame scrolled are counted.
+    scroll_samples: Vec<Duration>,
 }
 
 /// A frame from either path, before ordering.
@@ -648,11 +661,15 @@ fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, d
         }
     }
     let mut probe = shared.probe.lock().unwrap();
-    let Probe { pending, samples } = &mut *probe;
-    pending.retain(|&seq, &mut (window, sent)| {
+    let Probe { pending, samples, scroll_samples } = &mut *probe;
+    let shift = scroll_shift(header.codec);
+    pending.retain(|&seq, &mut (window, sent, scroll)| {
         let answered = window == header.window && seq <= header.input_seq;
-        if answered {
-            samples.push(decoded - sent);
+        match (answered, scroll) {
+            (true, false) => samples.push(decoded - sent),
+            // Unknown shift (keyframe, H.264): count it; known no-op: don't.
+            (true, true) if shift != Some(0) => scroll_samples.push(decoded - sent),
+            _ => {}
         }
         !answered
     });
@@ -808,7 +825,7 @@ async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, inte
         p.mispredicted,
         rows.matched,
         rows.mismatched,
-        input.latency_summary()
+        input.scroll_latency_summary()
     );
     Ok(())
 }

@@ -18,7 +18,7 @@
 # trailing "p" on a remote condition turns on prediction: local echo of typed
 # characters and predictive scrolling (e.g. "150-1p", "lanp").
 # Results: one CSV per session in ab-results/, including measured
-# key-to-frame latency for remote trials. AB_DRY=1 runs the plumbing headless
+# key-to-frame and scroll-to-frame latency for remote trials. AB_DRY=1 runs the plumbing headless
 # with scripted keypresses and no prompts (for testing the harness itself).
 set -euo pipefail
 
@@ -93,7 +93,7 @@ PY
 )
 N=${#TRIALS[@]}
 
-echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss" >"$OUT"
+echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss,scroll_samples,scroll_p50_ms,scroll_p95_ms" >"$OUT"
 cat <<INTRO
 
   Blind A/B: $N trials of about ${TRIAL_SECS}s, typing and scrolling in a terminal.
@@ -132,6 +132,7 @@ for i in "${!TRIALS[@]}"; do
   [[ $AB_DRY == 1 ]] || read -rp "  Press Enter to start. " _ </dev/tty
   started=$(date +%s.%N)
   latency=""
+  scrolling=""
   prediction=""
   viewer_flags=(--blind-app-id foot --blind-cursor text)
   [[ $task == browser ]] && viewer_flags=(--blind-app-id "$BROWSER" --blind-cursor default)
@@ -157,6 +158,7 @@ for i in "${!TRIALS[@]}"; do
     else
       "$BIN/spike-viewer" --connect 127.0.0.1:4434 --exit-after-secs "$TRIAL_SECS" "${viewer_flags[@]}" >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "input latency: .*" | sed 's/^input latency: //' || true)
+      scrolling=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "scroll latency: .*" | sed 's/^scroll latency: //' || true)
       prediction=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "prediction: .*" || true)
     fi
     stop_trial
@@ -177,7 +179,7 @@ for i in "${!TRIALS[@]}"; do
   count() { grep -oE "[0-9]+ $1" <<<"$prediction" | head -1 | cut -d' ' -f1 || true; }
   pred_ok=$(count "keystrokes confirmed"); pred_miss=$(count "keystrokes mispredicted")
   scroll_ok=$(count "scrolls confirmed"); scroll_miss=$(count "scrolls mispredicted")
-  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-},${scroll_ok:-},${scroll_miss:-}" >>"$OUT"
+  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-},${scroll_ok:-},${scroll_miss:-},$(grep -oE "^[0-9]+ samples" <<<"$scrolling" | cut -d' ' -f1 || true),$(grep -oE "p50 [0-9.]+" <<<"$scrolling" | cut -d' ' -f2 || true),$(grep -oE "p95 [0-9.]+" <<<"$scrolling" | cut -d' ' -f2 || true)" >>"$OUT"
   echo
 done
 
