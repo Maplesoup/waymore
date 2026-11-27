@@ -13,7 +13,9 @@
 #   [CONDITIONS="local lan 50-1 150-1"] [TASKS="typing scrolling"] [REPS=2] \
 #   [TRIAL_SECS=40] [CODEC=zstd] [SEED=<n>] scripts/ab-test.sh <participant>
 #
-# Conditions: "local", "lan" (proxy, no delay), or "<rtt_ms>[-<loss_pct>]".
+# Conditions: "local", "lan" (proxy, no delay), or "<rtt_ms>[-<loss_pct>]"; a
+# trailing "p" on a remote condition turns on predictive local echo (e.g.
+# "150-1p", "lanp").
 # Results: one CSV per session in ab-results/, including measured
 # key-to-frame latency for remote trials. AB_DRY=1 runs the plumbing headless
 # with scripted keypresses and no prompts (for testing the harness itself).
@@ -74,7 +76,7 @@ PY
 )
 N=${#TRIALS[@]}
 
-echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds" >"$OUT"
+echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss" >"$OUT"
 cat <<INTRO
 
   Blind A/B: $N trials of about ${TRIAL_SECS}s, typing and scrolling in a terminal.
@@ -109,6 +111,10 @@ for i in "${!TRIALS[@]}"; do
   [[ $AB_DRY == 1 ]] || read -rp "  Press Enter to start. " _ </dev/tty
   started=$(date +%s.%N)
   latency=""
+  prediction=""
+  viewer_flags=()
+  net=$cond
+  if [[ $cond != local && $cond == *p ]]; then net=${cond%p}; viewer_flags+=(--predict); fi
   if [[ $cond == local ]]; then
     [[ $AB_DRY == 1 ]] && { echo "  (dry run: skipping the local window)"; } || {
       sleep 2 # remote trials take about this long to appear
@@ -116,7 +122,7 @@ for i in "${!TRIALS[@]}"; do
     }
   else
     rtt=0 loss=0
-    if [[ $cond != lan ]]; then rtt=${cond%%-*}; [[ $cond == *-* ]] && loss=${cond#*-}; fi
+    if [[ $net != lan ]]; then rtt=${net%%-*}; [[ $net == *-* ]] && loss=${net#*-}; fi
     "$BIN/spike-host" "${host_flags[@]}" -- "${app[@]}" >"$WORK/host.log" 2>&1 &
     PIDS+=($!)
     "$BIN/spike-netsim" --listen 127.0.0.1:4434 --rtt-ms "$rtt" --loss-pct "$loss" >/dev/null 2>&1 &
@@ -127,8 +133,9 @@ for i in "${!TRIALS[@]}"; do
       "$BIN/spike-viewer" --connect 127.0.0.1:4434 --headless --probe 20 --probe-interval-ms 150 --stats-secs 3600 >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "probe: .*" | sed 's/^probe: //' || true)
     else
-      "$BIN/spike-viewer" --connect 127.0.0.1:4434 --blind-app-id foot --exit-after-secs "$TRIAL_SECS" >"$WORK/viewer.log" 2>&1 || true
+      "$BIN/spike-viewer" --connect 127.0.0.1:4434 --blind-app-id foot --exit-after-secs "$TRIAL_SECS" "${viewer_flags[@]}" >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "input latency: .*" | sed 's/^input latency: //' || true)
+      prediction=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "prediction: .*" || true)
     fi
     stop_trial
   fi
@@ -143,7 +150,9 @@ for i in "${!TRIALS[@]}"; do
     ask "Could you work like this all day? [y/n]: " '^[yn]$'; usable=$REPLY
     ask "Was it local or remote? [l/r]: " '^[lr]$'; guess=$REPLY
   fi
-  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds" >>"$OUT"
+  pred_ok=$(grep -oE "[0-9]+ keystrokes confirmed" <<<"$prediction" | cut -d' ' -f1 || true)
+  pred_miss=$(grep -oE "[0-9]+ mispredicted" <<<"$prediction" | cut -d' ' -f1 || true)
+  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-}" >>"$OUT"
   echo
 done
 

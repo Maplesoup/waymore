@@ -209,6 +209,7 @@ async fn dispatch(hub: Arc<Mutex<Hub>>, mut events: mpsc::UnboundedReceiver<Host
                     // Dropping the watch sender ends that window's stream task.
                     HostMsg::WindowClosed { id } => drop(hub.windows.remove(id)),
                     HostMsg::WindowNew { .. } => unreachable!("handled above"),
+                    HostMsg::Caret { .. } => {}
                 }
                 if let Some(tx) = &hub.viewer {
                     let _ = tx.send(ViewerEvent::Msg(msg));

@@ -7,6 +7,7 @@
 
 mod compositor;
 mod net;
+mod text_input;
 
 use std::{net::SocketAddr, path::PathBuf};
 

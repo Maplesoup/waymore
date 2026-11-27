@@ -1,30 +1,60 @@
 //! Windowed viewer: one native window per remote window, drawn with softbuffer.
 //! Closing any window ends the viewer; the apps keep running on the host.
 
-use std::{collections::HashMap, num::NonZeroU32, rc::Rc};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU32,
+    rc::Rc,
+};
 
 use spike_proto::{HostMsg, ViewerMsg, WindowId};
 use tracing::{error, warn};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    keyboard::ModifiersState,
     event_loop::{ActiveEventLoop, OwnedDisplayHandle},
     platform::{scancode::PhysicalKeyExtScancode, wayland::WindowAttributesExtWayland},
     window::{CursorIcon, Window, WindowId as WinitId},
 };
 
-use crate::net::{InputSender, UiEvent};
+use crate::{
+    echo::{Glyphs, Style, refine},
+    net::{InputSender, UiEvent},
+    predict::{Edit, Predictor},
+};
 
 struct RemoteWindow {
     window: Rc<Window>,
     surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
     /// Latest decoded frame: (width, height, BGRX).
     frame: Option<(u32, u32, Vec<u8>)>,
+    /// Predictive echo: carets waiting for the frame that shows them, the
+    /// predictor, and the colours of the latest refined caret.
+    carets: VecDeque<(u64, Option<(i32, i32, i32, i32)>)>,
+    predictor: Predictor,
+    style: Option<Style>,
 }
 
 impl RemoteWindow {
-    fn redraw(&mut self) {
+    /// Applies the carets this frame (input `seq`) reflects, snapped to the
+    /// cursor block the frame shows.
+    fn frame_shown(&mut self, seq: u64) {
+        while let Some(&(caret_seq, rect)) = self.carets.front()
+            && caret_seq <= seq
+        {
+            self.carets.pop_front();
+            let refined = match (rect, &self.frame) {
+                (Some(rect), Some((w, h, bgrx))) => refine((*w, *h, bgrx), rect, caret_seq),
+                _ => None,
+            };
+            self.style = refined.map(|(_, style)| style);
+            self.predictor.caret(refined.map(|(caret, _)| caret));
+        }
+    }
+
+    fn redraw(&mut self, glyphs: Option<&mut Glyphs>) {
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if let Err(e) = self.surface.resize(w, h) {
@@ -48,6 +78,11 @@ impl RemoteWindow {
                 dst.fill(0);
             }
         }
+        if let (Some(glyphs), Some(style)) = (glyphs, self.style)
+            && let Some(overlay) = self.predictor.overlay(cw as i32)
+        {
+            glyphs.draw(&mut buffer, bw, &overlay, style);
+        }
         let _ = buffer.present();
     }
 }
@@ -59,6 +94,9 @@ pub struct Ui {
     /// Blind A/B mode: windows look like local ones (this app id, plain titles,
     /// a text cursor), so only latency can tell them apart.
     blind_app_id: Option<String>,
+    /// Predictive echo, when enabled: the app's font.
+    glyphs: Option<Glyphs>,
+    modifiers: ModifiersState,
 }
 
 /// Modifier keys draw nothing, so timing them would only measure until the
@@ -66,8 +104,15 @@ pub struct Ui {
 const MODIFIERS: [u32; 9] = [29, 97, 42, 54, 56, 100, 125, 126, 58];
 
 impl Ui {
-    pub fn new(input: InputSender, blind_app_id: Option<String>) -> Self {
-        Self { input, context: None, windows: HashMap::new(), blind_app_id }
+    pub fn new(input: InputSender, blind_app_id: Option<String>, glyphs: Option<Glyphs>) -> Self {
+        Self { input, context: None, windows: HashMap::new(), blind_app_id, glyphs, modifiers: ModifiersState::empty() }
+    }
+
+    /// Predictions confirmed and missed, over all windows.
+    pub fn prediction_summary(&self) -> Option<String> {
+        self.glyphs.as_ref()?;
+        let (hit, miss) = self.windows.values().fold((0, 0), |(h, m), w| (h + w.predictor.confirmed, m + w.predictor.mispredicted));
+        Some(format!("{hit} keystrokes confirmed, {miss} mispredicted"))
     }
 
     fn send(&self, msg: ViewerMsg) {
@@ -104,7 +149,26 @@ impl Ui {
             window.set_cursor(CursorIcon::Text);
         }
         let surface = softbuffer::Surface::new(context, window.clone()).expect("softbuffer surface");
-        self.windows.insert(id, RemoteWindow { window, surface, frame: None });
+        let rw = RemoteWindow { window, surface, frame: None, carets: VecDeque::new(), predictor: Predictor::default(), style: None };
+        self.windows.insert(id, rw);
+    }
+}
+
+/// What a key press will do to the text at the caret, if it can be predicted:
+/// a printable character, or Backspace. Anything else (Enter, arrows, Tab,
+/// shortcuts) is None and suspends prediction until its effect is seen.
+fn predictable(event: &KeyEvent, evdev: u32, modifiers: ModifiersState) -> Option<Edit> {
+    const KEY_BACKSPACE: u32 = 14;
+    if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
+        return None;
+    }
+    if evdev == KEY_BACKSPACE {
+        return Some(Edit::Backspace);
+    }
+    let mut chars = event.text.as_deref()?.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(Edit::Insert(c)),
+        _ => None,
     }
 }
 
@@ -126,10 +190,16 @@ impl ApplicationHandler<UiEvent> for Ui {
             UiEvent::Host(HostMsg::WindowClosed { id }) => {
                 self.windows.remove(&id);
             }
-            UiEvent::Frame { id, width, height, bgrx } => {
+            UiEvent::Frame { id, width, height, bgrx, input_seq } => {
                 if let Some(rw) = self.windows.get_mut(&id) {
                     rw.frame = Some((width, height, bgrx));
+                    rw.frame_shown(input_seq);
                     rw.window.request_redraw();
+                }
+            }
+            UiEvent::Host(HostMsg::Caret { window, rect, input_seq }) => {
+                if let Some(rw) = self.windows.get_mut(&window) {
+                    rw.carets.push_back((input_seq, rect));
                 }
             }
             UiEvent::Quit => event_loop.exit(),
@@ -146,7 +216,7 @@ impl ApplicationHandler<UiEvent> for Ui {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
                 if let Some(rw) = self.windows.get_mut(&id) {
-                    rw.redraw();
+                    rw.redraw(self.glyphs.as_mut());
                 }
             }
             // Spike: physical pixels map 1:1 to the host's scale-1 output.
@@ -160,12 +230,19 @@ impl ApplicationHandler<UiEvent> for Ui {
                     let msg = ViewerMsg::Key { window: id, evdev, pressed: event.state.is_pressed() };
                     // Time presses that draw something: from here to the frame that shows them.
                     if event.state.is_pressed() && !MODIFIERS.contains(&evdev) {
-                        self.input.send_timed(id, msg);
+                        let seq = self.input.send_timed(id, msg);
+                        if self.glyphs.is_some()
+                            && let Some(rw) = self.windows.get_mut(&id)
+                        {
+                            rw.predictor.key(seq, predictable(&event, evdev, self.modifiers));
+                            rw.window.request_redraw();
+                        }
                     } else {
                         self.send(msg);
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.send(ViewerMsg::PointerMove { window: id, x: position.x, y: position.y });
             }

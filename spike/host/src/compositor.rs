@@ -60,7 +60,17 @@ use spike_proto::{HostMsg, ViewerMsg, WindowId};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
-use crate::net::{HostEvent, NetEvent, RawFrame};
+use crate::{
+    net::{HostEvent, NetEvent, RawFrame},
+    text_input::{CaretChange, TextInputs},
+};
+use smithay::reexports::{
+    wayland_protocols::wp::text_input::zv3::server::{
+        zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+        zwp_text_input_v3::{self, ZwpTextInputV3},
+    },
+    wayland_server::{DataInit, Dispatch, GlobalDispatch, New},
+};
 
 /// Size offered to new windows until a viewer resizes them (logical pixels).
 const INITIAL_SIZE: (i32, i32) = (1280, 800);
@@ -99,6 +109,8 @@ pub struct Host {
     output: Output,
     /// Output scale: viewers send physical pixels, apps work in logical ones.
     scale: f64,
+    /// Where each app's text caret is, for viewers' predicted keystrokes.
+    text_inputs: TextInputs,
 
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
@@ -282,6 +294,8 @@ pub fn run(
     // Fractional scaling: apps draw at exactly the output scale (with a viewport
     // back to logical size), so their buffers are already in viewer pixels.
     let _fractional_scale_state = FractionalScaleManagerState::new::<Host>(&dh);
+    // Our own text-input-v3 (see text_input.rs): apps report their text caret.
+    dh.create_global::<Host, ZwpTextInputManagerV3, _>(1, ());
 
     let mut seat_state = SeatState::new();
     let mut seat: Seat<Host> = seat_state.new_wl_seat(&dh, "spike");
@@ -350,6 +364,7 @@ pub fn run(
         windows: Vec::new(),
         output,
         scale: options.scale,
+        text_inputs: TextInputs::default(),
         seat_state,
         popups: PopupManager::default(),
         seat,
@@ -525,6 +540,13 @@ impl SeatHandler for Host {
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client);
+        // (Not the keyboard's own focus getter: the keyboard is locked while it calls us.)
+        if let Some(old) = self.text_inputs.focus().cloned()
+            && Some(&old) != focused
+        {
+            self.caret_changed(&old, CaretChange::Gone);
+        }
+        self.text_inputs.set_focus(focused);
     }
 }
 
@@ -541,6 +563,63 @@ impl DataDeviceHandler for Host {
 impl ClientDndGrabHandler for Host {}
 impl ServerDndGrabHandler for Host {}
 impl OutputHandler for Host {}
+
+impl Host {
+    /// Tells the viewer where the window's text caret is now, in physical
+    /// pixels, stamped with the last input applied.
+    fn caret_changed(&self, surface: &WlSurface, change: CaretChange) {
+        let Some(window) = self.window_by_surface(surface).map(|w| w.id) else { return };
+        let px = |v: i32| (v as f64 * self.scale).round() as i32;
+        let rect = match change {
+            CaretChange::Moved(r) => Some((px(r.loc.x), px(r.loc.y), px(r.size.w), px(r.size.h))),
+            CaretChange::Gone => None,
+        };
+        self.notify(HostMsg::Caret { window, rect, input_seq: self.input_seq });
+    }
+}
+
+impl GlobalDispatch<ZwpTextInputManagerV3, ()> for Host {
+    fn bind(_: &mut Host, _: &DisplayHandle, _: &Client, resource: New<ZwpTextInputManagerV3>, _: &(), init: &mut DataInit<'_, Host>) {
+        init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for Host {
+    fn request(
+        host: &mut Host,
+        _: &Client,
+        _: &ZwpTextInputManagerV3,
+        request: zwp_text_input_manager_v3::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Host>,
+    ) {
+        if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
+            let object = init.init(id, ());
+            host.text_inputs.add(object);
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for Host {
+    fn request(
+        host: &mut Host,
+        _: &Client,
+        object: &ZwpTextInputV3,
+        request: zwp_text_input_v3::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Host>,
+    ) {
+        if let Some((surface, change)) = host.text_inputs.request(object, request) {
+            host.caret_changed(&surface, change);
+        }
+    }
+
+    fn destroyed(host: &mut Host, _: smithay::reexports::wayland_server::backend::ClientId, object: &ZwpTextInputV3, _: &()) {
+        host.text_inputs.remove(object);
+    }
+}
 
 impl FractionalScaleHandler for Host {
     fn new_fractional_scale(&mut self, surface: WlSurface) {

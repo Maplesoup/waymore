@@ -36,6 +36,11 @@ pub enum HostMsg {
     WindowNew { id: WindowId, title: String, app_id: String },
     WindowTitle { id: WindowId, title: String },
     WindowClosed { id: WindowId },
+    /// The window's text caret (from text-input-v3), in physical pixels
+    /// relative to the window, or None when it has no active text input.
+    /// `input_seq` is the last input applied when the app reported it, so the
+    /// viewer can tell which of its keystrokes the position already reflects.
+    Caret { window: WindowId, rect: Option<(i32, i32, i32, i32)>, input_seq: u64 },
 }
 
 /// Viewer -> host. `Hello` opens the control stream; everything after it is an

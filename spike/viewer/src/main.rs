@@ -4,7 +4,9 @@
 //!     spike-viewer --headless --probe 100   # measure typing latency, no windows
 //!     spike-viewer --reattach 20            # measure reattach to first full frame
 
+mod echo;
 mod net;
+mod predict;
 mod ui;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -62,6 +64,13 @@ struct Args {
     /// Windowed: close after this many seconds (still reporting input latency).
     #[arg(long)]
     exit_after_secs: Option<f64>,
+    /// Predictive local echo: draw typed characters at the app's text caret
+    /// at once (mosh-style), confirmed or corrected by the real frame.
+    #[arg(long)]
+    predict: bool,
+    /// fontconfig pattern for the font predictions are drawn in (foot's default).
+    #[arg(long, default_value = "monospace")]
+    predict_font: String,
     /// Seconds between stats lines.
     #[arg(long, default_value_t = 5)]
     stats_secs: u64,
@@ -106,9 +115,14 @@ fn main() -> Result<()> {
             let _ = proxy.send_event(net::UiEvent::Quit);
         });
     }
+    let glyphs = if args.predict { Some(echo::Glyphs::load(&args.predict_font)?) } else { None };
     let net = rt.spawn(net::run(opts, input.clone(), queued));
-    event_loop.run_app(&mut ui::Ui::new(input.clone(), args.blind_app_id))?;
+    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, glyphs);
+    event_loop.run_app(&mut ui)?;
     net.abort();
+    if let Some(summary) = ui.prediction_summary() {
+        tracing::info!("prediction: {summary}");
+    }
     // Key presses and scrolls, from sending to the frame that showed them.
     tracing::info!("input latency: {}", input.latency_summary());
     Ok(())

@@ -58,6 +58,7 @@ WORKLOAD=video CODECS=h264 ./scripts/reattach.sh 150   # or scroll
 # Blind A/B (opens windows on this desktop; about 15 minutes per person)
 ./scripts/ab-test.sh alice                                         # local, lan, 50 ms and 150 ms with 1% loss
 CONDITIONS="local 150 150-1" REPS=3 ./scripts/ab-test.sh bob       # fewer conditions, more repeats
+CONDITIONS="local 150-1 150-1p 50-1p" ./scripts/ab-test.sh alice   # "p": with predictive echo
 
 # Kernel-level emulation instead (root; prints the commands to run).
 # Opens udp/4433 on the veth if ufw is active; `down` removes it again.
@@ -88,6 +89,12 @@ Frame pacing: a window's frame callbacks fire when its stream takes the previous
 - *Warm encoders:* each window's encoder outlives viewer sessions and is restarted with a keyframe on attach, so a reattach doesn't pay ~14 ms of VA-API setup again.
 - *First picture:* the host sends the window's latest frame at once, even if it's stale (apps stop drawing while no viewer is attached), and the app's fresh frame follows. When most rows changed between the two, the lossless codec sends a keyframe if that's smaller than the delta.
 - UDP sockets get 4 MB kernel buffers. The 208 KB default overflowed during a resumed window's opening burst.
+
+**Predictive local echo** (`spike-viewer --predict`, mosh-style). The host implements text-input-v3 just to learn where each app's text caret is and sends it to the viewer (`HostMsg::Caret`, in physical pixels, stamped with the last input applied). When you type a printable key or Backspace, the viewer draws the predicted edit at the caret immediately, in the app's font (fontconfig's `monospace`, foot's default, sized from the cell height) and in colours taken from the frame, and the real frame replaces it a round trip later. Details:
+- Each caret is applied when the frame that shows it is decoded, and snapped to the solid cursor block in that frame: the reported rectangle is rounded through logical pixels (a 10 px cell reads as 9 at 1.5×), and the block also gives the text and background colours. No block (unfocused, bar or underline cursor, a glyph under the cursor), no prediction.
+- Predictions are shown only while they're being confirmed: each caret that reflects predicted keys is checked against where the prediction put it. A miss (`less`, vim's normal mode, a password prompt, key repeat) hides predictions until a later keystroke is confirmed.
+- Enter, arrows, Tab and shortcuts aren't predicted; predictions resume once the caret reflects them. Nothing is predicted past the window's right edge.
+- The logic is pure (`viewer/src/predict.rs`, unit-tested); drawing and snapping are in `viewer/src/echo.rs`.
 
 **Blind A/B** (`scripts/ab-test.sh`). Each trial opens a foot window with a task (copy a sentence, or scroll a few thousand lines of code in `less`) under a hidden condition, in a seeded random order: `local` runs foot natively on this desktop; `lan` and `<rtt>[-<loss>]` run it in spike-host and show it through spike-netsim in the windowed viewer. Remote windows are made indistinguishable except for latency:
 - The host takes this Hyprland session's monitor scale (`--scale`, with `wp_fractional_scale_v1`, so foot renders at exactly 1.5× and the viewer shows those pixels 1:1), keyboard layout and options, and key repeat.

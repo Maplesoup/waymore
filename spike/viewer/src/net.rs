@@ -32,7 +32,8 @@ use winit::event_loop::EventLoopProxy;
 pub enum UiEvent {
     Host(HostMsg),
     /// Decoded, tightly packed BGRX.
-    Frame { id: WindowId, width: u32, height: u32, bgrx: Vec<u8> },
+    /// `input_seq`: the last input the host had applied when the frame was committed.
+    Frame { id: WindowId, width: u32, height: u32, bgrx: Vec<u8>, input_seq: u64 },
     Disconnected(String),
     /// Time's up (`--exit-after-secs`): close like the user closed a window.
     Quit,
@@ -340,6 +341,7 @@ async fn session(
                         shared.windows.lock().unwrap().remove(id);
                     }
                     HostMsg::WindowTitle { .. } => {}
+                    HostMsg::Caret { window, rect, input_seq } => tracing::debug!(window, ?rect, input_seq, "caret"),
                 }
                 if let Some(ui) = &shared.ui {
                     let _ = ui.send_event(UiEvent::Host(msg));
@@ -598,7 +600,13 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
         *last_dump = Some(decoded);
     }
     if let Some(ui) = &shared.ui {
-        let event = UiEvent::Frame { id: header.window, width: header.width, height: header.height, bgrx: bgrx.to_vec() };
+        let event = UiEvent::Frame {
+            id: header.window,
+            width: header.width,
+            height: header.height,
+            bgrx: bgrx.to_vec(),
+            input_seq: header.input_seq,
+        };
         let _ = ui.send_event(event);
     }
     Ok(())
