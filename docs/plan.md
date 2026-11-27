@@ -62,6 +62,27 @@ There are two protocols and seven Rust deliverables. Each deliverable is a crate
 
 Shared standalone crates: `codec` (one API over NVENC, VA-API, VideoToolbox, Media Foundation, WebCodecs), `keymap` (W3C codes, xkb, Windows virtual keys, macOS key codes), `clipmap` (MIME, UTI, Windows formats), `a11y-wire` (tree diff and serialization).
 
+## Code structure: ports and adapters
+
+Every component is a modular monolith built in the ports-and-adapters (hexagonal) style: modules hold the logic and reach each other and the outside world only through ports, and adapters implement those ports for real technology. The host is one process made of modules. Bridges stay separate processes (decision 3); to the host, each is just another adapter behind the AP port.
+
+| Layer | What it holds | May depend on |
+| --- | --- | --- |
+| Module API | Inbound ports (what the module offers), outbound ports (what it needs: clock, storage, transport, encoder), domain types | Other module APIs, std, small pure crates |
+| Module core | The logic. No I/O except through its outbound ports | Its own API, other module APIs |
+| Adapters | One port implemented for one technology: quinn transport, VA-API and zstd encoders, DRM/KMS, libinput, portals, file storage, Wayland bridge glue | The port it implements, its technology crates |
+| Composition root | Each binary's main: wires cores to adapters, reads config, starts up. No logic | Everything |
+
+First cut of host modules: session and attachment, window model, input arbitration, layout record, theme record, clipboard broker, permissions, device identity, encode pipeline, viewer transport.
+
+- **No reaching inside.** A module names only other modules' APIs, never their internals or any adapter. CI enforces it: a dependency check on `cargo metadata` fails the build on any core-to-adapter or core-to-internals edge, and `cargo-deny` bans technology crates (quinn, FFmpeg, Smithay, `wayland-*`) from module cores. This extends the Wayland-free gate.
+- **In-process calls.** Modules talk through trait calls, or typed message channels where a module owns a task. No shared mutable state between modules.
+- **Free on hot paths.** The frame path (capture, encode, send) uses generics, so ports compile to direct calls; trait objects elsewhere.
+- **Fakes for every port.** Each outbound port has an in-memory fake in the testkit, so most tests run real module cores with no network, GPU or display. Each port also has a contract test that every adapter for it must pass.
+- **Viewers too.** The viewer SDK's ports (decode, present, input source, clipboard, platform window) have per-OS adapters; that is how one SDK serves Linux, Windows, macOS and the browser.
+
+The Stage 0 spike is throwaway and exempt.
+
 ## Key architecture decisions
 
 These decisions are fixed from Stage 1. Changing one later means a new protocol version.
@@ -80,6 +101,7 @@ These decisions are fixed from Stage 1. Changing one later means a new protocol 
 | 10 | **Spec first.** The schema is the source of truth; Rust and C bindings are generated. | Third parties can implement either side without reading our code. |
 | 11 | **Two viewer modes over one session layout.** Per-window mode shows each remote window as a native window under the local window manager. Desktop mode runs full-screen (or as the display server on bare Linux) and mirrors a session layout record: workspaces, window membership, a tile tree with relative splits, floating geometry in logical pixels, and focus. One viewer at a time is the layout authority (in Stage 6, Hyprland as a viewer publishes its own layout); the others mirror it. The host stores the record but still does not composite. | Desktop mode works on machines with no compositor (bare Linux, browser, phone) and gives the same desktop everywhere; per-window mode mixes remote apps with local ones. Both keep per-window encoding, so windows on hidden workspaces can be paused and cost nothing. |
 | 12 | **One theme record per session, readable by every app and viewer.** It holds mode (light/dark, contrast, reduced motion, text scale), colour roles (background, surface, foreground, muted, accent, border, selection, link, status colours, 16 terminal colours, cursor), fonts by role (interface, document, monospace: family, size, weight, grayscale antialiasing by default), shape (corner radius, border width, density, gaps) and assets (icon and cursor theme, background image). Apps get it on connect and a change event on every switch; each uses any subset or none, and its own settings always win. Fonts are named, never shipped: the host makes sure they're installed. The theme is session-wide; a viewer may opt in to pushing its device's light/dark setting when it becomes the active viewer. | One place to set colours and fonts for the whole system, applied live, without forcing any app. Colour roles rather than a fixed palette let each app map the theme onto its own UI. Legacy apps get it through adapters, so the core doesn't grow. |
+| 13 | **Ports and adapters, as a modular monolith.** Each component is one process made of modules. A module exposes ports (Rust traits plus plain data types) and hides everything else; adapters implement ports for one technology; each binary's main only wires modules to adapters. See Code structure. | Modules can be understood, replaced and tested against fakes on their own. Technology choices (quinn, VA-API, Smithay) stay swappable and out of the core. One process keeps the local path fast: no IPC between modules. |
 
 ## Roadmap overview
 
@@ -179,6 +201,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - AP v0 and VP v0 schemas, plus codegen for Rust and C.
 - Session layout record in VP v0 (decision 11): workspaces, window membership, tile tree, floating geometry and focus, stored by the host, read and written by viewers. Apps never see it. Viewers in per-window mode may ignore it, but the schema carries it from the start so desktop mode isn't a retrofit.
 - Theme record in AP v0 (decision 12), delivered on connect with change events. The VP frame format carries an alpha channel, so viewers can show transparent windows and blur behind them (H.264 needs a separately encoded alpha plane). Both are costly to add later.
+- Module skeleton for the host and the viewer SDK before features land: module APIs, adapters, composition roots, port fakes and contract tests, and the CI dependency check (decision 13).
 - Host core: window model, AP server, VP server (remote transport only), per-window encoder pipeline.
 - **Wayland bridge as a separate process** that speaks AP to the host. Existing Wayland apps run through it.
 - Reference windowed viewer for Linux (a guest window on an existing desktop), built on a first cut of the viewer SDK.
@@ -423,6 +446,7 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 | --- | --- | --- | --- |
 | Remote typing latency is unacceptable | 0 | Blind A/B fails at 150 ms RTT | Evaluate scene-level remoting (text and layout to the viewer) before Stage 1 |
 | Out-of-process bridge costs too much | 1 | Over 1 ms p99 added | Shared-memory ring for the frame path; last resort, an in-process bridge behind a feature flag |
+| Module boundaries in the wrong place, or ports that cost too much | 1 | Most changes touch several modules, or frame-path benchmarks regress | Static dispatch on hot paths; ports only at module edges, not around every type; review boundaries at the end of Stages 1 and 2 |
 | Multi-viewer sizing feels wrong | 2 | Users fight over window size | Per-window viewers stay independent; desktop-mode viewers mirror, with the active viewer setting sizes and the others scaling (decision 11) |
 | Desktop shortcuts captured by the client OS | 4 | Super combos don't reach the session in desktop mode on macOS or Windows | Full-screen keyboard grab; a remappable session modifier; document the OS combos that can't be grabbed |
 | Crypto or auth design flaw | 2 | External review findings | Block Stage 2 exit until fixed; prefer established designs (Noise, TLS 1.3 with raw public keys) |

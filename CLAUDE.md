@@ -18,6 +18,7 @@ Status: **Stage 0 spike in progress** (throwaway, in `spike/`; see `spike/README
 4. **Spec first.** The protocol is a language-neutral schema; Rust and C bindings are generated from it. The app library and SDKs expose a stable C ABI (cbindgen).
 5. Apps always connect to a host on the same machine. Remoting is host↔viewer only. The host does not composite; viewers do, and viewers draw window chrome.
 6. Our reference viewers are built only on the public viewer SDK.
+7. **Ports and adapters, as a modular monolith.** Each component is one process of modules. A module exposes ports (traits plus plain data types) and keeps its internals private; other modules use only those ports. Technology (quinn, FFmpeg/VA-API, Smithay, DRM, portals, storage) lives in adapters that implement ports; module cores never depend on technology crates. Each binary's main is the composition root and holds no logic. Every outbound port has a testkit fake and a contract test for its adapters. CI checks dependency direction. See "Code structure" in `docs/plan.md`. (The Stage 0 spike is exempt.)
 
 ## Dependencies are not black boxes
 
@@ -35,16 +36,19 @@ No crate in `host/`, `proto/`, `sdk/` (and later the shell kit and default-insta
 ## Planned workspace layout
 
 ```
-proto/            schema + codegen
+proto/            schema + codegen (AP and VP are ports too)
+modules/          domain modules: each crate exposes ports (traits + types), internals private, no technology crates
+                  session, windows, input, layout, theme, clipboard, permissions, identity, encode, transport
+adapters/         port implementations per technology: quic (quinn), codec-{zstd,vaapi,nvenc,videotoolbox},
+                  drm, libinput, portals, storage
+host/             composition root: wires modules to adapters, no logic (Wayland bridge is a separate process)
 lib/              libap: app library (Rust core, C ABI)
-host/             session host (Wayland bridge runs as a separate process)
-transport/        QUIC, encoding, bandwidth adaptation
-sdk/viewer/       viewer SDK (Rust + C ABI)
+sdk/viewer/       viewer SDK (Rust + C ABI): its own modules and ports, per-OS adapters
 sdk/shell/        shell kit for bare-metal Linux viewers
-crates/           codec, keymap, clipmap, a11y-wire
-bridges/          wayland, x11, windows, macos
+crates/           shared pure crates: keymap, clipmap, a11y-wire
+bridges/          wayland, x11, windows, macos (out-of-process AP clients)
 viewers/          reference-{linux,windows,macos,web}
-testkit/          headless host, fakes, netem harness, golden images, conformance
+testkit/          headless host, port fakes, contract tests, netem harness, golden images, conformance
 ```
 
 ## The user's preferences
