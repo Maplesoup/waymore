@@ -89,6 +89,9 @@ pub struct Options {
     /// Key repeat delay (ms) and rate (per second). Apps repeat keys themselves.
     pub repeat_delay: i32,
     pub repeat_rate: i32,
+    /// Launch the command when the first viewer attaches instead of at start
+    /// (the blind A/B: the app should visibly start up, as a local one does).
+    pub launch_on_attach: bool,
 }
 
 struct Window {
@@ -119,6 +122,9 @@ pub struct Host {
     scale: f64,
     /// Where each app's text caret is, for viewers' predicted keystrokes.
     text_inputs: TextInputs,
+    /// A command waiting for the first viewer (`launch_on_attach`).
+    pending_launch: Option<Vec<String>>,
+    socket_name: OsString,
 
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
@@ -192,6 +198,9 @@ impl Host {
             NetEvent::Attached => {
                 self.attached = true;
                 info!("viewer attached: apps resume drawing");
+                if let Some(command) = self.pending_launch.take() {
+                    launch(&command, &self.socket_name);
+                }
                 // Wake every app, including ones waiting on a commit that carried no buffer.
                 for w in &self.windows {
                     self.send_frames(w.toplevel.wl_surface());
@@ -382,23 +391,32 @@ pub fn run(
         output,
         scale: options.scale,
         text_inputs: TextInputs::default(),
+        pending_launch: options.launch_on_attach.then(|| command.clone()),
+        socket_name: socket_name.clone(),
         seat_state,
         popups: PopupManager::default(),
         seat,
     };
 
     info!(socket = ?socket_name, "compositor ready: run apps with WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
-    if let Some((program, args)) = command.split_first() {
-        match std::process::Command::new(program).args(args).env("WAYLAND_DISPLAY", &socket_name).env_remove("DISPLAY").spawn() {
-            Ok(child) => info!(pid = child.id(), %program, "launched"),
-            Err(e) => warn!(%program, "launch failed: {e}"),
-        }
+    if !options.launch_on_attach {
+        launch(&command, &socket_name);
     }
 
     event_loop.run(None, &mut host, |host| {
         let _ = host.display_handle.flush_clients();
     })?;
     Ok(())
+}
+
+/// Starts the session's app, connected to this compositor.
+fn launch(command: &[String], socket_name: &OsString) {
+    if let Some((program, args)) = command.split_first() {
+        match std::process::Command::new(program).args(args).env("WAYLAND_DISPLAY", socket_name).env_remove("DISPLAY").spawn() {
+            Ok(child) => info!(pid = child.id(), %program, "launched"),
+            Err(e) => warn!(%program, "launch failed: {e}"),
+        }
+    }
 }
 
 #[derive(Default)]

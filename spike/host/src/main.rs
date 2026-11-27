@@ -60,6 +60,9 @@ struct Args {
     repeat_delay: i32,
     #[arg(long, default_value_t = 25)]
     repeat_rate: i32,
+    /// Launch the command when the first viewer attaches, not at start.
+    #[arg(long)]
+    launch_on_attach: bool,
     /// Command to launch inside the session, e.g. `-- foot`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -94,6 +97,7 @@ fn main() -> Result<()> {
         kb_options: args.kb_options.filter(|o| !o.is_empty()),
         repeat_delay: args.repeat_delay,
         repeat_rate: args.repeat_rate,
+        launch_on_attach: args.launch_on_attach,
     };
     compositor::run(to_net, from_net, args.command, options)
 }
