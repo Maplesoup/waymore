@@ -132,8 +132,10 @@ fn main() -> Result<()> {
             let _ = proxy.send_event(net::UiEvent::Quit);
         });
     }
-    let glyphs = if args.predict { Some(echo::Glyphs::load(&args.predict_font)?) } else { None };
+    // Connect first: finding and parsing the font takes ~200 ms, which would
+    // otherwise delay the window.
     let net = rt.spawn(net::run(opts, input.clone(), queued));
+    let glyphs = if args.predict { Some(echo::Glyphs::load(&args.predict_font)?) } else { None };
     let cursor = if args.blind_cursor == "text" { ui::CursorIcon::Text } else { ui::CursorIcon::Default };
     let mut scroll_modes = std::collections::HashMap::new();
     for spec in &args.scroll_mode {
