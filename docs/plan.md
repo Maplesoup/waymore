@@ -78,6 +78,7 @@ These decisions are fixed from Stage 1. Changing one later means a new protocol 
 | 8 | **Capabilities are a fixed list per version** (screen capture, global shortcut, notify, file pick). | Stops the capability mechanism becoming an extension system. |
 | 9 | **Local VP passes GPU buffer handles; remote VP encodes.** Same messages either way. | Local performance must match a Wayland compositor (see budgets). |
 | 10 | **Spec first.** The schema is the source of truth; Rust and C bindings are generated. | Third parties can implement either side without reading our code. |
+| 11 | **Two viewer modes over one session layout.** Per-window mode shows each remote window as a native window under the local window manager. Desktop mode runs full-screen (or as the display server on bare Linux) and mirrors a session layout record: workspaces, window membership, a tile tree with relative splits, floating geometry in logical pixels, and focus. One viewer at a time is the layout authority (in Stage 6, Hyprland as a viewer publishes its own layout); the others mirror it. The host stores the record but still does not composite. | Desktop mode works on machines with no compositor (bare Linux, browser, phone) and gives the same desktop everywhere; per-window mode mixes remote apps with local ones. Both keep per-window encoding, so windows on hidden workspaces can be paused and cost nothing. |
 
 ## Roadmap overview
 
@@ -175,6 +176,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 **Build:**
 
 - AP v0 and VP v0 schemas, plus codegen for Rust and C.
+- Session layout record in VP v0 (decision 11): workspaces, window membership, tile tree, floating geometry and focus, stored by the host, read and written by viewers. Apps never see it. Viewers in per-window mode may ignore it, but the schema carries it from the start so desktop mode isn't a retrofit.
 - Host core: window model, AP server, VP server (remote transport only), per-window encoder pipeline.
 - **Wayland bridge as a separate process** that speaks AP to the host. Existing Wayland apps run through it.
 - Reference windowed viewer for Linux (a guest window on an existing desktop), built on a first cut of the viewer SDK.
@@ -203,7 +205,8 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 **Build:**
 
 - Attachment states (live, throttled, detached) and session persistence across viewer crashes and network loss.
-- Multi-viewer: per-viewer focus and input seats, input-conflict rules, sizing policy (mirror vs independent layout).
+- Multi-viewer: per-viewer focus and input seats, input-conflict rules, sizing policy: desktop-mode viewers mirror the session layout and the active viewer sets window sizes (others scale); per-window viewers keep independent layouts.
+- Desktop mode in the reference windowed viewer: full-screen, keyboard grab so desktop shortcuts reach the session, mirrors the session layout. Layout authority passes to whichever viewer the user is actively driving.
 - Clipboard broker and capability/permission broker.
 - Device identity: per-device keys, pairing, view-only vs control roles, revocation, end-to-end encryption.
 - Connection migration: survive IP changes (Wi-Fi to mobile) without a visible reconnect.
@@ -291,7 +294,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 
 - Local VP transport (built in Stage 3) tuned for the shell's frame path: direct scanout, no copies.
 - Shell kit v1: DRM/KMS output, libinput, libseat, scene graph, damage tracking, direct scanout, VRR, HDR and color management, multi-monitor with mixed DPI and refresh rates, lock screen, idle and power.
-- Reference shell viewer with tiling and floating layouts, launchable from a login manager session entry.
+- Reference shell viewer with tiling and floating layouts, launchable from a login manager session entry. Desktop mode is its default: it renders the session layout and draws its own bar and launcher from session state (workspace names, window titles), so a machine with nothing but the viewer installed gets the whole desktop.
 
 **Prove it works:**
 
@@ -414,7 +417,8 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 | --- | --- | --- | --- |
 | Remote typing latency is unacceptable | 0 | Blind A/B fails at 150 ms RTT | Evaluate scene-level remoting (text and layout to the viewer) before Stage 1 |
 | Out-of-process bridge costs too much | 1 | Over 1 ms p99 added | Shared-memory ring for the frame path; last resort, an in-process bridge behind a feature flag |
-| Multi-viewer sizing feels wrong | 2 | Users fight over window size | Default to independent layouts per viewer; mirror only on request |
+| Multi-viewer sizing feels wrong | 2 | Users fight over window size | Per-window viewers stay independent; desktop-mode viewers mirror, with the active viewer setting sizes and the others scaling (decision 11) |
+| Desktop shortcuts captured by the client OS | 4 | Super combos don't reach the session in desktop mode on macOS or Windows | Full-screen keyboard grab; a remappable session modifier; document the OS combos that can't be grabbed |
 | Crypto or auth design flaw | 2 | External review findings | Block Stage 2 exit until fixed; prefer established designs (Noise, TLS 1.3 with raw public keys) |
 | Local path cannot match Wayland compositors | 5 | Parity budgets missed | Merge host and local viewer into one process for the local case, keeping crash isolation for bridges |
 | NVIDIA driver quirks | 5 | Lab failures on NVIDIA only | Dedicated NVIDIA lab machines from Stage 0; track driver versions |
@@ -425,7 +429,8 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 
 - [ ] Is compressed video passthrough a core AP payload type in v1, or deferred to v2?
 - [ ] Does the low-latency / direct-scanout flag belong in AP v1?
-- [ ] Multi-viewer default: mirror or independent layouts?
+- [x] Multi-viewer default: mirror or independent layouts?
+  Answered 2026-11-27: both, by viewer mode. Desktop-mode viewers mirror the session layout; per-window viewers keep independent layouts (decision 11).
 - [ ] Product codename and license (permissive for SDKs and libap is strongly advised to drive adoption).
 - [ ] Telemetry for the corpus dashboard: local-only lab data, or opt-in field data?
 - [ ] Hardware lab budget and location (minimum: one Intel, one AMD, one NVIDIA machine, one Apple Silicon Mac).
