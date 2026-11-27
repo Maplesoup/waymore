@@ -35,6 +35,9 @@ struct Args {
     /// Seconds to wait after the first window appears before probing (skips session startup).
     #[arg(long, default_value_t = 0.0)]
     probe_warmup_secs: f64,
+    /// With --probe: send wheel notches instead of keypresses (checks scroll prediction).
+    #[arg(long)]
+    probe_scroll: bool,
     /// Write the latest frame of each window as PPM into this directory (at most 1/s).
     #[arg(long)]
     dump: Option<PathBuf>,
@@ -61,6 +64,9 @@ struct Args {
     /// desktop treats them alike), plain titles and a text cursor.
     #[arg(long)]
     blind_app_id: Option<String>,
+    /// Pointer over windows in blind mode: "text" (terminals) or "default" (arrow).
+    #[arg(long, default_value = "text")]
+    blind_cursor: String,
     /// Windowed: close after this many seconds (still reporting input latency).
     #[arg(long)]
     exit_after_secs: Option<f64>,
@@ -90,6 +96,7 @@ fn main() -> Result<()> {
         probe: args.probe,
         probe_interval: Duration::from_millis(args.probe_interval_ms),
         probe_warmup: Duration::from_secs_f64(args.probe_warmup_secs),
+        probe_scroll: args.probe_scroll,
         dump: args.dump,
         stats_interval: Duration::from_secs(args.stats_secs),
         fast_path: !args.no_fast_path,
@@ -117,7 +124,8 @@ fn main() -> Result<()> {
     }
     let glyphs = if args.predict { Some(echo::Glyphs::load(&args.predict_font)?) } else { None };
     let net = rt.spawn(net::run(opts, input.clone(), queued));
-    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, glyphs);
+    let cursor = if args.blind_cursor == "text" { ui::CursorIcon::Text } else { ui::CursorIcon::Default };
+    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, cursor, glyphs);
     event_loop.run_app(&mut ui)?;
     net.abort();
     if let Some(summary) = ui.prediction_summary() {

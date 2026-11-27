@@ -16,13 +16,15 @@ use winit::{
     keyboard::ModifiersState,
     event_loop::{ActiveEventLoop, OwnedDisplayHandle},
     platform::{scancode::PhysicalKeyExtScancode, wayland::WindowAttributesExtWayland},
-    window::{CursorIcon, Window, WindowId as WinitId},
+    window::{Window, WindowId as WinitId},
 };
+
+pub use winit::window::CursorIcon;
 
 use crate::{
     echo::{Glyphs, Style, refine},
     net::{InputSender, UiEvent},
-    predict::{Edit, Predictor},
+    predict::{Edit, Predictor, ScrollPredictor},
 };
 
 struct RemoteWindow {
@@ -35,6 +37,7 @@ struct RemoteWindow {
     carets: VecDeque<(u64, Option<(i32, i32, i32, i32)>)>,
     predictor: Predictor,
     style: Option<Style>,
+    scroll: ScrollPredictor,
 }
 
 impl RemoteWindow {
@@ -55,6 +58,8 @@ impl RemoteWindow {
     }
 
     fn redraw(&mut self, glyphs: Option<&mut Glyphs>) {
+        // Predictive scrolling: show the frame shifted by the scroll still in flight.
+        let shift = glyphs.as_ref().and(self.scroll.offset()).unwrap_or(0) as isize;
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if let Err(e) = self.surface.resize(w, h) {
@@ -66,10 +71,26 @@ impl RemoteWindow {
         // clipped, and clear only the uncovered margins.
         let (fw, fh) = self.frame.as_ref().map_or((0, 0), |(fw, fh, _)| (*fw as usize, *fh as usize));
         let (cw, ch) = (fw.min(bw), fh.min(bh));
+        // Rows a predicted scroll uncovers get the background (sampled at the
+        // right edge, mid-height) until the real frame fills them in.
+        let fill = match (&self.frame, shift) {
+            (Some((_, _, bgrx)), s) if s != 0 && fw > 0 => {
+                let i = ((fh / 2) * fw + fw - 1) * 4;
+                u32::from_le_bytes([bgrx[i], bgrx[i + 1], bgrx[i + 2], 0])
+            }
+            _ => 0,
+        };
         for row in 0..bh {
             let dst = &mut buffer[row * bw..][..bw];
+            let src_row = row as isize + shift;
+            if shift != 0 && row < ch && !(0..fh as isize).contains(&src_row) {
+                dst[..cw].fill(fill);
+                dst[cw..].fill(0);
+                continue;
+            }
+            let src_row = src_row as usize;
             if let (true, Some((_, _, bgrx))) = (row < ch, &self.frame) {
-                let src = &bgrx[row * fw * 4..][..cw * 4];
+                let src = &bgrx[src_row * fw * 4..][..cw * 4];
                 for (d, p) in dst[..cw].iter_mut().zip(src.chunks_exact(4)) {
                     *d = u32::from_le_bytes([p[0], p[1], p[2], 0]);
                 }
@@ -78,7 +99,7 @@ impl RemoteWindow {
                 dst.fill(0);
             }
         }
-        if let (Some(glyphs), Some(style)) = (glyphs, self.style)
+        if let (Some(glyphs), Some(style), 0) = (glyphs, self.style, shift)
             && let Some(overlay) = self.predictor.overlay(cw as i32)
         {
             glyphs.draw(&mut buffer, bw, &overlay, style);
@@ -94,6 +115,9 @@ pub struct Ui {
     /// Blind A/B mode: windows look like local ones (this app id, plain titles,
     /// a text cursor), so only latency can tell them apart.
     blind_app_id: Option<String>,
+    /// The pointer shown over windows in blind mode (the spike doesn't forward
+    /// apps' cursor shapes): a text cursor for terminals, the arrow otherwise.
+    blind_cursor: CursorIcon,
     /// Predictive echo, when enabled: the app's font.
     glyphs: Option<Glyphs>,
     modifiers: ModifiersState,
@@ -104,15 +128,21 @@ pub struct Ui {
 const MODIFIERS: [u32; 9] = [29, 97, 42, 54, 56, 100, 125, 126, 58];
 
 impl Ui {
-    pub fn new(input: InputSender, blind_app_id: Option<String>, glyphs: Option<Glyphs>) -> Self {
-        Self { input, context: None, windows: HashMap::new(), blind_app_id, glyphs, modifiers: ModifiersState::empty() }
+    pub fn new(input: InputSender, blind_app_id: Option<String>, blind_cursor: CursorIcon, glyphs: Option<Glyphs>) -> Self {
+        Self { input, context: None, windows: HashMap::new(), blind_app_id, blind_cursor, glyphs, modifiers: ModifiersState::empty() }
     }
 
     /// Predictions confirmed and missed, over all windows.
     pub fn prediction_summary(&self) -> Option<String> {
         self.glyphs.as_ref()?;
-        let (hit, miss) = self.windows.values().fold((0, 0), |(h, m), w| (h + w.predictor.confirmed, m + w.predictor.mispredicted));
-        Some(format!("{hit} keystrokes confirmed, {miss} mispredicted"))
+        let sum = |f: fn(&RemoteWindow) -> u64| self.windows.values().map(f).sum::<u64>();
+        Some(format!(
+            "{} keystrokes confirmed, {} keystrokes mispredicted; {} scrolls confirmed, {} scrolls mispredicted",
+            sum(|w| w.predictor.confirmed),
+            sum(|w| w.predictor.mispredicted),
+            sum(|w| w.scroll.confirmed),
+            sum(|w| w.scroll.mispredicted),
+        ))
     }
 
     fn send(&self, msg: ViewerMsg) {
@@ -128,7 +158,7 @@ impl Ui {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: &str) {
-        let blind = self.blind_app_id.is_some();
+        let blind = self.blind_app_id.is_some().then_some(self.blind_cursor);
         let title = self.title(id, title);
         let app_id = self.blind_app_id.clone();
         let context = self
@@ -144,12 +174,19 @@ impl Ui {
             Ok(w) => Rc::new(w),
             Err(e) => return error!("create window: {e}"),
         };
-        if blind {
-            // The spike doesn't forward cursor shapes; the blind tasks are all terminals.
-            window.set_cursor(CursorIcon::Text);
+        if let Some(cursor) = blind {
+            window.set_cursor(cursor);
         }
         let surface = softbuffer::Surface::new(context, window.clone()).expect("softbuffer surface");
-        let rw = RemoteWindow { window, surface, frame: None, carets: VecDeque::new(), predictor: Predictor::default(), style: None };
+        let rw = RemoteWindow {
+            window,
+            surface,
+            frame: None,
+            carets: VecDeque::new(),
+            predictor: Predictor::default(),
+            style: None,
+            scroll: ScrollPredictor::default(),
+        };
         self.windows.insert(id, rw);
     }
 }
@@ -190,10 +227,11 @@ impl ApplicationHandler<UiEvent> for Ui {
             UiEvent::Host(HostMsg::WindowClosed { id }) => {
                 self.windows.remove(&id);
             }
-            UiEvent::Frame { id, width, height, bgrx, input_seq } => {
+            UiEvent::Frame { id, width, height, bgrx, input_seq, shift } => {
                 if let Some(rw) = self.windows.get_mut(&id) {
                     rw.frame = Some((width, height, bgrx));
                     rw.frame_shown(input_seq);
+                    rw.scroll.frame(input_seq, shift);
                     rw.window.request_redraw();
                 }
             }
@@ -263,7 +301,13 @@ impl ApplicationHandler<UiEvent> for Ui {
                     MouseScrollDelta::LineDelta(x, y) => (-x as f64 * 15.0, -y as f64 * 15.0),
                     MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y),
                 };
-                self.input.send_timed(id, ViewerMsg::Scroll { window: id, dx, dy });
+                let seq = self.input.send_timed(id, ViewerMsg::Scroll { window: id, dx, dy });
+                if self.glyphs.is_some()
+                    && let Some(rw) = self.windows.get_mut(&id)
+                {
+                    rw.scroll.wheel(seq, dy);
+                    rw.window.request_redraw();
+                }
             }
             _ => {}
         }

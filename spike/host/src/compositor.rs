@@ -49,11 +49,12 @@ use smithay::{
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+            SurfaceCachedState, XdgToplevelSurfaceData,
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
         shm::{ShmHandler, ShmState, with_buffer_contents},
         socket::ListeningSocketSource,
+        viewporter::ViewportCachedState,
     },
 };
 use spike_proto::{HostMsg, ViewerMsg, WindowId};
@@ -93,6 +94,10 @@ pub struct Options {
 struct Window {
     id: WindowId,
     toplevel: ToplevelSurface,
+    /// Where the window geometry (the window minus client-side shadows) starts
+    /// in the surface, in logical pixels. Frames are cropped to it, and
+    /// pointer positions from the viewer are relative to it.
+    origin: (i32, i32),
 }
 
 pub struct Host {
@@ -146,7 +151,8 @@ impl Host {
     }
 
     /// Copies a committed shm buffer into a tightly packed BGRX frame.
-    fn capture(buffer: &WlBuffer, input_seq: u64) -> Option<RawFrame> {
+    /// Copies the buffer, cropped to `crop` (buffer pixels: x, y, w, h) if given.
+    fn capture(buffer: &WlBuffer, input_seq: u64, crop: Option<(usize, usize, usize, usize)>) -> Option<RawFrame> {
         let result = with_buffer_contents(buffer, |ptr, len, data| {
             if !matches!(data.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
                 warn!(format = ?data.format, "unsupported shm format");
@@ -159,12 +165,16 @@ impl Host {
             }
             // SAFETY: bounds checked above; smithay guarantees ptr..ptr+len is mapped.
             let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
-            let mut bgrx = Vec::with_capacity(w * h * 4);
-            for row in 0..h {
-                let start = offset + row * stride;
-                bgrx.extend_from_slice(&pool[start..start + w * 4]);
+            let (cx, cy, cw, ch) = crop
+                .map(|(x, y, cw, ch)| (x.min(w - 1), y.min(h - 1), cw, ch))
+                .map(|(x, y, cw, ch)| (x, y, cw.min(w - x).max(1), ch.min(h - y).max(1)))
+                .unwrap_or((0, 0, w, h));
+            let mut bgrx = Vec::with_capacity(cw * ch * 4);
+            for row in cy..cy + ch {
+                let start = offset + row * stride + cx * 4;
+                bgrx.extend_from_slice(&pool[start..start + cw * 4]);
             }
-            Some(RawFrame { width: w as u32, height: h as u32, input_seq, bgrx })
+            Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx })
         });
         result.ok().flatten()
     }
@@ -238,7 +248,9 @@ impl Host {
                 let Some(surface) = self.surface(window) else { return };
                 // Every window sits at the global origin; the viewer sends surface-local coords.
                 let pointer = self.seat.get_pointer().unwrap();
-                let event = MotionEvent { location: (x / self.scale, y / self.scale).into(), serial, time };
+                let origin = self.windows.iter().find(|w| w.id == window).map_or((0, 0), |w| w.origin);
+                let location = (x / self.scale + origin.0 as f64, y / self.scale + origin.1 as f64);
+                let event = MotionEvent { location: location.into(), serial, time };
                 pointer.motion(self, Some((surface, (0.0, 0.0).into())), &event);
                 pointer.frame(self);
             }
@@ -252,12 +264,14 @@ impl Host {
                 pointer.frame(self);
             }
             ViewerMsg::Scroll { dx, dy, .. } => {
+                // Wheel steps arrive as 15 units each; browsers scroll by the
+                // discrete step (value120: 120 per notch), terminals by the value.
                 let mut frame = AxisFrame::new(time).source(AxisSource::Wheel);
                 if dx != 0.0 {
-                    frame = frame.value(Axis::Horizontal, dx);
+                    frame = frame.value(Axis::Horizontal, dx).v120(Axis::Horizontal, (dx / 15.0 * 120.0).round() as i32);
                 }
                 if dy != 0.0 {
-                    frame = frame.value(Axis::Vertical, dy);
+                    frame = frame.value(Axis::Vertical, dy).v120(Axis::Vertical, (dy / 15.0 * 120.0).round() as i32);
                 }
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.axis(self, frame);
@@ -414,16 +428,38 @@ impl CompositorHandler for Host {
             let _ = popup.send_configure();
         }
 
-        let buffer = with_states(surface, |states| states.cached_state.get::<SurfaceAttributes>().current().buffer.take());
+        // The buffer, and the window geometry in buffer pixels: apps that draw
+        // their own shadows (Chromium, GTK) put them outside it, and a desktop
+        // never shows them as part of the window.
+        let (buffer, geometry) = with_states(surface, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = attrs.current();
+            let buffer_scale = attrs.buffer_scale;
+            let buffer = attrs.buffer.take();
+            let dst = states.cached_state.get::<ViewportCachedState>().current().dst;
+            let geometry = states.cached_state.get::<SurfaceCachedState>().current().geometry;
+            (buffer, geometry.map(|g| (g, dst, buffer_scale)))
+        });
         let new_buffer = match buffer {
             Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer),
             _ => None,
         };
+        let crop = new_buffer.as_ref().zip(geometry).and_then(|(buffer, (g, dst, buffer_scale))| {
+            let width = smithay::wayland::shm::with_buffer_contents(buffer, |_, _, d| d.width).ok()?;
+            // Buffer pixels per logical pixel: from the viewport if the app
+            // uses one (fractional scaling), else its integer buffer scale.
+            let ratio = dst.map_or(buffer_scale as f64, |d| width as f64 / d.w.max(1) as f64);
+            let px = |v: i32| (v.max(0) as f64 * ratio).round() as usize;
+            Some(((g.loc.x, g.loc.y), (px(g.loc.x), px(g.loc.y), px(g.size.w), px(g.size.h))))
+        });
+        if let (Some((origin, _)), Some(w)) = (crop, self.windows.iter_mut().find(|w| w.toplevel.wl_surface() == surface)) {
+            w.origin = origin;
+        }
         // Spike: only root toplevel surfaces are captured (no subsurfaces or popups).
         let frame = self
             .window_by_surface(surface)
             .map(|w| w.id)
-            .zip(new_buffer.as_ref().and_then(|b| Self::capture(b, self.input_seq)));
+            .zip(new_buffer.as_ref().and_then(|b| Self::capture(b, self.input_seq, crop.map(|(_, c)| c))));
         if let Some(buffer) = new_buffer {
             buffer.release();
         }
@@ -475,7 +511,7 @@ impl XdgShellHandler for Host {
         let (title, app_id) = Self::toplevel_title(&toplevel);
         info!(id, %title, %app_id, "window opened");
         self.notify(HostMsg::WindowNew { id, title, app_id });
-        self.windows.push(Window { id, toplevel });
+        self.windows.push(Window { id, toplevel, origin: (0, 0) });
     }
 
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {

@@ -32,8 +32,10 @@ use winit::event_loop::EventLoopProxy;
 pub enum UiEvent {
     Host(HostMsg),
     /// Decoded, tightly packed BGRX.
-    /// `input_seq`: the last input the host had applied when the frame was committed.
-    Frame { id: WindowId, width: u32, height: u32, bgrx: Vec<u8>, input_seq: u64 },
+    /// `input_seq`: the last input the host had applied when the frame was
+    /// committed; `shift`: how far its content scrolled up from the previous
+    /// frame, if the codec knows (see [`scroll_shift`]).
+    Frame { id: WindowId, width: u32, height: u32, bgrx: Vec<u8>, input_seq: u64, shift: Option<i32> },
     Disconnected(String),
     /// Time's up (`--exit-after-secs`): close like the user closed a window.
     Quit,
@@ -102,6 +104,8 @@ pub struct Options {
     pub probe: Option<u32>,
     pub probe_interval: Duration,
     pub probe_warmup: Duration,
+    /// Scripted wheel events instead of keypresses: check scroll prediction headless.
+    pub probe_scroll: bool,
     pub dump: Option<PathBuf>,
     pub stats_interval: Duration,
     /// Also send input as duplicated datagrams.
@@ -183,6 +187,8 @@ struct Shared {
     attach: Mutex<Attach>,
     /// Signalled once every announced window has a decoded frame.
     attached: Notify,
+    /// Scroll prediction fed by the scroll probe (headless check).
+    scroll_probe: Mutex<crate::predict::ScrollPredictor>,
     /// Acks and NACKs for the host, written to the feedback stream.
     feedback: mpsc::UnboundedSender<Feedback>,
     dump: Option<PathBuf>,
@@ -302,6 +308,7 @@ async fn session(
             last: None,
         }),
         attached: Notify::new(),
+        scroll_probe: Mutex::default(),
         feedback: feedback_tx,
         dump: opts.dump.clone(),
         ui: opts.ui.clone(),
@@ -383,6 +390,7 @@ async fn session(
 
     let probe_done = async {
         match opts.probe {
+            Some(count) if opts.probe_scroll => run_scroll_probe(&shared, &input, count, opts.probe_interval).await,
             Some(count) => run_probe(&shared, &input, count, opts.probe_interval, opts.probe_warmup).await,
             None => std::future::pending().await,
         }
@@ -606,6 +614,7 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
             height: header.height,
             bgrx: bgrx.to_vec(),
             input_seq: header.input_seq,
+            shift: scroll_shift(header.codec),
         };
         let _ = ui.send_event(event);
     }
@@ -637,6 +646,7 @@ fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, d
         !answered
     });
     drop(probe);
+    shared.scroll_probe.lock().unwrap().frame(header.input_seq, scroll_shift(header.codec));
     check_attached(shared, Some((header, decoded)));
     shared.frame_ready.notify_one();
 }
@@ -667,6 +677,16 @@ fn check_attached(shared: &Shared, frame: Option<(&FrameHeader, Instant)>) {
         attach.times.full_frame = Some(at);
         attach.last = Some(now);
         shared.attached.notify_one();
+    }
+}
+
+/// How far a frame's content moved up from the previous frame, when the codec
+/// says: the scroll-aware lossless delta does (0 = no scroll found); keyframes
+/// and H.264 don't.
+fn scroll_shift(codec: Codec) -> Option<i32> {
+    match codec {
+        Codec::ZstdDelta { scroll } => Some(scroll),
+        _ => None,
     }
 }
 
@@ -746,5 +766,30 @@ async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: D
     }
     tokio::time::sleep(DRAIN).await;
     info!("probe: {}", input.latency_summary());
+    Ok(())
+}
+
+/// Sends `count` wheel notches (ten down, ten up, ...) to the first window and
+/// reports how often scroll prediction would have been right.
+async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration) -> Result<()> {
+    let window = loop {
+        let first = shared.windows.lock().unwrap().first().copied();
+        if let Some(id) = first {
+            break id;
+        }
+        shared.frame_ready.notified().await;
+    };
+    input.send(ViewerMsg::Focus { window });
+    // Wheel events go to the surface under the pointer.
+    input.send(ViewerMsg::PointerMove { window, x: 300.0, y: 300.0 });
+    for i in 0..count {
+        let dy = if (i / 10) % 2 == 0 { 15.0 } else { -15.0 };
+        let seq = input.send_timed(window, ViewerMsg::Scroll { window, dx: 0.0, dy });
+        shared.scroll_probe.lock().unwrap().wheel(seq, dy);
+        tokio::time::sleep(interval).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let p = shared.scroll_probe.lock().unwrap();
+    info!("scroll probe: {} confirmed, {} mispredicted | latency {}", p.confirmed, p.mispredicted, input.latency_summary());
     Ok(())
 }

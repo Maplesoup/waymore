@@ -144,6 +144,68 @@ fn advance(mut x: i32, w: i32, edits: &[Edit]) -> (i32, Vec<Cell>) {
     (x, cells)
 }
 
+/// Predictive scrolling: on a wheel event, shift the shown frame at once by
+/// the distance the app will scroll, until the real frame arrives. The
+/// distance per wheel unit isn't guessed: it's learned from the scroll the
+/// codec found in frames that reflect earlier wheel events. Like keystrokes,
+/// predictions show only while they're being confirmed, so apps that
+/// smooth-scroll over many frames, or a scroll that hits the end of the
+/// content, switch them off.
+#[derive(Default)]
+pub struct ScrollPredictor {
+    /// Wheel events not yet reflected in a frame: (input seq, units, + = down).
+    pending: VecDeque<(u64, f64)>,
+    /// Content pixels moved per wheel unit, from the last confirmed scroll.
+    ratio: Option<f64>,
+    trusted: bool,
+    pub confirmed: u64,
+    pub mispredicted: u64,
+}
+
+impl ScrollPredictor {
+    pub fn wheel(&mut self, seq: u64, units: f64) {
+        self.pending.push_back((seq, units));
+    }
+
+    /// A frame reflecting input up to `input_seq` was shown. `shift` is how
+    /// far its content moved up from the previous frame (rows), if known
+    /// (None for keyframes, or codecs that don't detect scrolling).
+    pub fn frame(&mut self, input_seq: u64, shift: Option<i32>) {
+        let mut applied = 0.0;
+        while let Some(&(seq, units)) = self.pending.front()
+            && seq <= input_seq
+        {
+            applied += units;
+            self.pending.pop_front();
+        }
+        let Some(shift) = shift else { return };
+        if applied == 0.0 {
+            return;
+        }
+        let observed = shift as f64;
+        if let Some(ratio) = self.ratio {
+            let expected = applied * ratio;
+            if observed != 0.0 && (observed - expected).abs() <= (0.2 * expected.abs()).max(2.0) {
+                self.trusted = true;
+                self.confirmed += 1;
+            } else {
+                self.trusted = false;
+                self.mispredicted += 1;
+            }
+        }
+        if observed != 0.0 {
+            self.ratio = Some(observed / applied);
+        }
+    }
+
+    /// Rows to shift the shown frame up (negative: down), if predicting.
+    pub fn offset(&self) -> Option<i32> {
+        let ratio = self.ratio.filter(|_| self.trusted && !self.pending.is_empty())?;
+        let units: f64 = self.pending.iter().map(|&(_, u)| u).sum();
+        Some((units * ratio).round() as i32).filter(|&o| o != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +275,36 @@ mod tests {
         p.caret(caret(30, 2));
         p.key(3, Some(Edit::Insert('b')));
         assert!(p.overlay(45).is_none());
+    }
+
+    #[test]
+    fn scrolling_learns_its_distance_then_predicts() {
+        let mut p = ScrollPredictor::default();
+        p.wheel(1, 15.0);
+        assert_eq!(p.offset(), None, "nothing learned yet");
+        p.frame(1, Some(66)); // three 22 px lines per notch
+        p.wheel(2, 15.0);
+        assert_eq!(p.offset(), None, "learned, but not confirmed yet");
+        p.frame(2, Some(66));
+        assert_eq!(p.confirmed, 1);
+        p.wheel(3, 15.0);
+        p.wheel(4, -30.0);
+        assert_eq!(p.offset(), Some(-66));
+        p.frame(4, Some(-66));
+        assert_eq!(p.offset(), None, "all reflected");
+    }
+
+    #[test]
+    fn scrolling_stops_predicting_at_the_end_of_the_content() {
+        let mut p = ScrollPredictor::default();
+        for seq in 1..=3 {
+            p.wheel(seq, 15.0);
+            p.frame(seq, Some(66));
+        }
+        p.wheel(4, 15.0);
+        p.frame(4, Some(0)); // hit the bottom: nothing moved
+        assert_eq!(p.mispredicted, 1);
+        p.wheel(5, 15.0);
+        assert_eq!(p.offset(), None);
     }
 }

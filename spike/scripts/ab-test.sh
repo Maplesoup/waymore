@@ -2,20 +2,21 @@
 # Blind A/B test for the Stage 0 exit criterion: are typing and scrolling at
 # 150 ms RTT judged usable, against the same app running locally?
 #
-# Each trial opens a foot window with a task (copy a sentence, or scroll a long
-# file) under a hidden condition: "local" runs foot natively on this desktop;
-# anything else runs it in spike-host and shows it in spike-viewer through
-# spike-netsim. Remote windows are made to match local ones: same scale,
+# Each trial opens a window with a task under a hidden condition: copy a
+# sentence in foot, scroll a long file in foot, or read, scroll and type in a
+# browser (Chromium, throwaway profile, software rendering, no extensions).
+# "local" runs the app natively on this desktop; anything else runs it in
+# spike-host and shows it in spike-viewer through spike-netsim. Remote windows are made to match local ones: same scale,
 # keyboard layout and key repeat as this Hyprland session, the same app id (so
 # the same window rules apply), plain titles, a text cursor. After each trial
 # the participant rates it; conditions are revealed only in the summary.
 #
-#   [CONDITIONS="local lan 50-1 150-1"] [TASKS="typing scrolling"] [REPS=2] \
+#   [CONDITIONS="local lan 50-1 150-1"] [TASKS="typing scrolling browser"] [REPS=2] \
 #   [TRIAL_SECS=40] [CODEC=zstd] [SEED=<n>] scripts/ab-test.sh <participant>
 #
 # Conditions: "local", "lan" (proxy, no delay), or "<rtt_ms>[-<loss_pct>]"; a
-# trailing "p" on a remote condition turns on predictive local echo (e.g.
-# "150-1p", "lanp").
+# trailing "p" on a remote condition turns on prediction: local echo of typed
+# characters and predictive scrolling (e.g. "150-1p", "lanp").
 # Results: one CSV per session in ab-results/, including measured
 # key-to-frame latency for remote trials. AB_DRY=1 runs the plumbing headless
 # with scripted keypresses and no prompts (for testing the harness itself).
@@ -24,6 +25,7 @@ set -euo pipefail
 PARTICIPANT=${1:?usage: scripts/ab-test.sh <participant>}
 CONDITIONS=${CONDITIONS:-local lan 50-1 150-1}
 TASKS=${TASKS:-typing scrolling}
+BROWSER=${BROWSER:-chromium}
 REPS=${REPS:-2}
 TRIAL_SECS=${TRIAL_SECS:-40}
 CODEC=${CODEC:-zstd}
@@ -56,6 +58,21 @@ trap stop_trial EXIT
 # The scrolling task's file: a few thousand lines of highlighted code.
 bat --color=always --style=numbers --paging=never --theme=ansi "$DIR"/host/src/*.rs "$DIR"/proto/src/*.rs \
   "$DIR"/viewer/src/*.rs "$DIR"/video/src/*.rs >"$WORK/scroll.txt"
+# The browser task's page: a text box, then a long article to scroll.
+python3 - "$WORK/page.html" <<'PY'
+import sys
+words = "the quick brown fox jumps over the lazy dog while five wizards box and pack jugs of liquor".split()
+paras = "".join(
+    f"<h2>Section {i}</h2><p>" + " ".join(words[(i * 7 + j) % len(words)] for j in range(90)).capitalize() + ".</p>"
+    for i in range(1, 61))
+open(sys.argv[1], "w").write(f'''<!doctype html><html><head><meta charset="utf-8"><title>Reading test</title>
+<style>body{{font-family:sans-serif;max-width:46em;margin:2em auto;line-height:1.5;padding:0 1em}}
+textarea{{width:100%;height:4em;font-size:1em}}</style></head><body><h1>Reading test</h1>
+<p>Click the box and type the sentence from the terminal, then scroll down through the article.</p>
+<textarea autofocus></textarea>{paras}</body></html>''')
+PY
+browser_cmd=("$BROWSER" --ozone-platform=wayland --user-data-dir="$WORK/browser-profile" --no-first-run
+  --no-default-browser-check --disable-gpu --disable-extensions --disable-features=Translate "file://$WORK/page.html")
 SENTENCES=(
   "The quick brown fox jumps over the lazy dog."
   "Pack my box with five dozen liquor jugs."
@@ -76,7 +93,7 @@ PY
 )
 N=${#TRIALS[@]}
 
-echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss" >"$OUT"
+echo "participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss" >"$OUT"
 cat <<INTRO
 
   Blind A/B: $N trials of about ${TRIAL_SECS}s, typing and scrolling in a terminal.
@@ -105,6 +122,10 @@ for i in "${!TRIALS[@]}"; do
     scrolling)
       app=(foot less -R "$WORK/scroll.txt")
       what="scroll up and down the file (mouse wheel, arrows, PageUp/PageDown, g/G)" ;;
+    browser)
+      sentence=${SENTENCES[RANDOM % ${#SENTENCES[@]}]}
+      app=("${browser_cmd[@]}")
+      what="in the browser, click the box and type: \"$sentence\", then scroll down the article" ;;
     *) echo "unknown task $task" >&2; exit 1 ;;
   esac
   echo "  Trial $((i + 1)) of $N: $what."
@@ -112,7 +133,8 @@ for i in "${!TRIALS[@]}"; do
   started=$(date +%s.%N)
   latency=""
   prediction=""
-  viewer_flags=()
+  viewer_flags=(--blind-app-id foot --blind-cursor text)
+  [[ $task == browser ]] && viewer_flags=(--blind-app-id "$BROWSER" --blind-cursor default)
   net=$cond
   if [[ $cond != local && $cond == *p ]]; then net=${cond%p}; viewer_flags+=(--predict); fi
   if [[ $cond == local ]]; then
@@ -133,12 +155,14 @@ for i in "${!TRIALS[@]}"; do
       "$BIN/spike-viewer" --connect 127.0.0.1:4434 --headless --probe 20 --probe-interval-ms 150 --stats-secs 3600 >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "probe: .*" | sed 's/^probe: //' || true)
     else
-      "$BIN/spike-viewer" --connect 127.0.0.1:4434 --blind-app-id foot --exit-after-secs "$TRIAL_SECS" "${viewer_flags[@]}" >"$WORK/viewer.log" 2>&1 || true
+      "$BIN/spike-viewer" --connect 127.0.0.1:4434 --exit-after-secs "$TRIAL_SECS" "${viewer_flags[@]}" >"$WORK/viewer.log" 2>&1 || true
       latency=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "input latency: .*" | sed 's/^input latency: //' || true)
       prediction=$(sed 's/\x1b\[[0-9;]*m//g' "$WORK/viewer.log" | grep -oE "prediction: .*" || true)
     fi
     stop_trial
   fi
+  # A browser outlives its window's display going away now and then.
+  [[ $task == browser ]] && { pkill -f -- "--user-data-dir=$WORK/browser-profile" 2>/dev/null || true; sleep 0.5; }
   seconds=$(python3 -c "import sys; print(round($(date +%s.%N) - $started, 1))")
   samples=$(grep -oE "^[0-9]+ samples" <<<"$latency" | cut -d' ' -f1 || true)
   p50=$(grep -oE "p50 [0-9.]+" <<<"$latency" | cut -d' ' -f2 || true)
@@ -150,9 +174,10 @@ for i in "${!TRIALS[@]}"; do
     ask "Could you work like this all day? [y/n]: " '^[yn]$'; usable=$REPLY
     ask "Was it local or remote? [l/r]: " '^[lr]$'; guess=$REPLY
   fi
-  pred_ok=$(grep -oE "[0-9]+ keystrokes confirmed" <<<"$prediction" | cut -d' ' -f1 || true)
-  pred_miss=$(grep -oE "[0-9]+ mispredicted" <<<"$prediction" | cut -d' ' -f1 || true)
-  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-}" >>"$OUT"
+  count() { grep -oE "[0-9]+ $1" <<<"$prediction" | head -1 | cut -d' ' -f1 || true; }
+  pred_ok=$(count "keystrokes confirmed"); pred_miss=$(count "keystrokes mispredicted")
+  scroll_ok=$(count "scrolls confirmed"); scroll_miss=$(count "scrolls mispredicted")
+  echo "$PARTICIPANT,$((i + 1)),$task,$cond,$rating,$usable,$guess,${samples:-},${p50:-},${p95:-},$seconds,${pred_ok:-},${pred_miss:-},${scroll_ok:-},${scroll_miss:-}" >>"$OUT"
   echo
 done
 

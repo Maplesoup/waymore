@@ -58,7 +58,8 @@ WORKLOAD=video CODECS=h264 ./scripts/reattach.sh 150   # or scroll
 # Blind A/B (opens windows on this desktop; about 15 minutes per person)
 ./scripts/ab-test.sh alice                                         # local, lan, 50 ms and 150 ms with 1% loss
 CONDITIONS="local 150 150-1" REPS=3 ./scripts/ab-test.sh bob       # fewer conditions, more repeats
-CONDITIONS="local 150-1 150-1p 50-1p" ./scripts/ab-test.sh alice   # "p": with predictive echo
+CONDITIONS="local 150-1 150-1p 50-1p" ./scripts/ab-test.sh alice   # "p": with prediction (typing and scrolling)
+TASKS="typing scrolling browser" ./scripts/ab-test.sh carol         # add the browser task (Chromium)
 
 # Kernel-level emulation instead (root; prints the commands to run).
 # Opens udp/4433 on the veth if ufw is active; `down` removes it again.
@@ -95,6 +96,8 @@ Frame pacing: a window's frame callbacks fire when its stream takes the previous
 - Predictions are shown only while they're being confirmed: each caret that reflects predicted keys is checked against where the prediction put it. A miss (`less`, vim's normal mode, a password prompt, key repeat) hides predictions until a later keystroke is confirmed.
 - Enter, arrows, Tab and shortcuts aren't predicted; predictions resume once the caret reflects them. Nothing is predicted past the window's right edge.
 - The logic is pure (`viewer/src/predict.rs`, unit-tested); drawing and snapping are in `viewer/src/echo.rs`.
+
+**Predictive scrolling** (also `--predict`). On a wheel event the viewer shifts the shown frame at once by the distance the app will scroll, filling the uncovered rows with the background, until the real frame arrives. The distance per wheel unit is learned from the scroll the lossless codec detects (`ZstdDelta { scroll }`) in frames that reflect earlier wheel events, and predictions show only while they're being confirmed (pure logic: `ScrollPredictor` in `viewer/src/predict.rs`). `spike-viewer --probe N --probe-scroll` checks it headless.
 
 **Blind A/B** (`scripts/ab-test.sh`). Each trial opens a foot window with a task (copy a sentence, or scroll a few thousand lines of code in `less`) under a hidden condition, in a seeded random order: `local` runs foot natively on this desktop; `lan` and `<rtt>[-<loss>]` run it in spike-host and show it through spike-netsim in the windowed viewer. Remote windows are made indistinguishable except for latency:
 - The host takes this Hyprland session's monitor scale (`--scale`, with `wp_fractional_scale_v1`, so foot renders at exactly 1.5× and the viewer shows those pixels 1:1), keyboard layout and options, and key repeat.
@@ -348,6 +351,12 @@ Same participant, a second session: `CONDITIONS="local 150-1 150-1p 50-1p"`, 16 
 27. **For this participant, the Stage 0 exit criterion is met, with prediction.** Typing at 150 ms (predicted) and scrolling at 150 ms are both judged usable. The kill-or-pivot rule is not triggered: no need for scene-level remoting. Still open: everyone else on the team, and the browser half of "a local terminal and browser".
 28. **Prediction stayed out of the way where it can't help.** In the scrolling task (`less`, mostly the mouse wheel) it predicted nothing and mispredicted nothing. Scrolling at 150 ms stays at 3–4: the next candidate is the same idea for scrolling, shifting the current frame locally on each wheel event (the scroll-aware codec already finds the shift) until the real frame arrives.
 29. **The real protocol needs the caret.** Prediction works because foot reports its text caret through text-input-v3. Stage 1's app protocol should carry the caret (rectangle and input generation) for every app that has text input, as part of its IME support, and the viewer SDK should offer predictive echo to every viewer.
+
+### Browser in the host, and predictive scrolling (2026-11-27)
+
+30. **Chromium runs in the host, with three fixes.** With `--ozone-platform=wayland --disable-gpu` it renders through shared memory at the session's 1.5× scale. It draws its own window shadow outside its window geometry, which a desktop never shows: the host now crops frames to the xdg window geometry (and offsets pointer positions to match), so a 1280×800 window is a 1920×1200 frame with no border. Browsers scroll by discrete wheel steps, so the host now sends `axis_value120` with each wheel event. A system policy installs the Claude in Chrome extension even into fresh profiles and opens a sign-in window on first run, so the A/B's browser runs with `--disable-extensions`. Typing in a text box measured 10 ms with no delay and 159 ms at 150 ms with 1% loss. Not shown: popups (menus, dropdowns, autocomplete), and the pointer doesn't change shape.
+31. **Predictive scrolling is exact for terminals.** Against `less` in foot (`--probe-scroll`, ten notches down then ten up, repeated): 38 of 40 notches confirmed and none mispredicted at 150 ms and at 0 ms (the first two teach the distance); 78 of 80 at a notch every 40 ms with 1% loss; 57 confirmed and 2 mispredicted at one every 15 ms, faster than a real wheel spin.
+32. **Chromium's smooth scrolling defeats it, safely.** A wheel notch scrolls the page over many frames, so the first frame that reflects it shows only part of the distance: 0 confirmed, 30 mispredicted, so prediction never switched on and never drew anything wrong. Predicting smooth scrolling would need the app's scroll animation, or accumulating the shift until it settles; neither is worth it in the spike.
 
 ## Known limitations (deliberate for a spike)
 
