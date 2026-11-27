@@ -13,3 +13,4 @@ zstd.workspace = true
 tokio.workspace = true
 bytes = "1"
 clap.workspace = true
+reed-solomon-simd = "3.1"

@@ -19,8 +19,9 @@ use anyhow::{Context, Result, anyhow};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
 use bytes::Bytes;
 use spike_proto::{
-    Codec, Congestion, DatagramSender, Decoder, FIRST_INPUT_SEQ, FrameAck, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
-    WindowId, from_datagram, read_frame, read_msg, to_datagram, write_msg,
+    fec,
+    Codec, Congestion, DatagramSender, Decoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
+    WindowId, read_frame, read_msg, to_datagram, write_msg,
 };
 use spike_video::H264Decoder;
 use tokio::sync::{Notify, mpsc};
@@ -62,6 +63,7 @@ pub struct Options {
     pub cert: PathBuf,
     pub probe: Option<u32>,
     pub probe_interval: Duration,
+    pub probe_warmup: Duration,
     pub dump: Option<PathBuf>,
     pub stats_interval: Duration,
     /// Also send input as duplicated datagrams.
@@ -76,8 +78,13 @@ struct Stats {
     bytes: AtomicU64,
     encode_us: AtomicU64,
     decode_us: AtomicU64,
-    /// Frames first delivered by a datagram rather than the stream.
+    /// Frames first delivered by datagrams rather than the stream.
     fast_frames: AtomicU64,
+    /// Datagram frames that needed FEC repair symbols.
+    repaired: AtomicU64,
+    /// Frames first delivered by the stream (with FEC on: resends).
+    stream_frames: AtomicU64,
+    nacks: AtomicU64,
     /// When the last frame was decoded, and the gaps between decoded frames this interval.
     gaps: Mutex<(Option<Instant>, Vec<Duration>)>,
 }
@@ -102,12 +109,12 @@ struct Shared {
     stats: Stats,
     probe: Mutex<Probe>,
     windows: Mutex<BTreeSet<WindowId>>,
-    /// Per-window frame queues, fed by that window's stream and by datagrams.
-    frame_queues: Mutex<HashMap<WindowId, mpsc::UnboundedSender<IncomingFrame>>>,
+    /// Per-window input queues, fed by that window's stream and by datagrams.
+    frame_queues: Mutex<HashMap<WindowId, mpsc::UnboundedSender<WindowInput>>>,
     /// Signalled on every decoded frame.
     frame_ready: Notify,
-    /// Frame acks for the host, written to the feedback stream.
-    acks: mpsc::UnboundedSender<FrameAck>,
+    /// Acks and NACKs for the host, written to the feedback stream.
+    feedback: mpsc::UnboundedSender<Feedback>,
     dump: Option<PathBuf>,
     ui: Option<EventLoopProxy<UiEvent>>,
 }
@@ -121,11 +128,11 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
     if let Some(dir) = &opts.dump {
         std::fs::create_dir_all(dir)?;
     }
-    let (acks, mut ack_rx) = mpsc::unbounded_channel::<FrameAck>();
+    let (feedback_tx, mut feedback_rx) = mpsc::unbounded_channel::<Feedback>();
     let mut feedback_send = conn.open_uni().await?;
     let feedback = tokio::spawn(async move {
-        while let Some(ack) = ack_rx.recv().await {
-            write_msg(&mut feedback_send, &ack).await?;
+        while let Some(msg) = feedback_rx.recv().await {
+            write_msg(&mut feedback_send, &msg).await?;
         }
         anyhow::Ok(())
     });
@@ -135,7 +142,7 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
         windows: Mutex::default(),
         frame_queues: Mutex::default(),
         frame_ready: Notify::new(),
-        acks,
+        feedback: feedback_tx,
         dump: opts.dump,
         ui: opts.ui,
     });
@@ -195,14 +202,9 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
         let (conn, shared) = (conn.clone(), shared.clone());
         tokio::spawn(async move {
             while let Ok(datagram) = conn.read_datagram().await {
-                match from_datagram::<(FrameHeader, &[u8])>(&datagram) {
-                    Ok((header, payload)) => {
-                        let frame = IncomingFrame { header, payload: datagram.slice_ref(payload), fast: true };
-                        // A datagram that beats its window's first stream frame is dropped;
-                        // the stream copy follows.
-                        if let Some(queue) = shared.frame_queues.lock().unwrap().get(&frame.header.window) {
-                            let _ = queue.send(frame);
-                        }
+                match fec::parse(&datagram) {
+                    Ok(symbol) => {
+                        let _ = window_queue(&shared, symbol.window).send(WindowInput::Symbol(datagram.clone()));
                     }
                     Err(e) => warn!("bad frame datagram: {e:#}"),
                 }
@@ -214,7 +216,7 @@ pub async fn run(opts: Options, input: InputSender, mut queued: mpsc::UnboundedR
 
     let probe_done = async {
         match opts.probe {
-            Some(count) => run_probe(&shared, &input, count, opts.probe_interval).await,
+            Some(count) => run_probe(&shared, &input, count, opts.probe_interval, opts.probe_warmup).await,
             None => std::future::pending().await,
         }
     };
@@ -248,35 +250,122 @@ async fn connect(addr: SocketAddr, cert: &Path, congestion: Congestion) -> Resul
     Ok((endpoint, conn))
 }
 
-/// Reads one window's reliable stream. The first frame registers the window's
-/// queue, so datagrams for it can be routed from then on.
-async fn read_window_stream(mut recv: quinn::RecvStream, shared: Arc<Shared>) -> Result<()> {
-    let mut queue: Option<mpsc::UnboundedSender<IncomingFrame>> = None;
-    while let Some((header, payload)) = read_frame(&mut recv).await? {
-        let queue = queue.get_or_insert_with(|| {
+/// What reaches a window's decode task: a whole frame from the stream, or one
+/// FEC symbol from a datagram.
+enum WindowInput {
+    Frame(IncomingFrame),
+    Symbol(Bytes),
+}
+
+/// The window's input queue, starting its decode task on first use. A
+/// window's frames may arrive by either path first.
+fn window_queue(shared: &Arc<Shared>, window: WindowId) -> mpsc::UnboundedSender<WindowInput> {
+    shared
+        .frame_queues
+        .lock()
+        .unwrap()
+        .entry(window)
+        .or_insert_with(|| {
             let (tx, rx) = mpsc::unbounded_channel();
-            shared.frame_queues.lock().unwrap().insert(header.window, tx.clone());
-            tokio::spawn(decode_window(rx, shared.clone()));
+            tokio::spawn(decode_window(window, rx, shared.clone()));
             tx
-        });
-        let _ = queue.send(IncomingFrame { header, payload, fast: false });
+        })
+        .clone()
+}
+
+/// Reads one window's reliable stream.
+async fn read_window_stream(mut recv: quinn::RecvStream, shared: Arc<Shared>) -> Result<()> {
+    let mut queue = None;
+    while let Some((header, payload)) = read_frame(&mut recv).await? {
+        let queue = queue.get_or_insert_with(|| window_queue(&shared, header.window));
+        let _ = queue.send(WindowInput::Frame(IncomingFrame { header, payload, fast: false }));
     }
     Ok(())
 }
 
-/// Decodes one window's frames exactly once, in `seq` order, whichever path
-/// delivered each first.
-async fn decode_window(mut frames: mpsc::UnboundedReceiver<IncomingFrame>, shared: Arc<Shared>) {
+/// How often a window checks for frames to NACK.
+const NACK_TICK: Duration = Duration::from_millis(2);
+/// Slack for packet reordering before a frame proven lost is NACKed.
+const REORDER_GRACE: Duration = Duration::from_millis(3);
+/// How long an incomplete frame may go without a new symbol before it counts
+/// as lost. Only matters for the newest frame: earlier ones are caught as soon
+/// as a later frame's repair symbols arrive.
+const STUCK_AFTER: Duration = Duration::from_millis(50);
+
+/// Rebuilds one window's frames from FEC symbols, decodes every frame exactly
+/// once in `seq` order whichever path delivered it first, and NACKs frames
+/// that FEC couldn't rebuild.
+async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<WindowInput>, shared: Arc<Shared>) {
     let mut decoder = WindowDecoder::default();
     let mut order = Reorder::new(0);
+    let mut assembler = fec::Assembler::default();
+    // Frames known to be lost, and when that became known (for the reorder grace).
+    let mut lost_since: BTreeMap<u64, Instant> = BTreeMap::new();
+    let mut nacked = BTreeSet::new();
     let mut last_dump: Option<Instant> = None;
-    while let Some(frame) = frames.recv().await {
-        for (_, frame) in order.push(frame.header.seq, frame) {
+    let mut tick = tokio::time::interval(NACK_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let frame = tokio::select! {
+            input = inputs.recv() => match input {
+                None => break,
+                Some(WindowInput::Frame(frame)) => {
+                    tracing::debug!(window, seq = frame.header.seq, next = order.next(), "frame via stream");
+                    Some(frame)
+                }
+                Some(WindowInput::Symbol(datagram)) => match rebuild(&mut assembler, &datagram, &shared) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        warn!("FEC: {e:#}");
+                        None
+                    }
+                },
+            },
+            _ = tick.tick() => {
+                let now = Instant::now();
+                for seq in assembler.lost_before_latest_repair() {
+                    if !order.has(seq) {
+                        lost_since.entry(seq).or_insert(now);
+                    }
+                }
+                let mut lost: Vec<u64> = assembler.stuck(now - STUCK_AFTER).collect();
+                lost.extend(lost_since.iter().filter(|&(_, &t)| now - t >= REORDER_GRACE).map(|(&seq, _)| seq));
+                for seq in lost {
+                    if seq >= order.next() && !order.has(seq) && nacked.insert(seq) {
+                        tracing::debug!(window, seq, "NACK");
+                        let _ = shared.feedback.send(Feedback::Nack { window, seq });
+                        shared.stats.nacks.fetch_add(1, Relaxed);
+                    }
+                }
+                None
+            }
+        };
+        let Some(frame) = frame else { continue };
+        let seq = frame.header.seq;
+        let ready = order.push(seq, frame);
+        if ready.is_empty() && order.has(seq) && seq >= order.next() {
+            let _ = shared.feedback.send(Feedback::Received { window, seq });
+        }
+        for (_, frame) in ready {
             if let Err(e) = apply(&shared, &mut decoder, &frame, &mut last_dump) {
                 warn!(window = frame.header.window, "decode: {e:#}");
             }
         }
+        assembler.advance(order.next());
+        nacked = nacked.split_off(&order.next());
+        lost_since = lost_since.split_off(&order.next());
     }
+}
+
+/// Adds one FEC symbol; returns the frame if this symbol completed it.
+fn rebuild(assembler: &mut fec::Assembler, datagram: &Bytes, shared: &Shared) -> Result<Option<IncomingFrame>> {
+    let repaired = assembler.repaired;
+    let Some(object) = assembler.push(&fec::parse(datagram)?)? else { return Ok(None) };
+    if assembler.repaired > repaired {
+        shared.stats.repaired.fetch_add(1, Relaxed);
+    }
+    let (header, payload) = fec::split_frame(object)?;
+    Ok(Some(IncomingFrame { header, payload, fast: true }))
 }
 
 /// Decodes whichever codec the host chose, frame by frame.
@@ -306,7 +395,7 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
     let started = Instant::now();
     let bgrx = tokio::task::block_in_place(|| decoder.decode(header, &frame.payload))?;
     let decoded = Instant::now();
-    let _ = shared.acks.send(FrameAck { window: header.window, seq: header.seq });
+    let _ = shared.feedback.send(Feedback::Ack { window: header.window, seq: header.seq });
     record(shared, header, frame.fast, decoded, decoded - started);
 
     if let Some(dir) = &shared.dump
@@ -330,6 +419,7 @@ fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, d
     let stats = &shared.stats;
     stats.frames.fetch_add(1, Relaxed);
     stats.fast_frames.fetch_add(fast as u64, Relaxed);
+    stats.stream_frames.fetch_add(!fast as u64, Relaxed);
     stats.bytes.fetch_add(header.payload_len as u64, Relaxed);
     stats.encode_us.fetch_add(header.encode_us as u64, Relaxed);
     stats.decode_us.fetch_add(decode_time.as_micros() as u64, Relaxed);
@@ -374,6 +464,8 @@ async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Durati
         let s = &shared.stats;
         let frames = s.frames.swap(0, Relaxed);
         let fast = s.fast_frames.swap(0, Relaxed);
+        let (repaired, stream, nacks) =
+            (s.repaired.swap(0, Relaxed), s.stream_frames.swap(0, Relaxed), s.nacks.swap(0, Relaxed));
         let bytes = s.bytes.swap(0, Relaxed);
         let (enc, dec) = (s.encode_us.swap(0, Relaxed), s.decode_us.swap(0, Relaxed));
         let mut gaps = std::mem::take(&mut s.gaps.lock().unwrap().1);
@@ -382,7 +474,7 @@ async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Durati
         let secs = every.as_secs_f64();
         let avg = |us: u64| if frames > 0 { us as f64 / frames as f64 / 1000.0 } else { 0.0 };
         info!(
-            "{:.1} fps ({fast} via fast path) | {:.0} kbit/s payload, {:.0} kbit/s on the wire | encode {:.2} ms | decode {:.2} ms | frame gap p99 {:.0} ms max {:.0} ms | rtt {:?}",
+            "{:.1} fps ({fast} via fast path) | {:.0} kbit/s payload, {:.0} kbit/s on the wire | encode {:.2} ms | decode {:.2} ms | frame gap p99 {:.0} ms max {:.0} ms | rtt {:?} | {repaired} FEC-repaired, {stream} via stream, {nacks} NACKs",
             frames as f64 / secs,
             bytes as f64 * 8.0 / 1000.0 / secs,
             wire_bytes as f64 * 8.0 / 1000.0 / secs,
@@ -399,7 +491,7 @@ async fn print_stats(shared: Arc<Shared>, conn: quinn::Connection, every: Durati
 /// reports the time from sending each press to having decoded the first frame
 /// the host committed after applying it. This covers both network directions,
 /// the app's redraw, capture, encode and decode, but not display scanout.
-async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration) -> Result<()> {
+async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration, warmup: Duration) -> Result<()> {
     /// How long to wait after the last press for slow recoveries to land.
     const DRAIN: Duration = Duration::from_secs(3);
     let window = loop {
@@ -409,6 +501,7 @@ async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: D
         }
         shared.frame_ready.notified().await;
     };
+    tokio::time::sleep(warmup).await;
     input.send(ViewerMsg::Focus { window });
     info!(window, count, ?interval, "probe: typing");
 

@@ -3,7 +3,8 @@
 //!     spike-netsim --listen 127.0.0.1:4434 --upstream 127.0.0.1:4433 --rtt-ms 150 --loss-pct 1
 //!
 //! Point the viewer at --listen. Delay is split evenly between directions; loss
-//! is random (not bursty), independent and configurable per direction. An
+//! is configurable per direction, independent by default or in bursts
+//! (Gilbert-Elliott, `--burst-len`). An
 //! optional rate limit models a bottleneck link with a drop-tail buffer. Each
 //! direction is a FIFO queue, so the proxy never reorders packets. One client
 //! at a time. THROWAWAY.
@@ -39,6 +40,10 @@ struct Args {
     /// Override loss for host -> viewer (frames) only, in percent.
     #[arg(long)]
     loss_down_pct: Option<f64>,
+    /// Mean length of a loss burst, in packets. 1 means independent losses;
+    /// above 1, a two-state (Gilbert-Elliott) model with the same mean loss rate.
+    #[arg(long, default_value_t = 1.0)]
+    burst_len: f64,
     /// Bottleneck bandwidth per direction in kbit/s (0 = unlimited).
     #[arg(long, default_value_t = 0)]
     rate_kbps: u64,
@@ -62,10 +67,18 @@ struct Link {
     one_way: Duration,
     jitter_ms: u64,
     loss: f64,
+    burst_len: f64,
     rate_kbps: u64,
     queue: Duration,
-    /// RNG, and when the bottleneck finishes sending what is already queued.
-    state: Mutex<(Rng, Instant)>,
+    state: Mutex<LinkState>,
+}
+
+struct LinkState {
+    rng: Rng,
+    /// When the bottleneck finishes sending what is already queued.
+    busy_until: Instant,
+    /// Gilbert-Elliott: in the bad state every packet is lost.
+    bad: bool,
 }
 
 impl Link {
@@ -73,9 +86,20 @@ impl Link {
     /// or None if it is dropped (random loss, or the bottleneck buffer is full).
     fn deadline(&self, len: usize) -> Option<Instant> {
         let mut state = self.state.lock().unwrap();
-        let (rng, busy_until) = &mut *state;
-        if rng.next_f64() < self.loss {
-            return None;
+        let LinkState { rng, busy_until, bad } = &mut *state;
+        if self.burst_len <= 1.0 {
+            if rng.next_f64() < self.loss {
+                return None;
+            }
+        } else {
+            // Leave the bad state with probability 1/burst_len, so bursts average
+            // burst_len packets; enter it at the rate that gives the mean loss.
+            let leave = 1.0 / self.burst_len;
+            let enter = self.loss * leave / (1.0 - self.loss).max(f64::EPSILON);
+            *bad = if *bad { rng.next_f64() >= leave } else { rng.next_f64() < enter };
+            if *bad {
+                return None;
+            }
         }
         let now = Instant::now();
         let mut departs = now;
@@ -124,14 +148,15 @@ async fn main() -> Result<()> {
             loss: loss_pct / 100.0,
             rate_kbps: args.rate_kbps,
             queue: Duration::from_millis(args.queue_ms),
-            state: Mutex::new((Rng(seed), Instant::now())),
+            burst_len: args.burst_len,
+            state: Mutex::new(LinkState { rng: Rng(seed), busy_until: Instant::now(), bad: false }),
         })
     };
     let (up, down) = (link(loss_up, 0x9e37_79b9_7f4a_7c15), link(loss_down, 0xd1b5_4a32_d192_ed03));
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
     eprintln!(
-        "netsim: {} -> {} | rtt +{} ms | jitter <= {} ms | loss up {}% down {}% | rate {} kbit/s, queue {} ms",
-        args.listen, args.upstream, args.rtt_ms, args.jitter_ms, loss_up, loss_down, args.rate_kbps, args.queue_ms
+        "netsim: {} -> {} | rtt +{} ms | jitter <= {} ms | loss up {}% down {}% (bursts of {} packets) | rate {} kbit/s, queue {} ms",
+        args.listen, args.upstream, args.rtt_ms, args.jitter_ms, loss_up, loss_down, args.burst_len, args.rate_kbps, args.queue_ms
     );
 
     let to_client = spawn_queue(client_side.clone());

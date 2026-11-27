@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+pub mod fec;
+
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -68,14 +70,19 @@ pub enum Codec {
 }
 
 /// First input sequence number; 0 means "no input applied yet".
-/// Viewer -> host, on the viewer's feedback stream: every frame of `window` up
-/// to and including `seq` has been decoded. The host uses it to keep at most
-/// about a congestion window of frames unacknowledged, so frames are skipped
-/// at the source instead of queueing in the transport.
+/// Viewer -> host, on the viewer's feedback stream.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct FrameAck {
-    pub window: WindowId,
-    pub seq: u64,
+pub enum Feedback {
+    /// Every frame of `window` up to and including `seq` has been decoded. The
+    /// host keeps at most about a congestion window of frames unacknowledged,
+    /// so frames are skipped at the source instead of queueing in the transport.
+    Ack { window: WindowId, seq: u64 },
+    /// Frame `seq` of `window` was lost (too few FEC symbols arrived): resend it
+    /// on the reliable stream.
+    Nack { window: WindowId, seq: u64 },
+    /// Frame `seq` arrived but waits behind a missing earlier one: it's no
+    /// longer in flight and needs no resend.
+    Received { window: WindowId, seq: u64 },
 }
 
 pub const FIRST_INPUT_SEQ: u64 = 1;
@@ -117,6 +124,12 @@ pub enum Congestion {
     Bbr,
 }
 
+impl Codec {
+    pub fn is_key(self) -> bool {
+        matches!(self, Codec::ZstdKey | Codec::H264Key)
+    }
+}
+
 pub fn transport_config(congestion: Congestion) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     if let Congestion::Bbr = congestion {
@@ -127,7 +140,10 @@ pub fn transport_config(congestion: Congestion) -> quinn::TransportConfig {
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().expect("idle timeout")))
         .stream_receive_window((32u32 << 20).into())
         .receive_window((128u32 << 20).into())
-        .send_window(128 << 20);
+        .send_window(128 << 20)
+        // Whole FEC-coded frames go out as datagrams; quinn drops the oldest when this fills.
+        .datagram_send_buffer_size(8 << 20)
+        .datagram_receive_buffer_size(Some(8 << 20));
     t
 }
 
@@ -215,8 +231,22 @@ impl DatagramSender {
     }
 
     pub fn send_twice(&self, datagram: Bytes) {
-        let _ = self.conn.send_datagram(datagram.clone());
+        self.send_now(datagram.clone());
+        self.send_later(datagram);
+    }
+
+    pub fn send_now(&self, datagram: Bytes) {
+        let _ = self.conn.send_datagram(datagram);
+    }
+
+    /// Sends after [`DUPLICATE_DELAY`], so a short loss burst doesn't hit both copies.
+    pub fn send_later(&self, datagram: Bytes) {
         let _ = self.delayed.send((Instant::now() + DUPLICATE_DELAY, datagram));
+    }
+
+    /// The path's current datagram size limit.
+    pub fn max_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
     }
 }
 
@@ -230,6 +260,16 @@ pub struct Reorder<T> {
 impl<T> Reorder<T> {
     pub fn new(first: u64) -> Self {
         Self { next: first, early: BTreeMap::new() }
+    }
+
+    /// The next seq to be delivered.
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Whether `seq` has arrived (delivered, or waiting behind a gap).
+    pub fn has(&self, seq: u64) -> bool {
+        seq < self.next || self.early.contains_key(&seq)
     }
 
     /// Accepts an item and returns everything now deliverable, in order, with its seq.
@@ -301,7 +341,7 @@ impl Encoder {
     /// has the same size, otherwise a keyframe.
     pub fn encode(&mut self, frame: &[u8], prev: Option<&[u8]>, width: u32) -> Result<(Codec, Vec<u8>)> {
         let stride = width as usize * 4;
-        ensure!(stride > 0 && frame.len() % stride == 0, "frame is not whole rows of {width} pixels");
+        ensure!(stride > 0 && frame.len().is_multiple_of(stride), "frame is not whole rows of {width} pixels");
         let height = frame.len() / stride;
         self.hashes.clear();
         self.hashes.extend(frame.chunks_exact(stride).map(row_hash));

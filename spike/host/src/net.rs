@@ -6,15 +6,17 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use smithay::reexports::calloop::channel::Sender as LoopSender;
+use bytes::Bytes;
 use spike_proto::{
-    Codec, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, FrameAck, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
-    WindowId, from_datagram, read_msg, to_datagram, write_frame, write_msg,
+    fec,
+    Codec, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
+    WindowId, from_datagram, read_msg, write_frame, write_msg,
 };
 use spike_video::{EncoderOptions, H264Encoder};
 use tokio::sync::{mpsc, watch};
@@ -90,16 +92,19 @@ pub struct Config {
     pub codec: VideoCodec,
     pub zstd_level: i32,
     pub h264_qp: u32,
-    /// Also send small frames as duplicated datagrams.
+    /// Send frames as FEC-coded datagrams (with NACK resends on the stream),
+    /// rather than only on the reliable stream.
     pub fast_path: bool,
+    /// Target chance that a frame loses more FEC symbols than it has repairs.
+    pub fec_target: f64,
     pub congestion: Congestion,
     /// Keep unacknowledged frames within the congestion window (skip frames
     /// at the source rather than queue them in the transport).
     pub backpressure: bool,
 }
 
-/// Highest decoded seq per window, from the viewer's frame acks.
-type AckSlots = Arc<Mutex<HashMap<WindowId, watch::Sender<Option<u64>>>>>;
+/// Where to route each window's acks and NACKs from the viewer.
+type FeedbackRoutes = Arc<Mutex<HashMap<WindowId, mpsc::UnboundedSender<Feedback>>>>;
 
 pub fn spawn(config: Config, events: mpsc::UnboundedReceiver<HostEvent>, to_compositor: LoopSender<NetEvent>) {
     std::thread::Builder::new()
@@ -216,13 +221,14 @@ async fn serve(
         }
         anyhow::Ok(())
     };
-    // Frame acks arrive on the viewer's feedback stream.
-    let acks: AckSlots = AckSlots::default();
+    // Frame acks and NACKs arrive on the viewer's feedback stream.
+    let routes = FeedbackRoutes::default();
     let feedback = async {
         let mut recv = conn.accept_uni().await?;
-        while let Some(ack) = read_msg::<FrameAck>(&mut recv).await? {
-            if let Some(slot) = acks.lock().unwrap().get(&ack.window) {
-                slot.send_replace(Some(ack.seq));
+        while let Some(msg) = read_msg::<Feedback>(&mut recv).await? {
+            let (Feedback::Ack { window, .. } | Feedback::Nack { window, .. } | Feedback::Received { window, .. }) = msg;
+            if let Some(route) = routes.lock().unwrap().get(&window) {
+                let _ = route.send(msg);
             }
         }
         anyhow::Ok(())
@@ -235,11 +241,10 @@ async fn serve(
                 ViewerEvent::StreamWindow(id, slot) => {
                     let (conn, to_compositor) = (conn.clone(), to_compositor.clone());
                     let (fast_path, config) = (fast_path.clone(), config.clone());
-                    let (ack_tx, ack_rx) = watch::channel(None);
-                    acks.lock().unwrap().insert(id, ack_tx);
+                    let (route, feedback) = mpsc::unbounded_channel();
+                    routes.lock().unwrap().insert(id, route);
                     tokio::spawn(async move {
-                        let acks = config.backpressure.then_some(ack_rx);
-                        if let Err(e) = stream_window(conn, id, slot, acks, to_compositor, fast_path, &config).await {
+                        if let Err(e) = stream_window(conn, id, slot, feedback, to_compositor, fast_path, &config).await {
                             warn!(window = id, "stream ended: {e:#}");
                         }
                     });
@@ -259,22 +264,48 @@ async fn serve(
     result
 }
 
+/// A frame sent but not yet acknowledged.
+struct Sent {
+    header: FrameHeader,
+    /// Bytes put on the wire, FEC repair symbols included.
+    bytes: usize,
+    at: Instant,
+    /// Kept while the frame might still need a resend on the stream (sent as
+    /// datagrams, not yet resent, not reported received).
+    payload: Option<Bytes>,
+    /// The viewer has it (waiting behind a missing earlier frame).
+    received: bool,
+}
+
+impl Sent {
+    async fn resend(&mut self, send: &mut quinn::SendStream) -> Result<()> {
+        if let Some(payload) = self.payload.take() {
+            write_frame(send, &self.header, payload).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Encodes and sends one window's frames. Each task owns its encoder and
 /// previous frame, so every new viewer starts from a keyframe. Taking a frame
 /// releases the app's frame callbacks, so the network paces the app.
 ///
-/// Every frame goes on the reliable stream. Frames small enough for a datagram
-/// (typically typing and cursor updates) are also sent twice as datagrams, so a
-/// single lost packet doesn't cost a retransmission round trip.
+/// With the fast path, frames up to [`fec::MAX_FEC_FRAME`] go out only as
+/// FEC-coded datagrams: source symbols at once, repair symbols a few
+/// milliseconds later. A frame the viewer can't rebuild is resent on the
+/// reliable stream when the viewer NACKs it, or after two round trips without
+/// an ack (in case every symbol was lost). Bigger frames, and every frame
+/// without the fast path, go on the reliable stream.
 ///
-/// With `acks`, a new frame is only taken while the bytes of unacknowledged
-/// frames fit in the congestion window. Otherwise writes return as soon as
-/// quinn has buffered the data, and on a slow link frames queue without bound.
+/// With backpressure, a new frame is only taken while the bytes of
+/// unacknowledged frames fit in the congestion window. Otherwise sends return
+/// as soon as quinn has buffered the data, and on a slow link frames queue
+/// without bound.
 async fn stream_window(
     conn: quinn::Connection,
     id: WindowId,
     mut slot: FrameSlot,
-    mut acks: Option<watch::Receiver<Option<u64>>>,
+    mut feedback: mpsc::UnboundedReceiver<Feedback>,
     to_compositor: LoopSender<NetEvent>,
     fast_path: Option<DatagramSender>,
     config: &Config,
@@ -282,51 +313,98 @@ async fn stream_window(
     let mut send = conn.open_uni().await?;
     let mut encoder = WindowEncoder::new(config)?;
     let mut seq = 0;
-    // (seq, bytes) of frames sent but not yet acknowledged, oldest first.
-    let mut unacked: VecDeque<(u64, usize)> = VecDeque::new();
+    let mut unacked: VecDeque<Sent> = VecDeque::new();
+    let (mut nack_resends, mut timeout_resends) = (0u64, 0u64);
+    let mut loss = fec::LossEstimate::default();
+    // Off while measured loss says the path is congested (see fec::MAX_FEC_LOSS).
+    let mut use_fec = true;
+    let mut last_log = Instant::now();
     loop {
-        if let Some(acks) = &mut acks {
-            loop {
-                if let Some(acked) = *acks.borrow_and_update() {
-                    while unacked.front().is_some_and(|&(s, _)| s <= acked) {
+        let stats = conn.stats();
+        let loss_rate = loss.update(&stats);
+        if use_fec && loss_rate > fec::MAX_FEC_LOSS || !use_fec && loss_rate < fec::RESUME_FEC_LOSS {
+            use_fec = !use_fec;
+            info!(window = id, loss_rate, use_fec, "FEC {}", if use_fec { "resumed" } else { "paused: path looks congested" });
+        }
+        if last_log.elapsed() >= Duration::from_secs(1) {
+            last_log = Instant::now();
+            tracing::debug!(window = id, loss_rate, cwnd = stats.path.cwnd, rtt = ?stats.path.rtt, lost = stats.path.lost_packets, sent = stats.path.sent_packets, unacked = unacked.len(), "path");
+        }
+        let in_flight: usize = unacked.iter().filter(|s| !s.received).map(|s| s.bytes).sum();
+        let room = !config.backpressure || unacked.is_empty() || in_flight as u64 <= stats.path.cwnd;
+        let timeout = conn.rtt() * 2 + Duration::from_millis(50);
+        let next_timeout = unacked.iter().filter(|s| s.payload.is_some()).map(|s| s.at + timeout).min();
+        tokio::select! {
+            msg = feedback.recv() => match msg {
+                None => break,
+                Some(Feedback::Ack { seq: acked, .. }) => {
+                    while unacked.front().is_some_and(|s| s.header.seq <= acked) {
                         unacked.pop_front();
                     }
                 }
-                let in_flight: usize = unacked.iter().map(|&(_, n)| n).sum();
-                if unacked.is_empty() || in_flight as u64 <= conn.stats().path.cwnd {
+                Some(Feedback::Received { seq: got, .. }) => {
+                    if let Some(sent) = unacked.iter_mut().find(|s| s.header.seq == got) {
+                        sent.received = true;
+                        sent.payload = None;
+                    }
+                }
+                Some(Feedback::Nack { seq: lost, .. }) => {
+                    let unacked_len = unacked.len();
+                    if let Some(sent) = unacked.iter_mut().find(|s| s.header.seq == lost && s.payload.is_some()) {
+                        tracing::debug!(window = id, seq = lost, age = ?sent.at.elapsed(), unacked = unacked_len, "NACK: resending");
+                        sent.resend(&mut send).await?;
+                        nack_resends += 1;
+                    }
+                }
+            },
+            _ = tokio::time::sleep_until(next_timeout.unwrap_or_else(Instant::now).into()), if next_timeout.is_some() => {
+                let now = Instant::now();
+                for sent in unacked.iter_mut().filter(|s| s.payload.is_some() && s.at + timeout <= now) {
+                    sent.resend(&mut send).await?;
+                    timeout_resends += 1;
+                }
+            }
+            changed = slot.changed(), if room => {
+                if changed.is_err() {
                     break;
                 }
-                acks.changed().await?;
+                let Some(raw) = slot.borrow_and_update().clone() else { continue };
+                let _ = to_compositor.send(NetEvent::FrameTaken(id));
+                let started = Instant::now();
+                let (codec, payload) = tokio::task::block_in_place(|| encoder.encode(id, &raw))?;
+                let header = FrameHeader {
+                    window: id,
+                    seq,
+                    width: raw.width,
+                    height: raw.height,
+                    codec,
+                    encode_us: started.elapsed().as_micros() as u32,
+                    input_seq: raw.input_seq,
+                    payload_len: payload.len() as u32,
+                };
+                seq += 1;
+                let max_datagram = fast_path.as_ref().and_then(|f| f.max_size());
+                let sent = match (&fast_path, max_datagram) {
+                    (Some(fast_path), Some(max)) if use_fec && payload.len() <= fec::MAX_FEC_FRAME => {
+                        // Losing a keyframe costs the most: protect it ten times harder.
+                        let target = if codec.is_key() { config.fec_target / 10.0 } else { config.fec_target };
+                        let (sources, repairs) = fec::encode(&header, &payload, max, loss_rate, target)?;
+                        let bytes = sources.iter().chain(&repairs).map(Bytes::len).sum();
+                        sources.into_iter().for_each(|d| fast_path.send_now(d));
+                        repairs.into_iter().for_each(|d| fast_path.send_later(d));
+                        Sent { header, bytes, at: Instant::now(), payload: Some(payload.into()), received: false }
+                    }
+                    _ => {
+                        let bytes = payload.len();
+                        write_frame(&mut send, &header, payload.into()).await?;
+                        Sent { header, bytes, at: Instant::now(), payload: None, received: false }
+                    }
+                };
+                unacked.push_back(sent);
             }
         }
-        if slot.changed().await.is_err() {
-            break;
-        }
-        let Some(raw) = slot.borrow_and_update().clone() else { continue };
-        let _ = to_compositor.send(NetEvent::FrameTaken(id));
-        let started = Instant::now();
-        let (codec, payload) = tokio::task::block_in_place(|| encoder.encode(id, &raw))?;
-        let header = FrameHeader {
-            window: id,
-            seq,
-            width: raw.width,
-            height: raw.height,
-            codec,
-            encode_us: started.elapsed().as_micros() as u32,
-            input_seq: raw.input_seq,
-            payload_len: payload.len() as u32,
-        };
-        if let Some(fast_path) = &fast_path {
-            let datagram = to_datagram(&(&header, payload.as_slice()))?;
-            if fast_path.fits(&datagram) {
-                fast_path.send_twice(datagram);
-            }
-        }
-        let bytes = payload.len();
-        write_frame(&mut send, &header, payload.into()).await?;
-        unacked.push_back((seq, bytes));
-        seq += 1;
     }
+    info!(window = id, frames = seq, nack_resends, timeout_resends, loss_rate = loss.update(&conn.stats()), "window stream ended");
     let _ = send.finish();
     Ok(())
 }

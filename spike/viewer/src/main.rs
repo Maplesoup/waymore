@@ -29,6 +29,9 @@ struct Args {
     /// Milliseconds between probe keypresses.
     #[arg(long, default_value_t = 150)]
     probe_interval_ms: u64,
+    /// Seconds to wait after the first window appears before probing (skips session startup).
+    #[arg(long, default_value_t = 0.0)]
+    probe_warmup_secs: f64,
     /// Write the latest frame of each window as PPM into this directory (at most 1/s).
     #[arg(long)]
     dump: Option<PathBuf>,
@@ -56,6 +59,7 @@ fn main() -> Result<()> {
         cert: args.cert.unwrap_or_else(spike_proto::default_cert_path),
         probe: args.probe,
         probe_interval: Duration::from_millis(args.probe_interval_ms),
+        probe_warmup: Duration::from_secs_f64(args.probe_warmup_secs),
         dump: args.dump,
         stats_interval: Duration::from_secs(args.stats_secs),
         fast_path: !args.no_fast_path,

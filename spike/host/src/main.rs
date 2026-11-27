@@ -22,9 +22,13 @@ struct Args {
     /// Where to write the self-signed certificate the viewer pins.
     #[arg(long)]
     cert: Option<PathBuf>,
-    /// Don't send small frames as duplicated datagrams (reliable stream only).
+    /// Send every frame on the reliable stream only (no FEC-coded datagrams).
     #[arg(long)]
     no_fast_path: bool,
+    /// Target chance per frame of losing more FEC symbols than it has repairs
+    /// (then it's NACKed and resent). Repairs are sized from the measured loss rate.
+    #[arg(long, default_value_t = 1e-3)]
+    fec_target: f64,
     /// How window frames are encoded.
     #[arg(long, value_enum, default_value = "zstd")]
     codec: net::VideoCodec,
@@ -62,6 +66,7 @@ fn main() -> Result<()> {
         zstd_level: args.zstd_level,
         h264_qp: args.h264_qp,
         fast_path: !args.no_fast_path,
+        fec_target: args.fec_target,
         congestion: args.congestion,
         backpressure: !args.no_backpressure,
     };

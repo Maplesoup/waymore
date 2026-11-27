@@ -2,7 +2,7 @@
 
 Working name (no codename yet) for a persistent, reattachable GUI session system written in Rust. Think tmux/Rex for graphical apps: apps run in an always-on **session host**; any number of **viewers** (Linux shell, Windows, macOS, browser, mobile) attach and detach, locally or over the internet. The end goal is a Linux desktop with **no Wayland in its core**, reached in stages.
 
-Status: **Stage 0 spike in progress** (throwaway, in `spike/`; see `spike/README.md` for how to run it, results so far and next steps). Working: Smithay headless host, per-window lossless scroll-aware codec and VA-API H.264, quinn QUIC with BBR, frame-ack backpressure, redundant datagram fast path for input and small frames, winit viewer, latency probe, netsim proxy with loss and bandwidth limits. Next: FEC for large frames, automatic per-window codec choice with rate control, blind A/B with the windowed viewer.
+Status: **Stage 0 spike in progress** (throwaway, in `spike/`; see `spike/README.md` for how to run it, results so far and next steps). Working: Smithay headless host, per-window lossless scroll-aware codec and VA-API H.264, quinn QUIC with BBR, frame-ack backpressure, Reed-Solomon FEC on datagram frames with NACK resends (and duplicated input datagrams), winit viewer, latency probe, netsim proxy with loss, burst loss and bandwidth limits. Next: reattach/startup timing, automatic per-window codec choice with rate control, adaptive FEC overhead, blind A/B with the windowed viewer.
 
 ## Read these first
 
