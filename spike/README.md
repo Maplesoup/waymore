@@ -395,6 +395,18 @@ Fourth session, scrolling only: `CONDITIONS="local 150-1 150-1p" TASKS=scrolling
 
 **Decision (2026-11-27): apps that don't declare a scroll mode get remember**, as decision 22 in the plan says, now with the scrolling-region and jump fixes from finding 40. The predicted trials in the last two sessions ran with the prompt-line bug, so they don't settle the question; the next scrolling A/B checks remember against plain scrolling without it.
 
+### Blind A/B: remember after the fix (2026-11-27)
+
+Fifth session, scrolling only, same conditions as the fourth. Raw data: `ab-results/20261127-144903-chris.csv`.
+
+| Condition | Ratings | Usable | Guessed local | Scroll latency p50 (p95) | Predictions right / wrong |
+| --- | --- | --- | --- | --- | --- |
+| local | 5, 5 | 2/2 | 2/2 | — | — |
+| 150 ms, 1% loss | 5, 5 | 2/2 | 2/2 | 164 ms (170) | — |
+| 150 ms, 1% loss, remember | 5, 5 | 2/2 | 2/2 | 167 ms (261) | 462 / 11 |
+
+41. **With the region and jump fixes, every trial scored 5 and was taken for local, predicted or not.** The artifact from finding 40 is gone, and remember no longer gives itself away (in the previous two sessions it scored 3, 4, 4, 4 and was always spotted). 2% of notches were mispredicted, and confirmation kept those from showing. At 150 ms, scrolling with 1% loss is indistinguishable from local for this participant either way; remember earns its place by making scrolling back instant, at no visible cost, which supports keeping it as the default.
+
 ## Known limitations (deliberate for a spike)
 
 - **shm buffers only.** No linux-dmabuf, so GPU-rendering apps fall back to software rendering or may not start.
