@@ -79,6 +79,7 @@ These decisions are fixed from Stage 1. Changing one later means a new protocol 
 | 9 | **Local VP passes GPU buffer handles; remote VP encodes.** Same messages either way. | Local performance must match a Wayland compositor (see budgets). |
 | 10 | **Spec first.** The schema is the source of truth; Rust and C bindings are generated. | Third parties can implement either side without reading our code. |
 | 11 | **Two viewer modes over one session layout.** Per-window mode shows each remote window as a native window under the local window manager. Desktop mode runs full-screen (or as the display server on bare Linux) and mirrors a session layout record: workspaces, window membership, a tile tree with relative splits, floating geometry in logical pixels, and focus. One viewer at a time is the layout authority (in Stage 6, Hyprland as a viewer publishes its own layout); the others mirror it. The host stores the record but still does not composite. | Desktop mode works on machines with no compositor (bare Linux, browser, phone) and gives the same desktop everywhere; per-window mode mixes remote apps with local ones. Both keep per-window encoding, so windows on hidden workspaces can be paused and cost nothing. |
+| 12 | **One theme record per session, readable by every app and viewer.** It holds mode (light/dark, contrast, reduced motion, text scale), colour roles (background, surface, foreground, muted, accent, border, selection, link, status colours, 16 terminal colours, cursor), fonts by role (interface, document, monospace: family, size, weight, grayscale antialiasing by default), shape (corner radius, border width, density, gaps) and assets (icon and cursor theme, background image). Apps get it on connect and a change event on every switch; each uses any subset or none, and its own settings always win. Fonts are named, never shipped: the host makes sure they're installed. The theme is session-wide; a viewer may opt in to pushing its device's light/dark setting when it becomes the active viewer. | One place to set colours and fonts for the whole system, applied live, without forcing any app. Colour roles rather than a fixed palette let each app map the theme onto its own UI. Legacy apps get it through adapters, so the core doesn't grow. |
 
 ## Roadmap overview
 
@@ -177,6 +178,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 
 - AP v0 and VP v0 schemas, plus codegen for Rust and C.
 - Session layout record in VP v0 (decision 11): workspaces, window membership, tile tree, floating geometry and focus, stored by the host, read and written by viewers. Apps never see it. Viewers in per-window mode may ignore it, but the schema carries it from the start so desktop mode isn't a retrofit.
+- Theme record in AP v0 (decision 12), delivered on connect with change events. The VP frame format carries an alpha channel, so viewers can show transparent windows and blur behind them (H.264 needs a separately encoded alpha plane). Both are costly to add later.
 - Host core: window model, AP server, VP server (remote transport only), per-window encoder pipeline.
 - **Wayland bridge as a separate process** that speaks AP to the host. Existing Wayland apps run through it.
 - Reference windowed viewer for Linux (a guest window on an existing desktop), built on a first cut of the viewer SDK.
@@ -207,6 +209,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - Attachment states (live, throttled, detached) and session persistence across viewer crashes and network loss.
 - Multi-viewer: per-viewer focus and input seats, input-conflict rules, sizing policy: desktop-mode viewers mirror the session layout and the active viewer sets window sizes (others scale); per-window viewers keep independent layouts.
 - Desktop mode in the reference windowed viewer: full-screen, keyboard grab so desktop shortcuts reach the session, mirrors the session layout. Layout authority passes to whichever viewer the user is actively driving.
+- Theme record stored and synced as session state, like the layout record, with an opt-in "follow this device" for light/dark.
 - Clipboard broker and capability/permission broker.
 - Device identity: per-device keys, pairing, view-only vs control roles, revocation, end-to-end encryption.
 - Connection migration: survive IP changes (Wi-Fi to mobile) without a visible reconnect.
@@ -241,6 +244,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - Two or three first-party native apps (for example a terminal and a demo app) to dogfood the API.
 - **Local VP transport** (Unix socket plus dmabuf handles, no encoding), moved here from Stage 5 so compositors can integrate early (see Migration path).
 - Guest viewer and portal backend hardened for migration step 2, plus a Hyprland plugin prototype.
+- Theme adapters for legacy apps, generated from the theme record: portal Settings (colour scheme, accent), gsettings fonts and GTK CSS; a Qt/KDE colour scheme; config files for terminals and CLI tools (foot, kitty, alacritty, btop, nvim). Base16 import and export, so existing theme collections carry over.
 
 **Prove it works:**
 
@@ -295,6 +299,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 - Local VP transport (built in Stage 3) tuned for the shell's frame path: direct scanout, no copies.
 - Shell kit v1: DRM/KMS output, libinput, libseat, scene graph, damage tracking, direct scanout, VRR, HDR and color management, multi-monitor with mixed DPI and refresh rates, lock screen, idle and power.
 - Reference shell viewer with tiling and floating layouts, launchable from a login manager session entry. Desktop mode is its default: it renders the session layout and draws its own bar and launcher from session state (workspace names, window titles), so a machine with nothing but the viewer installed gets the whole desktop.
+- The shell viewer draws chrome, background, bar, launcher and lock screen from the theme record, and restyles live when it changes.
 
 **Prove it works:**
 
@@ -321,6 +326,7 @@ Hyprland, sway, niri, KDE and GNOME keep working unchanged on day one. Each comp
 **Build:**
 
 - Toolkit backends for **GTK**, **Qt**, **Chromium/Electron** and **Flutter**, written against the C ABI and offered upstream.
+- Toolkit backends map the theme record onto GTK and Qt themes natively, replacing the Stage 3 adapters for apps on those backends.
 - Viewer SDK and shell kit 1.0 with stable C ABIs, documentation and examples.
 - Public conformance suite and testkit that third-party viewers, hosts and backends can run in their own CI.
 - An agreed **app corpus**: the top 100 Linux desktop apps (browsers, editors, office, chat, creative, games).
@@ -434,3 +440,4 @@ Tooling: `tracing` spans on every frame-path hop, Tracy for profiling, Criterion
 - [ ] Product codename and license (permissive for SDKs and libap is strongly advised to drive adoption).
 - [ ] Telemetry for the corpus dashboard: local-only lab data, or opt-in field data?
 - [ ] Hardware lab budget and location (minimum: one Intel, one AMD, one NVIDIA machine, one Apple Silicon Mac).
+- [ ] App-specific theme keys: a namespaced section (btop.\*, nvim.\*) that hosts pass through uninterpreted and only the named app reads (recommended), or colour roles only?
