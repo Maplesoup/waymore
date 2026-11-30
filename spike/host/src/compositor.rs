@@ -255,6 +255,7 @@ impl Host {
                 }
             }
             NetEvent::Input { seq, msg } => {
+                tracing::trace!(seq, "input applied");
                 self.handle_input(msg);
                 self.input_seq = seq;
             }
@@ -645,6 +646,7 @@ impl CompositorHandler for Host {
         match (window, popup, captured) {
             // Its frame callbacks fire once the stream takes this frame.
             (Some(id), _, Some(frame)) => {
+                tracing::trace!(window = id, input_seq = frame.input_seq, "commit captured");
                 self.toplevel_frames.insert(id, frame);
                 self.send_composite(id);
             }

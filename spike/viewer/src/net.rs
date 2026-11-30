@@ -31,11 +31,9 @@ use winit::event_loop::EventLoopProxy;
 /// Events delivered to the windowed UI.
 pub enum UiEvent {
     Host(HostMsg),
-    /// Decoded, tightly packed BGRX.
-    /// `input_seq`: the last input the host had applied when the frame was
-    /// committed; `shift`: how far its content scrolled up from the previous
-    /// frame, if the codec knows (see [`scroll_shift`]).
-    Frame { id: WindowId, width: u32, height: u32, bgrx: Vec<u8>, input_seq: u64, shift: Option<i32> },
+    /// A newly decoded frame is waiting in [`crate::latest::LatestFrames`]
+    /// (sent only when none was waiting already).
+    Frame { id: WindowId },
     Disconnected(String),
     /// Time's up (`--exit-after-secs`): close like the user closed a window.
     Quit,
@@ -70,6 +68,7 @@ impl InputSender {
         let seq = self.next_seq.fetch_add(1, Relaxed);
         let scroll = matches!(msg, ViewerMsg::Scroll { .. });
         self.probe.lock().unwrap().pending.insert(seq, (window, Instant::now(), scroll));
+        tracing::trace!(seq, scroll, "input sent");
         let _ = self.tx.send(InputEnvelope { seq, msg });
         seq
     }
@@ -130,6 +129,8 @@ pub struct Options {
     pub fast_path: bool,
     pub congestion: Congestion,
     pub ui: Option<EventLoopProxy<UiEvent>>,
+    /// Where decoded frames wait for the UI or the headless row check.
+    pub frames: Arc<crate::latest::LatestFrames>,
 }
 
 /// How long one attach took, from starting to connect.
@@ -213,13 +214,15 @@ struct Shared {
     /// Scroll prediction fed by the scroll probe (headless check).
     scroll_probe: Mutex<crate::predict::ScrollPredictor>,
     /// Remembered rows for the scroll probe, and the previous frame (BGRX).
+    /// Checked off the decode path, on the newest frame only (like the UI).
     row_probe: Mutex<(crate::predict::RowCache, Option<Vec<u8>>)>,
+    /// Wakes the row check's thread when a frame waits in `frames`.
+    row_probe_wake: Option<std::sync::mpsc::Sender<WindowId>>,
+    frames: Arc<crate::latest::LatestFrames>,
     /// Acks and NACKs for the host, written to the feedback stream.
     feedback: mpsc::UnboundedSender<Feedback>,
     dump: Option<PathBuf>,
     ui: Option<EventLoopProxy<UiEvent>>,
-    /// The scroll probe is running: check remembered rows too.
-    probe_scroll: bool,
 }
 
 pub async fn run(opts: Options, input: InputSender, queued: mpsc::UnboundedReceiver<InputEnvelope>) -> Result<()> {
@@ -322,6 +325,13 @@ async fn session(
         }
         anyhow::Ok(())
     });
+    let probe_scroll = opts.probe.is_some() && opts.probe_scroll;
+    let (row_probe_wake, row_probe_frames) = if probe_scroll {
+        let (tx, rx) = std::sync::mpsc::channel::<WindowId>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let shared = Arc::new(Shared {
         stats: Stats::default(),
         probe: input.probe.clone(),
@@ -337,11 +347,27 @@ async fn session(
         attached: Notify::new(),
         scroll_probe: Mutex::default(),
         row_probe: Mutex::default(),
+        row_probe_wake,
+        frames: opts.frames.clone(),
         feedback: feedback_tx,
         dump: opts.dump.clone(),
         ui: opts.ui.clone(),
-        probe_scroll: opts.probe.is_some() && opts.probe_scroll,
     });
+    if let Some(wakes) = row_probe_frames {
+        // The remembered-rows check costs a pass over every frame (10-30 ms at
+        // 4K): a thread of its own, on the newest frame, keeps it off the
+        // decode path, as drawing is in the windowed viewer.
+        let shared = Arc::downgrade(&shared);
+        std::thread::spawn(move || {
+            while let Ok(id) = wakes.recv() {
+                let Some(shared) = shared.upgrade() else { break };
+                let Some(frame) = shared.frames.take(id) else { continue };
+                let (rows, previous) = &mut *shared.row_probe.lock().unwrap();
+                rows.frame(previous.as_deref(), &frame.bgrx, frame.width as usize, frame.height as usize, frame.shift);
+                *previous = Some(frame.bgrx);
+            }
+        });
+    }
 
     // Every input event goes on the control stream; on the fast path also twice as a datagram.
     let writer = {
@@ -423,6 +449,7 @@ async fn session(
             while let Ok(datagram) = conn.read_datagram().await {
                 match fec::parse(&datagram) {
                     Ok(symbol) => {
+                        tracing::trace!(seq = symbol.seq, "datagram in");
                         let _ = window_queue(&shared, symbol.window).send(WindowInput::Symbol(datagram.clone()));
                     }
                     Err(e) => warn!("bad frame datagram: {e:#}"),
@@ -446,7 +473,11 @@ async fn session(
 
     let probe_done = async {
         match opts.probe {
-            Some(count) if opts.probe_scroll => run_scroll_probe(&shared, &input, count, opts.probe_interval).await,
+            Some(count) if opts.probe_scroll => {
+                // After a quiet spell, like a reader who starts scrolling a while after attaching.
+                tokio::time::sleep(opts.probe_warmup).await;
+                run_scroll_probe(&shared, &input, count, opts.probe_interval).await
+            }
             Some(count) if opts.probe_drag => run_drag_probe(&shared, &input, count, opts.probe_interval).await,
             Some(count) => run_probe(&shared, &input, count, opts.probe_interval, opts.probe_warmup).await,
             None => std::future::pending().await,
@@ -617,7 +648,9 @@ async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<Win
 /// Adds one FEC symbol; returns the frame if this symbol completed it.
 fn rebuild(assembler: &mut fec::Assembler, datagram: &Bytes, shared: &Shared) -> Result<Option<IncomingFrame>> {
     let repaired = assembler.repaired;
-    let Some(object) = assembler.push(&fec::parse(datagram)?)? else { return Ok(None) };
+    let symbol = fec::parse(datagram)?;
+    tracing::trace!(seq = symbol.seq, "symbol");
+    let Some(object) = assembler.push(&symbol)? else { return Ok(None) };
     if assembler.repaired > repaired {
         shared.stats.repaired.fetch_add(1, Relaxed);
     }
@@ -652,12 +685,8 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
     let started = Instant::now();
     let bgrx = tokio::task::block_in_place(|| decoder.decode(header, &frame.payload))?;
     let decoded = Instant::now();
-    if shared.probe_scroll {
-        let (rows, previous) = &mut *shared.row_probe.lock().unwrap();
-        rows.frame(previous.as_deref(), bgrx, header.width as usize, header.height as usize, scroll_shift(header.codec));
-        *previous = Some(bgrx.to_vec());
-    }
     let _ = shared.feedback.send(Feedback::Ack { window: header.window, seq: header.seq });
+    tracing::debug!(seq = header.seq, input_seq = header.input_seq, fast = frame.fast, "frame decoded");
     record(shared, header, frame.fast, decoded, decoded - started);
 
     if let Some(dir) = &shared.dump
@@ -669,16 +698,18 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
         tokio::task::spawn_blocking(move || write_ppm(&path, width, height, &pixels));
         *last_dump = Some(decoded);
     }
-    if let Some(ui) = &shared.ui {
-        let event = UiEvent::Frame {
-            id: header.window,
-            width: header.width,
-            height: header.height,
-            bgrx: bgrx.to_vec(),
-            input_seq: header.input_seq,
-            shift: scroll_shift(header.codec),
-        };
-        let _ = ui.send_event(event);
+    // Hand the frame on, newest only: a consumer slower than decoding skips
+    // frames rather than falling behind.
+    if shared.ui.is_some() || shared.row_probe_wake.is_some() {
+        let waiting = !shared.frames.put(header.window, header.width, header.height, bgrx, header.input_seq, scroll_shift(header.codec));
+        if !waiting {
+            if let Some(ui) = &shared.ui {
+                let _ = ui.send_event(UiEvent::Frame { id: header.window });
+            }
+            if let Some(wake) = &shared.row_probe_wake {
+                let _ = wake.send(header.window);
+            }
+        }
     }
     Ok(())
 }
@@ -706,7 +737,10 @@ fn record(shared: &Shared, header: &FrameHeader, fast: bool, decoded: Instant, d
         match (answered, scroll) {
             (true, false) => samples.push(decoded - sent),
             // Unknown shift (keyframe, H.264): count it; known no-op: don't.
-            (true, true) if shift != Some(0) => scroll_samples.push(decoded - sent),
+            (true, true) if shift != Some(0) => {
+                tracing::debug!(input_seq = seq, frame = header.seq, latency = ?(decoded - sent), "scroll answered");
+                scroll_samples.push(decoded - sent)
+            }
             _ => {}
         }
         !answered

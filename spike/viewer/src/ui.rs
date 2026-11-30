@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroU32,
     rc::Rc,
+    sync::Arc,
 };
 
 use spike_proto::{HostMsg, ViewerMsg, WindowId};
@@ -23,6 +24,7 @@ pub use winit::window::CursorIcon;
 
 use crate::{
     echo::{Glyphs, Style, refine},
+    latest::{LatestFrames, PendingFrame},
     net::{InputSender, UiEvent},
     predict::{Edit, Predictor, RowCache, ScrollMode, ScrollPredictor},
 };
@@ -152,6 +154,8 @@ pub struct Ui {
     /// Predictive echo, when enabled: the app's font.
     glyphs: Option<Glyphs>,
     modifiers: ModifiersState,
+    /// Decoded frames waiting to be shown, newest per window.
+    frames: Arc<LatestFrames>,
 }
 
 /// Modifier keys draw nothing, so timing them would only measure until the
@@ -166,6 +170,7 @@ impl Ui {
         glyphs: Option<Glyphs>,
         scroll_modes: HashMap<String, ScrollMode>,
         scroll_default: ScrollMode,
+        frames: Arc<LatestFrames>,
     ) -> Self {
         Self {
             input,
@@ -177,6 +182,7 @@ impl Ui {
             blind_cursor,
             glyphs,
             modifiers: ModifiersState::empty(),
+            frames,
         }
     }
 
@@ -283,9 +289,11 @@ impl ApplicationHandler<UiEvent> for Ui {
             UiEvent::Host(HostMsg::WindowClosed { id }) => {
                 self.windows.remove(&id);
             }
-            UiEvent::Frame { id, width, height, bgrx, input_seq, shift } => {
+            UiEvent::Frame { id } => {
+                let Some(PendingFrame { width, height, bgrx, input_seq, shift }) = self.frames.take(id) else { return };
                 if let Some(rw) = self.windows.get_mut(&id) {
-                    if rw.mode != ScrollMode::None {
+                    // Remembered rows only matter when predicting scrolls.
+                    if self.glyphs.is_some() && rw.mode != ScrollMode::None {
                         let previous = rw.frame.as_ref().map(|(_, _, p)| p.as_slice());
                         rw.rows.frame(previous, &bgrx, width as usize, height as usize, shift);
                     }

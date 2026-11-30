@@ -129,12 +129,24 @@ type Queued = (Instant, Vec<u8>, Option<SocketAddr>);
 fn spawn_queue(sock: Arc<UdpSocket>) -> mpsc::UnboundedSender<Queued> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Queued>();
     tokio::spawn(async move {
+        // NETSIM_LAG=1: report once a second how late packets leave against their
+        // deadline, to check the proxy itself isn't adding delay at high packet rates.
+        let lag_debug = std::env::var_os("NETSIM_LAG").is_some();
+        let (mut worst, mut count, mut since) = (Duration::ZERO, 0u64, Instant::now());
         while let Some((deadline, packet, to)) = rx.recv().await {
             tokio::time::sleep_until(deadline).await;
             let _ = match to {
                 Some(to) => sock.send_to(&packet, to).await,
                 None => sock.send(&packet).await,
             };
+            if lag_debug {
+                worst = worst.max(Instant::now() - deadline);
+                count += 1;
+                if since.elapsed() >= Duration::from_secs(1) {
+                    eprintln!("netsim lag: {count} packets, worst {worst:?}, queued {}", rx.len());
+                    (worst, count, since) = (Duration::ZERO, 0, Instant::now());
+                }
+            }
         }
     });
     tx

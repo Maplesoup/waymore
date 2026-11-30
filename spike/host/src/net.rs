@@ -489,7 +489,7 @@ async fn stream_window(
                         Sent { header, bytes, at: Instant::now(), payload: None, received: false }
                     }
                 };
-                tracing::debug!(window = id, seq = sent.header.seq, bytes = sent.bytes, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rtt = ?stats.path.rtt, "frame sent");
+                tracing::debug!(window = id, seq = sent.header.seq, input_seq = sent.header.input_seq, bytes = sent.bytes, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rtt = ?stats.path.rtt, "frame sent");
                 unacked.push_back(sent);
             }
         }

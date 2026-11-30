@@ -5,6 +5,7 @@
 //!     spike-viewer --reattach 20            # measure reattach to first full frame
 
 mod echo;
+mod latest;
 mod net;
 mod predict;
 mod ui;
@@ -32,7 +33,8 @@ struct Args {
     /// Milliseconds between probe keypresses.
     #[arg(long, default_value_t = 150)]
     probe_interval_ms: u64,
-    /// Seconds to wait after the first window appears before probing (skips session startup).
+    /// Seconds to wait after the first window appears before probing (skips session startup;
+    /// for --probe-scroll, a quiet spell before the first scroll).
     #[arg(long, default_value_t = 0.0)]
     probe_warmup_secs: f64,
     /// Headless: size every window to WIDTHxHEIGHT physical pixels (e.g. 3840x2160).
@@ -112,6 +114,8 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // One input queue: the UI and the probe both send through it.
     let (input, queued) = net::InputSender::new();
+    // Decoded frames waiting for the UI (or the headless row check), newest only.
+    let frames = std::sync::Arc::new(latest::LatestFrames::default());
     let mut opts = net::Options {
         connect: args.connect,
         cert: args.cert.unwrap_or_else(spike_proto::default_cert_path),
@@ -128,6 +132,7 @@ fn main() -> Result<()> {
         fast_path: !args.no_fast_path,
         congestion: args.congestion,
         ui: None,
+        frames: frames.clone(),
     };
 
     if let Some(count) = args.reattach {
@@ -159,7 +164,7 @@ fn main() -> Result<()> {
         let mode = <predict::ScrollMode as clap::ValueEnum>::from_str(mode, true).map_err(anyhow::Error::msg)?;
         scroll_modes.insert(app.to_owned(), mode);
     }
-    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, cursor, glyphs, scroll_modes, args.scroll_default);
+    let mut ui = ui::Ui::new(input.clone(), args.blind_app_id, cursor, glyphs, scroll_modes, args.scroll_default, frames);
     event_loop.run_app(&mut ui)?;
     net.abort();
     if let Some(summary) = ui.prediction_summary() {
