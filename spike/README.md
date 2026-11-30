@@ -443,14 +443,28 @@ The host now advertises linux-dmabuf v4 with default feedback naming the render 
 50. **GPU apps need zero-copy encoding, and it works.** Reading a GPU-written buffer with the CPU is slow: dmabufs map uncached, so reads crawl at 100–300 MB/s and 4K video drops to 7.6 fps on a full core. Mapping the dmabuf as a VA-API surface and converting colour with the GPU (`scale_vaapi`, BGRX to NV12) captures in a quarter of a millisecond and takes host CPU from 77–104% to 2–3%, with 4K at full frame rate (`spike-video::GpuPipeline`). The VCN still takes 14 ms to encode a 4K frame, over the proposed 8 ms budget; that's the encoder's own time with `async_depth=1`, and needs measuring on other GPUs before the budget is fixed. FFmpeg's `h264_vaapi` wouldn't take RGB input on this GPU ("No usable encoding profile found"), hence the separate GPU conversion. The host holds each dmabuf until the surface's next commit, since the GPU reads it after capture returns.
 51. **For the lossless codec, download through VA-API rather than mapping.** VA-API's copy is 3–8× faster than the CPU reading the buffer (6 ms against 18 ms at 1920×1200; 16 ms against 122 ms at 4K), but still too slow for 4K at 60 fps. Text in GPU apps wants either damage-limited downloads (only the changed rows) or a lossless codec that runs on the GPU. Spike limitations: only linear dmabufs are offered (apps render linear, a little slower; tiled modifiers need the import to declare them), and GPU frames aren't cropped to the window geometry or drawn under popups.
 
+### Blind A/B: menus (2026-11-30)
+
+Same participant, fourth session: `CONDITIONS="local 150-1 150-1p" TASKS=browser`, 6 trials. The browser task now has a dropdown and a right-click menu (finding 48), drawn as pixels by the app with a round trip per open and per highlight. Raw data: `ab-results/20261130-073247-chris.csv`. Latency is the median of trials' p50 (p95); window appeared 921–1,000 ms after start for remote trials.
+
+| Condition | Ratings | Usable | Guessed local | Key latency p50 (p95) | Scroll latency p50 (p95) | Scroll predictions right / wrong |
+| --- | --- | --- | --- | --- | --- | --- |
+| local | 5, 5 | 2/2 | 2/2 | — | — | — |
+| 150 ms, 1% loss | 3, 4 | 2/2 | 0/2 | 166 ms (170) | 387 ms (813) | — |
+| 150 ms, 1% loss, predicted | 4, 4 | 2/2 | 0/2 | 166 ms (169) | 344 ms (442) | 6 / 24 |
+
+52. **Pixel menus at 150 ms are usable but give the delay away.** With menus added, remote browser trials still scored 3–4 and every one was identified, as in the session without menus (3, 4, 3, 3). Menus didn't make the browser worse, and nothing hid the delay either. This fits decision 26 (menus as data, drawn by the viewer); the spike can't test that, since it needs toolkit backends. Browser typing is never predicted (finding 34: Chromium reports its caret, but a bar cursor and proportional text fail the predictor's check), so the "predicted" rows only differ in scrolling.
+53. **Browser scrolling took two round trips, and the codec missed a quarter of browser scrolls.** Scroll latency was 344–387 ms p50 against 165 ms for `less`. The scroll detector accepted a shift only if more rows voted for it than stayed in place. Only rows unique in the previous frame vote, but "stayed in place" counted every blank row, and line-spaced web text is mostly blank rows: a correct 42-row shift with 287 votes lost to 296 unchanged rows, and the frame went out as a near-full delta (75–220 KB). The detector now compares the shift and staying in place over every row. Chromium's scrolling stream with no added delay dropped from 34 to 18 Mbit/s; `less` is unchanged (157 ms p50 at 150 ms). A unit test covers line-spaced text.
+54. **Browser scrolling at 150 ms still stalls; the likely cause is frame size against the congestion window.** In a scripted fast wheel spin (`--probe-scroll --probe-interval-ms 30`), 15–30% of scrolls take an extra round trip (p95 280–370 ms) with BBR or Cubic, with or without backpressure or the datagram path; `less` has one stall in 147. Each Chromium scroll frame is 40–125 KB at 60 fps. At 150 ms that's more than the congestion window clears in a round trip, so 580–900 KB queues unacknowledged. Not yet proven. Damage-limited encoding (decision 15) and quinn's pacing and window growth for bursty, app-limited senders (next step 4) are where to look, then the A/B again.
+
 ## Known limitations (deliberate for a spike)
 
-- **shm buffers only.** No linux-dmabuf, so GPU-rendering apps fall back to software rendering or may not start.
+- **Linear dmabufs only.** GPU apps render linear buffers (tiled modifiers aren't offered), and GPU frames aren't cropped to the window geometry or drawn under popups.
 - `wp_viewporter` is advertised (mpv needs it), but capture ignores viewports and sends the buffer as drawn.
 - H.264 is constant QP only (no rate control), 4:2:0, with colour conversion on the CPU, and a new encoder on every resize. Scroll detection is whole-window and vertical only.
 - Acks, NACKs and `Received` reports travel on one reliable feedback stream, so a lost feedback packet delays them by a retransmission.
 - FEC assumes independent loss when sizing repairs. Repair symbols are only spread 4 ms after the sources, so longer bursts need a NACK round trip.
-- **Only the root surface is captured.** Popups, menus and subsurfaces are configured, so clients don't stall, but they aren't shown.
+- **Popups are composited into their parent's frame** and kept inside it (finding 48); subsurfaces aren't shown.
 - One viewer at a time; a new viewer replaces the old one.
 - Raw evdev key codes, Linux viewers only. Stage 1 uses W3C key codes.
 - No clipboard, cursor shapes, IME or scaling beyond 1:1.
@@ -460,7 +474,7 @@ The host now advertises linux-dmabuf v4 with default feedback naming the render 
 ## Next steps
 
 1. Automatic codec choice per window: scroll-aware zstd while the content is text-like, H.264 when it's video-like (judged from delta size), with rate control from the congestion window when demand exceeds capacity.
-2. GPU colour conversion (encode from RGB surfaces, or VA-API VPP) to cut 1.5 ms from H.264 encode, then dmabuf import so GPU apps (GTK4, Firefox) run and capture becomes zero-copy.
+2. Damage-limited encoding (only changed rows), and Chromium scroll stalls at 150 ms (finding 54).
 3. Burst-aware FEC: spread or interleave repair symbols when measured loss is bursty (finding 11).
 4. quinn: stream/datagram scheduling (finding 14), BBR with shallow buffers and app-limited senders (findings 12 and 18), and careful resume in the congestion controller (finding 16), measured and taken upstream.
 5. Persist TLS session tickets (and the host's ticket keys) across viewer and host restarts, so a newly started viewer also gets 0-RTT. rustls keeps them in memory only.

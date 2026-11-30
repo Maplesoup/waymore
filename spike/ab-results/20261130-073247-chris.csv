@@ -1,0 +1,7 @@
+participant,trial,task,condition,rating,usable,guess,latency_samples,latency_p50_ms,latency_p95_ms,seconds,predicted_ok,predicted_miss,scroll_ok,scroll_miss,scroll_samples,scroll_p50_ms,scroll_p95_ms,appeared_ms
+chris,1,browser,150-1p,4,y,r,23,165.0,168.6,33.1,0,0,4,20,87,336.7,372.8,1000
+chris,2,browser,150-1,3,y,r,79,165.5,169.6,29.5,,,,,67,419.9,904.4,995
+chris,3,browser,150-1,4,y,r,57,165.7,169.3,29.0,,,,,70,353.8,721.0,921
+chris,4,browser,local,5,y,l,,,,21.4,,,,,,,,
+chris,5,browser,local,5,y,l,,,,16.8,,,,,,,,
+chris,6,browser,150-1p,4,y,r,44,166.6,170.1,19.4,0,0,2,4,31,351.4,510.8,975

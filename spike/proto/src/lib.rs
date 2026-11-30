@@ -328,8 +328,10 @@ pub fn row_hash(row: &[u8]) -> u64 {
 }
 
 /// Finds how many rows the content moved up between two frames (negative:
-/// down), from rows whose hash is unique in the previous frame. Returns 0
-/// unless a shift explains more rows than leaving the frame in place does.
+/// down): rows whose hash is unique in the previous frame vote for a shift.
+/// Returns 0 unless the winning shift matches more rows than leaving the frame
+/// in place does, counting every row both ways (blank rows match either way,
+/// and line-spaced text has hundreds of them).
 fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
     let mut seen: HashMap<u64, Option<usize>> = HashMap::with_capacity(prev.len());
     for (y, &h) in prev.iter().enumerate() {
@@ -343,7 +345,8 @@ fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
     }
     let Some((&scroll, &count)) = votes.iter().filter(|(dy, _)| **dy != 0).max_by_key(|(_, n)| **n) else { return 0 };
     let unchanged = cur.iter().zip(prev).filter(|(a, b)| a == b).count();
-    if count >= 8 && count > unchanged { scroll } else { 0 }
+    let shifted = cur.iter().enumerate().filter(|&(y, h)| prev[source_row(y, scroll, cur.len())] == *h).count();
+    if count >= 8 && shifted > unchanged { scroll } else { 0 }
 }
 
 /// Per-window encoder. The caller keeps the previous frame, so the encoder
@@ -485,6 +488,23 @@ mod tests {
             let (codec, payload) = enc.encode(&b, Some(&a), w).unwrap();
             assert_eq!(codec, Codec::ZstdDelta { scroll });
             assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &b[..]);
+        }
+    }
+
+    #[test]
+    fn scroll_is_detected_in_line_spaced_text() {
+        // Like a web page: each line of text is followed by two blank rows, so
+        // most rows are blank and match whether or not the frame moved.
+        let (w, h) = (16u32, 90u32);
+        let stride = (w * 4) as usize;
+        let row = |i: u32| -> Vec<u8> { (0..stride).map(|x| if i % 3 != 0 { 0xff } else { ((i * 31 + x as u32 * 7) % 251) as u8 }).collect() };
+        let frame = |first: u32| -> Vec<u8> { (first..first + h).flat_map(row).collect() };
+        let a = frame(300);
+        for scroll in [7i32, -11, 30] {
+            let b = frame((300 + scroll) as u32);
+            let mut enc = Encoder::new(1).unwrap();
+            enc.encode(&a, None, w).unwrap();
+            assert_eq!(enc.encode(&b, Some(&a), w).unwrap().0, Codec::ZstdDelta { scroll });
         }
     }
 

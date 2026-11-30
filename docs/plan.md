@@ -250,9 +250,9 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 - [x] Host CPU and GPU per window, and idle bandwidth; then revise the performance budgets from the Stage 0 baselines.
 
   Done: idle costs nothing; scrolling at 4K uses 80% of a host core; budgets extended with the Stage 0 baselines.
-- [ ] Popups and menus: shown in the spike at all, positioned by the viewer at screen edges, and judged in the blind A/B at 150 ms.
+- [x] Popups and menus: shown in the spike at all, positioned by the viewer at screen edges, and judged in the blind A/B at 150 ms.
 
-  Partly done: the spike now shows popups (drawn into the parent's frame); decision 26 settles placement and menus as data; the blind A/B on menus is still to run.
+  Done: the spike shows popups (drawn into the parent's frame); decision 26 settles placement and menus as data. In the blind A/B (one participant), the browser with pixel menus at 150 ms was usable (3–4) but always identified, as without menus, which supports menus as data. It also found a scroll-detection bug (fixed) and stalls in browser scrolling still to investigate (spike findings 52–54).
 - [x] Accessibility trees for real apps (Chromium, an IDE, LibreOffice): nodes, bytes and updates per second while typing and scrolling; what a screen reader asks synchronously that the viewer's mirror must answer.
 
   Done: browsers 50–60 K nodes; desktop apps 231–2,147 nodes but 30–150 events a second while typing; decision 18 now specifies the mirror, tiers and diffs.
