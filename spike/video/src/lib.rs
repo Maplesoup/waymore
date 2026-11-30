@@ -47,6 +47,9 @@ impl Drop for FrameGuard {
     }
 }
 
+/// Threads for colour conversion on the CPU.
+const CONVERT_THREADS: c_int = 4;
+
 pub struct EncoderOptions {
     /// Constant QP (0-51, lower is better quality and more bits).
     pub qp: u32,
@@ -76,6 +79,11 @@ pub struct H264Encoder {
     pub setup: Duration,
     /// Where the last `encode` spent its time.
     pub last: EncodeTimings,
+    /// Added to the configured QP for the next frames (rate control; positive
+    /// is coarser). Applied as a whole-frame region of interest, which VA-API
+    /// takes per frame in CQP mode; drivers without ROI support ignore it
+    /// (FFmpeg warns once).
+    pub qp_offset: i32,
 }
 
 /// Phases of one `encode` call.
@@ -119,6 +127,7 @@ impl H264Encoder {
             pts: 0,
             setup: Default::default(),
             last: Default::default(),
+            qp_offset: 0,
         };
         // From here on, Drop frees whatever has been created if we bail.
         unsafe {
@@ -188,20 +197,15 @@ impl H264Encoder {
             (*enc.sw).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
             check(ff::av_frame_get_buffer(enc.sw, 0), "allocate NV12 frame")?;
 
-            // Same size in and out: only colour conversion and chroma subsampling.
-            enc.sws = ff::sws_getContext(
-                width as c_int,
-                height as c_int,
-                ff::AVPixelFormat::AV_PIX_FMT_BGR0,
-                width as c_int,
-                height as c_int,
-                ff::AVPixelFormat::AV_PIX_FMT_NV12,
-                ff::SwsFlags::SWS_BILINEAR as c_int,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
-            );
-            ensure!(!enc.sws.is_null(), "sws_getContext BGR0 -> NV12 failed");
+            // Same size in and out: only colour conversion and chroma
+            // subsampling, slice-threaded (single-threaded it took 11-13 ms
+            // per 4K frame, the biggest part of a CPU frame's encode).
+            enc.sws = ff::sws_alloc_context();
+            if !enc.sws.is_null() {
+                (*enc.sws).flags = ff::SwsFlags::SWS_BILINEAR as _;
+                (*enc.sws).threads = CONVERT_THREADS;
+            }
+            ensure!(!enc.sws.is_null(), "sws_alloc_context failed");
         }
         enc.setup = started.elapsed();
         Ok(enc)
@@ -218,17 +222,15 @@ impl H264Encoder {
         let t0 = Instant::now();
         unsafe {
             check(ff::av_frame_make_writable(self.sw), "make NV12 frame writable")?;
-            let src = [bgrx.as_ptr()];
-            let src_stride = [(w * 4) as c_int];
-            ff::sws_scale(
-                self.sws,
-                src.as_ptr(),
-                src_stride.as_ptr(),
-                0,
-                h as c_int,
-                (*self.sw).data.as_ptr(),
-                (*self.sw).linesize.as_ptr(),
-            );
+            // A frame header around the caller's pixels (not reference counted: swscale only reads it).
+            let src = FrameGuard(ff::av_frame_alloc());
+            ensure!(!src.0.is_null(), "av_frame_alloc failed");
+            (*src.0).format = ff::AVPixelFormat::AV_PIX_FMT_BGR0 as c_int;
+            (*src.0).width = w as c_int;
+            (*src.0).height = h as c_int;
+            (*src.0).data[0] = bgrx.as_ptr() as *mut u8;
+            (*src.0).linesize[0] = (w * 4) as c_int;
+            check(ff::sws_scale_frame(self.sws, self.sw, src.0), "convert BGRX to NV12")?;
 
             let t1 = Instant::now();
             let hw = FrameGuard(ff::av_frame_alloc());
@@ -241,6 +243,7 @@ impl H264Encoder {
             if force_key {
                 (*hw.0).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
             }
+            self.apply_qp_offset(hw.0)?;
             check(ff::avcodec_send_frame(self.ctx, hw.0), "send frame to encoder")?;
             let (key, out) = self.receive()?;
             self.last = EncodeTimings { convert: t1 - t0, upload: t2 - t1, encode: t2.elapsed() };
@@ -258,11 +261,34 @@ impl H264Encoder {
             self.pts += 1;
             (*hw.0).pict_type =
                 if force_key { ff::AVPictureType::AV_PICTURE_TYPE_I } else { ff::AVPictureType::AV_PICTURE_TYPE_NONE };
+            self.apply_qp_offset(hw.0)?;
             check(ff::avcodec_send_frame(self.ctx, hw.0), "send GPU frame to encoder")?;
             let (key, out) = self.receive()?;
             self.last = EncodeTimings { convert: Duration::ZERO, upload: Duration::ZERO, encode: t0.elapsed() };
             Ok((key, out))
         }
+    }
+
+    unsafe fn apply_qp_offset(&self, frame: *mut ff::AVFrame) -> Result<()> {
+        if self.qp_offset == 0 {
+            return Ok(());
+        }
+        unsafe {
+            let size = std::mem::size_of::<ff::AVRegionOfInterest>();
+            let sd = ff::av_frame_new_side_data(frame, ff::AVFrameSideDataType::AV_FRAME_DATA_REGIONS_OF_INTEREST, size);
+            ensure!(!sd.is_null(), "ROI side data");
+            let roi = (*sd).data as *mut ff::AVRegionOfInterest;
+            *roi = ff::AVRegionOfInterest {
+                self_size: size as u32,
+                top: 0,
+                bottom: even(self.height),
+                left: 0,
+                right: even(self.width),
+                // FFmpeg scales qoffset by the QP range (51 for 8-bit H.264).
+                qoffset: ff::AVRational { num: self.qp_offset, den: 51 },
+            };
+        }
+        Ok(())
     }
 
     unsafe fn receive(&mut self) -> Result<(bool, Vec<u8>)> {

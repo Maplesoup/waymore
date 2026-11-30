@@ -31,7 +31,7 @@ struct Args {
     #[arg(long, default_value_t = 1e-3)]
     fec_target: f64,
     /// How window frames are encoded.
-    #[arg(long, value_enum, default_value = "zstd")]
+    #[arg(long, value_enum, default_value = "auto")]
     codec: net::VideoCodec,
     /// zstd compression level for the zstd codec.
     #[arg(long, default_value_t = 1)]

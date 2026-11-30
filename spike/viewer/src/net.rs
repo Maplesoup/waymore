@@ -541,11 +541,13 @@ enum WindowInput {
     Symbol(Bytes, Instant),
 }
 
-/// How one frame's datagrams arrived, for the host's delivery-rate estimate.
+/// How one frame's source datagrams arrived, for the host's delivery-rate
+/// estimate. Repair symbols are left out: the host sends them a few
+/// milliseconds after the sources on purpose, and counting them made a clean
+/// path's small frames look like a slow path's.
+#[derive(Default)]
 struct Train {
-    first: Instant,
-    last: Instant,
-    datagrams: u16,
+    arrivals: Vec<Instant>,
     /// Bytes after the first datagram.
     bytes: u32,
 }
@@ -614,18 +616,23 @@ async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<Win
                 }
                 Some(WindowInput::Symbol(datagram, at)) => match rebuild(&mut assembler, &datagram, &shared) {
                     Ok(frame) => {
-                        if let Ok(symbol) = fec::parse(&datagram) {
-                            let train = trains.entry(symbol.seq).or_insert(Train { first: at, last: at, datagrams: 0, bytes: 0 });
-                            if train.datagrams > 0 {
+                        if let Ok(symbol) = fec::parse(&datagram)
+                            && symbol.index < symbol.k
+                        {
+                            let train = trains.entry(symbol.seq).or_default();
+                            if !train.arrivals.is_empty() {
                                 train.bytes += datagram.len() as u32;
-                                train.last = at;
                             }
-                            train.datagrams += 1;
+                            train.arrivals.push(at);
                         }
                         if let Some(train) = frame.as_ref().and_then(|f| trains.remove(&f.header.seq)) {
                             let seq = frame.as_ref().unwrap().header.seq;
-                            let span_us = (train.last - train.first).as_micros() as u32;
-                            let _ = shared.feedback.send(Feedback::Delivered { window, seq, datagrams: train.datagrams, bytes: train.bytes, span_us });
+                            let span_us = match (train.arrivals.first(), train.arrivals.last()) {
+                                (Some(&first), Some(&last)) => (last - first).as_micros() as u32,
+                                _ => 0,
+                            };
+                            let datagrams = train.arrivals.len() as u16;
+                            let _ = shared.feedback.send(Feedback::Delivered { window, seq, datagrams, bytes: train.bytes, span_us });
                         }
                         frame
                     }
@@ -685,23 +692,32 @@ fn rebuild(assembler: &mut fec::Assembler, datagram: &Bytes, shared: &Shared) ->
     Ok(Some(IncomingFrame { header, payload, fast: true }))
 }
 
-/// Decodes whichever codec the host chose, frame by frame.
+/// Decodes whichever codec the host chose, frame by frame. The H.264
+/// decoder outlives lossless spells: the host's next lossy frame may predict
+/// from the last lossy one.
 #[derive(Default)]
 struct WindowDecoder {
     zstd: Decoder,
     h264: Option<H264Decoder>,
+    /// An H.264 picture rotated back into display order.
+    unrung: Vec<u8>,
 }
 
 impl WindowDecoder {
     fn decode(&mut self, header: &FrameHeader, payload: &[u8]) -> Result<&[u8]> {
         match header.codec {
             Codec::ZstdKey | Codec::ZstdDelta { .. } => self.zstd.decode(header, payload),
-            Codec::H264Key | Codec::H264Delta => {
+            Codec::H264Key { ring } | Codec::H264Delta { ring, .. } => {
                 // A keyframe starts a new stream (possibly at a new size): start a fresh decoder.
-                if header.codec == Codec::H264Key || self.h264.is_none() {
+                if header.codec.is_key() || self.h264.is_none() {
                     self.h264 = Some(H264Decoder::new()?);
                 }
-                self.h264.as_mut().unwrap().decode(payload, header.width, header.height)
+                let picture = self.h264.as_mut().unwrap().decode(payload, header.width, header.height)?;
+                if ring.len == 0 {
+                    return Ok(picture);
+                }
+                ring.unpack(picture, header.width as usize * 4, &mut self.unrung);
+                Ok(&self.unrung)
             }
         }
     }
@@ -713,7 +729,7 @@ fn apply(shared: &Shared, decoder: &mut WindowDecoder, frame: &IncomingFrame, la
     let bgrx = tokio::task::block_in_place(|| decoder.decode(header, &frame.payload))?;
     let decoded = Instant::now();
     let _ = shared.feedback.send(Feedback::Ack { window: header.window, seq: header.seq });
-    tracing::debug!(seq = header.seq, input_seq = header.input_seq, fast = frame.fast, "frame decoded");
+    tracing::debug!(seq = header.seq, input_seq = header.input_seq, fast = frame.fast, codec = ?header.codec, decode_us = (decoded - started).as_micros() as u64, "frame decoded");
     record(shared, header, frame.fast, decoded, decoded - started);
 
     if let Some(dir) = &shared.dump
@@ -807,12 +823,13 @@ fn check_attached(shared: &Shared, frame: Option<(&FrameHeader, Instant)>) {
     }
 }
 
-/// How far a frame's content moved up from the previous frame, when the codec
-/// says: the scroll-aware lossless delta does (0 = no scroll found); keyframes
-/// and H.264 don't.
+/// How far a frame's content moved up from the previous frame, when the host
+/// says (0 = no scroll found): lossless deltas, and H.264 deltas of frames it
+/// tracked; not keyframes.
 fn scroll_shift(codec: Codec) -> Option<i32> {
     match codec {
         Codec::ZstdDelta { scroll } => Some(scroll),
+        Codec::H264Delta { scroll, .. } => scroll,
         _ => None,
     }
 }

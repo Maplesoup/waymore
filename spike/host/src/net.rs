@@ -16,7 +16,8 @@ use smithay::reexports::calloop::channel::Sender as LoopSender;
 use bytes::Bytes;
 use spike_proto::{
     fec,
-    Codec, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Pixels, Reorder, SERVER_NAME, ViewerMsg,
+    lossy::{CodecPolicy, Lateness, Motion, PathNow, RateControl},
+    Codec, Ring, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Pixels, Reorder, SERVER_NAME, ViewerMsg,
     WindowId, from_datagram, read_msg, write_frame, write_msg,
 };
 use spike_video::{EncoderOptions, H264Encoder};
@@ -124,9 +125,13 @@ fn announce(tx: &mpsc::UnboundedSender<ViewerEvent>, id: WindowId, entry: &Windo
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum VideoCodec {
+    /// Lossless, switching a window to H.264 while the path is too slow for
+    /// its lossless frames (spike_proto::lossy).
+    Auto,
     /// Lossless: zstd keyframes and zstd of XOR deltas (CPU).
     Zstd,
-    /// Lossy H.264 through VA-API (GPU), constant QP.
+    /// Lossy H.264 through VA-API (GPU), at the configured QP unless the
+    /// measured path needs coarser.
     H264,
 }
 
@@ -366,6 +371,10 @@ struct Sent {
     header: FrameHeader,
     /// Bytes put on the wire, FEC repair symbols included.
     bytes: usize,
+    /// When it was encoded and ready to go (pacing may hold a stream frame
+    /// back: that wait is part of how late it arrives).
+    ready: Instant,
+    /// When it was handed to the transport.
     at: Instant,
     /// Kept while the frame might still need a resend on the stream (sent as
     /// datagrams, not yet resent, not reported received).
@@ -378,13 +387,35 @@ struct Sent {
 }
 
 impl Sent {
-    async fn resend(&mut self, send: &mut quinn::SendStream) -> Result<()> {
+    async fn resend(&mut self, send: &mut quinn::SendStream, pacer: Option<&DatagramSender>) -> Result<()> {
         if let Some(payload) = self.payload.take() {
-            write_frame(send, &self.header, payload).await?;
+            write_paced(send, &self.header, payload, pacer).await?;
         }
         Ok(())
     }
 }
+
+/// Writes a frame to the stream through the pacer, in chunks of
+/// [`STREAM_CHUNK`] bytes: quinn sends what it's given at its own pacing, so a
+/// big frame written whole would arrive at a bandwidth-limited bottleneck in
+/// one burst (a 383 KB lossless refresh overflowed a 50 ms queue at 20 Mbit/s).
+async fn write_paced(send: &mut quinn::SendStream, header: &FrameHeader, payload: Bytes, pacer: Option<&DatagramSender>) -> Result<()> {
+    let Some(pacer) = pacer.filter(|p| p.rate().is_some()) else { return write_frame(send, header, payload).await };
+    write_msg(send, header).await?;
+    let mut at = 0;
+    while at < payload.len() {
+        let chunk = payload.slice(at..(at + STREAM_CHUNK).min(payload.len()));
+        at += chunk.len();
+        let wait = pacer.reserve(chunk.len());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        send.write_chunk(chunk).await?;
+    }
+    Ok(())
+}
+
+const STREAM_CHUNK: usize = 16 << 10;
 
 /// Encodes and sends one window's frames. Each task borrows the window's
 /// encoder and restarts it, so every new viewer starts from a keyframe. Taking a frame
@@ -425,6 +456,7 @@ async fn stream_window(
     let mut prev_r = fec::NO_PREV;
     let mut last_log = Instant::now();
     let mut min_rtt = Duration::MAX;
+    let mut lateness = Lateness::default();
     loop {
         let stats = conn.stats();
         min_rtt = min_rtt.min(stats.path.rtt);
@@ -446,12 +478,17 @@ async fn stream_window(
         let room = !config.backpressure || unacked.is_empty() || in_flight as u64 <= limit;
         let timeout = conn.rtt() * 2 + Duration::from_millis(50);
         let next_timeout = unacked.iter().filter(|s| s.payload.is_some()).map(|s| s.at + timeout).min();
-        tokio::select! {
-            msg = feedback.recv() => match msg {
+        let refresh_at = encoder.refresh_at();
+        // A new frame goes before a refresh of the old one.
+        let next = tokio::select! {
+            biased;
+            msg = feedback.recv() => { match msg {
                 None => break,
                 Some(Feedback::Ack { seq: acked, .. }) => {
-                    while unacked.front().is_some_and(|s| s.header.seq <= acked) {
-                        unacked.pop_front();
+                    while let Some(sent) = unacked.pop_front_if(|s| s.header.seq <= acked) {
+                        if sent.header.seq == acked {
+                            lateness.on_ack(sent.ready.elapsed().saturating_sub(min_rtt));
+                        }
                     }
                 }
                 Some(Feedback::Received { seq: got, .. }) => {
@@ -470,17 +507,18 @@ async fn stream_window(
                     let unacked_len = unacked.len();
                     if let Some(sent) = unacked.iter_mut().find(|s| s.header.seq == lost && s.payload.is_some()) {
                         tracing::debug!(window = id, seq = lost, age = ?sent.at.elapsed(), unacked = unacked_len, "NACK: resending");
-                        sent.resend(&mut send).await?;
+                        sent.resend(&mut send, fast_path.as_ref()).await?;
                         nack_resends += 1;
                     }
                 }
-            },
+            } None }
             _ = tokio::time::sleep_until(next_timeout.unwrap_or_else(Instant::now).into()), if next_timeout.is_some() => {
                 let now = Instant::now();
                 for sent in unacked.iter_mut().filter(|s| s.payload.is_some() && s.at + timeout <= now) {
-                    sent.resend(&mut send).await?;
+                    sent.resend(&mut send, fast_path.as_ref()).await?;
                     timeout_resends += 1;
                 }
+                None
             }
             changed = slot.changed(), if room => {
                 if changed.is_err() {
@@ -489,42 +527,53 @@ async fn stream_window(
                 let Some(raw) = slot.borrow_and_update().clone() else { continue };
                 let _ = to_compositor.send(NetEvent::FrameTaken(id));
                 let started = Instant::now();
-                let (codec, payload) = tokio::task::block_in_place(|| encoder.encode(id, &raw))?;
-                let header = FrameHeader {
-                    window: id,
-                    seq,
-                    width: raw.width,
-                    height: raw.height,
-                    codec,
-                    encode_us: started.elapsed().as_micros() as u32,
-                    input_seq: raw.input_seq,
-                    payload_len: payload.len() as u32,
-                };
-                seq += 1;
-                let max_datagram = fast_path.as_ref().and_then(|f| f.max_size());
-                let pacer_rate = (1.25 * stats.path.cwnd as f64 / stats.path.rtt.as_secs_f64().max(1e-3)) as u64;
-                let sent = match (&fast_path, max_datagram) {
-                    (Some(fast_path), Some(max)) if use_fec && payload.len() <= fec::MAX_FEC_FRAME => {
-                        // Losing a keyframe costs the most: protect it ten times harder.
-                        let target = if codec.is_key() { config.fec_target / 10.0 } else { config.fec_target };
-                        let (sources, repairs) = fec::encode(&header, &payload, max, loss_rate, target, prev_r)?;
-                        prev_r = repairs.len() as u16;
-                        let bytes = sources.iter().chain(&repairs).map(Bytes::len).sum();
-                        sources.into_iter().for_each(|d| fast_path.send_paced(d, Duration::ZERO));
-                        repairs.into_iter().for_each(|d| fast_path.send_paced(d, spike_proto::DUPLICATE_DELAY));
-                        Sent { header, bytes, at: Instant::now(), payload: Some(payload.into()), received: false, pacer_rate }
-                    }
-                    _ => {
-                        prev_r = fec::NO_PREV;
-                        let bytes = payload.len();
-                        write_frame(&mut send, &header, payload.into()).await?;
-                        Sent { header, bytes, at: Instant::now(), payload: None, received: false, pacer_rate }
-                    }
-                };
-                tracing::debug!(window = id, seq = sent.header.seq, input_seq = sent.header.input_seq, bytes = sent.bytes, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rate_cap, rate = fast_path.as_ref().and_then(|f| f.rate()), rtt = ?stats.path.rtt, "frame sent");
-                unacked.push_back(sent);
+                let rate = fast_path.as_ref().and_then(|f| f.rate());
+                // What's in flight beyond what the path itself holds is queued.
+                let queued = rate.map_or(0, |r| (in_flight as u64).saturating_sub((r as f64 * min_rtt.as_secs_f64()) as u64));
+                let path = PathNow { rate, queued, late: lateness.late() };
+                let (codec, payload) = tokio::task::block_in_place(|| encoder.encode(id, &raw, &path, started))?;
+                Some((raw, codec, payload, started))
             }
-        }
+            _ = tokio::time::sleep_until(refresh_at.unwrap_or_else(Instant::now).into()), if room && refresh_at.is_some() => {
+                let started = Instant::now();
+                tokio::task::block_in_place(|| encoder.refresh(id))?.map(|(raw, codec, payload)| (raw, codec, payload, started))
+            }
+        };
+        let Some((raw, codec, payload, started)) = next else { continue };
+        let ready = Instant::now();
+        let header = FrameHeader {
+            window: id,
+            seq,
+            width: raw.width,
+            height: raw.height,
+            codec,
+            encode_us: started.elapsed().as_micros() as u32,
+            input_seq: raw.input_seq,
+            payload_len: payload.len() as u32,
+        };
+        seq += 1;
+        let max_datagram = fast_path.as_ref().and_then(|f| f.max_size());
+        let pacer_rate = (1.25 * stats.path.cwnd as f64 / stats.path.rtt.as_secs_f64().max(1e-3)) as u64;
+        let sent = match (&fast_path, max_datagram) {
+            (Some(fast_path), Some(max)) if use_fec && payload.len() <= fec::MAX_FEC_FRAME => {
+                // Losing a keyframe costs the most: protect it ten times harder.
+                let target = if codec.is_key() { config.fec_target / 10.0 } else { config.fec_target };
+                let (sources, repairs) = fec::encode(&header, &payload, max, loss_rate, target, prev_r)?;
+                prev_r = repairs.len() as u16;
+                let bytes = sources.iter().chain(&repairs).map(Bytes::len).sum();
+                sources.into_iter().for_each(|d| fast_path.send_paced(d, Duration::ZERO));
+                repairs.into_iter().for_each(|d| fast_path.send_paced(d, spike_proto::DUPLICATE_DELAY));
+                Sent { header, bytes, ready, at: Instant::now(), payload: Some(payload.into()), received: false, pacer_rate }
+            }
+            _ => {
+                prev_r = fec::NO_PREV;
+                let bytes = payload.len();
+                write_paced(&mut send, &header, payload.into(), fast_path.as_ref()).await?;
+                Sent { header, bytes, ready, at: Instant::now(), payload: None, received: false, pacer_rate }
+            }
+        };
+        tracing::debug!(window = id, seq = sent.header.seq, input_seq = sent.header.input_seq, bytes = sent.bytes, codec = ?sent.header.codec, encode_us = sent.header.encode_us, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rate_cap, rate = fast_path.as_ref().and_then(|f| f.rate()), rtt = ?stats.path.rtt, "frame sent");
+        unacked.push_back(sent);
     }
     info!(window = id, frames = seq, nack_resends, timeout_resends, loss_rate = loss.update(&conn.stats()), "window stream ended");
     let _ = send.finish();
@@ -578,72 +627,195 @@ impl Drop for EncoderLease {
     }
 }
 
-/// One window's encoder. [`WindowEncoder::restart`] makes the next frame a keyframe.
-enum WindowEncoder {
-    Zstd { encoder: Encoder, prev: Option<Arc<RawFrame>> },
-    /// Made on the first frame and remade whenever the window size changes.
-    /// `gpu`: the encoder takes GPU frames (made for the pool of the frames it gets).
-    H264 { options: EncoderOptions, encoder: Option<H264Encoder>, force_key: bool, gpu: bool },
+/// One window's encoder: lossless, H.264, or both with the choice made per
+/// frame (`auto`, see `spike_proto::lossy`). [`WindowEncoder::restart`] makes
+/// the next frame a keyframe.
+struct WindowEncoder {
+    zstd: Option<ZstdState>,
+    h264: Option<H264State>,
+    /// With both: whether the window is lossy, and when its lossless refresh is due.
+    policy: CodecPolicy,
 }
 
 impl WindowEncoder {
     fn new(config: &Config) -> Result<Self> {
-        Ok(match config.codec {
-            VideoCodec::Zstd => Self::Zstd { encoder: Encoder::new(config.zstd_level)?, prev: None },
-            VideoCodec::H264 => Self::H264 {
-                options: EncoderOptions { qp: config.h264_qp, device: None },
-                encoder: None,
-                force_key: false,
-                gpu: false,
-            },
-        })
+        let zstd = || -> Result<ZstdState> { Ok(ZstdState { encoder: Encoder::new(config.zstd_level)?, prev: None }) };
+        let h264 = || H264State::new(EncoderOptions { qp: config.h264_qp, device: None });
+        let (zstd, h264) = match config.codec {
+            VideoCodec::Auto => (Some(zstd()?), Some(h264())),
+            VideoCodec::Zstd => (Some(zstd()?), None),
+            VideoCodec::H264 => (None, Some(h264())),
+        };
+        Ok(Self { zstd, h264, policy: CodecPolicy::default() })
     }
 
     fn restart(&mut self) {
-        match self {
-            Self::Zstd { prev, .. } => *prev = None,
-            Self::H264 { force_key, .. } => *force_key = true,
+        if let Some(zstd) = &mut self.zstd {
+            zstd.prev = None;
+        }
+        if let Some(h264) = &mut self.h264 {
+            h264.force_key = true;
+            h264.motion.reset();
+        }
+        self.policy.sent_lossless();
+    }
+
+    /// Encodes `raw` for the path as it is now. With both codecs, a lossless
+    /// window tries lossless first and goes lossy, from a keyframe, if that
+    /// frame is too big for the path; a lossy window stays lossy until its refresh.
+    fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>, path: &PathNow, now: Instant) -> Result<(Codec, Vec<u8>)> {
+        if let Some(zstd) = &mut self.zstd
+            && !self.policy.lossy()
+        {
+            let (codec, payload) = zstd.encode(id, raw)?;
+            let Some(h264) = &mut self.h264 else {
+                zstd.prev = Some(raw.clone());
+                return Ok((codec, payload));
+            };
+            if CodecPolicy::lossless_fits(payload.len(), path) {
+                zstd.prev = Some(raw.clone());
+                h264.motion.remember(&raw.pixels, zstd.encoder.row_hashes());
+                return Ok((codec, payload));
+            }
+            zstd.encoder.undo();
+            // The viewer's H.264 picture is stale (or absent): start afresh.
+            h264.force_key = true;
+            info!(window = id, lossless_bytes = payload.len(), queued = path.queued, rate = path.rate, "lossy: frame too big for the path");
+        }
+        let h264 = self.h264.as_mut().expect("a window encoder has at least one codec");
+        let out = h264.encode(id, raw, path.rate)?;
+        if self.zstd.is_some() {
+            self.policy.sent_lossy(now);
+        }
+        Ok(out)
+    }
+
+    /// When a lossy window's lossless refresh is due.
+    fn refresh_at(&self) -> Option<Instant> {
+        self.policy.refresh_at()
+    }
+
+    /// The last lossy frame again, losslessly: a delta against the last
+    /// lossless frame, which the viewer still holds.
+    fn refresh(&mut self, id: WindowId) -> Result<Option<(Arc<RawFrame>, Codec, Vec<u8>)>> {
+        let (Some(zstd), Some(h264)) = (&mut self.zstd, &mut self.h264) else { return Ok(None) };
+        self.policy.sent_lossless();
+        let Some(raw) = h264.last.clone() else { return Ok(None) };
+        let (codec, payload) = zstd.encode(id, &raw)?;
+        zstd.prev = Some(raw.clone());
+        h264.motion.remember(&raw.pixels, zstd.encoder.row_hashes());
+        info!(window = id, bytes = payload.len(), "lossless refresh");
+        // The viewer already shows this frame: nothing moved.
+        let codec = match codec {
+            Codec::ZstdDelta { .. } => Codec::ZstdDelta { scroll: 0 },
+            key => key,
+        };
+        Ok(Some((raw, codec, payload)))
+    }
+}
+
+/// The lossless codec, and the frame its next delta is against.
+struct ZstdState {
+    encoder: Encoder,
+    prev: Option<Arc<RawFrame>>,
+}
+
+impl ZstdState {
+    /// Encodes against `prev`; the caller sets `prev` to `raw` if it sends the
+    /// result, or undoes the encoder if it doesn't.
+    fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>) -> Result<(Codec, Vec<u8>)> {
+        let encoder = &mut self.encoder;
+        encoder.profile = tracing::enabled!(tracing::Level::TRACE);
+        let out = encoder.encode(&raw.pixels, self.prev.as_ref().map(|p| &p.pixels));
+        let s = &encoder.stats;
+        tracing::trace!(
+            window = id, hash = ?s.hash, detect = ?s.detect, xor = ?s.xor, compress = ?s.compress, key = ?s.key,
+            changed_rows = s.changed_rows, runs = ?s.changed_runs, span = ?s.changed_span, cols = ?s.changed_cols,
+            codec = ?out.as_ref().map(|o| o.0).ok(), bytes = out.as_ref().map_or(0, |o| o.1.len()), "encode stages"
+        );
+        out
+    }
+}
+
+/// VA-API H.264 with per-frame rate control. Frames on the CPU are laid out
+/// by a ring that follows the window's scroll (`spike_proto::lossy::Ring`).
+struct H264State {
+    options: EncoderOptions,
+    /// Made on the first frame and remade whenever the window size changes.
+    encoder: Option<H264Encoder>,
+    force_key: bool,
+    /// The encoder takes GPU frames (made for the pool of the frames it gets).
+    gpu: bool,
+    motion: Motion,
+    ring: Ring,
+    rate: RateControl,
+    picture: Vec<u8>,
+    /// The last frame encoded, for the lossless refresh.
+    last: Option<Arc<RawFrame>>,
+}
+
+impl H264State {
+    fn new(options: EncoderOptions) -> Self {
+        Self {
+            options,
+            encoder: None,
+            force_key: false,
+            gpu: false,
+            motion: Motion::default(),
+            ring: Ring::default(),
+            rate: RateControl::default(),
+            picture: Vec::new(),
+            last: None,
         }
     }
 
-    fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>) -> Result<(Codec, Vec<u8>)> {
-        match self {
-            Self::Zstd { encoder, prev } => {
-                encoder.profile = tracing::enabled!(tracing::Level::TRACE);
-                let out = encoder.encode(&raw.pixels, prev.as_ref().map(|p| &p.pixels));
-                *prev = Some(raw.clone());
-                let s = &encoder.stats;
-                tracing::trace!(
-                    window = id, hash = ?s.hash, detect = ?s.detect, xor = ?s.xor, compress = ?s.compress, key = ?s.key,
-                    changed_rows = s.changed_rows, runs = ?s.changed_runs, span = ?s.changed_span, cols = ?s.changed_cols,
-                    codec = ?out.as_ref().map(|o| o.0).ok(), bytes = out.as_ref().map_or(0, |o| o.1.len()), "encode stages"
-                );
+    fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>, rate: Option<u64>) -> Result<(Codec, Vec<u8>)> {
+        let size = (raw.width, raw.height);
+        let wants_gpu = raw.gpu.is_some();
+        let fresh = !matches!(&self.encoder, Some(e) if e.size() == size && self.gpu == wants_gpu);
+        if fresh {
+            let e = match &raw.gpu {
+                Some(frame) => H264Encoder::new_gpu(raw.width, raw.height, &self.options, frame)?,
+                None => H264Encoder::new(raw.width, raw.height, &self.options)?,
+            };
+            info!(window = id, width = raw.width, height = raw.height, gpu = wants_gpu, setup = ?e.setup, "H.264 encoder");
+            self.encoder = Some(e);
+            self.gpu = wants_gpu;
+            self.ring = Ring::default();
+        }
+        // GPU frames never reach the CPU, so they aren't tracked or rotated.
+        let t0 = Instant::now();
+        let moved = (!wants_gpu).then(|| self.motion.track(&raw.pixels));
+        let track = t0.elapsed();
+        let force = std::mem::take(&mut self.force_key);
+        let key = fresh || force;
+        if let Some(zone) = moved.and_then(|m| m.span) {
+            self.ring.follow(&zone, raw.height, key);
+        }
+        let width = u64::from(raw.width);
+        let pixels = match moved {
+            Some(m) if !key => m.changed_rows as u64 * width,
+            _ => width * u64::from(raw.height),
+        };
+        let offset = self.rate.offset(key, pixels, rate);
+        let encoder = self.encoder.as_mut().expect("made above");
+        encoder.qp_offset = offset;
+        let (key, au) = match &raw.gpu {
+            Some(frame) => encoder.encode_gpu(frame, force)?,
+            None => {
+                let t = Instant::now();
+                self.ring.pack(&raw.pixels, &mut self.picture);
+                let pack = t.elapsed();
+                let out = encoder.encode(&self.picture, force)?;
+                tracing::trace!(window = id, ?track, ?pack, convert = ?encoder.last.convert, upload = ?encoder.last.upload, encode = ?encoder.last.encode, "H.264 stages");
                 out
             }
-            Self::H264 { options, encoder, force_key, gpu } => {
-                let size = (raw.width, raw.height);
-                let wants_gpu = raw.gpu.is_some();
-                let encoder = match encoder {
-                    Some(e) if e.size() == size && *gpu == wants_gpu => e,
-                    _ => {
-                        let e = match &raw.gpu {
-                            Some(frame) => H264Encoder::new_gpu(raw.width, raw.height, options, frame)?,
-                            None => H264Encoder::new(raw.width, raw.height, options)?,
-                        };
-                        *gpu = wants_gpu;
-                        let e = encoder.insert(e);
-                        info!(window = id, width = raw.width, height = raw.height, gpu = wants_gpu, setup = ?e.setup, "H.264 encoder");
-                        e
-                    }
-                };
-                let force = std::mem::take(force_key);
-                let (key, au) = match &raw.gpu {
-                    Some(frame) => encoder.encode_gpu(frame, force)?,
-                    None => encoder.encode(&raw.pixels.to_packed(), force)?,
-                };
-                Ok((if key { Codec::H264Key } else { Codec::H264Delta }, au))
-            }
-        }
+        };
+        self.rate.update(key, pixels, offset, au.len());
+        self.last = Some(raw.clone());
+        tracing::debug!(window = id, key, offset, bytes = au.len(), changed_rows = moved.map(|m| m.changed_rows), ring = ?self.ring, "H.264 frame");
+        let ring = self.ring;
+        Ok((if key { Codec::H264Key { ring } } else { Codec::H264Delta { scroll: moved.map(|m| m.scroll()), ring } }, au))
     }
 }
 

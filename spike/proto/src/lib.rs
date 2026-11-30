@@ -10,9 +10,11 @@ use std::{
 };
 
 pub mod fec;
+pub mod lossy;
 pub mod pixels;
 pub mod rate;
 
+pub use lossy::Ring;
 pub use pixels::Pixels;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -74,10 +76,14 @@ pub enum Codec {
     /// so a scrolled pane between static toolbars costs only its new rows.
     /// `scroll` is the largest moving zone's shift (0 if none moved).
     ZstdDelta { scroll: i32 },
-    /// H.264 IDR access unit (Annex B). The decoder starts afresh here.
-    H264Key,
-    /// H.264 access unit predicted from the previous ones.
-    H264Delta,
+    /// H.264 IDR access unit (Annex B). The decoder starts afresh here. The
+    /// picture's rows are laid out by `ring` ([`lossy::Ring`]): rotate them
+    /// back for display.
+    H264Key { ring: Ring },
+    /// H.264 access unit predicted from the previous ones. `scroll` is the
+    /// largest moving zone's shift from the previous frame, when the host
+    /// tracked it (not for frames it never saw on the CPU).
+    H264Delta { scroll: Option<i32>, ring: Ring },
 }
 
 /// First input sequence number; 0 means "no input applied yet".
@@ -94,8 +100,8 @@ pub enum Feedback {
     /// Frame `seq` arrived but waits behind a missing earlier one: it's no
     /// longer in flight and needs no resend.
     Received { window: WindowId, seq: u64 },
-    /// Frame `seq`'s datagrams arrived as a train: `datagrams` of them, with
-    /// `bytes` after the first spread over `span_us` (see [`rate::TrainRate`]).
+    /// Frame `seq`'s source datagrams arrived as a train: `datagrams` of them,
+    /// with `bytes` after the first spread over `span_us` (see [`rate::TrainRate`]).
     Delivered { window: WindowId, seq: u64, datagrams: u16, bytes: u32, span_us: u32 },
 }
 
@@ -140,7 +146,7 @@ pub enum Congestion {
 
 impl Codec {
     pub fn is_key(self) -> bool {
-        matches!(self, Codec::ZstdKey | Codec::H264Key)
+        matches!(self, Codec::ZstdKey | Codec::H264Key { .. })
     }
 }
 
@@ -305,6 +311,23 @@ impl DatagramSender {
         }
     }
 
+    /// Books `bytes` of a frame going on a stream into the pacer: how long to
+    /// wait before writing it, so it starts once the frames ahead of it have
+    /// left. Without this, stream frames leave at quinn's own pacing (1.25 ×
+    /// window / RTT, many times a bandwidth-limited path's rate while its BBR
+    /// window is oversized: spike finding 62) and overflow the bottleneck's
+    /// queue. Stream data is paced at the measured rate itself, not above it:
+    /// it comes in big frames (lossless refreshes, resends), where pacing 1.5×
+    /// faster than the path queues a third of the frame. Zero until a rate is known.
+    pub fn reserve(&self, bytes: usize) -> Duration {
+        let now = Instant::now();
+        let mut paced = self.paced.lock().unwrap();
+        let Some(rate) = paced.rate.rate().filter(|&r| r > 0) else { return Duration::ZERO };
+        let due = paced.next_free.map_or(now, |t| t.max(now));
+        paced.next_free = Some(due + Duration::from_secs_f64(bytes as f64 / rate as f64));
+        due - now
+    }
+
     /// Records a frame train the viewer measured; the frame was handed to the
     /// transport when its pacer ran at `transport_rate` bytes per second.
     pub fn on_train(&self, datagrams: u16, bytes: u64, span: Duration, transport_rate: u64) {
@@ -402,7 +425,7 @@ pub struct DeltaLayout {
 
 /// Row `y`'s reference row in the previous frame, for a zone shifted by
 /// `shift`; None where the shift uncovers it.
-fn zone_source(y: usize, shift: i32, height: usize) -> Option<usize> {
+pub(crate) fn zone_source(y: usize, shift: i32, height: usize) -> Option<usize> {
     let src = y as i64 + shift as i64;
     (0..height as i64).contains(&src).then_some(src as usize)
 }
@@ -412,7 +435,7 @@ fn zone_source(y: usize, shift: i32, height: usize) -> Option<usize> {
 /// each that matches the same row to the static part, and rows that match
 /// both or neither (blank rows, new content, a moved scrollbar thumb) join
 /// the row above (or below, at the top).
-fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32) -> Vec<Zone> {
+pub(crate) fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32) -> Vec<Zone> {
     let h = cur.len();
     let shifted = |y: usize| {
         let src = y as i64 + scroll as i64;
@@ -441,7 +464,7 @@ fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32) -> Vec<Zone> {
 /// Returns 0 unless the winning shift matches more rows than leaving the frame
 /// in place does, counting every row both ways (blank rows match either way,
 /// and line-spaced text has hundreds of them).
-fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
+pub(crate) fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
     let mut seen: HashMap<u64, Option<usize>> = HashMap::with_capacity(prev.len());
     for (y, &h) in prev.iter().enumerate() {
         seen.entry(h).and_modify(|e| *e = None).or_insert(Some(y));
@@ -568,7 +591,7 @@ impl Encoder {
                 } else {
                     None
                 };
-                let scroll = layout.zones.iter().filter(|z| z.shift != 0).max_by_key(|z| z.last - z.first).map_or(0, |z| z.shift);
+                let scroll = lossy::largest_moving(&layout.zones).map_or(0, |z| z.shift);
                 match key {
                     Some(key) if key.len() < delta.len() => (Codec::ZstdKey, key),
                     _ => (Codec::ZstdDelta { scroll }, delta),
@@ -586,6 +609,17 @@ impl Encoder {
         self.stats = stats;
         std::mem::swap(&mut self.hashes, &mut self.prev_hashes);
         Ok(out)
+    }
+
+    /// Forgets the last [`Encoder::encode`] (its output wasn't sent): the next
+    /// call's `prev` is the frame before it again.
+    pub fn undo(&mut self) {
+        std::mem::swap(&mut self.hashes, &mut self.prev_hashes);
+    }
+
+    /// Row hashes of the frame last encoded.
+    pub fn row_hashes(&self) -> &[u64] {
+        &self.prev_hashes
     }
 }
 
@@ -675,7 +709,7 @@ impl Decoder {
                     }
                 }
             }
-            Codec::H264Key | Codec::H264Delta => bail!("H.264 frames are decoded by spike-video"),
+            Codec::H264Key { .. } | Codec::H264Delta { .. } => bail!("H.264 frames are decoded by spike-video"),
         }
         Ok(&self.current)
     }
@@ -707,6 +741,25 @@ mod tests {
         }
         let (layout, _) = postcard::take_from_bytes::<DeltaLayout>(&enc.encode(&b, Some(&b)).unwrap().1).unwrap();
         assert!(layout.rows.is_empty());
+    }
+
+    #[test]
+    fn an_undone_encode_leaves_the_reference_where_it_was() {
+        // Frame b is encoded but not sent (it went lossy): c's delta must be
+        // against a, the last frame the decoder has.
+        let (w, h) = (4u32, 64u32);
+        let mut enc = Encoder::new(1).unwrap();
+        let mut dec = Decoder::default();
+        let a = Pixels::update(None, w, h, |_, _| true, |y, row| row.fill(y as u8));
+        let b = Pixels::update(Some(&a), w, h, |first, _| first >= 32, |y, row| row.fill(200 - y as u8));
+        let c = Pixels::update(Some(&b), w, h, |first, _| first < 16, |y, row| row.fill(100 + y as u8));
+        let (codec, payload) = enc.encode(&a, None).unwrap();
+        dec.decode(&header(0, codec, w, h, payload.len()), &payload).unwrap();
+        enc.encode(&b, Some(&a)).unwrap();
+        enc.undo();
+        assert_eq!(enc.row_hashes()[40], row_hash(a.row(40)));
+        let (codec, payload) = enc.encode(&c, Some(&a)).unwrap();
+        assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &c.to_packed()[..]);
     }
 
     fn header(seq: u64, codec: Codec, width: u32, height: u32, payload_len: usize) -> FrameHeader {
