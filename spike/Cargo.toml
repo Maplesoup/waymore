@@ -26,3 +26,8 @@ spike-video = { path = "video" }
 
 [profile.release]
 debug = 1
+
+# quinn-proto 0.11.19 with our BBR fix (docs/upstream.md, 2026-11-30): BBR
+# skips ProbeRTT when restarting from idle, as Linux BBR does.
+[patch.crates-io]
+quinn-proto = { path = "patches/quinn-proto" }

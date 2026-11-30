@@ -35,7 +35,7 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes,
             with_states,
         },
         dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
@@ -58,7 +58,7 @@ use smithay::{
         viewporter::ViewportCachedState,
     },
 };
-use spike_proto::{HostMsg, ViewerMsg, WindowId};
+use spike_proto::{HostMsg, Pixels, ViewerMsg, WindowId};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
@@ -145,6 +145,9 @@ pub struct Host {
     text_inputs: TextInputs,
     /// Each window's latest frame without popups, and the popups drawn over it.
     toplevel_frames: std::collections::HashMap<WindowId, RawFrame>,
+    /// The crop each window's latest frame was captured with: a new capture
+    /// shares undamaged bands with it only if the crop is the same.
+    toplevel_crops: std::collections::HashMap<WindowId, Option<(usize, usize, usize, usize)>>,
     popup_layers: Vec<PopupLayer>,
     /// The pointer is over a popup (so a click there doesn't dismiss it).
     pointer_on_popup: bool,
@@ -195,9 +198,17 @@ impl Host {
         })
     }
 
-    /// Copies a committed shm buffer into a tightly packed BGRX frame.
-    /// Copies the buffer, cropped to `crop` (buffer pixels: x, y, w, h) if given.
-    fn capture(buffer: &WlBuffer, input_seq: u64, crop: Option<(usize, usize, usize, usize)>) -> Option<RawFrame> {
+    /// Copies a committed shm buffer, cropped to `crop` (buffer pixels: x, y,
+    /// w, h) if given. With `prev` (the surface's previous frame, same size),
+    /// only bands touching `damage` (buffer rows, inclusive) are copied and
+    /// the rest are shared with `prev`.
+    fn capture(
+        buffer: &WlBuffer,
+        input_seq: u64,
+        crop: Option<(usize, usize, usize, usize)>,
+        prev: Option<&Pixels>,
+        damage: &[(i64, i64)],
+    ) -> Option<RawFrame> {
         if get_dmabuf(buffer).is_ok() {
             unreachable!("dmabufs are captured by Host::capture_gpu");
         }
@@ -217,12 +228,12 @@ impl Host {
                 .map(|(x, y, cw, ch)| (x.min(w - 1), y.min(h - 1), cw, ch))
                 .map(|(x, y, cw, ch)| (x, y, cw.min(w - x).max(1), ch.min(h - y).max(1)))
                 .unwrap_or((0, 0, w, h));
-            let mut bgrx = Vec::with_capacity(cw * ch * 4);
-            for row in cy..cy + ch {
-                let start = offset + row * stride + cx * 4;
-                bgrx.extend_from_slice(&pool[start..start + cw * 4]);
-            }
-            Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx, gpu: None })
+            let damaged = |first: usize, last: usize| damage.iter().any(|&(a, b)| a <= (cy + last) as i64 && b >= (cy + first) as i64);
+            let pixels = Pixels::update(prev, cw as u32, ch as u32, damaged, |y, row| {
+                let start = offset + (cy + y) * stride + cx * 4;
+                row.copy_from_slice(&pool[start..start + cw * 4]);
+            });
+            Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, pixels, gpu: None })
         });
         result.ok().flatten()
     }
@@ -469,6 +480,7 @@ pub fn run(
         gpu_import: options.gpu_import,
         held_buffers: std::collections::HashMap::new(),
         toplevel_frames: std::collections::HashMap::new(),
+        toplevel_crops: std::collections::HashMap::new(),
         popup_layers: Vec::new(),
         pointer_on_popup: false,
         socket_name: socket_name.clone(),
@@ -540,7 +552,7 @@ fn capture_dmabuf(dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf, input_se
         sync(SYNC_END | SYNC_READ);
         libc::munmap(ptr, len);
         debug!(width = cw, height = ch, read = ?started.elapsed(), "dmabuf captured");
-        Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx, gpu: None })
+        Some(RawFrame { width: cw as u32, height: ch as u32, input_seq, pixels: Pixels::from_packed(cw as u32, ch as u32, &bgrx), gpu: None })
     }
 }
 
@@ -587,27 +599,43 @@ impl CompositorHandler for Host {
         // The buffer, and the window geometry in buffer pixels: apps that draw
         // their own shadows (Chromium, GTK) put them outside it, and a desktop
         // never shows them as part of the window.
-        let (buffer, geometry) = with_states(surface, |states| {
+        // Damage accumulates over commits until taken, so it's taken with
+        // each new buffer: the damage since the last captured one.
+        let (buffer, geometry, damage, dst, buffer_scale) = with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let attrs = attrs.current();
             let buffer_scale = attrs.buffer_scale;
             let buffer = attrs.buffer.take();
+            let damage = if matches!(buffer, Some(BufferAssignment::NewBuffer(_))) { std::mem::take(&mut attrs.damage) } else { Vec::new() };
             let dst = states.cached_state.get::<ViewportCachedState>().current().dst;
             let geometry = states.cached_state.get::<SurfaceCachedState>().current().geometry;
-            (buffer, geometry.map(|g| (g, dst, buffer_scale)))
+            (buffer, geometry, damage, dst, buffer_scale)
         });
         let new_buffer = match buffer {
             Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer),
             _ => None,
         };
-        let crop = new_buffer.as_ref().zip(geometry).and_then(|(buffer, (g, dst, buffer_scale))| {
+        // Buffer pixels per logical pixel: from the viewport if the app uses
+        // one (fractional scaling), else its integer buffer scale.
+        let ratio = new_buffer.as_ref().and_then(|buffer| {
             let width = smithay::wayland::shm::with_buffer_contents(buffer, |_, _, d| d.width).ok()?;
-            // Buffer pixels per logical pixel: from the viewport if the app
-            // uses one (fractional scaling), else its integer buffer scale.
-            let ratio = dst.map_or(buffer_scale as f64, |d| width as f64 / d.w.max(1) as f64);
-            let px = |v: i32| (v.max(0) as f64 * ratio).round() as usize;
-            Some(((g.loc.x, g.loc.y), (px(g.loc.x), px(g.loc.y), px(g.size.w), px(g.size.h))))
+            Some(dst.map_or(buffer_scale as f64, |d| width as f64 / d.w.max(1) as f64))
         });
+        let crop = ratio.zip(geometry).map(|(ratio, g)| {
+            let px = |v: i32| (v.max(0) as f64 * ratio).round() as usize;
+            ((g.loc.x, g.loc.y), (px(g.loc.x), px(g.loc.y), px(g.size.w), px(g.size.h)))
+        });
+        // Damaged buffer rows (inclusive), a row wider each way for rounding.
+        let damage_rows: Vec<(i64, i64)> = damage
+            .iter()
+            .map(|d| match d {
+                Damage::Surface(r) => {
+                    let ratio = ratio.unwrap_or(1.0);
+                    ((r.loc.y as f64 * ratio).floor() as i64 - 1, ((r.loc.y + r.size.h) as f64 * ratio).ceil() as i64)
+                }
+                Damage::Buffer(r) => (r.loc.y as i64 - 1, (r.loc.y + r.size.h) as i64),
+            })
+            .collect();
         if let (Some((origin, _)), Some(w)) = (crop, self.windows.iter_mut().find(|w| w.toplevel.wl_surface() == surface)) {
             w.origin = origin;
         }
@@ -623,12 +651,21 @@ impl CompositorHandler for Host {
         // captured and drawn into their toplevel's frame.
         let crop_px = crop.map(|(_, c)| c);
         let is_dmabuf = new_buffer.as_ref().is_some_and(|b| get_dmabuf(b).is_ok());
+        let capture_started = Instant::now();
+        let window = self.window_by_surface(surface).map(|w| w.id);
         let captured = match &new_buffer {
             Some(b) if is_dmabuf => self.capture_gpu(b, crop_px),
-            Some(b) => Self::capture(b, self.input_seq, crop_px),
+            Some(b) => {
+                let same_crop = |id: &WindowId| self.toplevel_crops.get(id) == Some(&crop_px);
+                let prev = window.filter(same_crop).and_then(|id| self.toplevel_frames.get(&id)).map(|f| &f.pixels);
+                let frame = Self::capture(b, self.input_seq, crop_px, prev, &damage_rows);
+                if let Some(id) = window {
+                    self.toplevel_crops.insert(id, crop_px);
+                }
+                frame
+            }
             None => None,
         };
-        let window = self.window_by_surface(surface).map(|w| w.id);
         let popup = match self.popups.find_popup(surface) {
             Some(PopupKind::Xdg(popup)) => Some(popup),
             _ => None,
@@ -646,7 +683,8 @@ impl CompositorHandler for Host {
         match (window, popup, captured) {
             // Its frame callbacks fire once the stream takes this frame.
             (Some(id), _, Some(frame)) => {
-                tracing::trace!(window = id, input_seq = frame.input_seq, "commit captured");
+                let copied = self.toplevel_frames.get(&id).map_or(usize::MAX, |prev| frame.pixels.bands_not_shared_with(&prev.pixels));
+                tracing::trace!(window = id, input_seq = frame.input_seq, capture = ?capture_started.elapsed(), copied_bands = copied, "commit captured");
                 self.toplevel_frames.insert(id, frame);
                 self.send_composite(id);
             }
@@ -851,7 +889,7 @@ impl Host {
         let Some(gpu) = self.gpu.as_mut() else { return capture_dmabuf(dmabuf, input_seq, crop) };
         let frame = if gpu_encode {
             // Spike: GPU frames aren't cropped to the window geometry.
-            gpu.convert(&desc).map(|f| RawFrame { width: desc.width, height: desc.height, input_seq, bgrx: Vec::new(), gpu: Some(Arc::new(f)) })
+            gpu.convert(&desc).map(|f| RawFrame { width: desc.width, height: desc.height, input_seq, pixels: Pixels::default(), gpu: Some(Arc::new(f)) })
         } else {
             gpu.download(&desc).map(|bgrx| {
                 let (w, h) = (desc.width as usize, desc.height as usize);
@@ -864,7 +902,7 @@ impl Host {
                 } else {
                     (cy..cy + ch).flat_map(|row| bgrx[(row * w + cx) * 4..][..cw * 4].iter().copied()).collect()
                 };
-                RawFrame { width: cw as u32, height: ch as u32, input_seq, bgrx, gpu: None }
+                RawFrame { width: cw as u32, height: ch as u32, input_seq, pixels: Pixels::from_packed(cw as u32, ch as u32, &bgrx), gpu: None }
             })
         };
         match frame {
@@ -915,12 +953,13 @@ impl Host {
     /// Sends a window's latest frame with its popups drawn over it.
     fn send_composite(&self, id: WindowId) {
         let Some(base) = self.toplevel_frames.get(&id) else { return };
+        let started = Instant::now();
         let layers: Vec<&PopupLayer> = self.popup_layers.iter().filter(|l| l.window == id).collect();
         let mut frame = RawFrame {
             width: base.width,
             height: base.height,
             input_seq: base.input_seq,
-            bgrx: base.bgrx.clone(),
+            pixels: base.pixels.clone(),
             gpu: base.gpu.clone(),
         };
         // Spike: popups aren't drawn over GPU frames.
@@ -941,10 +980,11 @@ impl Host {
                 if x1 <= x0 {
                     continue;
                 }
-                let src = &layer.frame.bgrx[((row * pw + (x0 - layer.pos.0)) * 4) as usize..][..((x1 - x0) * 4) as usize];
-                frame.bgrx[((y * fw + x0) * 4) as usize..][..src.len()].copy_from_slice(src);
+                let src = &layer.frame.pixels.row(row as usize)[((x0 - layer.pos.0) * 4) as usize..][..((x1 - x0) * 4) as usize];
+                frame.pixels.row_mut(y as usize)[(x0 * 4) as usize..][..src.len()].copy_from_slice(src);
             }
         }
+        tracing::trace!(window = id, took = ?started.elapsed(), "composited");
         let _ = self.to_net.send(HostEvent::Frame { id, frame });
     }
 

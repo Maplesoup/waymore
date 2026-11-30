@@ -16,7 +16,7 @@ use smithay::reexports::calloop::channel::Sender as LoopSender;
 use bytes::Bytes;
 use spike_proto::{
     fec,
-    Codec, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Reorder, SERVER_NAME, ViewerMsg,
+    Codec, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Pixels, Reorder, SERVER_NAME, ViewerMsg,
     WindowId, from_datagram, read_msg, write_frame, write_msg,
 };
 use spike_video::{EncoderOptions, H264Encoder};
@@ -30,7 +30,7 @@ pub struct RawFrame {
     /// Sequence number of the last input event applied before this buffer was committed.
     pub input_seq: u64,
     /// Empty when the frame is on the GPU (`gpu`).
-    pub bgrx: Vec<u8>,
+    pub pixels: Pixels,
     /// An NV12 GPU frame converted from the app's dmabuf, for the hardware
     /// encoder: no pixels ever reach the CPU.
     pub gpu: Option<Arc<spike_video::GpuFrame>>,
@@ -307,6 +307,21 @@ async fn serve(
         anyhow::Ok(())
     };
     let fast_path = config.fast_path.then(|| DatagramSender::new(conn.clone()));
+    // Profiling: the congestion window over time, logged when it changes.
+    if tracing::enabled!(tracing::Level::TRACE) {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let mut last = 0;
+            while conn.close_reason().is_none() {
+                let path = conn.stats().path;
+                if path.cwnd != last {
+                    last = path.cwnd;
+                    tracing::trace!(cwnd = path.cwnd, rtt = ?path.rtt, sent = path.sent_packets, lost = path.lost_packets, "cwnd");
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+    }
     let writer = async {
         while let Some(event) = rx.recv().await {
             match event {
@@ -577,8 +592,15 @@ impl WindowEncoder {
     fn encode(&mut self, id: WindowId, raw: &Arc<RawFrame>) -> Result<(Codec, Vec<u8>)> {
         match self {
             Self::Zstd { encoder, prev } => {
-                let out = encoder.encode(&raw.bgrx, prev.as_ref().map(|p| p.bgrx.as_slice()), raw.width);
+                encoder.profile = tracing::enabled!(tracing::Level::TRACE);
+                let out = encoder.encode(&raw.pixels, prev.as_ref().map(|p| &p.pixels));
                 *prev = Some(raw.clone());
+                let s = &encoder.stats;
+                tracing::trace!(
+                    window = id, hash = ?s.hash, detect = ?s.detect, xor = ?s.xor, compress = ?s.compress, key = ?s.key,
+                    changed_rows = s.changed_rows, runs = ?s.changed_runs, span = ?s.changed_span, cols = ?s.changed_cols,
+                    codec = ?out.as_ref().map(|o| o.0).ok(), bytes = out.as_ref().map_or(0, |o| o.1.len()), "encode stages"
+                );
                 out
             }
             Self::H264 { options, encoder, force_key, gpu } => {
@@ -600,7 +622,7 @@ impl WindowEncoder {
                 let force = std::mem::take(force_key);
                 let (key, au) = match &raw.gpu {
                     Some(frame) => encoder.encode_gpu(frame, force)?,
-                    None => encoder.encode(&raw.bgrx, force)?,
+                    None => encoder.encode(&raw.pixels.to_packed(), force)?,
                 };
                 Ok((if key { Codec::H264Key } else { Codec::H264Delta }, au))
             }

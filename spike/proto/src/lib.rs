@@ -10,6 +10,9 @@ use std::{
 };
 
 pub mod fec;
+pub mod pixels;
+
+pub use pixels::Pixels;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
@@ -63,10 +66,12 @@ pub enum ViewerMsg {
 pub enum Codec {
     /// zstd of the raw BGRX frame.
     ZstdKey,
-    /// zstd of the frame XORed with the previous one (unchanged pixels become
-    /// zero). The previous frame is first shifted up by `scroll` rows (down if
-    /// negative), so scrolled content also XORs to zero; rows the shift
-    /// uncovers keep their previous contents.
+    /// A delta against the previous frame. The payload is a [`DeltaLayout`]
+    /// (postcard) then zstd of the changed rows XORed with their reference
+    /// rows. Each row's reference is a row of the previous frame: the zone it
+    /// lies in says how far that zone's content moved up (down if negative),
+    /// so a scrolled pane between static toolbars costs only its new rows.
+    /// `scroll` is the largest moving zone's shift (0 if none moved).
     ZstdDelta { scroll: i32 },
     /// H.264 IDR access unit (Annex B). The decoder starts afresh here.
     H264Key,
@@ -317,14 +322,67 @@ fn source_row(y: usize, scroll: i32, height: usize) -> usize {
     if (0..height as i64).contains(&src) { src as usize } else { y }
 }
 
-/// Cheap 64-bit hash of a pixel row, for scroll detection.
-/// A fast fingerprint of one row of pixels (FNV-style over 8-byte words).
+/// A fast fingerprint of one row of pixels (XXH3, SIMD). Rows with equal
+/// hashes are treated as equal: a 64-bit collision is vanishingly unlikely
+/// (Stage 1 should use 128 bits or verify).
 pub fn row_hash(row: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for word in row.chunks_exact(8) {
-        h = (h ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(0x0100_0000_01b3);
+    xxhash_rust::xxh3::xxh3_64(row)
+}
+
+/// Rows `first..=last` of a frame take their reference rows from the previous
+/// frame `shift` rows further down (up if negative). Where that falls outside
+/// the frame (rows a scroll uncovered), the reference is all zeros: the new
+/// content is sent as it is, not XORed with whatever used to be there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Zone {
+    pub first: u32,
+    pub last: u32,
+    pub shift: i32,
+}
+
+/// How a delta frame is laid out: zones covering every row, top to bottom,
+/// and the runs of rows (first, last) whose XOR against their reference is in
+/// the payload; every other row equals its reference.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeltaLayout {
+    pub zones: Vec<Zone>,
+    pub rows: Vec<(u32, u32)>,
+}
+
+/// Row `y`'s reference row in the previous frame, for a zone shifted by
+/// `shift`; None where the shift uncovers it.
+fn zone_source(y: usize, shift: i32, height: usize) -> Option<usize> {
+    let src = y as i64 + shift as i64;
+    (0..height as i64).contains(&src).then_some(src as usize)
+}
+
+/// Splits the frame into a static part and a part that moved by `scroll`:
+/// each row whose hash matches its shifted source belongs to the moving part,
+/// each that matches the same row to the static part, and rows that match
+/// both or neither (blank rows, new content, a moved scrollbar thumb) join
+/// the row above (or below, at the top).
+fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32) -> Vec<Zone> {
+    let h = cur.len();
+    let shifted = |y: usize| {
+        let src = y as i64 + scroll as i64;
+        (0..h as i64).contains(&src) && cur[y] == prev[src as usize]
+    };
+    let mut choice: Vec<Option<bool>> =
+        (0..h).map(|y| match (shifted(y), cur[y] == prev[y]) { (true, false) => Some(true), (false, true) => Some(false), _ => None }).collect();
+    let first_known = choice.iter().flatten().next().copied().unwrap_or(scroll != 0);
+    let mut last = first_known;
+    for c in &mut choice {
+        last = *c.get_or_insert(last);
     }
-    h
+    let mut zones: Vec<Zone> = Vec::new();
+    for (y, c) in choice.into_iter().enumerate() {
+        let shift = if c.unwrap() { scroll } else { 0 };
+        match zones.last_mut() {
+            Some(z) if z.shift == shift => z.last = y as u32,
+            _ => zones.push(Zone { first: y as u32, last: y as u32, shift }),
+        }
+    }
+    zones
 }
 
 /// Finds how many rows the content moved up between two frames (negative:
@@ -349,6 +407,27 @@ fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
     if count >= 8 && shifted > unchanged { scroll } else { 0 }
 }
 
+/// Where the last [`Encoder::encode`] call spent its time, and what the delta
+/// held (for profiling; the spike logs it per frame).
+#[derive(Clone, Debug, Default)]
+pub struct EncodeStats {
+    pub hash: Duration,
+    pub detect: Duration,
+    pub xor: Duration,
+    pub compress: Duration,
+    /// Compressing the whole frame as a keyframe candidate (zero if not tried).
+    pub key: Duration,
+    /// Rows whose delta isn't all zero.
+    pub changed_rows: usize,
+    /// Runs of consecutive changed rows (first, last), with each run's
+    /// leftmost and rightmost changed byte column.
+    pub changed_runs: Vec<(usize, usize, usize, usize)>,
+    /// First and last changed row, if any.
+    pub changed_span: Option<(usize, usize)>,
+    /// Leftmost and rightmost changed byte column (BGRX bytes), if any.
+    pub changed_cols: Option<(usize, usize)>,
+}
+
 /// Per-window encoder. The caller keeps the previous frame, so the encoder
 /// never copies whole frames; it only remembers the previous frame's row hashes.
 pub struct Encoder {
@@ -356,46 +435,125 @@ pub struct Encoder {
     hashes: Vec<u64>,
     prev_hashes: Vec<u64>,
     zstd: zstd::bulk::Compressor<'static>,
+    pub stats: EncodeStats,
+    /// Also fill in the residual fields of `stats` (costs a pass over the delta).
+    pub profile: bool,
 }
 
 impl Encoder {
     pub fn new(level: i32) -> Result<Self> {
-        Ok(Self { scratch: Vec::new(), hashes: Vec::new(), prev_hashes: Vec::new(), zstd: zstd::bulk::Compressor::new(level)? })
+        Ok(Self {
+            scratch: Vec::new(),
+            hashes: Vec::new(),
+            prev_hashes: Vec::new(),
+            zstd: zstd::bulk::Compressor::new(level)?,
+            stats: EncodeStats::default(),
+            profile: false,
+        })
     }
 
-    /// Frames must be tightly packed BGRX (stride = width * 4), and `prev` must
-    /// be the frame passed to the previous call. A delta is used when `prev`
-    /// has the same size, otherwise a keyframe. When most rows changed (the
-    /// content was replaced, not edited or scrolled), the XOR delta is mostly
-    /// noise and can come out bigger than a keyframe, so both are tried.
-    pub fn encode(&mut self, frame: &[u8], prev: Option<&[u8]>, width: u32) -> Result<(Codec, Vec<u8>)> {
-        let stride = width as usize * 4;
-        ensure!(stride > 0 && frame.len().is_multiple_of(stride), "frame is not whole rows of {width} pixels");
-        let height = frame.len() / stride;
+    /// `prev` must be the frame passed to the previous call. A delta is used
+    /// when `prev` has the same size, otherwise a keyframe. When most rows
+    /// changed (the content was replaced, not edited or scrolled), the delta
+    /// can come out bigger than a keyframe, so both are tried. Rows `frame`
+    /// shares with `prev` aren't hashed again.
+    pub fn encode(&mut self, frame: &Pixels, prev: Option<&Pixels>) -> Result<(Codec, Vec<u8>)> {
+        let stride = frame.width() as usize * 4;
+        let height = frame.height() as usize;
+        ensure!(stride > 0 && height > 0, "empty frame");
+        let prev = prev.filter(|p| (p.width(), p.height()) == (frame.width(), frame.height()) && self.prev_hashes.len() == height);
+        let mut stats = EncodeStats::default();
+        let t = std::time::Instant::now();
         self.hashes.clear();
-        self.hashes.extend(frame.chunks_exact(stride).map(row_hash));
+        self.hashes.extend((0..height).map(|y| match prev {
+            Some(prev) if frame.shares_row(prev, y) => self.prev_hashes[y],
+            _ => row_hash(frame.row(y)),
+        }));
+        stats.hash = t.elapsed();
         let out = match prev {
-            Some(prev) if prev.len() == frame.len() && self.prev_hashes.len() == height => {
+            Some(prev) => {
+                let t = std::time::Instant::now();
                 let scroll = detect_scroll(&self.hashes, &self.prev_hashes);
-                self.scratch.resize(frame.len(), 0);
-                for (y, (dst, cur)) in self.scratch.chunks_exact_mut(stride).zip(frame.chunks_exact(stride)).enumerate() {
-                    let src = source_row(y, scroll, height);
-                    for ((d, a), b) in dst.iter_mut().zip(cur).zip(&prev[src * stride..][..stride]) {
-                        *d = a ^ b;
+                let zones = plan_zones(&self.hashes, &self.prev_hashes, scroll);
+                let mut refs: Vec<Option<usize>> = Vec::with_capacity(height);
+                for z in &zones {
+                    refs.extend((z.first as usize..=z.last as usize).map(|y| zone_source(y, z.shift, height)));
+                }
+                let mut layout = DeltaLayout { zones, rows: Vec::new() };
+                for y in (0..height).filter(|&y| refs[y].is_none_or(|r| self.hashes[y] != self.prev_hashes[r])) {
+                    match layout.rows.last_mut() {
+                        Some(run) if run.1 + 1 == y as u32 => run.1 = y as u32,
+                        _ => layout.rows.push((y as u32, y as u32)),
                     }
                 }
-                let delta = self.zstd.compress(&self.scratch)?;
-                let matching = (0..height).filter(|&y| self.hashes[y] == self.prev_hashes[source_row(y, scroll, height)]).count();
-                if matching < height / 2 && let key = self.zstd.compress(frame)? && key.len() < delta.len() {
-                    (Codec::ZstdKey, key)
+                stats.detect = t.elapsed();
+                let t = std::time::Instant::now();
+                self.scratch.clear();
+                for &(first, last) in &layout.rows {
+                    for y in first as usize..=last as usize {
+                        let cur = frame.row(y);
+                        match refs[y] {
+                            Some(r) => self.scratch.extend(cur.iter().zip(prev.row(r)).map(|(a, b)| a ^ b)),
+                            None => self.scratch.extend_from_slice(cur),
+                        }
+                    }
+                }
+                stats.xor = t.elapsed();
+                if self.profile {
+                    residual_stats(&self.scratch, stride, &layout.rows, &mut stats);
+                }
+                let t = std::time::Instant::now();
+                let mut delta = postcard::to_stdvec(&layout)?;
+                delta.extend_from_slice(&self.zstd.compress(&self.scratch)?);
+                stats.compress = t.elapsed();
+                let changed: usize = layout.rows.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+                let key = if changed > height / 2 {
+                    let t = std::time::Instant::now();
+                    self.scratch.clear();
+                    frame.pack_into(&mut self.scratch);
+                    let key = self.zstd.compress(&self.scratch)?;
+                    stats.key = t.elapsed();
+                    Some(key)
                 } else {
-                    (Codec::ZstdDelta { scroll }, delta)
+                    None
+                };
+                let scroll = layout.zones.iter().filter(|z| z.shift != 0).max_by_key(|z| z.last - z.first).map_or(0, |z| z.shift);
+                match key {
+                    Some(key) if key.len() < delta.len() => (Codec::ZstdKey, key),
+                    _ => (Codec::ZstdDelta { scroll }, delta),
                 }
             }
-            _ => (Codec::ZstdKey, self.zstd.compress(frame)?),
+            None => {
+                let t = std::time::Instant::now();
+                self.scratch.clear();
+                frame.pack_into(&mut self.scratch);
+                let key = self.zstd.compress(&self.scratch)?;
+                stats.key = t.elapsed();
+                (Codec::ZstdKey, key)
+            }
         };
+        self.stats = stats;
         std::mem::swap(&mut self.hashes, &mut self.prev_hashes);
         Ok(out)
+    }
+}
+
+/// Fills in which rows and columns of a delta are non-zero. `delta` holds the
+/// XOR of the rows in `rows`, packed.
+fn residual_stats(delta: &[u8], stride: usize, rows: &[(u32, u32)], stats: &mut EncodeStats) {
+    let ys = rows.iter().flat_map(|&(a, b)| a as usize..=b as usize);
+    let mut prev_y = None;
+    for (y, row) in ys.zip(delta.chunks_exact(stride)) {
+        let Some(first) = row.iter().position(|&b| b != 0) else { continue };
+        let last = row.iter().rposition(|&b| b != 0).unwrap_or(first);
+        stats.changed_rows += 1;
+        match stats.changed_runs.last_mut() {
+            Some(run) if prev_y == Some(y.wrapping_sub(1)) => *run = (run.0, y, run.2.min(first), run.3.max(last)),
+            _ => stats.changed_runs.push((y, y, first, last)),
+        }
+        prev_y = Some(y);
+        stats.changed_span = Some((stats.changed_span.map_or(y, |s| s.0), y));
+        stats.changed_cols = Some(stats.changed_cols.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
     }
 }
 
@@ -403,6 +561,7 @@ impl Encoder {
 #[derive(Default)]
 pub struct Decoder {
     current: Vec<u8>,
+    next: Vec<u8>,
     scratch: Vec<u8>,
     zstd: Option<zstd::bulk::Decompressor<'static>>,
 }
@@ -417,31 +576,55 @@ impl Decoder {
             Some(z) => z,
             None => self.zstd.insert(zstd::bulk::Decompressor::new()?),
         };
-        let target = match header.codec {
-            Codec::ZstdKey => &mut self.current,
+        match header.codec {
+            Codec::ZstdKey => {
+                self.current.clear();
+                self.current.reserve(expected);
+                let n = zstd.decompress_to_buffer(payload, &mut self.current).context("zstd decompress")?;
+                ensure!(n == expected, "frame size mismatch");
+            }
             Codec::ZstdDelta { .. } => {
                 ensure!(self.current.len() == expected, "delta without matching keyframe");
-                &mut self.scratch
-            }
-            Codec::H264Key | Codec::H264Delta => bail!("H.264 frames are decoded by spike-video"),
-        };
-        target.clear();
-        target.reserve(expected);
-        let n = zstd.decompress_to_buffer(payload, target).context("zstd decompress")?;
-        ensure!(n == expected, "frame size mismatch");
-        if let Codec::ZstdDelta { scroll } = header.codec {
-            // Shift in place, the same way the encoder read its reference rows.
-            let shift = scroll.unsigned_abs() as usize;
-            if shift > 0 && shift < height {
-                if scroll > 0 {
-                    self.current.copy_within(shift * stride.., 0);
-                } else {
-                    self.current.copy_within(..(height - shift) * stride, shift * stride);
+                let (layout, rest) = postcard::take_from_bytes::<DeltaLayout>(payload).context("delta layout")?;
+                // Zones must tile the frame top to bottom; runs must be in order, inside it.
+                let mut next_row = 0u32;
+                for z in &layout.zones {
+                    ensure!(z.first == next_row && z.last >= z.first, "bad zones");
+                    next_row = z.last + 1;
+                }
+                ensure!(next_row as usize == height, "zones don't cover the frame");
+                let mut after = 0u32;
+                for &(a, b) in &layout.rows {
+                    ensure!(a >= after && b >= a && (b as usize) < height, "bad row runs");
+                    after = b + 1;
+                }
+                let changed: usize = layout.rows.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+                self.scratch.clear();
+                self.scratch.reserve(changed * stride);
+                let n = if changed > 0 { zstd.decompress_to_buffer(rest, &mut self.scratch).context("zstd decompress")? } else { 0 };
+                ensure!(n == changed * stride, "delta size mismatch");
+                // Reference rows: in place when nothing moved, else rebuilt from the old frame.
+                if layout.zones.iter().any(|z| z.shift != 0) {
+                    self.next.resize(expected, 0);
+                    for z in &layout.zones {
+                        for y in z.first as usize..=z.last as usize {
+                            let dst = &mut self.next[y * stride..][..stride];
+                            match zone_source(y, z.shift, height) {
+                                Some(src) => dst.copy_from_slice(&self.current[src * stride..][..stride]),
+                                None => dst.fill(0),
+                            }
+                        }
+                    }
+                    std::mem::swap(&mut self.current, &mut self.next);
+                }
+                let ys = layout.rows.iter().flat_map(|&(a, b)| a as usize..=b as usize);
+                for (y, d) in ys.zip(self.scratch.chunks_exact(stride)) {
+                    for (c, d) in self.current[y * stride..][..stride].iter_mut().zip(d) {
+                        *c ^= d;
+                    }
                 }
             }
-            for (c, d) in self.current.iter_mut().zip(&self.scratch) {
-                *c ^= d;
-            }
+            Codec::H264Key | Codec::H264Delta => bail!("H.264 frames are decoded by spike-video"),
         }
         Ok(&self.current)
     }
@@ -450,6 +633,30 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encodes packed frames (no shared bands).
+    fn encode_packed(enc: &mut Encoder, frame: &[u8], prev: Option<&[u8]>, w: u32) -> Result<(Codec, Vec<u8>)> {
+        let h = (frame.len() / (w as usize * 4)) as u32;
+        let prev = prev.map(|p| Pixels::from_packed(w, (p.len() / (w as usize * 4)) as u32, p));
+        enc.encode(&Pixels::from_packed(w, h, frame), prev.as_ref())
+    }
+
+    #[test]
+    fn shared_bands_are_trusted_and_round_trip() {
+        let (w, h) = (4u32, 64u32);
+        let mut enc = Encoder::new(1).unwrap();
+        let mut dec = Decoder::default();
+        let a = Pixels::update(None, w, h, |_, _| true, |y, row| row.fill(y as u8));
+        // Only the band holding row 40 is redrawn.
+        let b = Pixels::update(Some(&a), w, h, |first, last| (first..=last).contains(&40), |y, row| row.fill(if y == 40 { 0xee } else { y as u8 }));
+        for (seq, (frame, prev)) in [(&a, None), (&b, Some(&a))].into_iter().enumerate() {
+            let (codec, payload) = enc.encode(frame, prev).unwrap();
+            let decoded = dec.decode(&header(seq as u64, codec, w, h, payload.len()), &payload).unwrap();
+            assert_eq!(decoded, &frame.to_packed()[..]);
+        }
+        let (layout, _) = postcard::take_from_bytes::<DeltaLayout>(&enc.encode(&b, Some(&b)).unwrap().1).unwrap();
+        assert!(layout.rows.is_empty());
+    }
 
     fn header(seq: u64, codec: Codec, width: u32, height: u32, payload_len: usize) -> FrameHeader {
         FrameHeader { window: 1, seq, width, height, codec, encode_us: 0, input_seq: 0, payload_len: payload_len as u32 }
@@ -464,7 +671,7 @@ mod tests {
         let mut b = a.clone();
         b[100] ^= 0xff;
         for (input, prev, expected_codec) in [(&a, None, Codec::ZstdKey), (&b, Some(&a[..]), Codec::ZstdDelta { scroll: 0 })] {
-            let (codec, payload) = enc.encode(input, prev, w).unwrap();
+            let (codec, payload) = encode_packed(&mut enc, input, prev, w).unwrap();
             assert_eq!(codec, expected_codec);
             let header = header(0, codec, w, h, payload.len());
             assert_eq!(dec.decode(&header, &payload).unwrap(), &input[..]);
@@ -483,11 +690,89 @@ mod tests {
             let mut dec = Decoder::default();
             let a = frame(100);
             let b = frame((100 + scroll) as u32);
-            let (codec, payload) = enc.encode(&a, None, w).unwrap();
+            let (codec, payload) = encode_packed(&mut enc, &a, None, w).unwrap();
             dec.decode(&header(0, codec, w, h, payload.len()), &payload).unwrap();
-            let (codec, payload) = enc.encode(&b, Some(&a), w).unwrap();
+            let (codec, payload) = encode_packed(&mut enc, &b, Some(&a), w).unwrap();
             assert_eq!(codec, Codec::ZstdDelta { scroll });
             assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &b[..]);
+        }
+    }
+
+    #[test]
+    fn a_static_toolbar_stays_put_while_the_page_scrolls() {
+        // Like a browser: 10 toolbar rows, then a page that scrolls under it.
+        let (w, h, bar) = (16u32, 80u32, 10u32);
+        let stride = (w * 4) as usize;
+        let row = |i: u32| -> Vec<u8> { (0..stride).map(|x| ((i * 31 + x as u32 * 7) % 251) as u8).collect() };
+        let toolbar = |i: u32| -> Vec<u8> { (0..stride).map(|x| ((i * 17 + x as u32 * 3) % 13 + 200) as u8).collect() };
+        let frame = |first: u32| -> Vec<u8> { (0..bar).flat_map(toolbar).chain((first..first + h - bar).flat_map(row)).collect() };
+        for scroll in [6i32, -4] {
+            let mut enc = Encoder::new(1).unwrap();
+            let mut dec = Decoder::default();
+            let a = frame(100);
+            let b = frame((100 + scroll) as u32);
+            let (codec, payload) = encode_packed(&mut enc, &a, None, w).unwrap();
+            dec.decode(&header(0, codec, w, h, payload.len()), &payload).unwrap();
+            let (codec, payload) = encode_packed(&mut enc, &b, Some(&a), w).unwrap();
+            assert_eq!(codec, Codec::ZstdDelta { scroll });
+            let (layout, _) = postcard::take_from_bytes::<DeltaLayout>(&payload).unwrap();
+            // The toolbar is static; the page moves (rows it uncovers may join either zone).
+            assert_eq!(layout.zones.len(), 2);
+            assert_eq!((layout.zones[0].first, layout.zones[0].shift), (0, 0));
+            assert!((bar - 1..bar + scroll.unsigned_abs()).contains(&layout.zones[0].last));
+            assert_eq!((layout.zones[1].last, layout.zones[1].shift), (h - 1, scroll));
+            // Only the rows the scroll uncovered are sent.
+            let changed: u32 = layout.rows.iter().map(|&(a, b)| b - a + 1).sum();
+            assert_eq!(changed, scroll.unsigned_abs());
+            assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &b[..]);
+        }
+    }
+
+    #[test]
+    fn random_edits_and_scrolls_round_trip() {
+        // A seeded walk over frames: scrolls of part of the frame, edits,
+        // replaced content; the decoder must always match exactly.
+        let (w, h) = (8u32, 48u32);
+        let stride = (w * 4) as usize;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut enc = Encoder::new(1).unwrap();
+        let mut dec = Decoder::default();
+        let mut prev: Option<Vec<u8>> = None;
+        let mut frame: Vec<u8> = (0..stride * h as usize).map(|i| (i % 7) as u8).collect();
+        for seq in 0..300 {
+            match rand(4) {
+                0 => {
+                    // Scroll rows top..bottom by s, filling with new rows.
+                    let top = rand(h as u64 / 2) as usize;
+                    let bottom = top + 1 + rand((h as usize - top - 1) as u64) as usize;
+                    let s = rand(9) as i64 - 4;
+                    let old = frame.clone();
+                    for y in top..=bottom {
+                        let src = y as i64 + s;
+                        let row = &mut frame[y * stride..][..stride];
+                        if (top as i64..=bottom as i64).contains(&src) {
+                            row.copy_from_slice(&old[src as usize * stride..][..stride]);
+                        } else {
+                            row.iter_mut().for_each(|b| *b = rand(256) as u8);
+                        }
+                    }
+                }
+                1 => {
+                    let len = frame.len() as u64;
+                    (0..rand(20)).for_each(|_| frame[rand(len) as usize] = rand(256) as u8);
+                }
+                2 => frame.iter_mut().for_each(|b| *b = rand(3) as u8),
+                _ => {}
+            }
+            let (codec, payload) = encode_packed(&mut enc, &frame, prev.as_deref(), w).unwrap();
+            assert_eq!(dec.decode(&header(seq, codec, w, h, payload.len()), &payload).unwrap(), &frame[..], "frame {seq}");
+            prev = Some(frame.clone());
         }
     }
 
@@ -503,8 +788,8 @@ mod tests {
         for scroll in [7i32, -11, 30] {
             let b = frame((300 + scroll) as u32);
             let mut enc = Encoder::new(1).unwrap();
-            enc.encode(&a, None, w).unwrap();
-            assert_eq!(enc.encode(&b, Some(&a), w).unwrap().0, Codec::ZstdDelta { scroll });
+            encode_packed(&mut enc, &a, None, w).unwrap();
+            assert_eq!(encode_packed(&mut enc, &b, Some(&a), w).unwrap().0, Codec::ZstdDelta { scroll });
         }
     }
 
@@ -518,13 +803,13 @@ mod tests {
         let flat = vec![0x40u8; len];
         let mut enc = Encoder::new(1).unwrap();
         let mut dec = Decoder::default();
-        let (codec, payload) = enc.encode(&noise, None, w).unwrap();
+        let (codec, payload) = encode_packed(&mut enc, &noise, None, w).unwrap();
         dec.decode(&header(0, codec, w, h, payload.len()), &payload).unwrap();
-        let (codec, payload) = enc.encode(&flat, Some(&noise), w).unwrap();
+        let (codec, payload) = encode_packed(&mut enc, &flat, Some(&noise), w).unwrap();
         assert_eq!(codec, Codec::ZstdKey);
         assert_eq!(dec.decode(&header(1, codec, w, h, payload.len()), &payload).unwrap(), &flat[..]);
         // And deltas resume against the keyframe.
-        let (codec, _) = enc.encode(&flat, Some(&flat), w).unwrap();
+        let (codec, _) = encode_packed(&mut enc, &flat, Some(&flat), w).unwrap();
         assert_eq!(codec, Codec::ZstdDelta { scroll: 0 });
     }
 
