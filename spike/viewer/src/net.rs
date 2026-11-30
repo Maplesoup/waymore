@@ -450,7 +450,7 @@ async fn session(
                 match fec::parse(&datagram) {
                     Ok(symbol) => {
                         tracing::trace!(seq = symbol.seq, "datagram in");
-                        let _ = window_queue(&shared, symbol.window).send(WindowInput::Symbol(datagram.clone()));
+                        let _ = window_queue(&shared, symbol.window).send(WindowInput::Symbol(datagram.clone(), Instant::now()));
                     }
                     Err(e) => warn!("bad frame datagram: {e:#}"),
                 }
@@ -537,7 +537,17 @@ async fn connect(
 /// FEC symbol from a datagram.
 enum WindowInput {
     Frame(IncomingFrame),
-    Symbol(Bytes),
+    /// A frame datagram, and when it arrived.
+    Symbol(Bytes, Instant),
+}
+
+/// How one frame's datagrams arrived, for the host's delivery-rate estimate.
+struct Train {
+    first: Instant,
+    last: Instant,
+    datagrams: u16,
+    /// Bytes after the first datagram.
+    bytes: u32,
 }
 
 /// The window's input queue, starting its decode task on first use. A
@@ -591,6 +601,7 @@ async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<Win
     let mut lost_since: BTreeMap<u64, Instant> = BTreeMap::new();
     let mut nacked = BTreeSet::new();
     let mut last_dump: Option<Instant> = None;
+    let mut trains: BTreeMap<u64, Train> = BTreeMap::new();
     let mut tick = tokio::time::interval(NACK_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -601,8 +612,23 @@ async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<Win
                     tracing::debug!(window, seq = frame.header.seq, next = order.next(), "frame via stream");
                     Some(frame)
                 }
-                Some(WindowInput::Symbol(datagram)) => match rebuild(&mut assembler, &datagram, &shared) {
-                    Ok(frame) => frame,
+                Some(WindowInput::Symbol(datagram, at)) => match rebuild(&mut assembler, &datagram, &shared) {
+                    Ok(frame) => {
+                        if let Ok(symbol) = fec::parse(&datagram) {
+                            let train = trains.entry(symbol.seq).or_insert(Train { first: at, last: at, datagrams: 0, bytes: 0 });
+                            if train.datagrams > 0 {
+                                train.bytes += datagram.len() as u32;
+                                train.last = at;
+                            }
+                            train.datagrams += 1;
+                        }
+                        if let Some(train) = frame.as_ref().and_then(|f| trains.remove(&f.header.seq)) {
+                            let seq = frame.as_ref().unwrap().header.seq;
+                            let span_us = (train.last - train.first).as_micros() as u32;
+                            let _ = shared.feedback.send(Feedback::Delivered { window, seq, datagrams: train.datagrams, bytes: train.bytes, span_us });
+                        }
+                        frame
+                    }
                     Err(e) => {
                         warn!("FEC: {e:#}");
                         None
@@ -641,6 +667,7 @@ async fn decode_window(window: WindowId, mut inputs: mpsc::UnboundedReceiver<Win
         }
         assembler.advance(order.next());
         nacked = nacked.split_off(&order.next());
+        trains = trains.split_off(&order.next());
         lost_since = lost_since.split_off(&order.next());
     }
 }

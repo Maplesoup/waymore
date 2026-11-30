@@ -299,7 +299,7 @@ async fn serve(
     let feedback = async {
         let mut recv = conn.accept_uni().await?;
         while let Some(msg) = read_msg::<Feedback>(&mut recv).await? {
-            let (Feedback::Ack { window, .. } | Feedback::Nack { window, .. } | Feedback::Received { window, .. }) = msg;
+            let (Feedback::Ack { window, .. } | Feedback::Nack { window, .. } | Feedback::Received { window, .. } | Feedback::Delivered { window, .. }) = msg;
             if let Some(route) = routes.lock().unwrap().get(&window) {
                 let _ = route.send(msg);
             }
@@ -372,6 +372,9 @@ struct Sent {
     payload: Option<Bytes>,
     /// The viewer has it (waiting behind a missing earlier frame).
     received: bool,
+    /// quinn's pacing rate when the frame was sent (1.25 × window / RTT),
+    /// bytes per second: a train arriving that fast measured quinn, not the path.
+    pacer_rate: u64,
 }
 
 impl Sent {
@@ -421,8 +424,10 @@ async fn stream_window(
     // The previous frame's repair count, if it went out as datagrams.
     let mut prev_r = fec::NO_PREV;
     let mut last_log = Instant::now();
+    let mut min_rtt = Duration::MAX;
     loop {
         let stats = conn.stats();
+        min_rtt = min_rtt.min(stats.path.rtt);
         let loss_rate = loss.update(&stats);
         if use_fec && loss_rate > fec::MAX_FEC_LOSS || !use_fec && loss_rate < fec::RESUME_FEC_LOSS {
             use_fec = !use_fec;
@@ -433,7 +438,12 @@ async fn stream_window(
             tracing::debug!(window = id, loss_rate, cwnd = stats.path.cwnd, rtt = ?stats.path.rtt, lost = stats.path.lost_packets, sent = stats.path.sent_packets, unacked = unacked.len(), "path");
         }
         let in_flight: usize = unacked.iter().filter(|s| !s.received).map(|s| s.bytes).sum();
-        let room = !config.backpressure || unacked.is_empty() || in_flight as u64 <= stats.path.cwnd;
+        // Within the congestion window, and within what the path's measured
+        // delivery rate can carry in a round trip (quinn's BBR window can grow
+        // far past that on a bandwidth-limited path; finding 62).
+        let rate_cap = fast_path.as_ref().and_then(|f| f.inflight_cap(min_rtt));
+        let limit = rate_cap.map_or(stats.path.cwnd, |cap| cap.min(stats.path.cwnd));
+        let room = !config.backpressure || unacked.is_empty() || in_flight as u64 <= limit;
         let timeout = conn.rtt() * 2 + Duration::from_millis(50);
         let next_timeout = unacked.iter().filter(|s| s.payload.is_some()).map(|s| s.at + timeout).min();
         tokio::select! {
@@ -448,6 +458,12 @@ async fn stream_window(
                     if let Some(sent) = unacked.iter_mut().find(|s| s.header.seq == got) {
                         sent.received = true;
                         sent.payload = None;
+                    }
+                }
+                Some(Feedback::Delivered { seq: got, datagrams, bytes, span_us, .. }) => {
+                    let pacer = unacked.iter().find(|s| s.header.seq == got).map(|s| s.pacer_rate);
+                    if let (Some(fast_path), Some(pacer)) = (&fast_path, pacer) {
+                        fast_path.on_train(datagrams, bytes.into(), Duration::from_micros(span_us.into()), pacer);
                     }
                 }
                 Some(Feedback::Nack { seq: lost, .. }) => {
@@ -486,6 +502,7 @@ async fn stream_window(
                 };
                 seq += 1;
                 let max_datagram = fast_path.as_ref().and_then(|f| f.max_size());
+                let pacer_rate = (1.25 * stats.path.cwnd as f64 / stats.path.rtt.as_secs_f64().max(1e-3)) as u64;
                 let sent = match (&fast_path, max_datagram) {
                     (Some(fast_path), Some(max)) if use_fec && payload.len() <= fec::MAX_FEC_FRAME => {
                         // Losing a keyframe costs the most: protect it ten times harder.
@@ -493,18 +510,18 @@ async fn stream_window(
                         let (sources, repairs) = fec::encode(&header, &payload, max, loss_rate, target, prev_r)?;
                         prev_r = repairs.len() as u16;
                         let bytes = sources.iter().chain(&repairs).map(Bytes::len).sum();
-                        sources.into_iter().for_each(|d| fast_path.send_now(d));
-                        repairs.into_iter().for_each(|d| fast_path.send_later(d));
-                        Sent { header, bytes, at: Instant::now(), payload: Some(payload.into()), received: false }
+                        sources.into_iter().for_each(|d| fast_path.send_paced(d, Duration::ZERO));
+                        repairs.into_iter().for_each(|d| fast_path.send_paced(d, spike_proto::DUPLICATE_DELAY));
+                        Sent { header, bytes, at: Instant::now(), payload: Some(payload.into()), received: false, pacer_rate }
                     }
                     _ => {
                         prev_r = fec::NO_PREV;
                         let bytes = payload.len();
                         write_frame(&mut send, &header, payload.into()).await?;
-                        Sent { header, bytes, at: Instant::now(), payload: None, received: false }
+                        Sent { header, bytes, at: Instant::now(), payload: None, received: false, pacer_rate }
                     }
                 };
-                tracing::debug!(window = id, seq = sent.header.seq, input_seq = sent.header.input_seq, bytes = sent.bytes, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rtt = ?stats.path.rtt, "frame sent");
+                tracing::debug!(window = id, seq = sent.header.seq, input_seq = sent.header.input_seq, bytes = sent.bytes, fec = sent.payload.is_some(), in_flight, cwnd = stats.path.cwnd, rate_cap, rate = fast_path.as_ref().and_then(|f| f.rate()), rtt = ?stats.path.rtt, "frame sent");
                 unacked.push_back(sent);
             }
         }

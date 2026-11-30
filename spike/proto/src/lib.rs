@@ -11,6 +11,7 @@ use std::{
 
 pub mod fec;
 pub mod pixels;
+pub mod rate;
 
 pub use pixels::Pixels;
 
@@ -93,6 +94,9 @@ pub enum Feedback {
     /// Frame `seq` arrived but waits behind a missing earlier one: it's no
     /// longer in flight and needs no resend.
     Received { window: WindowId, seq: u64 },
+    /// Frame `seq`'s datagrams arrived as a train: `datagrams` of them, with
+    /// `bytes` after the first spread over `span_us` (see [`rate::TrainRate`]).
+    Delivered { window: WindowId, seq: u64, datagrams: u16, bytes: u32, span_us: u32 },
 }
 
 pub const FIRST_INPUT_SEQ: u64 = 1;
@@ -231,13 +235,21 @@ pub fn from_datagram<'a, T: Deserialize<'a>>(datagram: &'a [u8]) -> Result<T> {
 /// burst doesn't take out both copies.
 pub const DUPLICATE_DELAY: Duration = Duration::from_millis(4);
 
-/// Sends each fast-path datagram now and a duplicate after [`DUPLICATE_DELAY`].
-/// One task per connection handles the delayed copies, in order. Datagrams are
+/// Sends fast-path datagrams: now, after a delay, or paced. One task per
+/// connection sends the delayed and paced ones, in order. Datagrams are
 /// unreliable, so failures are ignored: the reliable stream copy is the backstop.
 #[derive(Clone)]
 pub struct DatagramSender {
     conn: quinn::Connection,
     delayed: mpsc::UnboundedSender<(Instant, Bytes)>,
+    paced: Arc<std::sync::Mutex<Pacing>>,
+}
+
+/// The path's measured delivery rate, and when the pacer is next free.
+#[derive(Default)]
+struct Pacing {
+    rate: rate::TrainRate,
+    next_free: Option<Instant>,
 }
 
 impl DatagramSender {
@@ -250,7 +262,7 @@ impl DatagramSender {
                 let _ = resend.send_datagram(datagram);
             }
         });
-        Self { conn, delayed }
+        Self { conn, delayed, paced: Arc::default() }
     }
 
     /// Whether `datagram` fits the path's current datagram size limit.
@@ -270,6 +282,45 @@ impl DatagramSender {
     /// Sends after [`DUPLICATE_DELAY`], so a short loss burst doesn't hit both copies.
     pub fn send_later(&self, datagram: Bytes) {
         let _ = self.delayed.send((Instant::now() + DUPLICATE_DELAY, datagram));
+    }
+
+    /// Sends one datagram of a frame, no sooner than `min_delay` from now and
+    /// paced at the path's measured rate (see [`rate::TrainRate`]); at once
+    /// (or after `min_delay`) until a rate is known.
+    pub fn send_paced(&self, datagram: Bytes, min_delay: Duration) {
+        let now = Instant::now();
+        let mut paced = self.paced.lock().unwrap();
+        let Some(rate) = paced.rate.pacing_rate().filter(|&r| r > 0) else {
+            drop(paced);
+            if min_delay.is_zero() { self.send_now(datagram) } else { let _ = self.delayed.send((now + min_delay, datagram)); }
+            return;
+        };
+        let due = paced.next_free.map_or(now, |t| t.max(now)).max(now + min_delay);
+        paced.next_free = Some(due + Duration::from_secs_f64(datagram.len() as f64 / rate as f64));
+        if due <= now && min_delay.is_zero() {
+            drop(paced);
+            self.send_now(datagram);
+        } else {
+            let _ = self.delayed.send((due, datagram));
+        }
+    }
+
+    /// Records a frame train the viewer measured; the frame was handed to the
+    /// transport when its pacer ran at `transport_rate` bytes per second.
+    pub fn on_train(&self, datagrams: u16, bytes: u64, span: Duration, transport_rate: u64) {
+        let mut paced = self.paced.lock().unwrap();
+        let sent_rate = paced.rate.pacing_rate().map_or(transport_rate, |ours| ours.min(transport_rate));
+        paced.rate.on_train(datagrams, bytes, span, sent_rate);
+    }
+
+    /// The most bytes to keep in flight, once the path's rate is known.
+    pub fn inflight_cap(&self, min_rtt: Duration) -> Option<u64> {
+        self.paced.lock().unwrap().rate.inflight_cap(min_rtt)
+    }
+
+    /// The path's measured delivery rate, bytes per second.
+    pub fn rate(&self) -> Option<u64> {
+        self.paced.lock().unwrap().rate.rate()
     }
 
     /// The path's current datagram size limit.
