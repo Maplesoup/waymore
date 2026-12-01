@@ -1,0 +1,7 @@
+# p95 in microseconds, best of 3 runs (omarchy, 2026-12-01). Regenerate on the perf runner: scripts/perf.sh --update
+a11y_apply_keystroke_20k_nodes 0.67
+a11y_apply_keystroke_400_nodes 1.24
+apply_scroll_1080p 675.38
+encode_flip_tiles_1080p 4761.07
+encode_keystroke_4k 79.74
+encode_scroll_1080p 3896.63

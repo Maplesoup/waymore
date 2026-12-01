@@ -1,0 +1,790 @@
+//! The conformance suite, v0 (Stage 1 gate): every AP and VP message and
+//! every lifecycle transition, checked against the host.
+//!
+//! Each case drives the host through a [`Harness`] and checks what it sends
+//! back. The harness records every message that crosses in either direction
+//! by its schema name (the envelope's oneof field, read through the schema's
+//! descriptors), so [`coverage`] can show the suite exercises every message
+//! the schema defines, not just the ones someone remembered.
+//!
+//! v0 runs against the host's core (`pw_session`, with test ports): the
+//! layer every host must agree on. Transport-level messages (frame symbols)
+//! are the transport's and covered by its own tests.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+
+use bytes::Bytes;
+use prost::Message as _;
+use pw_frame::Uncompressed;
+use pw_proto::{
+    Message, VERSION, ap,
+    common::{
+        A11yAction, A11yNode, A11yUpdate, AccessibilitySettings, Capability, ConstraintKind, InputEvent, KeyLevels, KeyboardLayout, Menu,
+        MenuItem, PixelFormat, Positioner, Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextEdit, TextField, Theme, WindowRole,
+    },
+    vp,
+};
+use pw_session::{AppId, Effect, Event, Session, ViewerId};
+use pw_windows::SharedMemory;
+
+/// Messages the host core doesn't produce: (name, why, where it's covered).
+pub const ELSEWHERE: &[(&str, &str)] =
+    &[("vp.HostDatagram.symbol", "frames cut into symbols by the transport adapter: modules/transport and testkit/tests/stack.rs")];
+
+/// Shared buffers the cases put contents in, as the app's handles would.
+#[derive(Clone, Default)]
+pub struct Buffers(Rc<RefCell<Contents>>);
+
+/// Each buffer's bytes, by app and buffer id.
+type Contents = BTreeMap<(AppId, u32), Vec<u8>>;
+
+impl SharedMemory for Buffers {
+    fn read(&mut self, app: AppId, buffer: u32, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+        let buffers = self.0.borrow();
+        let data = buffers.get(&(app, buffer)).ok_or_else(|| format!("no buffer {buffer}"))?;
+        let start = usize::try_from(offset).map_err(|e| e.to_string())?;
+        let src = data.get(start..start + dst.len()).ok_or("past the end")?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+/// Envelope oneof field numbers to names, from the schema's descriptors.
+struct Names(BTreeMap<String, BTreeMap<i32, String>>);
+
+impl Names {
+    fn load() -> Self {
+        let set = prost_types::FileDescriptorSet::decode(pw_proto::DESCRIPTORS).expect("the schema's descriptors");
+        let mut out = BTreeMap::new();
+        for file in &set.file {
+            let package = file.package().split('.').next().unwrap_or_default().to_string();
+            for message in &file.message_type {
+                if !["AppMessage", "HostMessage", "ViewerMessage", "HostDatagram", "ViewerDatagram"].contains(&message.name()) {
+                    continue;
+                }
+                let fields = message.field.iter().filter(|f| f.oneof_index.is_some()).map(|f| (f.number(), f.name().to_string())).collect();
+                out.insert(format!("{package}.{}", message.name()), fields);
+            }
+        }
+        Names(out)
+    }
+
+    /// Every envelope message the schema defines, as "ap.AppMessage.hello".
+    fn all(&self) -> BTreeSet<String> {
+        self.0.iter().flat_map(|(envelope, fields)| fields.values().map(move |f| format!("{envelope}.{f}"))).collect()
+    }
+
+    /// The name of an encoded envelope's message (its first field's tag).
+    fn name(&self, envelope: &str, encoded: &[u8]) -> String {
+        let mut tag = 0u64;
+        for (i, b) in encoded.iter().take(10).enumerate() {
+            tag |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let field = (tag >> 3) as i32;
+        let name = self.0.get(envelope).and_then(|f| f.get(&field)).cloned().unwrap_or_else(|| format!("#{field}"));
+        format!("{envelope}.{name}")
+    }
+}
+
+type Core = Session<Uncompressed, Buffers, pw_audio::Raw>;
+
+/// The host under test, and what crossed.
+pub struct Harness {
+    host: Core,
+    pub buffers: Buffers,
+    now: u64,
+    names: Rc<Names>,
+    pub seen: BTreeSet<String>,
+}
+
+/// A case's verdict.
+pub type Verdict = Result<(), String>;
+
+macro_rules! check {
+    ($cond:expr, $($why:tt)+) => {
+        if !$cond {
+            return Err(format!($($why)+));
+        }
+    };
+}
+
+impl Harness {
+    fn new(names: Rc<Names>) -> Self {
+        let buffers = Buffers::default();
+        let host = Session::with_shared_memory(Uncompressed, buffers.clone()).with_audio(pw_audio::Raw).with_token_seed(7);
+        Harness { host, buffers, now: 1_000_000, names, seen: BTreeSet::new() }
+    }
+
+    /// Hands the host an event; records what crossed.
+    pub fn event(&mut self, event: Event) -> Vec<Effect> {
+        match &event {
+            Event::FromApp(_, m) => self.record("ap.AppMessage", &m.encode()),
+            Event::FromViewer(_, m) => self.record("vp.ViewerMessage", &m.encode()),
+            _ => {}
+        }
+        self.now += 1_000;
+        let out = self.host.handle_at(event, self.now);
+        for e in &out {
+            match e {
+                Effect::ToApp(_, m) => self.record("ap.HostMessage", &m.encode()),
+                Effect::ToViewer(_, m) => self.record("vp.HostMessage", &m.encode()),
+                Effect::DatagramToViewer(_, d) => {
+                    let mut buf = Vec::new();
+                    d.encode_into(&mut buf);
+                    self.record("vp.HostDatagram", &buf);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn record(&mut self, envelope: &str, encoded: &[u8]) {
+        self.seen.insert(self.names.name(envelope, encoded));
+    }
+
+    /// Lets `ms` milliseconds pass (a wake the host asked for, if due).
+    pub fn wait(&mut self, ms: u64) -> Vec<Effect> {
+        self.now += ms * 1000;
+        self.host.handle_at(Event::Wake, self.now)
+    }
+
+    pub fn app_msg(&mut self, app: AppId, msg: ap::AppMessage) -> Vec<Effect> {
+        self.event(Event::FromApp(app, msg))
+    }
+
+    pub fn viewer_msg(&mut self, viewer: ViewerId, msg: vp::ViewerMessage) -> Vec<Effect> {
+        self.event(Event::FromViewer(viewer, msg))
+    }
+
+    /// Input sent as a datagram (the transport hands it over as input).
+    pub fn input_datagram(&mut self, viewer: ViewerId, input: vp::Input) -> Vec<Effect> {
+        let d = vp::ViewerDatagram::Input(input.clone());
+        self.record("vp.ViewerDatagram", &d.encode());
+        self.event(Event::FromViewer(viewer, vp::ViewerMessage::Input(input)))
+    }
+
+    /// An app connects and says hello; checks the Welcome.
+    pub fn app(&mut self, id: u64) -> Result<AppId, String> {
+        let app = AppId(id);
+        self.event(Event::AppConnected(app));
+        let out = self.app_msg(app, ap::AppMessage::Hello { version: VERSION, app_id: format!("org.example.App{id}") });
+        check!(to_app(&out, app).first() == Some(&&ap::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
+        Ok(app)
+    }
+
+    /// A viewer connects and says hello; checks the Welcome.
+    pub fn viewer(&mut self, id: u64) -> Result<ViewerId, String> {
+        let viewer = ViewerId(id);
+        self.event(Event::ViewerConnected(viewer));
+        let out = self.viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None });
+        check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
+        Ok(viewer)
+    }
+
+    /// A viewer connects and says hello; what the host sent it.
+    pub fn attach(&mut self, id: u64) -> (ViewerId, Vec<Effect>) {
+        let viewer = ViewerId(id);
+        self.event(Event::ViewerConnected(viewer));
+        let out = self.viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None });
+        (viewer, out)
+    }
+
+    /// The app opens window `local` and draws it; the host's id for it.
+    pub fn window(&mut self, app: AppId, local: u32, viewer: ViewerId) -> Result<vp::WindowId, String> {
+        let new = ap::NewWindow { window: local, title: "W".into(), width: 4, height: 4, ..Default::default() };
+        let out = self.app_msg(app, ap::AppMessage::CreateWindow(new));
+        let id = to_viewer(&out, viewer).iter().find_map(|m| if let vp::HostMessage::WindowAdded(a) = m { Some(a.window) } else { None });
+        let id = id.ok_or_else(|| format!("no WindowAdded: {out:?}"))?;
+        self.app_msg(app, commit(local, 9, 0));
+        Ok(id)
+    }
+}
+
+/// A whole-window inline commit of a 4 x 4 window.
+pub fn commit(window: u32, value: u8, input_serial: u64) -> ap::AppMessage {
+    ap::AppMessage::Commit(ap::Commit {
+        window,
+        width: 4,
+        height: 4,
+        scale: 1.0,
+        format: PixelFormat::Bgrx8888,
+        regions: vec![ap::Region { x: 0, y: 0, width: 4, height: 4, source: ap::Source::Inline(Bytes::from(vec![value; 64])) }],
+        input_serial,
+        pts_us: 0,
+    })
+}
+
+pub fn to_app(out: &[Effect], app: AppId) -> Vec<&ap::HostMessage> {
+    out.iter()
+        .filter_map(|e| {
+            if let Effect::ToApp(a, m) = e
+                && *a == app
+            {
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn to_viewer(out: &[Effect], viewer: ViewerId) -> Vec<&vp::HostMessage> {
+    out.iter()
+        .filter_map(|e| {
+            if let Effect::ToViewer(v, m) = e
+                && *v == viewer
+            {
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn datagrams(out: &[Effect], viewer: ViewerId) -> Vec<&vp::HostDatagram> {
+    out.iter()
+        .filter_map(|e| {
+            if let Effect::DatagramToViewer(v, d) = e
+                && *v == viewer
+            {
+                Some(d)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn closed_app(out: &[Effect], app: AppId) -> bool {
+    out.iter().any(|e| matches!(e, Effect::CloseApp(a, _) if *a == app))
+}
+
+fn closed_viewer(out: &[Effect], viewer: ViewerId) -> bool {
+    out.iter().any(|e| matches!(e, Effect::CloseViewer(v, _) if *v == viewer))
+}
+
+fn input(seq: u64, window: vp::WindowId, event: InputEvent) -> vp::ViewerMessage {
+    vp::ViewerMessage::Input(vp::Input { seq, window, event })
+}
+
+fn node(id: u64, role: &str, children: Vec<u64>) -> A11yNode {
+    A11yNode { id, role: role.into(), children, ..Default::default() }
+}
+
+/// A case: its name and its checks.
+pub struct Case {
+    pub name: &'static str,
+    pub run: fn(&mut Harness) -> Verdict,
+}
+
+/// Every case of the suite.
+pub fn cases() -> Vec<Case> {
+    vec![
+        Case { name: "app: hello gets a welcome, then the session's records", run: app_hello },
+        Case { name: "app: a protocol draft other than the host's is refused", run: app_wrong_version },
+        Case { name: "app: messages before hello, and a second hello, are refused", run: app_out_of_order },
+        Case { name: "viewer: hello gets a welcome and the windows; wrong drafts and second hellos are refused", run: viewer_lifecycle },
+        Case { name: "window: created, titled, drawn, taken, destroyed", run: window_lifecycle },
+        Case { name: "window: commits from shared buffers are copied, and buffers forgotten", run: shared_buffers },
+        Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
+        Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
+        Case { name: "window: frames wait while the transport is full", run: flow },
+        Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
+        Case { name: "accessibility: trees, actions, resync, geometry, announcements, focus datagrams", run: accessibility },
+        Case { name: "audio: streams, packets to the driving viewer, routing, preference", run: audio },
+        Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
+        Case { name: "popups: placed by the driving viewer", run: popups },
+        Case { name: "text field: mirrored to the driving viewer", run: text_field },
+        Case { name: "scroll areas and pointer: areas, constraints, warps, shortcut inhibit", run: scroll_and_pointer },
+        Case { name: "records: keyboard layout, theme, accessibility settings", run: records },
+        Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
+        Case { name: "focus: activation tokens, attention, capabilities", run: activation },
+        Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
+        Case { name: "system windows: marked, and apps can't claim it", run: system_windows },
+        Case { name: "an app or viewer going away", run: going_away },
+    ]
+}
+
+fn app_hello(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let _ = app;
+    let app = AppId(2);
+    h.event(Event::AppConnected(app));
+    let out = h.app_msg(app, ap::AppMessage::Hello { version: VERSION, app_id: "org.example.Two".into() });
+    let got = to_app(&out, app);
+    check!(
+        matches!(got[..], [ap::HostMessage::Welcome { .. }, ap::HostMessage::Theme(_), ap::HostMessage::AccessibilitySettings(_), ..]),
+        "records after the welcome: {got:?}"
+    );
+    Ok(())
+}
+
+fn app_wrong_version(h: &mut Harness) -> Verdict {
+    let app = AppId(1);
+    h.event(Event::AppConnected(app));
+    let out = h.app_msg(app, ap::AppMessage::Hello { version: VERSION + 1, app_id: "x".into() });
+    check!(closed_app(&out, app), "a future draft accepted: {out:?}");
+    Ok(())
+}
+
+fn app_out_of_order(h: &mut Harness) -> Verdict {
+    let app = AppId(1);
+    h.event(Event::AppConnected(app));
+    let out = h.app_msg(app, ap::AppMessage::SetTitle { window: 1, title: "x".into() });
+    check!(closed_app(&out, app), "a message before hello accepted: {out:?}");
+    let app = h.app(2)?;
+    let out = h.app_msg(app, ap::AppMessage::Hello { version: VERSION, app_id: "again".into() });
+    check!(closed_app(&out, app), "a second hello accepted: {out:?}");
+    Ok(())
+}
+
+fn viewer_lifecycle(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let late = ViewerId(2);
+    h.event(Event::ViewerConnected(late));
+    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "late".into(), tiles: None });
+    check!(
+        to_viewer(&out, late).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if a.window == w)),
+        "the window announced to a late viewer"
+    );
+    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "again".into(), tiles: None });
+    check!(closed_viewer(&out, late), "a second hello accepted");
+    let wrong = ViewerId(3);
+    h.event(Event::ViewerConnected(wrong));
+    let out = h.viewer_msg(wrong, vp::ViewerMessage::Hello { version: VERSION + 1, name: "future".into(), tiles: None });
+    check!(closed_viewer(&out, wrong), "a future draft accepted");
+    let early = ViewerId(4);
+    h.event(Event::ViewerConnected(early));
+    let out = h.viewer_msg(early, vp::ViewerMessage::CloseWindow { window: w });
+    check!(closed_viewer(&out, early), "a message before hello accepted");
+    Ok(())
+}
+
+fn window_lifecycle(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let new = ap::NewWindow { window: 1, title: "First".into(), width: 4, height: 4, ..Default::default() };
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(new));
+    let Some(vp::HostMessage::WindowAdded(added)) = to_viewer(&out, v).first().copied() else {
+        return Err(format!("no WindowAdded: {out:?}"));
+    };
+    let w = added.window;
+    let out = h.app_msg(app, ap::AppMessage::SetTitle { window: 1, title: "Second".into() });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowTitle { window: w, title: "Second".into() }], "title: {out:?}");
+    let out = h.app_msg(app, commit(1, 5, 0));
+    let frame = to_viewer(&out, v).iter().find_map(|m| if let vp::HostMessage::Frame(f) = m { Some(f.seq) } else { None });
+    check!(frame == Some(1), "the first frame: {out:?}");
+    check!(to_app(&out, app).contains(&&ap::HostMessage::FrameDone { window: 1 }), "taken at once while frames may go: {out:?}");
+    h.viewer_msg(v, vp::ViewerMessage::FrameAck { window: w, seq: 1 });
+    let out = h.app_msg(app, ap::AppMessage::DestroyWindow { window: 1 });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowRemoved { window: w }], "removed: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::DestroyWindow { window: 1 });
+    check!(closed_app(&out, app), "destroying it twice accepted");
+    Ok(())
+}
+
+fn shared_buffers(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.buffers.0.borrow_mut().insert((app, 5), vec![7; 64]);
+    h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 5 });
+    h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
+    let mut c = commit(1, 0, 0);
+    if let ap::AppMessage::Commit(c) = &mut c {
+        c.regions[0].source = ap::Source::Shared { buffer: 5, offset: 0, stride: 16 };
+    }
+    let out = h.app_msg(app, c);
+    check!(to_app(&out, app).contains(&&ap::HostMessage::CommitCopied { window: 1 }), "copied: {out:?}");
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
+    let out = h.app_msg(app, ap::AppMessage::RemoveBuffer { buffer: 5 });
+    check!(out.contains(&Effect::ForgetBuffer(app, 5)), "forgotten: {out:?}");
+    Ok(())
+}
+
+fn resize_and_close(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 8, height: 6 });
+    check!(
+        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Configure { window: 1, width: 8, height: 6, .. })),
+        "configure: {out:?}"
+    );
+    let out = h.viewer_msg(v, vp::ViewerMessage::CloseWindow { window: w });
+    check!(to_app(&out, app) == [&ap::HostMessage::CloseRequested { window: 1 }], "close requested: {out:?}");
+    Ok(())
+}
+
+fn windows_outlive_viewers(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    h.event(Event::ViewerGone(v));
+    let (v2, out) = h.attach(2);
+    let first = to_viewer(&out, v2).iter().find_map(|m| if let vp::HostMessage::Frame(f) = m { Some(f.clone()) } else { None });
+    check!(
+        first.as_ref().is_some_and(|f| f.window == w && matches!(f.update, vp::Update::Keyframe { .. })),
+        "a keyframe for the new viewer: {first:?}"
+    );
+    Ok(())
+}
+
+fn flow(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    h.viewer_msg(v, vp::ViewerMessage::FrameAck { window: w, seq: 1 });
+    h.event(Event::ViewerFlow { viewer: v, open: false });
+    let out = h.app_msg(app, commit(1, 3, 0));
+    check!(to_viewer(&out, v).iter().all(|m| !matches!(m, vp::HostMessage::Frame(_))), "a frame sent while the transport is full");
+    let out = h.event(Event::ViewerFlow { viewer: v, open: true });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "the frame once it isn't: {out:?}");
+    Ok(())
+}
+
+fn input_once(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let motion = |x| InputEvent::PointerMotion { x, y: 1.0 };
+    // Seq 2 by datagram before seq 1 by stream, then both again.
+    let out2 = h.input_datagram(v, vp::Input { seq: 2, window: w, event: motion(2.0) });
+    let out1 = h.viewer_msg(v, input(1, w, motion(1.0)));
+    let again =
+        [h.viewer_msg(v, input(2, w, motion(2.0))), h.input_datagram(v, vp::Input { seq: 1, window: w, event: motion(1.0) })].concat();
+    check!(to_app(&out2, app).is_empty(), "applied out of order");
+    let applied: Vec<&ap::HostMessage> = to_app(&out1, app);
+    check!(applied.len() == 2, "seq 1 then the held seq 2: {applied:?}");
+    check!(matches!(applied[0], ap::HostMessage::Input { event: InputEvent::PointerMotion { x, .. }, .. } if *x == 1.0), "in order");
+    check!(to_app(&again, app).is_empty(), "applied twice");
+    Ok(())
+}
+
+fn accessibility(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    h.viewer_msg(v, vp::ViewerMessage::ScreenReader { active: true });
+    let mut run = A11yNode { id: 3, role: "TextRun".into(), value: "ab".into(), character_lengths: vec![1, 1], ..Default::default() };
+    run.word_starts = vec![0];
+    let nodes = [node(1, "Window", vec![2]), node(2, "Button", vec![3]), run].iter().map(pw_a11y::whole).collect();
+    let tree = A11yUpdate { nodes, root: 1, focus: 2, reset: true, ..Default::default() };
+    let out = h.app_msg(app, ap::AppMessage::A11yUpdate { window: 1, update: tree, input_serial: 0 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::A11yUpdate { window, .. } if *window == w)), "the tree: {out:?}");
+    check!(datagrams(&out, v).iter().any(|d| matches!(d, vp::HostDatagram::A11yFocus(f) if f.node == 2)), "focus by datagram too");
+    let out = h.viewer_msg(v, vp::ViewerMessage::A11yAction { window: w, action: A11yAction::Click { node: 2 } });
+    check!(to_app(&out, app) == [&ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 2 } }], "the action: {out:?}");
+    let out = h.viewer_msg(v, vp::ViewerMessage::A11yGeometry { window: w, nodes: vec![3, 2] });
+    check!(
+        to_app(&out, app) == [&ap::HostMessage::A11yGeometryRequest { window: 1, nodes: vec![3] }],
+        "geometry for text runs only: {out:?}"
+    );
+    let out = h.app_msg(app, ap::AppMessage::A11yAnnounce { window: 1, text: "Saved".into(), assertive: false });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::A11yAnnouncement { text, .. } if text == "Saved")), "announced");
+    // A change naming a child that doesn't exist: dropped, and asked for whole.
+    let bad = A11yUpdate { nodes: vec![pw_a11y::whole(&node(2, "Button", vec![99]))], root: 1, ..Default::default() };
+    let out = h.app_msg(app, ap::AppMessage::A11yUpdate { window: 1, update: bad, input_serial: 0 });
+    check!(to_app(&out, app) == [&ap::HostMessage::A11yResync { window: 1 }], "resync: {out:?}");
+    check!(!closed_app(&out, app), "a bad tree closes the app");
+    Ok(())
+}
+
+fn audio(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.window(app, 1, v)?;
+    let out =
+        h.app_msg(app, ap::AppMessage::AudioOpen(ap::AudioOpen { stream: 7, window: 1, rate: 48_000, channels: 1, name: "Beep".into() }));
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AudioStart(_))), "started: {out:?}");
+    let samples = Bytes::from(std::iter::repeat_n(0.25f32.to_le_bytes(), 480).flatten().collect::<Vec<u8>>());
+    let out = h.app_msg(app, ap::AppMessage::AudioData { stream: 7, pts_us: 2_000_000, samples });
+    check!(datagrams(&out, v).iter().any(|d| matches!(d, vp::HostDatagram::Audio(p) if p.pts_us == 2_000_000)), "a packet: {out:?}");
+    // A second viewer attaches and drives: it listens, the first stops.
+    let (v2, out) = h.attach(2);
+    check!(
+        to_viewer(&out, v2).iter().any(|m| matches!(m, vp::HostMessage::AudioRouting { listening: true })),
+        "the driving viewer listens: {out:?}"
+    );
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AudioRouting { listening: false })), "the other stops");
+    let out = h.viewer_msg(v, vp::ViewerMessage::AudioPreference { always: true });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AudioRouting { listening: true })), "always: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::AudioClose { stream: 7 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AudioEnd { .. })), "ended: {out:?}");
+    Ok(())
+}
+
+fn menus(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let menu = Menu { items: vec![MenuItem { id: 4, label: "Copy".into(), ..Default::default() }] };
+    let out = h.app_msg(app, ap::AppMessage::SetMenuBar { window: 1, menu: menu.clone() });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowMenuBar { .. })), "menu bar: {out:?}");
+    let anchor = Rect { x: 1.0, y: 1.0, width: 1.0, height: 1.0 };
+    let out = h.app_msg(app, ap::AppMessage::ShowMenu { window: 1, menu: 7, items: menu.clone(), anchor, input_serial: 0 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ShowMenu { menu: 7, .. })), "shown: {out:?}");
+    let out = h.viewer_msg(v, vp::ViewerMessage::MenuChoice { window: w, menu: 7, item: 4 });
+    check!(to_app(&out, app) == [&ap::HostMessage::MenuChosen { window: 1, menu: 7, item: 4 }], "chosen: {out:?}");
+    h.app_msg(app, ap::AppMessage::ShowMenu { window: 1, menu: 8, items: menu, anchor, input_serial: 0 });
+    let out = h.viewer_msg(v, vp::ViewerMessage::MenuChoice { window: w, menu: 8, item: 0 });
+    check!(to_app(&out, app) == [&ap::HostMessage::MenuClosed { window: 1, menu: 8 }], "dismissed: {out:?}");
+    Ok(())
+}
+
+fn popups(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.window(app, 1, v)?;
+    let positioner =
+        Positioner { anchor: Some(Rect { x: 0.0, y: 0.0, width: 2.0, height: 2.0 }), width: 3.0, height: 3.0, ..Default::default() };
+    let popup = ap::NewWindow {
+        window: 2,
+        role: WindowRole::Popup,
+        parent: 1,
+        positioner: Some(positioner),
+        width: 3,
+        height: 3,
+        ..Default::default()
+    };
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(popup));
+    let Some(vp::HostMessage::WindowAdded(added)) = to_viewer(&out, v).first().copied() else { return Err(format!("no popup: {out:?}")) };
+    let geometry = Rect { x: 0.0, y: 2.0, width: 3.0, height: 3.0 };
+    let out = h.viewer_msg(v, vp::ViewerMessage::PopupPlaced { window: added.window, geometry });
+    check!(to_app(&out, app) == [&ap::HostMessage::PopupConfigured { window: 2, geometry }], "placed: {out:?}");
+    Ok(())
+}
+
+fn text_field(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.window(app, 1, v)?;
+    let field = TextField {
+        enabled: true,
+        caret: Some(TextCaret { rect: Some(Rect { x: 1.0, y: 1.0, width: 1.0, height: 2.0 }), ..Default::default() }),
+        ..Default::default()
+    };
+    let out = h.app_msg(app, ap::AppMessage::SetTextField { window: 1, field, input_serial: 0 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::TextField { .. })), "mirrored: {out:?}");
+    Ok(())
+}
+
+fn scroll_and_pointer(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let area = ScrollArea {
+        id: 1,
+        rect: Some(Rect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 }),
+        mode: ScrollMode::Remember as i32,
+        ..Default::default()
+    };
+    let out = h.app_msg(app, ap::AppMessage::SetScrollAreas { window: 1, areas: vec![area] });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ScrollAreas { .. })), "areas: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::PointerConstraint { window: 1, kind: ConstraintKind::Lock, region: None });
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::PointerConstraint { kind: ConstraintKind::Lock, .. })),
+        "lock: {out:?}"
+    );
+    let out = h.viewer_msg(v, vp::ViewerMessage::ConstraintChanged { window: w, active: true });
+    check!(to_app(&out, app) == [&ap::HostMessage::PointerConstraintChanged { window: 1, active: true }], "engaged: {out:?}");
+    let out = h.viewer_msg(v, input(1, w, InputEvent::PointerRelative { dx: 3.0, dy: -1.0 }));
+    check!(
+        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { event: InputEvent::PointerRelative { .. }, .. })),
+        "relative motion"
+    );
+    let out = h.app_msg(app, ap::AppMessage::WarpPointer { window: 1, x: 2.0, y: 2.0 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WarpPointer { .. })), "warp: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::InhibitShortcuts { window: 1, inhibit: true });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ShortcutsInhibited { inhibit: true, .. })), "inhibit: {out:?}");
+    Ok(())
+}
+
+fn records(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let layout =
+        KeyboardLayout { keys: vec![KeyLevels { code: "KeyQ".into(), levels: vec!["a".into(), "A".into()], dead: vec![false, false] }] };
+    let out = h.viewer_msg(v, vp::ViewerMessage::KeyboardLayout(layout.clone()));
+    check!(to_app(&out, app) == [&ap::HostMessage::KeyboardLayout(layout)], "the driving viewer's layout to apps: {out:?}");
+    let theme = Theme { dark: true, ..Default::default() };
+    let out = h.viewer_msg(v, vp::ViewerMessage::SetTheme(Box::new(theme.clone())));
+    check!(to_app(&out, app).contains(&&ap::HostMessage::Theme(Box::new(theme.clone()))), "theme to apps");
+    check!(to_viewer(&out, v).contains(&&vp::HostMessage::Theme(Box::new(theme))), "and viewers");
+    let settings = AccessibilitySettings { sticky_keys: true, ..Default::default() };
+    let out = h.viewer_msg(v, vp::ViewerMessage::SetAccessibilitySettings(settings));
+    check!(to_app(&out, app).contains(&&ap::HostMessage::AccessibilitySettings(settings)), "settings to apps");
+    check!(to_viewer(&out, v).contains(&&vp::HostMessage::AccessibilitySettings(settings)), "and viewers");
+    Ok(())
+}
+
+fn clipboard(h: &mut Harness) -> Verdict {
+    let (a1, a2) = (h.app(1)?, h.app(2)?);
+    let v = h.viewer(1)?;
+    let text = || vec!["text/plain".to_string()];
+    let out = h.app_msg(a1, ap::AppMessage::ClipboardOffer { selection: Selection::Clipboard, types: text(), sensitive: false });
+    let request =
+        to_app(&out, a1).iter().find_map(|m| if let ap::HostMessage::ClipboardRequest { request, .. } = m { Some(*request) } else { None });
+    let request = request.ok_or_else(|| format!("copied at once: {out:?}"))?;
+    check!(to_app(&out, a2).iter().any(|m| matches!(m, ap::HostMessage::ClipboardOffered { .. })), "other apps hear of it");
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ClipboardOffered { .. })), "and the driving viewer's device");
+    h.app_msg(a1, ap::AppMessage::ClipboardData { request, data: Some(Bytes::from_static(b"one")) });
+    h.event(Event::AppGone(a1));
+    let out = h.app_msg(a2, ap::AppMessage::ClipboardRead { request: 3, selection: Selection::Clipboard, mime: "text/plain".into() });
+    check!(
+        to_app(&out, a2) == [&ap::HostMessage::ClipboardContents { request: 3, data: Some(Bytes::from_static(b"one")) }],
+        "it outlived its app: {out:?}"
+    );
+    // The device copies: apps hear of it, and a read fetches from the device.
+    let out = h.viewer_msg(v, vp::ViewerMessage::ClipboardOffer { selection: Selection::Primary, types: text() });
+    let fetch = to_viewer(&out, v)
+        .iter()
+        .find_map(|m| if let vp::HostMessage::ClipboardRequest { request, .. } = m { Some(*request) } else { None });
+    check!(
+        to_app(&out, a2).iter().any(|m| matches!(m, ap::HostMessage::ClipboardOffered { selection: Selection::Primary, .. })),
+        "apps hear of the device's copy"
+    );
+    if let Some(fetch) = fetch {
+        h.viewer_msg(v, vp::ViewerMessage::ClipboardData { request: fetch, data: Some(Bytes::from_static(b"two")) });
+    }
+    let out = h.app_msg(a2, ap::AppMessage::ClipboardRead { request: 4, selection: Selection::Primary, mime: "text/plain".into() });
+    let fetched = to_viewer(&out, v)
+        .iter()
+        .find_map(|m| if let vp::HostMessage::ClipboardRequest { request, .. } = m { Some(*request) } else { None });
+    let out = match fetched {
+        Some(r) => h.viewer_msg(v, vp::ViewerMessage::ClipboardData { request: r, data: Some(Bytes::from_static(b"two")) }),
+        None => out,
+    };
+    check!(
+        to_app(&out, a2) == [&ap::HostMessage::ClipboardContents { request: 4, data: Some(Bytes::from_static(b"two")) }],
+        "read from the device: {out:?}"
+    );
+    // The device pastes the session's selection (copied from the app at once).
+    let out = h.app_msg(a2, ap::AppMessage::ClipboardOffer { selection: Selection::Clipboard, types: text(), sensitive: false });
+    let asked =
+        to_app(&out, a2).iter().find_map(|m| if let ap::HostMessage::ClipboardRequest { request, .. } = m { Some(*request) } else { None });
+    if let Some(r) = asked {
+        h.app_msg(a2, ap::AppMessage::ClipboardData { request: r, data: Some(Bytes::from_static(b"three")) });
+    }
+    let out = h.viewer_msg(v, vp::ViewerMessage::ClipboardRead { request: 9, selection: Selection::Clipboard, mime: "text/plain".into() });
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ClipboardContents { request: 9, .. })),
+        "the device got it: {out:?}"
+    );
+    Ok(())
+}
+
+fn activation(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let out = h.viewer_msg(v, input(1, w, InputEvent::PointerButton { button: 0, pressed: true }));
+    let serial = to_app(&out, app)
+        .iter()
+        .find_map(|m| if let ap::HostMessage::Input { serial, .. } = m { Some(*serial) } else { None })
+        .ok_or("no input")?;
+    let out = h.app_msg(app, ap::AppMessage::RequestActivationToken { request: 1, input_serial: serial });
+    let token = to_app(&out, app)
+        .iter()
+        .find_map(|m| if let ap::HostMessage::ActivationToken { token: Some(t), .. } = m { Some(t.clone()) } else { None });
+    let token = token.ok_or_else(|| format!("a token for recent input: {out:?}"))?;
+    let out = h.app_msg(app, ap::AppMessage::Activate { window: 1, token: token.clone() });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::FocusWindow { window: w }], "focused: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::Activate { window: 1, token });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::DemandsAttention { window: w }], "a spent token only asks for attention: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::RequestAttention { window: 1 });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::DemandsAttention { window: w }], "attention: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "share".into() });
+    check!(
+        to_app(&out, app) == [&ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: false }],
+        "answered: {out:?}"
+    );
+    Ok(())
+}
+
+fn layout_and_control(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let (v1, v2) = (h.viewer(1)?, h.viewer(2)?);
+    let w = h.window(app, 1, v1)?;
+    let out = h.viewer_msg(v1, vp::ViewerMessage::ClaimLayout);
+    check!(to_viewer(&out, v1).iter().any(|m| matches!(m, vp::HostMessage::Layout { authority: true, .. })), "granted: {out:?}");
+    let record = vp::LayoutRecord {
+        workspaces: vec![vp::Workspace {
+            id: 1,
+            tiles: Some(vp::LayoutNode { node: Some(vp::layout_node::Node::Window(w)) }),
+            ..Default::default()
+        }],
+        active_workspace: 1,
+        focus: w,
+    };
+    check!(h.viewer_msg(v2, vp::ViewerMessage::SetLayout(record.clone())).is_empty(), "only the authority writes it");
+    let out = h.viewer_msg(v1, vp::ViewerMessage::SetLayout(record.clone()));
+    check!(to_viewer(&out, v2).contains(&&vp::HostMessage::Layout { record, authority: false }), "mirrored: {out:?}");
+    let list = vp::ControlRequest { id: 5, command: Some(vp::control_request::Command::ListWindows(vp::ListWindows {})) };
+    let out = h.viewer_msg(v2, vp::ViewerMessage::Control(list));
+    check!(to_viewer(&out, v2).iter().any(|m| matches!(m, vp::HostMessage::ControlReply(r) if r.id == 5)), "replied: {out:?}");
+    Ok(())
+}
+
+fn system_windows(h: &mut Harness) -> Verdict {
+    let v = h.viewer(1)?;
+    let prompt = AppId(9);
+    h.event(Event::SystemAppConnected(prompt));
+    h.app_msg(prompt, ap::AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() });
+    let out = h.app_msg(prompt, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if a.system)), "marked system: {out:?}");
+    let app = h.app(1)?;
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if !a.system)), "an app's isn't");
+    Ok(())
+}
+
+fn going_away(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let (v1, v2) = (h.viewer(1)?, h.viewer(2)?);
+    let w = h.window(app, 1, v1)?;
+    let out = h.event(Event::AppGone(app));
+    check!(to_viewer(&out, v1) == [&vp::HostMessage::WindowRemoved { window: w }], "its windows go: {out:?}");
+    check!(to_viewer(&out, v2) == [&vp::HostMessage::WindowRemoved { window: w }], "for every viewer");
+    let out = h.event(Event::ViewerGone(v2));
+    check!(out.iter().all(|e| !matches!(e, Effect::ToViewer(v, _) if *v == v2)), "nothing to a viewer that's gone");
+    let _ = TextEdit::commit(0, "");
+    Ok(())
+}
+
+/// What a run found: each case's verdict, and the messages that crossed.
+pub struct Report {
+    pub results: Vec<(&'static str, Verdict)>,
+    pub seen: BTreeSet<String>,
+    pub all: BTreeSet<String>,
+}
+
+/// Runs every case, each against a fresh host.
+pub fn run() -> Report {
+    let names = Rc::new(Names::load());
+    let all = names.all();
+    let mut seen = BTreeSet::new();
+    let mut results = Vec::new();
+    for case in cases() {
+        let mut h = Harness::new(names.clone());
+        let verdict = (case.run)(&mut h);
+        seen.extend(h.seen);
+        results.push((case.name, verdict));
+    }
+    Report { results, seen, all }
+}
+
+/// The schema's messages no case exercised (besides those covered elsewhere).
+pub fn coverage(report: &Report) -> Vec<String> {
+    report.all.iter().filter(|m| !report.seen.contains(*m) && !ELSEWHERE.iter().any(|(e, _)| e == m)).cloned().collect()
+}

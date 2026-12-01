@@ -35,7 +35,7 @@ members = [
     "testkit/probe",
     "xtask",
 ]
-exclude = ["spike", "patches"]
+exclude = ["spike", "patches", "fuzz"]
 
 [workspace.package]
 edition = "2024"
@@ -54,6 +54,7 @@ bytemuck = "1"
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
 prost = "0.14"
+prost-types = "0.14"
 prost-build = "0.14"
 protox = "0.10"
 quinn = "0.11"

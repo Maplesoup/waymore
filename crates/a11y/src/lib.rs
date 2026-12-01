@@ -50,26 +50,215 @@ pub enum TreeError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tree {
     nodes: BTreeMap<u64, A11yNode>,
+    /// Each node's parent (the root has none). Kept with the nodes, so an
+    /// update is checked and applied in proportion to what it touches, not
+    /// to the tree (a browser page has 50,000 nodes; a keystroke touches one).
+    parents: BTreeMap<u64, u64>,
     root: u64,
     focus: u64,
 }
 
 impl Tree {
-    /// Applies an update; on error the tree is unchanged.
+    /// Applies an update; on error the tree is unchanged. Only the nodes it
+    /// touches are checked (and the structure around them): every node is
+    /// reachable from the root before and after.
     pub fn apply(&mut self, update: &A11yUpdate) -> Result<(), TreeError> {
-        let mut next = if update.reset { Tree::default() } else { self.clone() };
+        if update.reset {
+            let mut next = Tree::default();
+            next.apply_touching(update)?;
+            *self = next;
+            return Ok(());
+        }
+        self.apply_touching(update)
+    }
+
+    fn apply_touching(&mut self, update: &A11yUpdate) -> Result<(), TreeError> {
+        // What each touched node was (None: it didn't exist), to check
+        // against and to restore on error.
+        let mut was: BTreeMap<u64, Option<A11yNode>> = BTreeMap::new();
+        let mut parents_were: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+        let (old_root, old_focus) = (self.root, self.focus);
+        let result = self.change(update, &mut was, &mut parents_were);
+        match result {
+            Ok(()) => {
+                self.collect_from(&was, old_root);
+                Ok(())
+            }
+            Err(e) => {
+                for (id, node) in was {
+                    match node {
+                        Some(n) => self.nodes.insert(id, n),
+                        None => self.nodes.remove(&id),
+                    };
+                }
+                for (child, parent) in parents_were {
+                    match parent {
+                        Some(p) => self.parents.insert(child, p),
+                        None => self.parents.remove(&child),
+                    };
+                }
+                (self.root, self.focus) = (old_root, old_focus);
+                Err(e)
+            }
+        }
+    }
+
+    /// Applies the update's changes, then checks what they touched.
+    fn change(
+        &mut self,
+        update: &A11yUpdate,
+        was: &mut BTreeMap<u64, Option<A11yNode>>,
+        parents_were: &mut BTreeMap<u64, Option<u64>>,
+    ) -> Result<(), TreeError> {
         for id in &update.removed {
-            next.nodes.remove(id);
+            was.entry(*id).or_insert_with(|| self.nodes.get(id).cloned());
+            self.nodes.remove(id);
         }
         for change in &update.nodes {
-            let node = next.nodes.entry(change.id).or_insert_with(|| A11yNode { id: change.id, ..Default::default() });
+            was.entry(change.id).or_insert_with(|| self.nodes.get(&change.id).cloned());
+            let node = self.nodes.entry(change.id).or_insert_with(|| A11yNode { id: change.id, ..Default::default() });
             apply_change(node, change)?;
         }
-        (next.root, next.focus) = (update.root, update.focus);
-        next.check()?;
-        next.collect();
-        *self = next;
+        (self.root, self.focus) = (update.root, update.focus);
+        if self.nodes.len() > MAX_NODES {
+            return Err(TreeError::TooBig);
+        }
+        let mut set_parent = |parents: &mut BTreeMap<u64, u64>, child: u64, parent: Option<u64>| {
+            parents_were.entry(child).or_insert_with(|| parents.get(&child).copied());
+            match parent {
+                Some(p) => parents.insert(child, p),
+                None => parents.remove(&child),
+            };
+        };
+        // Children a touched node let go of lose it as their parent...
+        for (&id, before) in was.iter() {
+            for &child in before.iter().flat_map(|n| &n.children) {
+                if self.parents.get(&child) == Some(&id) {
+                    set_parent(&mut self.parents, child, None);
+                }
+            }
+        }
+        // ...then each child named takes its parent: one only, and it exists.
+        for &id in was.keys() {
+            let Some(node) = self.nodes.get(&id) else { continue };
+            for &child in &node.children {
+                if !self.nodes.contains_key(&child) {
+                    return Err(TreeError::MissingChild(id, child));
+                }
+                if self.parents.contains_key(&child) {
+                    return Err(TreeError::TwoParents(child));
+                }
+                set_parent(&mut self.parents, child, Some(id));
+            }
+        }
+        // A node gone that someone untouched still names.
+        for &id in was.keys() {
+            if !self.nodes.contains_key(&id)
+                && let Some(&parent) = self.parents.get(&id)
+            {
+                return Err(TreeError::MissingChild(parent, id));
+            }
+        }
+        if self.root != 0 {
+            if !self.nodes.contains_key(&self.root) {
+                return Err(TreeError::MissingRoot(self.root));
+            }
+            if self.parents.contains_key(&self.root) {
+                return Err(TreeError::RootIsChild(self.root));
+            }
+        }
+        if self.focus != 0 && !self.nodes.contains_key(&self.focus) {
+            return Err(TreeError::MissingFocus(self.focus));
+        }
+        // Text runs and selections as AccessKit requires them (it panics
+        // otherwise): the touched nodes, and the parents of touched ones
+        // (a field holds the selection in its runs).
+        let mut checked = BTreeSet::new();
+        for &id in was.keys() {
+            for n in [Some(id), self.parents.get(&id).copied()].into_iter().flatten() {
+                if checked.insert(n)
+                    && let Some(node) = self.nodes.get(&n)
+                {
+                    self.check_node(node)?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn check_node(&self, node: &A11yNode) -> Result<(), TreeError> {
+        if node.role == "TextRun" {
+            let lengths: usize = node.character_lengths.iter().map(|&l| usize::from(l)).sum();
+            if lengths != node.value.len() {
+                return Err(TreeError::BadTextRun(node.id, "character lengths don't sum to the value's length"));
+            }
+            let mut offset = 0;
+            for &l in &node.character_lengths {
+                offset += usize::from(l);
+                if l == 0 || !node.value.is_char_boundary(offset) {
+                    return Err(TreeError::BadTextRun(node.id, "a character length splits a character"));
+                }
+            }
+            let n = node.character_lengths.len();
+            let (positions, widths) = (node.character_positions.len(), node.character_widths.len());
+            if (positions != 0 && positions != n) || (widths != 0 && widths != n) || (positions != 0 && widths == 0) {
+                return Err(TreeError::BadTextRun(node.id, "geometry for a different number of characters"));
+            }
+            if !node.word_starts.windows(2).all(|w| w[0] < w[1]) || node.word_starts.last().is_some_and(|&w| usize::from(w) >= n) {
+                return Err(TreeError::BadTextRun(node.id, "word starts out of order or past the end"));
+            }
+        }
+        if node.role != "TextRun" && !(node.character_positions.is_empty() && node.character_widths.is_empty()) {
+            return Err(TreeError::BadTextRun(node.id, "character geometry on a node that isn't a text run"));
+        }
+        if let Some(s) = node.text_selection {
+            for (run, index) in [(s.anchor_node, s.anchor_character), (s.focus_node, s.focus_character)] {
+                match self.nodes.get(&run) {
+                    Some(r) if r.role == "TextRun" && index as usize <= r.character_lengths.len() => {}
+                    _ => return Err(TreeError::BadSelection(node.id, run)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops what the update left unreachable from the root (and so any
+    /// cycle): only the touched nodes and those they let go of can be.
+    fn collect_from(&mut self, was: &BTreeMap<u64, Option<A11yNode>>, old_root: u64) {
+        let mut candidates: Vec<u64> = was.keys().copied().collect();
+        candidates.extend(was.values().flatten().flat_map(|n| n.children.iter().copied()));
+        candidates.push(old_root);
+        for start in candidates {
+            if !self.nodes.contains_key(&start) {
+                continue;
+            }
+            // Climb to the top; a node seen twice is in a cycle.
+            let (mut top, mut seen) = (start, BTreeSet::new());
+            while let Some(&p) = self.parents.get(&top) {
+                if !seen.insert(top) {
+                    break;
+                }
+                top = p;
+            }
+            let reachable = top == self.root && self.root != 0 && !self.parents.contains_key(&top);
+            if reachable {
+                continue;
+            }
+            let mut stack = vec![top];
+            let mut dropped = BTreeSet::new();
+            while let Some(id) = stack.pop() {
+                if !dropped.insert(id) {
+                    continue;
+                }
+                if let Some(n) = self.nodes.remove(&id) {
+                    stack.extend(n.children);
+                }
+                self.parents.remove(&id);
+            }
+            if dropped.contains(&self.focus) {
+                self.focus = 0;
+            }
+        }
     }
 
     /// Moves the focus to a node the tree holds (a focus datagram arriving
@@ -109,91 +298,6 @@ impl Tree {
 
     pub fn nodes(&self) -> impl Iterator<Item = &A11yNode> {
         self.nodes.values()
-    }
-
-    fn check(&self) -> Result<(), TreeError> {
-        if self.nodes.len() > MAX_NODES {
-            return Err(TreeError::TooBig);
-        }
-        let mut parented = BTreeSet::new();
-        for node in self.nodes.values() {
-            for &child in &node.children {
-                if !self.nodes.contains_key(&child) {
-                    return Err(TreeError::MissingChild(node.id, child));
-                }
-                if !parented.insert(child) {
-                    return Err(TreeError::TwoParents(child));
-                }
-            }
-        }
-        if self.root != 0 {
-            if !self.nodes.contains_key(&self.root) {
-                return Err(TreeError::MissingRoot(self.root));
-            }
-            if parented.contains(&self.root) {
-                return Err(TreeError::RootIsChild(self.root));
-            }
-        }
-        if self.focus != 0 && !self.nodes.contains_key(&self.focus) {
-            return Err(TreeError::MissingFocus(self.focus));
-        }
-        // Text runs and selections as AccessKit requires them (it panics otherwise).
-        for node in self.nodes.values() {
-            if node.role == "TextRun" {
-                let lengths: usize = node.character_lengths.iter().map(|&l| usize::from(l)).sum();
-                if lengths != node.value.len() {
-                    return Err(TreeError::BadTextRun(node.id, "character lengths don't sum to the value's length"));
-                }
-                let mut offset = 0;
-                for &l in &node.character_lengths {
-                    offset += usize::from(l);
-                    if l == 0 || !node.value.is_char_boundary(offset) {
-                        return Err(TreeError::BadTextRun(node.id, "a character length splits a character"));
-                    }
-                }
-                let n = node.character_lengths.len();
-                let (positions, widths) = (node.character_positions.len(), node.character_widths.len());
-                if (positions != 0 && positions != n) || (widths != 0 && widths != n) || (positions != 0 && widths == 0) {
-                    return Err(TreeError::BadTextRun(node.id, "geometry for a different number of characters"));
-                }
-                if !node.word_starts.windows(2).all(|w| w[0] < w[1])
-                    || node.word_starts.last().is_some_and(|&w| usize::from(w) >= node.character_lengths.len())
-                {
-                    return Err(TreeError::BadTextRun(node.id, "word starts out of order or past the end"));
-                }
-            }
-            if node.role != "TextRun" && !(node.character_positions.is_empty() && node.character_widths.is_empty()) {
-                return Err(TreeError::BadTextRun(node.id, "character geometry on a node that isn't a text run"));
-            }
-            if let Some(s) = node.text_selection {
-                for (run, index) in [(s.anchor_node, s.anchor_character), (s.focus_node, s.focus_character)] {
-                    match self.nodes.get(&run) {
-                        Some(r) if r.role == "TextRun" && index as usize <= r.character_lengths.len() => {}
-                        _ => return Err(TreeError::BadSelection(node.id, run)),
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Drops nodes the root no longer reaches (and so any cycle).
-    fn collect(&mut self) {
-        let mut reached = BTreeSet::new();
-        let mut stack: Vec<u64> = if self.root != 0 { vec![self.root] } else { Vec::new() };
-        while let Some(id) = stack.pop() {
-            if reached.insert(id)
-                && let Some(n) = self.nodes.get(&id)
-            {
-                stack.extend(&n.children);
-            }
-        }
-        if reached.len() != self.nodes.len() {
-            self.nodes.retain(|id, _| reached.contains(id));
-            if !reached.contains(&self.focus) {
-                self.focus = 0;
-            }
-        }
     }
 }
 
@@ -565,6 +669,73 @@ mod tests {
         assert_eq!(t.apply(&update(vec![], &[], 1, 8, false)), Err(TreeError::MissingFocus(8)));
         assert_eq!(t.apply(&update(vec![node(2, &[1])], &[], 1, 0, false)), Err(TreeError::RootIsChild(1)));
         assert_eq!(t, before);
+    }
+
+    /// The reference: the whole tree cloned, changed, checked everywhere and
+    /// swept from the root (what `apply` did before it worked incrementally).
+    fn reference(tree: &Tree, update: &A11yUpdate) -> Result<Tree, ()> {
+        let mut next = if update.reset { Tree::default() } else { tree.clone() };
+        for id in &update.removed {
+            next.nodes.remove(id);
+        }
+        for change in &update.nodes {
+            let node = next.nodes.entry(change.id).or_insert_with(|| A11yNode { id: change.id, ..Default::default() });
+            apply_change(node, change).map_err(|_| ())?;
+        }
+        (next.root, next.focus) = (update.root, update.focus);
+        let mut parented = BTreeSet::new();
+        for node in next.nodes.values() {
+            for &c in &node.children {
+                if !next.nodes.contains_key(&c) || !parented.insert(c) {
+                    return Err(());
+                }
+            }
+        }
+        if (next.root != 0 && (!next.nodes.contains_key(&next.root) || parented.contains(&next.root)))
+            || (next.focus != 0 && !next.nodes.contains_key(&next.focus))
+            || next.nodes.values().any(|n| next.check_node(n).is_err())
+        {
+            return Err(());
+        }
+        let mut reached = BTreeSet::new();
+        let mut stack: Vec<u64> = if next.root != 0 { vec![next.root] } else { Vec::new() };
+        while let Some(id) = stack.pop() {
+            if reached.insert(id)
+                && let Some(n) = next.nodes.get(&id)
+            {
+                stack.extend(&n.children);
+            }
+        }
+        next.nodes.retain(|id, _| reached.contains(id));
+        if !reached.contains(&next.focus) {
+            next.focus = 0;
+        }
+        next.parents = next.nodes.values().flat_map(|n| n.children.iter().map(move |&c| (c, n.id))).collect();
+        Ok(next)
+    }
+
+    proptest! {
+        /// Incremental updates accept and refuse exactly what the whole-tree
+        /// check does, and leave the same tree (parents included).
+        #[test]
+        fn incremental_updates_match_the_whole_tree_check(
+            steps in prop::collection::vec(
+                (prop::collection::vec((1u64..10, prop::collection::vec(1u64..10, 0..3)), 0..4),
+                 prop::collection::vec(1u64..10, 0..2), 0u64..4, 0u64..10, prop::bool::weighted(0.1)),
+                1..30),
+        ) {
+            let mut tree = Tree::default();
+            for (changes, removed, root, focus, reset) in steps {
+                let nodes = changes.into_iter().map(|(id, kids)| whole(&node(id, &kids))).collect();
+                let update = A11yUpdate { nodes, removed, root, focus, reset };
+                let want = reference(&tree, &update);
+                let got = tree.apply(&update);
+                prop_assert_eq!(got.is_ok(), want.is_ok(), "{:?}", update);
+                if let Ok(want) = want {
+                    prop_assert_eq!(&tree, &want);
+                }
+            }
+        }
     }
 
     proptest! {

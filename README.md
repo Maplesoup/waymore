@@ -5,7 +5,7 @@ Working name for a persistent, reattachable GUI session system written in Rust: 
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees flow from apps, through the bridge's AT-SPI reader, as property-level changes with text runs, to viewers whose screen reader is running, which serve them to it through AccessKit. Apps' audio reaches the viewer the user is driving as Opus over QUIC datagrams, played in step with its timestamps. Frames and input survive packet loss without resend round trips (error-corrected datagrams), a returning viewer reattaches with 0-RTT, and on a path too slow for lossless frames a window switches to H.264 until it's still, then refreshes losslessly. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: the remaining accessibility tiers, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
+Status: **Stage 1 done** (`docs/design/stage1-exit.md`). A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees flow from apps, through the bridge's AT-SPI reader, as property-level changes with text runs, to viewers whose screen reader is running, which serve them to it through AccessKit. Apps' audio reaches the viewer the user is driving as Opus over QUIC datagrams, played in step with its timestamps. Frames and input survive packet loss without resend round trips (error-corrected datagrams), a returning viewer reattaches with 0-RTT, and on a path too slow for lossless frames a window switches to H.264 until it's still, then refreshes losslessly. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. The whole v0 protocol is in place (menus, text fields, clipboard, layout, control channel, the accessibility tiers, the tile cache), with predictive echo and remembered scrolling in the viewer SDK, a viewer that reconnects by itself, and C ABIs for libap and the SDK. Stage 1's proof is in: the conformance suite, golden images, timed simulation, fuzzing and the perf gate. Next: Stage 2 (`docs/plan.md`).
 
 ## Run it
 
@@ -40,6 +40,17 @@ cargo run --release --bin pw-probe -- --text "hello world" # types; also reports
 cargo run --release --bin pw-probe -- --wheel               # scrolls; reports scroll predictions and remembered rows
 ```
 
+
+### Proof
+
+```sh
+scripts/ci.sh                                               # everything below except perf, plus fmt, clippy, check-arch, cargo-deny, the C ABIs
+cargo test -p pw-testkit --test conformance -- --nocapture  # the conformance suite: every AP and VP message
+cargo test -p pw-testkit --test golden -- --nocapture       # golden images (build the bridge first; PW_UPDATE_GOLDEN=1 rewrites them)
+cargo test -p pw-testkit --test timed -- --nocapture        # accessibility, focus and audio in timed simulation
+cargo test -p pw-testkit --test fuzz_smoke                  # the fuzz targets on stable; cargo +nightly fuzz run messages in fuzz/ for the real thing
+scripts/perf.sh                                             # the perf gate against perf/baseline.txt (--update on the perf runner)
+```
 
 ### In C
 

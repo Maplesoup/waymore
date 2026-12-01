@@ -357,6 +357,16 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 - **Checked.** A C app and a C viewer work end to end: the viewer typed into the app and got the pictures back. CI compiles both C examples, and both headers as C11 and C++17, with every warning an error.
 - **Not carried yet:** accessibility trees, menus, the clipboard and shared buffers; those are in the Rust APIs.
 
+**Progress: proof and the exit review (2026-12-01).** Stage 1's exit criteria are met (`docs/design/stage1-exit.md`):
+- **Conformance.** The suite's 22 cases pass against the host and exercise all 98 AP and VP messages; coverage is recorded from real traffic through the schema's descriptors.
+- **Golden images.** foot and zenity through the bridge match their references exactly.
+- **Dependency gates** are enforced.
+- **Bridge allowance.** Typing on loopback is within 1 ms of the spike's monolith at p99 (+0.2–0.6 ms).
+- **Simulation.** A timed simulation of the real cores holds focus within RTT + 50 ms even at 5% loss, keeps viewers' trees equal to apps', and keeps each click within 9 ms of its frame.
+- **Fuzzing.** Fuzz targets cover every parser (cargo-fuzz in `fuzz/`, and 100,000 inputs on stable in every CI run).
+- **Perf harness.** `scripts/perf.sh` fails on a p95 regression over 5% against a baseline. Its first finding: tree updates cloned and checked the whole tree (5.6 ms a keystroke at 20,000 nodes). They now cost in proportion to what they touch (0.3–1.2 µs at any size), held to the old verdicts by a property test.
+- **Carried into Stage 2:** cargo-fuzz and perf runs on dedicated runners; scroll layers for beyond; BBR's startup and recovery windows; GPU buffers in the bridge; the bridge and reference viewer acting on the rest of v0; and the people tests (Orca listening, the blind A/B with more participants, glass-to-glass).
+
 ## Stage 2 — Session semantics
 
 **Goal:** the product promise. Sessions survive anything short of a host reboot, several viewers can attach at once, and access is secure from anywhere.

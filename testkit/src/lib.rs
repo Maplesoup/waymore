@@ -11,9 +11,12 @@
 //! tests every adapter of a port must pass, and an end-to-end run through the
 //! real adapters.
 
+pub mod conformance;
 pub mod fakes;
+pub mod fuzz;
 pub mod latency;
 pub mod sim;
+pub mod timed;
 
 use bytes::Bytes;
 use pw_frame::Uncompressed;

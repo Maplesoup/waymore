@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+# The bridge binary first: the golden-image test drives it.
+cargo build --locked -p pw-bridge-wayland
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs: their headers compile as C11 and C++17 with every warning an
@@ -25,6 +27,15 @@ if cargo deny --version >/dev/null 2>&1; then
     cargo deny --locked check
 else
     echo "ci: cargo-deny isn't installed, skipping licences, sources and advisories (cargo install cargo-deny)" >&2
+fi
+# Fuzzing (needs nightly and cargo-fuzz): each target for a while. The
+# same bodies run on stable in testkit/tests/fuzz_smoke.rs above.
+if cargo +nightly fuzz --version >/dev/null 2>&1; then
+    for target in messages deframer a11y frames; do
+        (cd fuzz && cargo +nightly fuzz run "$target" -- -max_total_time="${PW_FUZZ_SECONDS:-30}")
+    done
+else
+    echo "ci: no nightly cargo-fuzz, skipping fuzzing runs (the smoke test ran the targets on stable)" >&2
 fi
 if cargo kani --version >/dev/null 2>&1; then
     cargo kani -p pw-input

@@ -8,6 +8,11 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+pw-a11y.workspace = true
+pw-audio.workspace = true
+pw-windows.workspace = true
 pw-frame.workspace = true
 pw-encode.workspace = true
 pw-proto.workspace = true
@@ -16,17 +21,16 @@ pw-viewer-sdk.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+png = "0.17"
 pw-ap-socket.workspace = true
 pw-codec-zstd.workspace = true
 pw-codec-opus.workspace = true
-pw-audio.workspace = true
 pw-libap.workspace = true
 pw-quic.workspace = true
 pw-fec-rs.workspace = true
 pw-codec-ffmpeg.workspace = true
 pw-transport.workspace = true
 pw-session-shell.workspace = true
-pw-windows.workspace = true
 rustix.workspace = true
 tokio.workspace = true
 

@@ -1,0 +1,47 @@
+# cargo-fuzz targets for every parser of what a peer sends (Stage 1 gate).
+# Needs nightly: cargo +nightly fuzz run messages. The bodies are in
+# pw_testkit::fuzz, which testkit/tests/fuzz_smoke.rs also runs on stable.
+[package]
+name = "pw-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pw-testkit = { path = "../testkit" }
+
+# Not part of the main workspace (cargo-fuzz builds it on its own).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deframer"
+path = "fuzz_targets/deframer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "a11y"
+path = "fuzz_targets/a11y.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
