@@ -258,8 +258,33 @@ pub struct Frame {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
-    Keyframe { compression: Compression, pixels: Bytes },
+    Keyframe {
+        compression: Compression,
+        pixels: Bytes,
+    },
     Delta(Delta),
+    /// An H.264 access unit (lossy mode; see `schema/vp.proto`).
+    Lossy {
+        key: bool,
+        ring: Ring,
+        data: Bytes,
+    },
+    /// A band of a lossless refresh: `delta` applies to the last lossless
+    /// picture, whose rows `first..=last` are then shown.
+    Refresh {
+        first: u32,
+        last: u32,
+        delta: Delta,
+    },
+}
+
+/// Where a lossy picture's rows sit: rows `first..first + len` form a ring
+/// rotated by `offset`; the rest are in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ring {
+    pub first: u32,
+    pub len: u32,
+    pub offset: u32,
 }
 
 /// Zones of rows moved from the previous frame, then changed rows XORed in
@@ -445,12 +470,20 @@ impl Frame {
         }
         let update = match required(f.update, "frame update")? {
             U::Keyframe(k) => Update::Keyframe { compression: Compression::from_wire(k.compression)?, pixels: k.pixels },
-            U::Delta(d) => Update::Delta(Delta {
-                zones: d.zones.into_iter().map(|z| Zone { first: z.first, last: z.last, shift: z.shift }).collect(),
-                rows: d.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect(),
-                compression: Compression::from_wire(d.compression)?,
-                data: d.data,
-            }),
+            U::Delta(d) => Update::Delta(Delta::from_wire(d)?),
+            U::Lossy(l) => {
+                let ring = l.ring.map(|r| Ring { first: r.first, len: r.len, offset: r.offset }).unwrap_or_default();
+                if ring.len > 0 && (ring.offset >= ring.len || u64::from(ring.first) + u64::from(ring.len) > u64::from(f.height)) {
+                    return Err(DecodeError::Invalid("ring"));
+                }
+                Update::Lossy { key: l.key, ring, data: l.data }
+            }
+            U::Refresh(r) => {
+                if r.first > r.last || r.last >= f.height {
+                    return Err(DecodeError::Invalid("refresh band"));
+                }
+                Update::Refresh { first: r.first, last: r.last, delta: Delta::from_wire(required(r.delta, "refresh delta")?)? }
+            }
         };
         Ok(Frame {
             window: f.window,
@@ -471,12 +504,15 @@ impl Frame {
             Update::Keyframe { compression, pixels } => {
                 U::Keyframe(w::Keyframe { compression: compression.to_wire(), pixels: pixels.clone() })
             }
-            Update::Delta(d) => U::Delta(w::Delta {
-                zones: d.zones.iter().map(|z| w::Zone { first: z.first, last: z.last, shift: z.shift }).collect(),
-                rows: d.rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
-                compression: d.compression.to_wire(),
-                data: d.data.clone(),
+            Update::Delta(d) => U::Delta(d.to_wire()),
+            Update::Lossy { key, ring, data } => U::Lossy(w::LossyFrame {
+                key: *key,
+                ring: Some(w::Ring { first: ring.first, len: ring.len, offset: ring.offset }),
+                data: data.clone(),
             }),
+            Update::Refresh { first, last, delta } => {
+                U::Refresh(w::RefreshBand { first: *first, last: *last, delta: Some(delta.to_wire()) })
+            }
         };
         w::Frame {
             window: self.window,
@@ -488,6 +524,26 @@ impl Frame {
             input_seq: self.input_seq,
             pts_us: self.pts_us,
             update: Some(update),
+        }
+    }
+}
+
+impl Delta {
+    fn from_wire(d: w::Delta) -> Result<Self, DecodeError> {
+        Ok(Delta {
+            zones: d.zones.into_iter().map(|z| Zone { first: z.first, last: z.last, shift: z.shift }).collect(),
+            rows: d.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect(),
+            compression: Compression::from_wire(d.compression)?,
+            data: d.data,
+        })
+    }
+
+    fn to_wire(&self) -> w::Delta {
+        w::Delta {
+            zones: self.zones.iter().map(|z| w::Zone { first: z.first, last: z.last, shift: z.shift }).collect(),
+            rows: self.rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
+            compression: self.compression.to_wire(),
+            data: self.data.clone(),
         }
     }
 }
@@ -687,6 +743,31 @@ mod tests {
                 data: Bytes::from_static(b"xyz"),
             }),
         }));
+    }
+
+    #[test]
+    fn lossy_frames_and_refresh_bands_round_trip_and_are_checked() {
+        let frame = |update| {
+            HostMessage::Frame(Frame {
+                window: 1,
+                seq: 3,
+                width: 4,
+                height: 10,
+                scale: 1.0,
+                format: PixelFormat::Bgrx8888,
+                input_seq: 0,
+                pts_us: 0,
+                update,
+            })
+        };
+        round_trip(frame(Update::Lossy { key: true, ring: Ring { first: 2, len: 8, offset: 3 }, data: Bytes::from_static(b"au") }));
+        let delta =
+            Delta { zones: vec![Zone { first: 0, last: 9, shift: 0 }], rows: vec![], compression: Compression::None, data: Bytes::new() };
+        round_trip(frame(Update::Refresh { first: 0, last: 4, delta: delta.clone() }));
+        let bad_ring = frame(Update::Lossy { key: true, ring: Ring { first: 4, len: 8, offset: 0 }, data: Bytes::new() });
+        assert!(HostMessage::decode(Bytes::from(bad_ring.encode())).is_err(), "a ring past the bottom");
+        let bad_band = frame(Update::Refresh { first: 5, last: 10, delta });
+        assert!(HostMessage::decode(Bytes::from(bad_band.encode())).is_err(), "a band past the bottom");
     }
 
     #[test]

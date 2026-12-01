@@ -27,7 +27,8 @@ use std::collections::BTreeMap;
 use pw_a11y::Tree;
 use pw_audio::{AudioCodec, AudioEncoder, NoAudio, Packetizer};
 use pw_encode::WindowEncoder;
-use pw_frame::Compressor;
+pub use pw_encode::{CodecMode, PathNow};
+use pw_frame::{Compressor, NoVideo, VideoCodec};
 use pw_input::{InputLog, Reorder};
 use pw_proto::{
     VERSION, ap,
@@ -63,6 +64,13 @@ pub enum Event {
         viewer: ViewerId,
         open: bool,
     },
+    /// What the transport measures of a viewer's path (the codec choice).
+    ViewerPath {
+        viewer: ViewerId,
+        path: PathNow,
+    },
+    /// A time the session asked for ([`Effect::WakeAt`]) has come.
+    Wake,
 }
 
 /// Something the host must do.
@@ -75,6 +83,9 @@ pub enum Effect {
     /// the transport may drop its handle.
     ForgetBuffer(AppId, ap::BufferId),
     ToViewer(ViewerId, vp::HostMessage),
+    /// Hand the session an [`Event::Wake`] at this time (microseconds, the
+    /// clock `handle_at` takes); replaces any earlier request.
+    WakeAt(u64),
     /// Send unreliably (a QUIC datagram): late is worse than lost.
     DatagramToViewer(ViewerId, vp::HostDatagram),
     CloseViewer(ViewerId, String),
@@ -86,7 +97,7 @@ struct App {
 }
 
 #[derive(Debug)]
-struct Viewer {
+struct Viewer<E> {
     greeted: bool,
     /// Its own screen reader runs: it gets accessibility trees.
     screen_reader: bool,
@@ -99,19 +110,31 @@ struct Viewer {
     flow_open: bool,
     input: Reorder<vp::Input>,
     log: InputLog,
-    windows: BTreeMap<WindowId, ViewerWindow>,
+    windows: BTreeMap<WindowId, ViewerWindow<E>>,
+    /// What the transport last said about its path.
+    path: PathNow,
 }
 
 /// One window as one viewer has it.
-#[derive(Debug, Default)]
-struct ViewerWindow {
-    encoder: WindowEncoder,
+#[derive(Debug)]
+struct ViewerWindow<E> {
+    encoder: WindowEncoder<E>,
     /// The last frame sent, and the last acknowledged.
     sent: u64,
     acked: u64,
     /// The commit of the last frame sent.
     commit: u64,
 }
+
+impl<E> Default for ViewerWindow<E> {
+    fn default() -> Self {
+        Self { encoder: WindowEncoder::default(), sent: 0, acked: 0, commit: 0 }
+    }
+}
+
+/// Refresh bands a window may have unacknowledged: a new frame waits behind
+/// these at most.
+const MAX_BANDS_AHEAD: u64 = 4;
 
 /// An app's audio stream.
 struct Stream<E> {
@@ -124,10 +147,10 @@ struct Stream<E> {
     seq: u64,
 }
 
-pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio> {
+pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec = NoVideo> {
     windows: Windows,
     apps: BTreeMap<AppId, App>,
-    viewers: BTreeMap<ViewerId, Viewer>,
+    viewers: BTreeMap<ViewerId, Viewer<V::Encoder>>,
     /// Per window, the last commit an app was told was taken.
     taken: BTreeMap<WindowId, u64>,
     /// Per window, its accessibility tree, for viewers that attach later.
@@ -145,6 +168,11 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio> {
     compressor: C,
     shared: S,
     audio: A,
+    video: V,
+    mode: CodecMode,
+    /// The latest time `handle_at` was given, and the last wake asked for.
+    now: u64,
+    wake: Option<u64>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -173,13 +201,46 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             compressor,
             shared,
             audio: NoAudio,
+            video: NoVideo,
+            mode: CodecMode::Auto,
+            now: 0,
+            wake: None,
         }
     }
 }
 
-impl<C: Compressor, S: SharedMemory> Session<C, S, NoAudio> {
+impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
+    /// The session with `video` for lossy frames, coding windows by `mode`.
+    /// Call before any viewer connects.
+    pub fn with_video<V: VideoCodec>(self, video: V, mode: CodecMode) -> Session<C, S, A, V> {
+        debug_assert!(self.viewers.is_empty(), "set the video codec before viewers connect");
+        Session {
+            windows: self.windows,
+            apps: self.apps,
+            viewers: BTreeMap::new(),
+            taken: self.taken,
+            trees: self.trees,
+            last_serial: self.last_serial,
+            streams: self.streams,
+            last_stream: self.last_stream,
+            activity: self.activity,
+            pcm: self.pcm,
+            packet: self.packet,
+            listeners: self.listeners,
+            compressor: self.compressor,
+            shared: self.shared,
+            audio: self.audio,
+            video,
+            mode,
+            now: self.now,
+            wake: self.wake,
+        }
+    }
+}
+
+impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
     /// The session with `audio` encoding apps' streams.
-    pub fn with_audio<A: AudioCodec>(self, audio: A) -> Session<C, S, A> {
+    pub fn with_audio<A: AudioCodec>(self, audio: A) -> Session<C, S, A, V> {
         Session {
             windows: self.windows,
             apps: self.apps,
@@ -196,17 +257,46 @@ impl<C: Compressor, S: SharedMemory> Session<C, S, NoAudio> {
             compressor: self.compressor,
             shared: self.shared,
             audio,
+            video: self.video,
+            mode: self.mode,
+            now: self.now,
+            wake: self.wake,
         }
     }
 }
 
-impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
+impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
     /// The window model, for inspection.
     pub fn windows(&self) -> &Windows {
         &self.windows
     }
 
+    /// Handles an event at the time last given to [`Self::handle_at`].
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
+        self.handle_at(event, self.now)
+    }
+
+    /// Handles an event that happened at `now` (microseconds, any monotonic
+    /// clock; it only ever moves forward).
+    pub fn handle_at(&mut self, event: Event, now: u64) -> Vec<Effect> {
+        self.now = self.now.max(now);
+        let mut out = self.on_event(event);
+        let next = self.next_refresh();
+        if let Some(at) = next
+            && next != self.wake
+        {
+            out.push(Effect::WakeAt(at));
+        }
+        self.wake = next;
+        out
+    }
+
+    /// The earliest refresh band due later than now.
+    fn next_refresh(&self) -> Option<u64> {
+        self.viewers.values().flat_map(|v| v.windows.values()).filter_map(|w| w.encoder.refresh_at()).filter(|&at| at > self.now).min()
+    }
+
+    fn on_event(&mut self, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
         match event {
             Event::AppConnected(app) => {
@@ -224,6 +314,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
                         listening: false,
                         active: 0,
                         flow_open: true,
+                        path: PathNow::default(),
                         input: Reorder::new(1),
                         log: InputLog::default(),
                         windows: BTreeMap::new(),
@@ -243,6 +334,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
                     }
                 }
             }
+            Event::ViewerPath { viewer, path } => {
+                if let Some(v) = self.viewers.get_mut(&viewer) {
+                    v.path = path;
+                }
+            }
+            Event::Wake => self.pump(&mut out),
         }
         out
     }
@@ -473,17 +570,44 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
         Ok(())
     }
 
-    /// Sends each greeted viewer whatever frames it has room for.
+    /// Sends each greeted viewer whatever frames it has room for: new
+    /// pictures first, then the next band of any lossless refresh that's due.
     fn pump(&mut self, out: &mut Vec<Effect>) {
-        let Self { windows, viewers, taken, compressor, .. } = self;
+        let Self { windows, viewers, taken, compressor, video, mode, now, .. } = self;
+        let now = *now;
         for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted && v.flow_open) {
             for (&id, vw) in state.windows.iter_mut() {
                 let Some(window) = windows.get(id) else { continue };
                 let Some(picture) = &window.picture else { continue };
-                if picture.commit <= vw.commit || vw.sent - vw.acked >= MAX_UNACKED {
+                if picture.commit <= vw.commit {
+                    // Nothing new: a refresh band, if one is due and few are in flight.
+                    let due = vw.encoder.refresh_at().is_some_and(|at| at <= now) && vw.sent - vw.acked < MAX_BANDS_AHEAD;
+                    if due
+                        && picture.commit == vw.commit
+                        && let Some(update) = vw.encoder.refresh(compressor, &state.path, now)
+                    {
+                        vw.sent += 1;
+                        out.push(Effect::ToViewer(
+                            viewer,
+                            vp::HostMessage::Frame(vp::Frame {
+                                window: id,
+                                seq: vw.sent,
+                                width: picture.pixels.width(),
+                                height: picture.pixels.height(),
+                                scale: picture.scale,
+                                format: picture.format,
+                                input_seq: state.log.seq_at(picture.input_serial),
+                                pts_us: 0,
+                                update,
+                            }),
+                        ));
+                    }
                     continue;
                 }
-                let update = vw.encoder.encode(&picture.pixels, compressor);
+                if vw.sent - vw.acked >= MAX_UNACKED {
+                    continue;
+                }
+                let update = vw.encoder.encode_for(&picture.pixels, compressor, video, *mode, &state.path, now);
                 vw.sent += 1;
                 vw.commit = picture.commit;
                 out.push(Effect::ToViewer(

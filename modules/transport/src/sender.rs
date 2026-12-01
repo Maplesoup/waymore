@@ -43,12 +43,29 @@ pub struct PathStats {
     pub max_datagram: Option<usize>,
 }
 
-/// Bytes to write to a window's stream: one length-delimited frame message.
+/// Bytes to write to a window's stream: (part of) a length-delimited frame message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamWrite {
     pub window: WindowId,
     pub bytes: Bytes,
 }
+
+/// What leaves next, at its time ([`FrameSender::poll`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outbound {
+    Datagram(Bytes),
+    Stream(StreamWrite),
+}
+
+/// Stream frames are paced in pieces this big once a rate is measured: quinn
+/// sends what it's given at its own pace, and a 300 KB frame written whole
+/// overflowed a bandwidth-limited bottleneck's queue (spike finding 64).
+pub const STREAM_CHUNK: usize = 16 << 10;
+/// A frame acknowledged this long after a round trip was late; the codec
+/// choice trusts the rate estimate only while the last [`LATE_FRAMES`] were
+/// (the same 100 ms as pw-encode's lossless budget).
+pub const LATE_US: u64 = 100_000;
+pub const LATE_FRAMES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SenderStats {
@@ -88,9 +105,14 @@ pub struct FrameSender<E> {
     loss: LossEstimate,
     use_fec: bool,
     rate: TrainRate,
+    acks: crate::rate::AckRate,
+    /// The acknowledgement rate last measured while frames were late, and when.
+    late_rate: Option<(u64, u64)>,
     min_rtt_us: u64,
-    /// Datagrams waiting for their send time: (time, order) -> datagram.
-    queue: BTreeMap<(u64, u64), Bytes>,
+    /// Datagrams and stream pieces waiting for their send time: (time, order).
+    queue: BTreeMap<(u64, u64), Outbound>,
+    /// How late the last few acknowledged frames were, microseconds.
+    lateness: VecDeque<u64>,
     queued: u64,
     /// When the pacer is next free.
     pace_free: u64,
@@ -109,8 +131,11 @@ impl<E: ErasureCoder> FrameSender<E> {
             loss: LossEstimate::starting_at(config.initial_loss),
             use_fec: true,
             rate: TrainRate::default(),
+            acks: crate::rate::AckRate::default(),
+            late_rate: None,
             min_rtt_us: u64::MAX,
             queue: BTreeMap::new(),
+            lateness: VecDeque::new(),
             queued: 0,
             pace_free: 0,
             arena: BytesMut::new(),
@@ -143,7 +168,8 @@ impl<E: ErasureCoder> FrameSender<E> {
         self.rate.pacing_rate().filter(|_| self.config.rate_control)
     }
 
-    fn observe(&mut self, path: &PathStats) {
+    fn observe(&mut self, path: &PathStats, now: u64) {
+        self.rate.expire(now);
         if path.rtt_us > 0 {
             self.min_rtt_us = self.min_rtt_us.min(path.rtt_us);
         }
@@ -154,19 +180,9 @@ impl<E: ErasureCoder> FrameSender<E> {
     }
 
     /// Sends frame `seq` of `window` (`object` is its encoded message,
-    /// undelimited); stream writes go to `writes`, datagrams to the queue.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_frame(
-        &mut self,
-        window: WindowId,
-        seq: u64,
-        key: bool,
-        object: Bytes,
-        now: u64,
-        path: &PathStats,
-        writes: &mut Vec<StreamWrite>,
-    ) -> Result<(), FecError> {
-        self.observe(path);
+    /// undelimited): it joins the queue, as datagrams or stream pieces.
+    pub fn send_frame(&mut self, window: WindowId, seq: u64, key: bool, object: Bytes, now: u64, path: &PathStats) -> Result<(), FecError> {
+        self.observe(path, now);
         let quinn_rate = 1.25 * path.cwnd as f64 / (path.rtt_us.max(1_000) as f64 / 1e6);
         let sent_rate = self.pacing_rate().map_or(quinn_rate, |r| (r as f64).min(quinn_rate)) as u64;
         let room = path.max_datagram.filter(|&m| m >= SYMBOL_OVERHEAD + 64);
@@ -181,7 +197,8 @@ impl<E: ErasureCoder> FrameSender<E> {
             }
             _ => {
                 let bytes = object.len();
-                writes.push(StreamWrite { window, bytes: self.delimit(&object) });
+                let delimited = self.delimit(&object);
+                self.queue_stream(window, delimited, now);
                 self.windows.entry(window).or_default().prev_r = None;
                 self.stats.stream_frames += 1;
                 (bytes, None)
@@ -245,7 +262,7 @@ impl<E: ErasureCoder> FrameSender<E> {
                 self.pace_free = at;
             }
             self.queued += 1;
-            self.queue.insert((send_at, self.queued), datagram);
+            self.queue.insert((send_at, self.queued), Outbound::Datagram(datagram));
         }
         self.stats.repairs += r as u64;
         Ok((wire, r as u16))
@@ -262,29 +279,51 @@ impl<E: ErasureCoder> FrameSender<E> {
         self.arena.split().freeze()
     }
 
-    /// The next datagram due by `now`.
-    pub fn poll_datagram(&mut self, now: u64) -> Option<Bytes> {
+    /// Queues stream bytes behind everything queued: paced in
+    /// [`STREAM_CHUNK`] pieces at the measured rate, or all at once without one.
+    fn queue_stream(&mut self, window: WindowId, bytes: Bytes, now: u64) {
+        let mut at = now.max(self.pace_free);
+        let pacing = self.pacing_rate();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let piece = match pacing {
+                Some(_) => bytes.slice(offset..(offset + STREAM_CHUNK).min(bytes.len())),
+                None => bytes.slice(offset..),
+            };
+            offset += piece.len();
+            self.queued += 1;
+            let len = piece.len() as u64;
+            self.queue.insert((at, self.queued), Outbound::Stream(StreamWrite { window, bytes: piece }));
+            if let Some(rate) = pacing {
+                at += len * 1_000_000 / rate.max(1);
+            }
+        }
+        self.pace_free = at;
+    }
+
+    /// The next datagram or stream piece due by `now`.
+    pub fn poll(&mut self, now: u64) -> Option<Outbound> {
         let (&key, _) = self.queue.first_key_value().filter(|((at, _), _)| *at <= now)?;
         self.queue.remove(&key)
     }
 
-    /// When the next queued datagram is due.
-    pub fn next_datagram_at(&self) -> Option<u64> {
+    /// When the next queued item is due.
+    pub fn next_send_at(&self) -> Option<u64> {
         self.queue.first_key_value().map(|((at, _), _)| *at)
     }
 
-    fn resend(&mut self, window: WindowId, seq: u64, writes: &mut Vec<StreamWrite>) -> bool {
+    fn resend(&mut self, window: WindowId, seq: u64, now: u64) -> bool {
         let Some(object) =
             self.windows.get_mut(&window).and_then(|w| w.unacked.iter_mut().find(|s| s.seq == seq)).and_then(|s| s.object.take())
         else {
             return false;
         };
         let bytes = self.delimit(&object);
-        writes.push(StreamWrite { window, bytes });
+        self.queue_stream(window, bytes, now);
         true
     }
 
-    pub fn on_feedback(&mut self, feedback: TransportFeedback, writes: &mut Vec<StreamWrite>) {
+    pub fn on_feedback(&mut self, feedback: TransportFeedback, now: u64) {
         match feedback {
             TransportFeedback::Received { window, seq } => {
                 if let Some(s) = self.windows.get_mut(&window).and_then(|w| w.unacked.iter_mut().find(|s| s.seq == seq)) {
@@ -294,24 +333,66 @@ impl<E: ErasureCoder> FrameSender<E> {
             }
             TransportFeedback::Delivered { window, seq, datagrams, bytes, span_us } => {
                 if let Some(s) = self.windows.get(&window).and_then(|w| w.unacked.iter().find(|s| s.seq == seq)) {
-                    self.rate.on_train(datagrams, bytes.into(), span_us, s.sent_rate);
+                    self.rate.on_train(datagrams, bytes.into(), span_us, s.sent_rate, now);
                 }
             }
             TransportFeedback::Nack { window, seq } => {
-                if self.resend(window, seq, writes) {
+                if self.resend(window, seq, now) {
                     self.stats.nack_resends += 1;
                 }
             }
         }
     }
 
-    /// The viewer decoded frames of `window` up to `seq`.
-    pub fn on_ack(&mut self, window: WindowId, seq: u64) {
-        if let Some(w) = self.windows.get_mut(&window) {
-            while w.unacked.front().is_some_and(|s| s.seq <= seq) {
-                w.unacked.pop_front();
+    /// The viewer decoded frames of `window` up to `seq` (at `now`).
+    pub fn on_ack(&mut self, window: WindowId, seq: u64, now: u64) {
+        let Some(w) = self.windows.get_mut(&window) else { return };
+        while let Some(s) = w.unacked.pop_front_if(|s| s.seq <= seq) {
+            self.acks.on_ack(now, s.bytes as u64);
+            if s.seq == seq && self.min_rtt_us != u64::MAX {
+                if self.lateness.len() == LATE_FRAMES {
+                    self.lateness.pop_front();
+                }
+                self.lateness.push_back(now.saturating_sub(s.at).saturating_sub(self.min_rtt_us));
             }
         }
+        if self.late()
+            && let Some(rate) = self.acks.rate()
+        {
+            self.late_rate = Some((now, rate));
+        }
+        if self.late_rate.is_some_and(|(at, _)| at + crate::rate::TRAIN_WINDOW_US < now) {
+            self.late_rate = None;
+        }
+    }
+
+    /// Whether each of the last [`LATE_FRAMES`] frames was acknowledged more
+    /// than [`LATE_US`] after a round trip.
+    pub fn late(&self) -> bool {
+        self.lateness.len() == LATE_FRAMES && self.lateness.iter().all(|&l| l > LATE_US)
+    }
+
+    /// The delivery rate for the codec choice: frame trains', or the
+    /// acknowledgement rate measured while frames were late (the bottleneck
+    /// had a queue), which small frames can give; that one is kept for
+    /// [`crate::rate::TRAIN_WINDOW_US`], so lossy frames stay sized to the path
+    /// once the queue drains.
+    pub fn path_rate(&self) -> Option<u64> {
+        let acks = self.late_rate.map(|(_, r)| r);
+        match (self.rate.rate(), acks) {
+            (Some(t), Some(a)) => Some(t.min(a)),
+            (t, a) => t.or(a),
+        }
+    }
+
+    /// Bytes in flight beyond what the path itself holds (rate x min RTT):
+    /// waiting at the bottleneck, as far as the estimate tells.
+    pub fn queued(&self) -> u64 {
+        let held = match (self.path_rate(), self.min_rtt_us) {
+            (Some(r), rtt) if rtt != u64::MAX => r * rtt / 1_000_000,
+            _ => return 0,
+        };
+        self.in_flight().saturating_sub(held)
     }
 
     fn timeout(path: &PathStats) -> u64 {
@@ -320,7 +401,7 @@ impl<E: ErasureCoder> FrameSender<E> {
 
     /// Resends frames sent as datagrams that nothing has acknowledged in two
     /// round trips (every symbol lost, NACK included).
-    pub fn on_timer(&mut self, now: u64, path: &PathStats, writes: &mut Vec<StreamWrite>) {
+    pub fn on_timer(&mut self, now: u64, path: &PathStats) {
         let timeout = Self::timeout(path);
         let due: Vec<(WindowId, u64)> = self
             .windows
@@ -328,7 +409,7 @@ impl<E: ErasureCoder> FrameSender<E> {
             .flat_map(|(&w, state)| state.unacked.iter().filter(|s| s.object.is_some() && s.at + timeout <= now).map(move |s| (w, s.seq)))
             .collect();
         for (window, seq) in due {
-            if self.resend(window, seq, writes) {
+            if self.resend(window, seq, now) {
                 self.stats.timeout_resends += 1;
             }
         }
@@ -352,7 +433,10 @@ impl<E: ErasureCoder> FrameSender<E> {
     /// The most bytes to have in flight: the congestion window, and what the
     /// measured delivery rate carries in a round trip.
     pub fn flow_limit(&self, path: &PathStats) -> u64 {
-        let cap = (self.min_rtt_us != u64::MAX && self.config.rate_control).then(|| self.rate.inflight_cap(self.min_rtt_us)).flatten();
+        let cap = self
+            .path_rate()
+            .filter(|_| self.min_rtt_us != u64::MAX && self.config.rate_control)
+            .map(|r| (r as f64 * self.min_rtt_us as f64 / 1e6 * crate::INFLIGHT_GAIN) as u64);
         cap.map_or(path.cwnd, |c| c.min(path.cwnd))
     }
 }

@@ -3,7 +3,7 @@
 //! [`vp::ViewerMessage`]s) and a platform's [`Presenter`], [`Speaker`] and UI
 //! events. No decisions here.
 
-use pw_frame::Decompressor;
+use pw_frame::{Decompressor, VideoCodec};
 use pw_proto::vp;
 use pw_viewer_sdk::{Effect, Presenter, Speaker, UiEvent, Viewer, ViewerError};
 use tokio::sync::mpsc;
@@ -24,8 +24,8 @@ pub struct HostChannels {
 }
 
 /// Runs until the host connection closes (an error) or the UI goes away (Ok).
-pub async fn run<D, P, S>(
-    mut viewer: Viewer<D>,
+pub async fn run<D, V, P, S>(
+    mut viewer: Viewer<D, V>,
     name: &str,
     host: HostChannels,
     mut ui: mpsc::UnboundedReceiver<UiEvent>,
@@ -34,6 +34,7 @@ pub async fn run<D, P, S>(
 ) -> Result<(), ShellError>
 where
     D: Decompressor,
+    V: VideoCodec,
     P: Presenter,
     S: Speaker,
 {

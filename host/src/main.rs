@@ -31,6 +31,13 @@ struct Args {
     /// it (off: the congestion window alone, for comparison).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     rate_control: String,
+    /// How windows are coded: lossless, switching to H.264 while the path is
+    /// too slow (auto); lossless only (zstd); or H.264 always (h264).
+    #[arg(long, default_value = "auto", value_parser = ["auto", "zstd", "h264"])]
+    codec: String,
+    /// The QP lossy frames start from (0-51, lower is finer).
+    #[arg(long, default_value_t = 22)]
+    h264_qp: u32,
 }
 
 #[tokio::main]
@@ -52,7 +59,14 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), "host ready");
     tokio::spawn(accept_apps);
     tokio::spawn(viewers.accept);
+    let mode = match args.codec.as_str() {
+        "zstd" => pw_session::CodecMode::Lossless,
+        "h264" => pw_session::CodecMode::Lossy,
+        _ => pw_session::CodecMode::Auto,
+    };
+    let video = pw_codec_ffmpeg::FfmpegH264 { qp: args.h264_qp, device: None };
     let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(args.zstd_level)?, apps.shared_memory())
+        .with_video(video, mode)
         .with_audio(pw_codec_opus::Opus);
     pw_session_shell::run(session, events, apps, viewers.server).await;
     Ok(())

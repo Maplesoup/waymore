@@ -20,11 +20,14 @@ pub const SENDER_LIMITED: f64 = 0.8;
 /// The estimate is the fastest of this many recent trains: a queue or a
 /// competing flow can only spread a train out.
 const SAMPLES: usize = 8;
+/// Train samples count this long: small frames make no trains, so without
+/// expiry one early low sample would cap a path for good.
+pub const TRAIN_WINDOW_US: u64 = 10_000_000;
 
 #[derive(Debug, Default, Clone)]
 pub struct TrainRate {
-    /// Recent train rates, bytes per second, newest last.
-    samples: VecDeque<u64>,
+    /// Recent train rates (when, bytes per second), newest last.
+    samples: VecDeque<(u64, u64)>,
 }
 
 impl TrainRate {
@@ -32,7 +35,8 @@ impl TrainRate {
     /// `span_us`, sent at about `sent_rate` bytes per second. A train about as
     /// fast as it was sent only raises the estimate; one clearly slower
     /// measured the bottleneck. With no estimate there are no limits.
-    pub fn on_train(&mut self, datagrams: u32, bytes: u64, span_us: u32, sent_rate: u64) {
+    pub fn on_train(&mut self, datagrams: u32, bytes: u64, span_us: u32, sent_rate: u64, now: u64) {
+        self.expire(now);
         if datagrams < MIN_TRAIN_DATAGRAMS || span_us < MIN_TRAIN_SPAN_US {
             return;
         }
@@ -44,12 +48,19 @@ impl TrainRate {
         if self.samples.len() == SAMPLES {
             self.samples.pop_front();
         }
-        self.samples.push_back(rate);
+        self.samples.push_back((now, rate));
     }
 
-    /// Bytes per second, once a train has measured the path.
+    /// Forgets samples older than [`TRAIN_WINDOW_US`].
+    pub fn expire(&mut self, now: u64) {
+        while self.samples.front().is_some_and(|(at, _)| at + TRAIN_WINDOW_US < now) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Bytes per second, while a train's measurement counts.
     pub fn rate(&self) -> Option<u64> {
-        self.samples.iter().copied().max()
+        self.samples.iter().map(|(_, r)| *r).max()
     }
 
     pub fn pacing_rate(&self) -> Option<u64> {
@@ -59,5 +70,43 @@ impl TrainRate {
     /// The most bytes to keep in flight on a path with this minimum RTT.
     pub fn inflight_cap(&self, min_rtt_us: u64) -> Option<u64> {
         self.rate().map(|r| (r as f64 * min_rtt_us as f64 / 1e6 * INFLIGHT_GAIN) as u64)
+    }
+}
+
+/// Acknowledgements are remembered this long, and measured over at least
+/// [`ACK_MIN_SPAN_US`]: they arrive bunched (decoding, the queue releasing),
+/// so a short span overstates the rate.
+const ACK_WINDOW_US: u64 = 1_000_000;
+const ACK_MIN_SPAN_US: u64 = 250_000;
+
+/// The rate frames are acknowledged at. While frames arrive late the
+/// bottleneck has a queue, so acknowledgements come at its service rate: a
+/// delivery-rate measurement that small frames (too short for a train) can
+/// give. Only for the codec choice, and only while frames are late: as an
+/// in-flight cap it spirals down (docs/design/transport.md, finding 4).
+#[derive(Debug, Default, Clone)]
+pub struct AckRate {
+    /// (when, bytes) of recent acknowledged frames, oldest first.
+    recent: VecDeque<(u64, u64)>,
+}
+
+impl AckRate {
+    pub fn on_ack(&mut self, now: u64, bytes: u64) {
+        while self.recent.front().is_some_and(|(at, _)| at + ACK_WINDOW_US < now) {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((now, bytes));
+    }
+
+    /// Bytes per second over the remembered acknowledgements (the first's
+    /// bytes left before the span began), once they span enough time.
+    pub fn rate(&self) -> Option<u64> {
+        let (first, last) = (self.recent.front()?, self.recent.back()?);
+        let span = last.0.saturating_sub(first.0);
+        if self.recent.len() < 4 || span < ACK_MIN_SPAN_US {
+            return None;
+        }
+        let bytes: u64 = self.recent.iter().skip(1).map(|(_, b)| b).sum();
+        Some(bytes * 1_000_000 / span)
     }
 }

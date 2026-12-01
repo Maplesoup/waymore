@@ -13,10 +13,10 @@ use std::{
 use bytes::Bytes;
 use pw_proto::{Deframer, Message, vp};
 use pw_session::{
-    Event, ViewerId,
+    Event, PathNow, ViewerId,
     ports::{EventSink, ViewerPort},
 };
-use pw_transport::{ErasureCoder, FrameSender, PathStats, SenderConfig, StreamWrite};
+use pw_transport::{ErasureCoder, FrameSender, Outbound, PathStats, SenderConfig};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::{io::AsyncReadExt, sync::mpsc};
 
@@ -322,25 +322,31 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
     let mut frames: BTreeMap<vp::WindowId, quinn::SendStream> = BTreeMap::new();
     // One buffer for every control message: nothing allocated per message.
     let mut out = Vec::new();
-    let mut writes: Vec<StreamWrite> = Vec::new();
     let mut flow_open = true;
+    let mut reported = PathNow::default();
     loop {
         let path = path_stats(&conn);
-        let wake = [sender.next_datagram_at(), sender.next_timer(&path)].into_iter().flatten().min();
+        let wake = [sender.next_send_at(), sender.next_timer(&path)].into_iter().flatten().min();
         let wake_at = epoch + std::time::Duration::from_micros(wake.unwrap_or(0));
         let ok = tokio::select! {
             next = rx.recv() => match next {
                 None => break,
                 Some(Outgoing::Msg(vp::HostMessage::Frame(frame))) => {
                     let (window, seq) = (frame.window, frame.seq);
-                    let key = matches!(frame.update, vp::Update::Keyframe { .. });
+                                        let key = matches!(frame.update, vp::Update::Keyframe { .. } | vp::Update::Lossy { key: true, .. });
+                    let kind = match &frame.update {
+                        vp::Update::Keyframe { .. } => "key",
+                        vp::Update::Delta(_) => "delta",
+                        vp::Update::Lossy { .. } => "lossy",
+                        vp::Update::Refresh { .. } => "band",
+                    };
                     let object = Bytes::from(vp::HostMessage::Frame(frame).encode());
-                                        let bytes = object.len();
-                    if let Err(e) = sender.send_frame(window, seq, key, object, now(), &path, &mut writes) {
+                    let bytes = object.len();
+                    if let Err(e) = sender.send_frame(window, seq, key, object, now(), &path) {
                         tracing::warn!(viewer = viewer.0, window, seq, error = %e, "frame not sent");
                     }
                     tracing::debug!(
-                        window, seq, bytes, in_flight = sender.in_flight(), limit = sender.flow_limit(&path), rate = sender.delivery_rate(),
+                                                window, seq, kind, bytes, in_flight = sender.in_flight(), limit = sender.flow_limit(&path), rate = sender.path_rate(), late = sender.late(),
                         cwnd = path.cwnd, rtt_us = path.rtt_us, fec = sender.using_fec(), "frame sent"
                     );
                     true
@@ -357,11 +363,11 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
                     control.write_all(&out).await.is_ok()
                 }
                 Some(Outgoing::Feedback(f)) => {
-                    sender.on_feedback(f, &mut writes);
+                    sender.on_feedback(f, now());
                     true
                 }
-                                Some(Outgoing::Ack { window, seq }) => {
-                    sender.on_ack(window, seq);
+                Some(Outgoing::Ack { window, seq }) => {
+                    sender.on_ack(window, seq, now());
                     tracing::trace!(window, seq, in_flight = sender.in_flight(), "ack");
                     true
                 }
@@ -371,29 +377,39 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
                 }
             },
             _ = tokio::time::sleep_until(wake_at), if wake.is_some() => {
-                sender.on_timer(now(), &path, &mut writes);
+                sender.on_timer(now(), &path);
                 true
             }
         };
         if !ok {
             break;
         }
-        while let Some(datagram) = sender.poll_datagram(now()) {
-            // Fails only when the path can't take datagrams: the frame is then
-            // resent on the stream after its timeout.
-            let _ = conn.send_datagram(datagram);
-        }
-        for w in writes.drain(..) {
-            let stream = match frames.entry(w.window) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => match conn.open_uni().await {
-                    Ok(s) => e.insert(s),
-                    Err(_) => return None,
-                },
-            };
-            if stream.write_all(&w.bytes).await.is_err() {
-                return None;
+        while let Some(next) = sender.poll(now()) {
+            match next {
+                // Fails only when the path can't take datagrams: the frame is
+                // then resent on the stream after its timeout.
+                Outbound::Datagram(datagram) => {
+                    let _ = conn.send_datagram(datagram);
+                }
+                Outbound::Stream(w) => {
+                    let stream = match frames.entry(w.window) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => match conn.open_uni().await {
+                            Ok(s) => e.insert(s),
+                            Err(_) => return None,
+                        },
+                    };
+                    if stream.write_all(&w.bytes).await.is_err() {
+                        return None;
+                    }
+                }
             }
+        }
+        // What the codec choice needs to know, when it changes.
+        let report = PathNow { rate: sender.path_rate(), queued: sender.queued(), late: sender.late() };
+        if report != reported {
+            reported = report;
+            sink.push(Event::ViewerPath { viewer, path: report });
         }
         let in_flight = sender.in_flight();
         let open = in_flight == 0 || in_flight <= sender.flow_limit(&path_stats(&conn));

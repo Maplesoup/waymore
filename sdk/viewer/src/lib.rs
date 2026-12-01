@@ -23,7 +23,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 pub use pw_a11y::{Tree as A11yTree, TreeError};
-use pw_frame::{Decompressor, FrameError, apply_delta, apply_delta_into};
+use pw_frame::{Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, video};
 use pw_proto::{
     VERSION,
     common::{A11yAction, A11yUpdate, InputEvent},
@@ -105,6 +105,8 @@ pub enum ViewerError {
     Frame { window: WindowId, seq: u64, error: FrameError },
     #[error("accessibility tree of window {window}: {error}")]
     A11y { window: WindowId, error: TreeError },
+    #[error("frame {seq} of window {window}: {error}")]
+    Video { window: WindowId, seq: u64, error: VideoError },
 }
 
 /// Something the user did, for the shell to pass on (sent by a platform adapter).
@@ -194,7 +196,23 @@ impl Speaker for NoSpeaker {
     fn packet(&mut self, _: vp::AudioPacket) {}
 }
 
-pub struct Viewer<D> {
+/// A window's lossy-mode state: its decoder, and while lossy, the last
+/// lossless picture (refresh bands patch it; deltas are against it).
+struct WindowVideo<Dec> {
+    decoder: Option<(Dec, u32, u32)>,
+    lossless: Option<Vec<u8>>,
+    decoded: Vec<u8>,
+}
+
+impl<Dec> Default for WindowVideo<Dec> {
+    fn default() -> Self {
+        Self { decoder: None, lossless: None, decoded: Vec::new() }
+    }
+}
+
+pub struct Viewer<D, V: VideoCodec = NoVideo> {
+    video_codec: V,
+    video: BTreeMap<WindowId, WindowVideo<V::Decoder>>,
     welcomed: bool,
     windows: BTreeMap<WindowId, RemoteWindow>,
     early: BTreeMap<WindowId, Vec<vp::Frame>>,
@@ -233,6 +251,33 @@ impl Pictures {
         self.retired.push(picture);
     }
 
+    /// A buffer for a picture whose old contents don't matter: the current
+    /// picture's if the presenter let go of it, else a spare.
+    fn reuse(&mut self, current: Option<Picture>) -> Arc<Vec<u8>> {
+        match current {
+            Some(p) if Arc::strong_count(&p.pixels) == 1 => p.pixels,
+            Some(p) => {
+                self.retire(p.pixels);
+                self.spare()
+            }
+            None => self.spare(),
+        }
+    }
+
+    /// An unshared buffer holding `pixels`' contents (copied if the presenter
+    /// still holds them).
+    fn writable(&mut self, pixels: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        if Arc::strong_count(&pixels) == 1 {
+            return pixels;
+        }
+        let mut next = self.spare();
+        let buf = Arc::get_mut(&mut next).expect("unshared");
+        buf.clear();
+        buf.extend_from_slice(&pixels);
+        self.retire(pixels);
+        next
+    }
+
     /// An unshared buffer for the next picture (reused if one has come back).
     fn spare(&mut self) -> Arc<Vec<u8>> {
         let mut i = 0;
@@ -251,8 +296,18 @@ impl Pictures {
 }
 
 impl<D: Decompressor> Viewer<D> {
+    /// A viewer for lossless frames only.
     pub fn new(decompressor: D) -> Self {
+        Viewer::with_video(decompressor, NoVideo)
+    }
+}
+
+impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
+    /// A viewer that also decodes lossy frames with `video`.
+    pub fn with_video(decompressor: D, video: V) -> Self {
         Self {
+            video_codec: video,
+            video: BTreeMap::new(),
             welcomed: false,
             windows: BTreeMap::new(),
             early: BTreeMap::new(),
@@ -306,6 +361,7 @@ impl<D: Decompressor> Viewer<D> {
             }
             HostMessage::WindowRemoved { window } => {
                 self.early.remove(&window);
+                self.video.remove(&window);
                 if self.windows.remove(&window).is_some() {
                     out.push(Effect::WindowRemoved(window));
                 }
@@ -418,63 +474,106 @@ impl<D: Decompressor> Viewer<D> {
     }
 
     fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
-        let window = self.windows.get_mut(&frame.window).expect("caller checked");
+        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, .. } = self;
+        let window = windows.get_mut(&frame.window).expect("caller checked");
         let expected = window.picture.as_ref().map_or(1, |p| p.seq + 1);
         if frame.seq != expected {
             return Err(ViewerError::OutOfOrder { window: frame.window, got: frame.seq, expected });
         }
         let err = |error| ViewerError::Frame { window: frame.window, seq: frame.seq, error };
-        let len = frame.width as usize * frame.height as usize * frame.format.bytes_per_pixel();
-        let same_size = |p: &Picture| (p.width, p.height) == (frame.width, frame.height);
+        let verr = |error| ViewerError::Video { window: frame.window, seq: frame.seq, error };
+        let (width, height) = (frame.width, frame.height);
+        let stride = width as usize * frame.format.bytes_per_pixel();
+        let len = stride * height as usize;
+        let same_size = |p: &Picture| (p.width, p.height) == (width, height);
+        let state = video.entry(frame.window).or_default();
+        let prev = window.picture.take();
         let pixels = match frame.update {
             Update::Keyframe { compression, pixels: data } => {
-                // Reuse the current picture's buffer if the presenter let go of it.
-                let mut target = match window.picture.take() {
-                    Some(p) if Arc::strong_count(&p.pixels) == 1 => p.pixels,
-                    Some(p) => {
-                        self.pictures.retire(p.pixels);
-                        self.pictures.spare()
-                    }
-                    None => self.pictures.spare(),
-                };
+                state.lossless = None;
+                let mut target = pictures.reuse(prev);
                 let buf = Arc::get_mut(&mut target).expect("unshared");
                 buf.resize(len, 0);
-                self.decompressor.decompress_into(compression, &data, buf).map_err(err)?;
+                decompressor.decompress_into(compression, &data, buf).map_err(err)?;
                 target
             }
             Update::Delta(d) => {
-                let Some(prev) = window.picture.take().filter(same_size) else {
-                    return Err(err(FrameError::NoReference));
-                };
                 let changed: usize = d.rows.iter().map(|r| (r.last.saturating_sub(r.first) + 1) as usize).sum();
-                let stride = frame.width as usize * frame.format.bytes_per_pixel();
-                self.xor.resize(changed * stride, 0);
-                self.decompressor.decompress_into(d.compression, &d.data, &mut self.xor).map_err(err)?;
-                let mut pixels = prev.pixels;
-                match Arc::get_mut(&mut pixels) {
-                    Some(current) => {
-                        apply_delta(current, &mut self.scratch, frame.width, frame.height, &d.zones, &d.rows, &self.xor).map_err(err)?;
-                        pixels
-                    }
-                    None => {
-                        let mut next = self.pictures.spare();
-                        let buf = Arc::get_mut(&mut next).expect("unshared");
-                        buf.resize(len, 0);
-                        apply_delta_into(&pixels, buf, frame.width, frame.height, &d.zones, &d.rows, &self.xor).map_err(err)?;
-                        self.pictures.retire(pixels);
-                        next
+                xor.resize(changed * stride, 0);
+                decompressor.decompress_into(d.compression, &d.data, xor).map_err(err)?;
+                if let Some(mut lossless) = state.lossless.take().filter(|l| l.len() == len) {
+                    // Lossless again: the delta is against the picture kept through lossy mode.
+                    apply_delta(&mut lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                    let mut target = pictures.reuse(prev);
+                    let buf = Arc::get_mut(&mut target).expect("unshared");
+                    buf.clear();
+                    buf.extend_from_slice(&lossless);
+                    target
+                } else {
+                    let Some(prev) = prev.filter(same_size) else {
+                        return Err(err(FrameError::NoReference));
+                    };
+                    let mut pixels = prev.pixels;
+                    match Arc::get_mut(&mut pixels) {
+                        Some(current) => {
+                            apply_delta(current, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                            pixels
+                        }
+                        None => {
+                            let mut next = pictures.spare();
+                            let buf = Arc::get_mut(&mut next).expect("unshared");
+                            buf.resize(len, 0);
+                            apply_delta_into(&pixels, buf, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                            pictures.retire(pixels);
+                            next
+                        }
                     }
                 }
             }
+            Update::Lossy { key, ring, data } => {
+                // Entering lossy mode: keep the lossless picture for the refresh.
+                if state.lossless.is_none()
+                    && let Some(p) = prev.as_ref().filter(|p| same_size(p))
+                {
+                    state.lossless = Some(p.pixels.to_vec());
+                }
+                if !matches!(&state.decoder, Some((_, w, h)) if (*w, *h) == (width, height)) {
+                    if !key {
+                        return Err(err(FrameError::NoReference));
+                    }
+                    state.decoder = Some((video_codec.decoder(width, height).map_err(verr)?, width, height));
+                }
+                let (decoder, _, _) = state.decoder.as_mut().expect("made above");
+                decoder.decode(&data, &mut state.decoded).map_err(verr)?;
+                if state.decoded.len() != len {
+                    return Err(err(FrameError::WrongSize { got: state.decoded.len(), expected: len }));
+                }
+                let mut target = pictures.reuse(prev);
+                let buf = Arc::get_mut(&mut target).expect("unshared");
+                buf.resize(len, 0);
+                video::unpack(&ring, &state.decoded, stride, buf);
+                target
+            }
+            Update::Refresh { first, last, delta: d } => {
+                let (Some(lossless), Some(prev)) = (state.lossless.as_mut().filter(|l| l.len() == len), prev.filter(same_size)) else {
+                    return Err(err(FrameError::NoReference));
+                };
+                let changed: usize = d.rows.iter().map(|r| (r.last.saturating_sub(r.first) + 1) as usize).sum();
+                xor.resize(changed * stride, 0);
+                decompressor.decompress_into(d.compression, &d.data, xor).map_err(err)?;
+                apply_delta(lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                // The lossy picture, with the band's rows made lossless.
+                let mut target = pictures.writable(prev.pixels);
+                let buf = Arc::get_mut(&mut target).expect("unshared");
+                let rows = first as usize * stride..(last as usize + 1) * stride;
+                buf[rows.clone()].copy_from_slice(&lossless[rows]);
+                if last + 1 == height {
+                    state.lossless = None;
+                }
+                target
+            }
         };
-        window.picture = Some(Picture {
-            width: frame.width,
-            height: frame.height,
-            scale: frame.scale,
-            seq: frame.seq,
-            input_seq: frame.input_seq,
-            pixels,
-        });
+        window.picture = Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels });
         out.push(Effect::Send(ViewerMessage::FrameAck { window: frame.window, seq: frame.seq }));
         out.push(Effect::Present(frame.window));
         Ok(())
@@ -509,6 +608,57 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         v
+    }
+
+    #[test]
+    fn lossy_frames_then_a_banded_refresh_end_with_the_exact_picture() {
+        use pw_encode::{CodecMode, PathNow, REFRESH_DELAY_US, WindowEncoder};
+        use pw_frame::{FakeVideo, Pixels};
+        let picture = |rows: &[u8]| Pixels::update(None, 4, rows.len() as u32, |_, _| true, |y, row| row.fill(rows[y]));
+        let slow = PathNow { rate: Some(100), queued: 0, late: true };
+        let mut enc = WindowEncoder::default();
+        let mut v = Viewer::with_video(Uncompressed, FakeVideo);
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded { window: 7, title: "t".into(), width: 4, height: 40 }).unwrap();
+        let mut seq = 0;
+        let mut send = |v: &mut Viewer<Uncompressed, FakeVideo>, update: Update| {
+            seq += 1;
+            v.handle(HostMessage::Frame(vp::Frame {
+                window: 7,
+                seq,
+                width: 4,
+                height: 40,
+                scale: 1.0,
+                format: PixelFormat::Bgrx8888,
+                input_seq: 0,
+                pts_us: 0,
+                update,
+            }))
+            .unwrap();
+        };
+        let shown = |v: &Viewer<Uncompressed, FakeVideo>| v.window(7).unwrap().picture.as_ref().unwrap().pixels.to_vec();
+        let first: Vec<u8> = (0..40).map(|i| i * 3).collect();
+        send(&mut v, enc.encode_for(&picture(&first), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), 0));
+        assert_eq!(shown(&v), picture(&first).to_packed());
+        // Scrolled by 5 rows with new ones below: too much for the path, so lossy.
+        let scrolled: Vec<u8> = (5..45).map(|i| i * 3 + 1).collect();
+        let update = enc.encode_for(&picture(&scrolled), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &slow, 1);
+        assert!(matches!(update, Update::Lossy { .. }));
+        send(&mut v, update);
+        assert_ne!(shown(&v), picture(&scrolled).to_packed(), "lossy is approximate");
+        let mut now = 1 + REFRESH_DELAY_US;
+        let mut bands = 0;
+        while let Some(update) = enc.refresh(&mut Uncompressed, &slow, now) {
+            send(&mut v, update);
+            bands += 1;
+            now += pw_encode::REFRESH_DRAIN_US;
+        }
+        assert!(bands > 1, "the refresh went in bands");
+        assert_eq!(shown(&v), picture(&scrolled).to_packed(), "the refresh ends with the exact picture");
+        // And lossless deltas follow on from it.
+        let next: Vec<u8> = (5..45).map(|i| i * 3 + 2).collect();
+        send(&mut v, enc.encode_for(&picture(&next), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), now));
+        assert_eq!(shown(&v), picture(&next).to_packed());
     }
 
     #[test]

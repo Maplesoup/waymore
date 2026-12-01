@@ -24,6 +24,10 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The FFmpeg bindings (adapters/codec-ffmpeg) are WTFPL, a permissive free
+# licence; allowed for that crate alone. FFmpeg itself is the system's
+# library, linked dynamically (docs/design/licensing-fonts-and-codecs.md).
+exceptions = [{ allow = ["WTFPL"], crate = "ffmpeg-sys-next" }]
 
 [bans]
 multiple-versions = "allow"

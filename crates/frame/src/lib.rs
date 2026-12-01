@@ -5,19 +5,23 @@
 //! rows that stayed), and sends only rows that differ from their reference,
 //! XORed with it (VP `Delta`). The viewer rebuilds the picture from the same
 //! description. Compression is a port ([`Compressor`], [`Decompressor`]):
-//! zstd is an adapter.
+//! zstd is an adapter. Lossy pictures (H.264, while a path is too slow for
+//! lossless frames) go through the video ports in [`video`], with scrolling
+//! regions laid out as a ring.
 //!
 //! Pure: no I/O, clocks or randomness, and deterministic (no hash-ordered
 //! collections), so the same pictures always give the same bytes.
 
 mod pixels;
 mod pool;
+pub mod video;
 
 use std::collections::BTreeMap;
 
 pub use pixels::{BAND_ROWS, Change, Pixels};
 pub use pool::BufferPool;
 use pw_proto::vp::{Compression, RowRun, Zone};
+pub use video::{FakeVideo, NoVideo, VideoCodec, VideoDecoder, VideoEncoder, VideoError};
 
 /// Why a frame update couldn't be applied.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

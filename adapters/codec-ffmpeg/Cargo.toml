@@ -1,0 +1,19 @@
+[package]
+name = "pw-codec-ffmpeg"
+description = "The video codec port on the system's FFmpeg: VA-API H.264 encoding (host), VA-API decoding with libavcodec's as the fallback (viewer)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-frame.workspace = true
+tracing.workspace = true
+
+[dependencies.ffmpeg-sys-next]
+version = "9.1"
+default-features = false
+features = ["avcodec", "swscale"]
+
+[lints]
+workspace = true

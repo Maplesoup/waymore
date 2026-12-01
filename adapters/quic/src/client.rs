@@ -75,7 +75,9 @@ pub async fn connect<E: ErasureCoder + Send + 'static>(
 enum FramesIn {
     /// A symbol, its datagram's length, and when it arrived.
     Symbol(vp::FrameSymbol, usize, u64),
-    Frame(vp::Frame),
+    /// A frame, and if it came on a stream, its size and the spread of its
+    /// arrival (microseconds from its first bytes to its last).
+    Frame(vp::Frame, Option<(usize, u64)>),
     WindowRemoved(vp::WindowId),
 }
 
@@ -169,9 +171,12 @@ async fn frames<E: ErasureCoder>(
                     Ok(None) => {}
                     Err(e) => tracing::debug!(error = %e, "frame symbol"),
                 },
-                Some(FramesIn::Frame(f)) if removed.contains(&f.window) => {}
-                                Some(FramesIn::Frame(f)) => {
-                    tracing::debug!(window = f.window, seq = f.seq, "frame on the stream");
+                Some(FramesIn::Frame(f, _)) if removed.contains(&f.window) => {}
+                Some(FramesIn::Frame(f, spread)) => {
+                    tracing::debug!(window = f.window, seq = f.seq, ?spread, "frame on the stream");
+                    if let Some((bytes, span_us)) = spread {
+                        receiver.stream_train(f.window, f.seq, bytes, span_us, &mut fb);
+                    }
                     receiver.on_frame(f.window, f.seq, f, &mut ready, &mut fb)
                 }
                 Some(FramesIn::WindowRemoved(w)) => {
@@ -233,16 +238,25 @@ fn send_input_datagrams(conn: &quinn::Connection, input: &vp::Input) {
 /// Reads a stream: frames go to the frames task, other messages straight on.
 async fn read_stream(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<vp::HostMessage>, frames: mpsc::UnboundedSender<FramesIn>) {
     let mut deframer = Deframer::for_message::<vp::HostMessage>();
+    // When the message being read started arriving.
+    let mut started: Option<std::time::Instant> = None;
     loop {
+        let was_empty = deframer.pending() == 0;
         match recv.read_buf(deframer.buffer(64 << 10)).await {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
+        if was_empty {
+            started = Some(std::time::Instant::now());
+        }
         loop {
             match deframer.next_message() {
-                Ok(Some(bytes)) => match vp::HostMessage::decode(bytes) {
+                Ok(Some(bytes)) => match vp::HostMessage::decode(bytes.clone()) {
                     Ok(vp::HostMessage::Frame(f)) => {
-                        let _ = frames.send(FramesIn::Frame(f));
+                        let spread = started.map(|t| (bytes.len(), t.elapsed().as_micros() as u64));
+                        // A message that began in this same read started now.
+                        started = (deframer.pending() > 0).then(std::time::Instant::now);
+                        let _ = frames.send(FramesIn::Frame(f, spread));
                     }
                     Ok(msg) => {
                         if let vp::HostMessage::WindowRemoved { window } = &msg {

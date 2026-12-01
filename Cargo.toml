@@ -21,6 +21,7 @@ members = [
     "adapters/codec-zstd",
     "adapters/codec-opus",
     "adapters/fec-rs",
+    "adapters/codec-ffmpeg",
     "adapters/audio-cpal",
     "adapters/winit-window",
     "lib/ap",
@@ -83,6 +84,7 @@ pw-quic = { path = "adapters/quic" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
 pw-codec-opus = { path = "adapters/codec-opus" }
 pw-fec-rs = { path = "adapters/fec-rs" }
+pw-codec-ffmpeg = { path = "adapters/codec-ffmpeg" }
 pw-audio-cpal = { path = "adapters/audio-cpal" }
 pw-winit-window = { path = "adapters/winit-window" }
 pw-libap = { path = "lib/ap" }

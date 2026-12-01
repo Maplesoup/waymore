@@ -75,7 +75,7 @@ async fn reattach(args: &Args, cert: &[u8], n: u32) -> anyhow::Result<()> {
         }
         let started = Instant::now();
         let mut host = client.connect(args.connect).await?;
-        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1)?);
+        let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
         host.outgoing.send(viewer.hello("pw-probe"))?;
         'attach: loop {
             let msg =
@@ -179,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
         return reattach(&args, &cert, n).await;
     }
     let mut host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
-    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1)?);
+    let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
     host.outgoing.send(viewer.hello("pw-probe"))?;
     // Measure accessibility too: act as a viewer whose screen reader runs.
     host.outgoing.send(viewer.screen_reader(true))?;
@@ -189,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
     let mut a11y_latency = Latency::default();
     let (mut frame_bytes, mut a11y_bytes, mut a11y_updates, mut a11y_reset_bytes) = (0usize, 0usize, 0usize, 0usize);
     let (mut frame_count, mut last_frame, mut gaps) = (0usize, None::<Instant>, Vec::new());
+    let (mut lossy_frames, mut refresh_bands) = (0usize, 0usize);
     let mut window = None;
     let mut typed = 0u32;
     let mut next_key: Option<Instant> = None;
@@ -210,7 +211,12 @@ async fn main() -> anyhow::Result<()> {
             msg = host.incoming.recv() => {
                 let msg = msg.context("the host closed the connection")?;
                 match &msg {
-                                        vp::HostMessage::Frame(_) => {
+                                                            vp::HostMessage::Frame(f) => {
+                        match f.update {
+                            vp::Update::Lossy { .. } => lossy_frames += 1,
+                            vp::Update::Refresh { .. } => refresh_bands += 1,
+                            _ => {}
+                        }
                         frame_bytes += msg.encode().len();
                         frame_count += 1;
                         if let Some(at) = last_frame {
@@ -295,7 +301,7 @@ async fn main() -> anyhow::Result<()> {
                     let secs = start.elapsed().as_secs_f64();
                     let max_gap = gaps.iter().max().copied().unwrap_or_default() as f64 / 1000.0;
                     println!(
-                        "frames {frame_count}: {:.1} fps, {:.0} kbit/s (payload) | gap between frames {} | max {max_gap:.0} ms",
+                                                "frames {frame_count} ({lossy_frames} lossy, {refresh_bands} refresh bands): {:.1} fps, {:.0} kbit/s (payload) | gap between frames {} | max {max_gap:.0} ms",
                         frame_count as f64 / secs,
                         frame_bytes as f64 * 8.0 / secs / 1000.0,
                         percentiles(&mut gaps)

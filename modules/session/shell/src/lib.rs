@@ -3,7 +3,7 @@
 //! and carries out its effects through the ports. No decisions here.
 
 use pw_audio::AudioCodec;
-use pw_frame::Compressor;
+use pw_frame::{Compressor, VideoCodec};
 use pw_session::{
     Effect, Event, Session, SharedMemory,
     ports::{AppPort, EventSink, ViewerPort},
@@ -28,16 +28,36 @@ pub fn channel() -> (Sink, mpsc::UnboundedReceiver<Event>) {
 
 /// Runs until every sink is dropped. Needs tokio's multi-threaded runtime:
 /// encoding runs in place on this task's thread.
-pub async fn run<C, S, Au, A, V>(mut session: Session<C, S, Au>, mut events: mpsc::UnboundedReceiver<Event>, mut apps: A, mut viewers: V)
-where
+pub async fn run<C, S, Au, Vc, A, V>(
+    mut session: Session<C, S, Au, Vc>,
+    mut events: mpsc::UnboundedReceiver<Event>,
+    mut apps: A,
+    mut viewers: V,
+) where
     C: Compressor,
     S: SharedMemory,
     Au: AudioCodec,
+    Vc: VideoCodec,
     A: AppPort,
     V: ViewerPort,
 {
-    while let Some(event) = events.recv().await {
-        let effects = tokio::task::block_in_place(|| session.handle(event));
+    // The session's clock: microseconds since the shell started.
+    let epoch = tokio::time::Instant::now();
+    let now = || epoch.elapsed().as_micros() as u64;
+    let mut wake: Option<u64> = None;
+    loop {
+        let wake_at = epoch + std::time::Duration::from_micros(wake.unwrap_or(0));
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+            _ = tokio::time::sleep_until(wake_at), if wake.is_some() => {
+                wake = None;
+                Event::Wake
+            }
+        };
+        let effects = tokio::task::block_in_place(|| session.handle_at(event, now()));
         for effect in effects {
             match effect {
                 Effect::ToApp(app, msg) => apps.send(app, msg),
@@ -47,6 +67,7 @@ where
                 }
                 Effect::ForgetBuffer(app, buffer) => apps.forget_buffer(app, buffer),
                 Effect::ToViewer(viewer, msg) => viewers.send(viewer, msg),
+                Effect::WakeAt(at) => wake = Some(at),
                 Effect::DatagramToViewer(viewer, datagram) => viewers.send_datagram(viewer, datagram),
                 Effect::CloseViewer(viewer, reason) => {
                     tracing::warn!(viewer = viewer.0, %reason, "closing viewer");

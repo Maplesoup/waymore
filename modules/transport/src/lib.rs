@@ -17,8 +17,8 @@
 //! measure the path's delivery rate ([`TrainRate`]).
 //!
 //! Sans-IO, like quinn-proto: time comes in as microseconds and the path's
-//! state as [`PathStats`]; datagrams leave through [`FrameSender::poll_datagram`]
-//! at their send times. The erasure code is a port ([`ErasureCoder`]);
+//! state as [`PathStats`]; datagrams and stream pieces leave through
+//! [`FrameSender::poll`] at their send times (paced at the measured rate). The erasure code is a port ([`ErasureCoder`]);
 //! [`XorParity`] is a test coder that recovers one lost symbol.
 
 mod fec;
@@ -29,7 +29,7 @@ mod sender;
 pub use fec::{Assembler, INITIAL_LOSS, LOSS_FLOOR, LossEstimate, MAX_FEC_LOSS, RESUME_FEC_LOSS, repair_count};
 pub use rate::{INFLIGHT_GAIN, PACING_GAIN, TrainRate};
 pub use receiver::{FrameReceiver, REORDER_GRACE_US, ReceiverStats, STUCK_AFTER_US, TICK_US};
-pub use sender::{FrameSender, PathStats, SenderConfig, SenderStats, StreamWrite};
+pub use sender::{FrameSender, LATE_FRAMES, LATE_US, Outbound, PathStats, STREAM_CHUNK, SenderConfig, SenderStats, StreamWrite};
 
 /// Largest frame sent as datagrams; bigger ones go on the stream, where FEC
 /// would cost more than it saves.

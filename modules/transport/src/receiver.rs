@@ -15,6 +15,8 @@ use crate::{Assembler, ErasureCoder, FecError};
 pub const STUCK_AFTER_US: u64 = 50_000;
 /// Slack for reordering before a frame proven lost is NACKed.
 pub const REORDER_GRACE_US: u64 = 3_000;
+/// About a QUIC packet's worth of stream data, to count a stream frame's packets.
+const STREAM_PACKET: usize = 1_200;
 /// How often [`FrameReceiver::tick`] wants calling while frames are pending.
 pub const TICK_US: u64 = 2_000;
 
@@ -130,6 +132,25 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
         w.nacked = w.nacked.split_off(&next);
         w.lost_since = w.lost_since.split_off(&next);
         w.trains = w.trains.split_off(&next);
+    }
+
+    /// A frame of `bytes` came on a stream, its bytes arriving over `span_us`:
+    /// a train like a datagram frame's (the bottleneck spreads stream data the
+    /// same way), reported if it's long enough to say anything. Without it a
+    /// path whose frames all go on the stream (congestion loss pauses FEC)
+    /// would never measure its rate.
+    pub fn stream_train(&mut self, window: WindowId, seq: u64, bytes: usize, span_us: u64, feedback: &mut Vec<TransportFeedback>) {
+        let packets = bytes / STREAM_PACKET;
+        if packets < 16 {
+            return;
+        }
+        feedback.push(TransportFeedback::Delivered {
+            window,
+            seq,
+            datagrams: packets as u32,
+            bytes: (bytes - STREAM_PACKET).min(u32::MAX as usize) as u32,
+            span_us: span_us.min(u64::from(u32::MAX)) as u32,
+        });
     }
 
     /// NACKs frames proven lost (after a reordering grace) or stuck.

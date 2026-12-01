@@ -257,10 +257,46 @@ message Frame {
   // When the picture is meant to be seen, on the host's monotonic clock in
   // microseconds (as audio packets); 0: as soon as it arrives.
   uint64 pts_us = 10;
-  oneof update {
+    oneof update {
     Keyframe keyframe = 8;
     Delta delta = 9;
+    LossyFrame lossy = 11;
+    RefreshBand refresh = 12;
   }
+}
+
+// --- Lossy mode (for paths too slow for lossless frames) ---
+//
+// While a window is lossy its pictures are H.264 access units (Annex B,
+// 4:2:0, no B-frames: each decodes at once; odd sizes padded by a pixel and
+// cropped). The viewer keeps the last lossless picture meanwhile: refresh
+// bands are deltas against it, and once the last band is in, the picture is
+// lossless again.
+message LossyFrame {
+  // An IDR picture: decodable without the ones before.
+  bool key = 1;
+  // How the picture's rows are laid out (a scrolling region kept as a ring,
+  // so a scroll replaces rows in place instead of moving them).
+  Ring ring = 2;
+  bytes data = 3;
+}
+
+// Rows first..first+len form a ring rotated by `offset`: display row y in it
+// is picture row first + (y - first + offset) % len. Other rows are in place.
+message Ring {
+  uint32 first = 1;
+  uint32 len = 2;
+  uint32 offset = 3;
+}
+
+// Part of a lossy window's lossless refresh: `delta` applies to the last
+// lossless picture (which stays the reference for the next band or frame),
+// and the viewer shows that picture's rows first..=last over the lossy one.
+// The band that reaches the last row ends the refresh.
+message RefreshBand {
+  uint32 first = 1;
+  uint32 last = 2;
+  Delta delta = 3;
 }
 
 // The whole picture.

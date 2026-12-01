@@ -10,6 +10,9 @@
 //! decode to 48 kHz stereo carrying the signal, and losses conceal.
 //! ErasureCoder: any `recoverable` lost source symbols (r for a real code) are
 //! restored exactly from the rest and the repairs; more fail.
+//! VideoCodec: pictures of even and odd sizes come back close to the
+//! original (PSNR), IDR pictures when asked, predicted pictures after; a real
+//! codec makes an unchanged picture tiny and a raised QP smaller.
 
 use std::{io::Read, os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
@@ -211,6 +214,80 @@ fn erasure_coder_contract<E: ErasureCoder>(coder: &mut E, recoverable: impl Fn(u
             assert!(coder.decode(k, r, size, &mut damaged, &present, &given[..r]).is_err(), "k={k} r={r}: too many lost");
         }
     }
+}
+
+/// PSNR (dB) over B, G and R of two packed BGRX pictures.
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let (mut sum, mut n) = (0u64, 0u64);
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for c in 0..3 {
+            let d = i64::from(pa[c]) - i64::from(pb[c]);
+            sum += (d * d) as u64;
+            n += 1;
+        }
+    }
+    if sum == 0 { f64::INFINITY } else { 10.0 * (255.0f64 * 255.0 / (sum as f64 / n as f64)).log10() }
+}
+
+/// Text-like content: dark background, light glyph-ish strokes, a coloured band.
+fn text_picture(width: u32, height: u32, shift: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let line = (y + shift) / 16;
+            let glyph = !(x / 8 + line * 7).is_multiple_of(5) && (y + shift) % 16 < 12 && (x + y + shift).is_multiple_of(3);
+            let v: u8 = if glyph { 220 } else { 24 };
+            let band = if line.is_multiple_of(4) { 80 } else { 0 };
+            p.extend_from_slice(&[v, v.saturating_add(band), v, 0]);
+        }
+    }
+    p
+}
+
+fn video_codec_contract<V: pw_frame::VideoCodec>(codec: &V, real: bool) {
+    use pw_frame::{VideoDecoder, VideoEncoder};
+    for (w, h) in [(320, 200), (321, 201)] {
+        let mut enc = match codec.encoder(w, h) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping {w}x{h}: {e}");
+                return;
+            }
+        };
+        let mut dec = codec.decoder(w, h).unwrap();
+        let (mut au, mut out) = (Vec::new(), Vec::new());
+        let first = text_picture(w, h, 0);
+        assert!(enc.encode(&first, true, 0, &mut au).unwrap(), "an IDR picture when asked");
+        let key_bytes = au.len();
+        dec.decode(&au, &mut out).unwrap();
+        assert_eq!(out.len(), first.len());
+        let q = psnr(&first, &out);
+        assert!(q > 28.0, "{w}x{h}: PSNR {q:.1} dB");
+        // A picture predicted from it.
+        let second = text_picture(w, h, 3);
+        assert!(!enc.encode(&second, false, 0, &mut au).unwrap(), "a predicted picture");
+        dec.decode(&au, &mut out).unwrap();
+        assert!(psnr(&second, &out) > 28.0);
+        if real {
+            enc.encode(&second, false, 0, &mut au).unwrap();
+            assert!(au.len() < key_bytes / 10, "an unchanged picture is tiny: {} of {key_bytes}", au.len());
+            dec.decode(&au, &mut out).unwrap();
+            enc.encode(&first, true, 20, &mut au).unwrap();
+            assert!(au.len() < key_bytes, "a raised QP makes a smaller IDR picture: {} against {key_bytes}", au.len());
+            dec.decode(&au, &mut out).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_fake_video_codec_meets_the_video_codec_contract() {
+    video_codec_contract(&pw_frame::FakeVideo, false);
+}
+
+/// Needs a VA-API device (skipped, with a note, without one).
+#[test]
+fn the_ffmpeg_adapter_meets_the_video_codec_contract() {
+    video_codec_contract(&pw_codec_ffmpeg::FfmpegH264::default(), true);
 }
 
 #[test]

@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
             let result: anyhow::Result<()> = runtime.block_on(async {
                 let host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
                 let host = pw_viewer_shell::HostChannels { incoming: host.incoming, datagrams: host.datagrams, outgoing: host.outgoing };
-                let viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1)?);
+                let viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
                 pw_viewer_shell::run(viewer, &args.name, host, ui_rx, presenter, speaker).await?;
                 Ok(())
             });

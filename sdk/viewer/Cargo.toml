@@ -13,6 +13,7 @@ pw-a11y.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+pw-encode.workspace = true
 bytes.workspace = true
 
 [lints]
