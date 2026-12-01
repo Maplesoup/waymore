@@ -16,12 +16,35 @@ pub type LocalWindow = u32;
 /// App -> host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppMessage {
-    Hello { version: u32, app_id: String },
-    CreateWindow { window: LocalWindow, title: String, width: u32, height: u32 },
-    SetTitle { window: LocalWindow, title: String },
+    Hello {
+        version: u32,
+        app_id: String,
+    },
+    CreateWindow {
+        window: LocalWindow,
+        title: String,
+        width: u32,
+        height: u32,
+    },
+    SetTitle {
+        window: LocalWindow,
+        title: String,
+    },
     Commit(Commit),
-    DestroyWindow { window: LocalWindow },
+    DestroyWindow {
+        window: LocalWindow,
+    },
+    /// Shares a buffer; its handle travels beside the message (see `schema/ap.proto`).
+    AddBuffer {
+        buffer: BufferId,
+    },
+    RemoveBuffer {
+        buffer: BufferId,
+    },
 }
+
+/// An app's own number for a buffer it shared.
+pub type BufferId = u32;
 
 /// A new picture for a window; regions replace parts of the previous one.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,24 +58,52 @@ pub struct Commit {
     pub input_serial: u64,
 }
 
-/// A rectangle of the buffer and its new pixels, rows packed.
+/// A rectangle of the buffer and its new pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Region {
     pub x: u32,
     pub y: u32,
     pub width: u32,
     pub height: u32,
-    pub pixels: Bytes,
+    pub source: Source,
+}
+
+/// Where a region's pixels are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// In the message, rows packed.
+    Inline(Bytes),
+    /// In a shared buffer: the top-left pixel at `offset` bytes, rows `stride` apart.
+    Shared { buffer: BufferId, offset: u64, stride: u32 },
 }
 
 /// Host -> app.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostMessage {
-    Welcome { version: u32 },
-    Configure { window: LocalWindow, width: u32, height: u32, scale: f64 },
-    FrameDone { window: LocalWindow },
-    Input { window: LocalWindow, serial: u64, event: InputEvent },
-    CloseRequested { window: LocalWindow },
+    Welcome {
+        version: u32,
+    },
+    Configure {
+        window: LocalWindow,
+        width: u32,
+        height: u32,
+        scale: f64,
+    },
+    FrameDone {
+        window: LocalWindow,
+    },
+    Input {
+        window: LocalWindow,
+        serial: u64,
+        event: InputEvent,
+    },
+    CloseRequested {
+        window: LocalWindow,
+    },
+    /// The shared pixels of the window's oldest commit naming any were copied.
+    CommitCopied {
+        window: LocalWindow,
+    },
 }
 
 impl Message for AppMessage {
@@ -71,14 +122,12 @@ impl Message for AppMessage {
                 height: c.height,
                 scale: common::scale(c.scale)?,
                 format: PixelFormat::from_wire(c.format)?,
-                regions: c
-                    .regions
-                    .into_iter()
-                    .map(|r| Region { x: r.x, y: r.y, width: r.width, height: r.height, pixels: r.pixels })
-                    .collect(),
+                regions: c.regions.into_iter().map(Region::from_wire).collect::<Result<_, _>>()?,
                 input_serial: c.input_serial,
             }),
             Msg::DestroyWindow(d) => AppMessage::DestroyWindow { window: d.window },
+            Msg::AddBuffer(b) => AppMessage::AddBuffer { buffer: b.buffer },
+            Msg::RemoveBuffer(b) => AppMessage::RemoveBuffer { buffer: b.buffer },
         })
     }
 
@@ -88,6 +137,10 @@ impl Message for AppMessage {
 
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
+    }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
     }
 }
 
@@ -106,14 +159,12 @@ impl AppMessage {
                 height: c.height,
                 scale: c.scale,
                 format: c.format.to_wire(),
-                regions: c
-                    .regions
-                    .iter()
-                    .map(|r| w::Region { x: r.x, y: r.y, width: r.width, height: r.height, pixels: r.pixels.clone() })
-                    .collect(),
+                regions: c.regions.iter().map(Region::to_wire).collect(),
                 input_serial: c.input_serial,
             }),
             AppMessage::DestroyWindow { window } => Msg::DestroyWindow(w::DestroyWindow { window: *window }),
+            AppMessage::AddBuffer { buffer } => Msg::AddBuffer(w::AddBuffer { buffer: *buffer }),
+            AppMessage::RemoveBuffer { buffer } => Msg::RemoveBuffer(w::RemoveBuffer { buffer: *buffer }),
         };
         w::AppMessage { msg: Some(msg) }
     }
@@ -132,6 +183,7 @@ impl Message for HostMessage {
             Msg::FrameDone(f) => HostMessage::FrameDone { window: f.window },
             Msg::Input(i) => HostMessage::Input { window: i.window, serial: i.serial, event: InputEvent::from_wire(i.event)? },
             Msg::CloseRequested(c) => HostMessage::CloseRequested { window: c.window },
+            Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
         })
     }
 
@@ -141,6 +193,10 @@ impl Message for HostMessage {
 
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
+    }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
     }
 }
 
@@ -157,7 +213,73 @@ impl HostMessage {
                 Msg::Input(w::Input { window: *window, serial: *serial, event: Some(event.to_wire()) })
             }
             HostMessage::CloseRequested { window } => Msg::CloseRequested(w::CloseRequested { window: *window }),
+            HostMessage::CommitCopied { window } => Msg::CommitCopied(w::CommitCopied { window: *window }),
         };
         w::HostMessage { msg: Some(msg) }
+    }
+}
+
+impl Region {
+    fn from_wire(r: w::Region) -> Result<Self, DecodeError> {
+        use w::region::Source as S;
+        let source = match required(r.source, "region pixels")? {
+            S::Pixels(p) => Source::Inline(p),
+            S::Shared(s) => Source::Shared { buffer: s.buffer, offset: s.offset, stride: s.stride },
+        };
+        Ok(Region { x: r.x, y: r.y, width: r.width, height: r.height, source })
+    }
+
+    fn to_wire(&self) -> w::Region {
+        use w::region::Source as S;
+        let source = match &self.source {
+            Source::Inline(p) => S::Pixels(p.clone()),
+            Source::Shared { buffer, offset, stride } => S::Shared(w::SharedPixels { buffer: *buffer, offset: *offset, stride: *stride }),
+        };
+        w::Region { x: self.x, y: self.y, width: self.width, height: self.height, source: Some(source) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_message_round_trips() {
+        let msgs = [
+            AppMessage::Hello { version: crate::VERSION, app_id: "a".into() },
+            AppMessage::AddBuffer { buffer: 3 },
+            AppMessage::RemoveBuffer { buffer: 3 },
+            AppMessage::Commit(Commit {
+                window: 1,
+                width: 4,
+                height: 2,
+                scale: 1.5,
+                format: PixelFormat::Bgrx8888,
+                regions: vec![
+                    Region { x: 0, y: 0, width: 1, height: 1, source: Source::Inline(Bytes::from_static(&[1, 2, 3, 4])) },
+                    Region { x: 1, y: 0, width: 3, height: 2, source: Source::Shared { buffer: 3, offset: 4096, stride: 16 } },
+                ],
+                input_serial: 9,
+            }),
+        ];
+        for m in msgs {
+            assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
+        }
+        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }] {
+            assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn a_region_needs_pixels() {
+        let commit = w::AppMessage {
+            msg: Some(w::app_message::Msg::Commit(w::Commit {
+                scale: 1.0,
+                format: 1,
+                regions: vec![w::Region { width: 1, height: 1, ..Default::default() }],
+                ..Default::default()
+            })),
+        };
+        assert!(matches!(AppMessage::decode(commit.encode_to_vec().into()), Err(DecodeError::Missing("region pixels"))));
     }
 }

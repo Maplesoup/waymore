@@ -17,6 +17,8 @@ message AppMessage {
     SetTitle set_title = 3;
     Commit commit = 4;
     DestroyWindow destroy_window = 5;
+    AddBuffer add_buffer = 6;
+    RemoveBuffer remove_buffer = 7;
   }
 }
 
@@ -57,13 +59,42 @@ message Commit {
   uint64 input_serial = 7;
 }
 
-// A rectangle of the buffer and its new pixels, rows packed.
+// A rectangle of the buffer and its new pixels: inline (rows packed), or in
+// a shared buffer, so they cross without being copied into the message.
 message Region {
   uint32 x = 1;
   uint32 y = 2;
   uint32 width = 3;
   uint32 height = 4;
-  bytes pixels = 5;
+  oneof source {
+    bytes pixels = 5;
+    SharedPixels shared = 6;
+  }
+}
+
+// Where a region's pixels are in a shared buffer: its top-left pixel at
+// `offset` bytes, rows `stride` bytes apart. The host copies them while
+// handling the commit and then sends CommitCopied; until then the app must
+// not change them.
+message SharedPixels {
+  uint32 buffer = 1;
+  uint64 offset = 2;
+  uint32 stride = 3;
+}
+
+// Shares a buffer of memory with the host. Its handle travels beside this
+// message, never in it (decision 7): on Unix, a file descriptor of shared
+// memory (memfd, shm) in SCM_RIGHTS ancillary data sent with this message's
+// bytes, one per AddBuffer, in order. Buffers are numbered by the app; the
+// host reads them and may outlast the app's own mapping, so reading past the
+// end is a protocol error, never a crash.
+message AddBuffer {
+  uint32 buffer = 1;
+}
+
+// The host forgets the buffer (after handling every commit sent before this).
+message RemoveBuffer {
+  uint32 buffer = 1;
 }
 
 message DestroyWindow {
@@ -78,6 +109,7 @@ message HostMessage {
     FrameDone frame_done = 3;
     Input input = 4;
     CloseRequested close_requested = 5;
+    CommitCopied commit_copied = 6;
   }
 }
 
@@ -108,5 +140,11 @@ message Input {
 
 // A viewer asked to close the window; the app decides.
 message CloseRequested {
+  uint32 window = 1;
+}
+
+// The host has copied the shared pixels of the window's oldest commit that
+// named any; their memory may be reused. One per such commit, in order.
+message CommitCopied {
   uint32 window = 1;
 }

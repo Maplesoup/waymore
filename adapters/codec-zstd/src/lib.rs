@@ -20,18 +20,20 @@ impl Compressor for Zstd {
         Compression::Zstd
     }
 
-    fn compress(&mut self, data: &[u8]) -> Vec<u8> {
-        self.compressor.compress(data).expect("zstd compression of an in-memory buffer can't fail")
+    fn compress_into(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(zstd::zstd_safe::compress_bound(data.len()));
+        self.compressor.compress_to_buffer(data, out).expect("the output has room for the worst case");
     }
 }
 
 impl Decompressor for Zstd {
-    fn decompress(&mut self, compression: Compression, data: &[u8], len: usize) -> Result<Vec<u8>, FrameError> {
+    fn decompress_into(&mut self, compression: Compression, data: &[u8], out: &mut [u8]) -> Result<(), FrameError> {
         match compression {
-            Compression::None => pw_frame::Uncompressed.decompress(compression, data, len),
+            Compression::None => pw_frame::Uncompressed.decompress_into(compression, data, out),
             Compression::Zstd => {
-                let out = self.decompressor.decompress(data, len).map_err(|e| FrameError::Decompress(e.to_string()))?;
-                if out.len() == len { Ok(out) } else { Err(FrameError::WrongSize { got: out.len(), expected: len }) }
+                let n = self.decompressor.decompress_to_buffer(data, out).map_err(|e| FrameError::Decompress(e.to_string()))?;
+                if n == out.len() { Ok(()) } else { Err(FrameError::WrongSize { got: n, expected: out.len() }) }
             }
         }
     }
@@ -45,11 +47,21 @@ mod tests {
     fn round_trips_and_refuses_wrong_sizes() {
         let mut z = Zstd::new(1).unwrap();
         let data: Vec<u8> = (0..10_000u32).map(|i| (i / 7) as u8).collect();
-        let packed = z.compress(&data);
+        let mut packed = Vec::new();
+        z.compress_into(&data, &mut packed);
         assert!(packed.len() < data.len());
-        assert_eq!(z.decompress(Compression::Zstd, &packed, data.len()).unwrap(), data);
-        assert!(z.decompress(Compression::Zstd, &packed, data.len() + 1).is_err());
-        assert!(z.decompress(Compression::Zstd, b"not zstd", 4).is_err());
-        assert_eq!(z.decompress(Compression::None, b"abcd", 4).unwrap(), b"abcd");
+        let mut out = vec![0; data.len()];
+        z.decompress_into(Compression::Zstd, &packed, &mut out).unwrap();
+        assert_eq!(out, data);
+        assert!(z.decompress_into(Compression::Zstd, &packed, &mut vec![0; data.len() + 1]).is_err());
+        assert!(z.decompress_into(Compression::Zstd, &packed, &mut vec![0; data.len() - 1]).is_err());
+        assert!(z.decompress_into(Compression::Zstd, b"not zstd", &mut [0; 4]).is_err());
+        let mut raw = [0; 4];
+        z.decompress_into(Compression::None, b"abcd", &mut raw).unwrap();
+        assert_eq!(&raw, b"abcd");
+        // The output buffer is reused, not reallocated, for a smaller input.
+        let capacity = packed.capacity();
+        z.compress_into(&data[..100], &mut packed);
+        assert_eq!(packed.capacity(), capacity);
     }
 }

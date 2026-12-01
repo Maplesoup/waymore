@@ -6,16 +6,24 @@
 //! Pure. Compression is a port ([`pw_frame::Compressor`]), passed in so the
 //! frame path compiles to direct calls.
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use pw_frame::{Compressor, Pixels, plan_delta, row_hashes, write_delta};
 use pw_proto::vp::{Delta, Update};
 
+/// Encodes one window for one viewer. Every buffer is reused from frame to
+/// frame; payloads are carved from an arena whose memory comes back once the
+/// frames sent from it are dropped, so steady state allocates nothing large.
 #[derive(Debug, Default)]
 pub struct WindowEncoder {
     /// The last picture sent, and its row hashes.
     prev: Option<(Pixels, Vec<u64>)>,
     hashes: Vec<u64>,
-    scratch: Vec<u8>,
+    /// Raw rows (packed keyframe or XORed delta rows), then their compression.
+    raw: Vec<u8>,
+    packed: Vec<u8>,
+    /// A keyframe candidate's compression, when a delta changes most rows.
+    key_packed: Vec<u8>,
+    arena: BytesMut,
 }
 
 impl WindowEncoder {
@@ -27,21 +35,32 @@ impl WindowEncoder {
         let update = match reference {
             Some((prev, prev_hashes)) => {
                 let plan = plan_delta(&self.hashes, prev_hashes);
-                self.scratch.clear();
-                write_delta(picture, prev, &plan, &mut self.scratch);
-                let data = compressor.compress(&self.scratch);
-                let key = (plan.changed_rows > height / 2).then(|| self.keyframe(picture, compressor));
-                match key {
-                    Some(key @ Update::Keyframe { .. }) if update_len(&key) < data.len() => key,
-                    _ => Update::Delta(Delta {
+                self.raw.clear();
+                write_delta(picture, prev, &plan, &mut self.raw);
+                compressor.compress_into(&self.raw, &mut self.packed);
+                let key_smaller = plan.changed_rows > height / 2 && {
+                    self.raw.clear();
+                    picture.pack_into(&mut self.raw);
+                    compressor.compress_into(&self.raw, &mut self.key_packed);
+                    self.key_packed.len() < self.packed.len()
+                };
+                if key_smaller {
+                    Update::Keyframe { compression: compressor.compression(), pixels: carve(&mut self.arena, &self.key_packed) }
+                } else {
+                    Update::Delta(Delta {
                         zones: plan.zones,
                         rows: plan.rows,
                         compression: compressor.compression(),
-                        data: Bytes::from(data),
-                    }),
+                        data: carve(&mut self.arena, &self.packed),
+                    })
                 }
             }
-            None => self.keyframe(picture, compressor),
+            None => {
+                self.raw.clear();
+                picture.pack_into(&mut self.raw);
+                compressor.compress_into(&self.raw, &mut self.packed);
+                Update::Keyframe { compression: compressor.compression(), pixels: carve(&mut self.arena, &self.packed) }
+            }
         };
         // The old hashes' allocation is reused for the next frame.
         if let Some((_, old)) = self.prev.replace((picture.clone(), std::mem::take(&mut self.hashes))) {
@@ -54,19 +73,14 @@ impl WindowEncoder {
     pub fn reset(&mut self) {
         self.prev = None;
     }
-
-    fn keyframe<C: Compressor>(&mut self, picture: &Pixels, compressor: &mut C) -> Update {
-        self.scratch.clear();
-        picture.pack_into(&mut self.scratch);
-        Update::Keyframe { compression: compressor.compression(), pixels: Bytes::from(compressor.compress(&self.scratch)) }
-    }
 }
 
-fn update_len(update: &Update) -> usize {
-    match update {
-        Update::Keyframe { pixels, .. } => pixels.len(),
-        Update::Delta(d) => d.data.len(),
-    }
+/// Copies `data` into the arena and splits it off as a payload. `reserve`
+/// reclaims the arena's memory once every payload carved from it is dropped.
+fn carve(arena: &mut BytesMut, data: &[u8]) -> Bytes {
+    arena.reserve(data.len());
+    arena.extend_from_slice(data);
+    arena.split().freeze()
 }
 
 #[cfg(test)]
@@ -100,8 +114,13 @@ mod tests {
                 pw_proto::vp::Compression::None
             }
             // Stands in for real compression: a uniform buffer shrinks to one byte.
-            fn compress(&mut self, data: &[u8]) -> Vec<u8> {
-                if data.windows(2).all(|w| w[0] == w[1]) { vec![data.first().copied().unwrap_or(0)] } else { data.to_vec() }
+            fn compress_into(&mut self, data: &[u8], out: &mut Vec<u8>) {
+                out.clear();
+                if data.windows(2).all(|w| w[0] == w[1]) {
+                    out.push(data.first().copied().unwrap_or(0));
+                } else {
+                    out.extend_from_slice(data);
+                }
             }
         }
         let mut enc = WindowEncoder::default();

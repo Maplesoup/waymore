@@ -29,6 +29,7 @@ impl EventSink for VecSink {
 pub struct RecordingAppPort {
     pub sent: Vec<(AppId, ap::HostMessage)>,
     pub closed: Vec<(AppId, String)>,
+    pub forgotten: Vec<(AppId, ap::BufferId)>,
 }
 
 impl AppPort for RecordingAppPort {
@@ -38,6 +39,10 @@ impl AppPort for RecordingAppPort {
 
     fn close(&mut self, app: AppId, reason: &str) {
         self.closed.push((app, reason.to_string()));
+    }
+
+    fn forget_buffer(&mut self, app: AppId, buffer: ap::BufferId) {
+        self.forgotten.push((app, buffer));
     }
 }
 

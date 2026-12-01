@@ -9,8 +9,9 @@
 //! viewer takes its latest commit, so the slowest path paces drawing and a
 //! session with no viewer costs nothing.
 //!
-//! Pure: deterministic, no I/O, clocks or randomness. Compression is a port
-//! passed in at construction. The ports adapters implement are in [`ports`].
+//! Pure: deterministic, no I/O, clocks or randomness. Compression and reading
+//! apps' shared buffers are ports passed in at construction (both on the
+//! frame path). The ports adapters implement are in [`ports`].
 
 pub mod ports;
 
@@ -23,7 +24,7 @@ use pw_proto::{
     VERSION, ap,
     vp::{self, WindowId},
 };
-pub use pw_windows::AppId;
+pub use pw_windows::{AppId, NoSharedMemory, SharedMemory};
 use pw_windows::{MAX_DIMENSION, Window, Windows};
 
 /// A viewer connection, numbered by its adapter.
@@ -51,6 +52,9 @@ pub enum Effect {
     ToApp(AppId, ap::HostMessage),
     /// Close the app's connection: it broke the protocol.
     CloseApp(AppId, String),
+    /// The app removed a shared buffer and every commit naming it is handled:
+    /// the transport may drop its handle.
+    ForgetBuffer(AppId, ap::BufferId),
     ToViewer(ViewerId, vp::HostMessage),
     CloseViewer(ViewerId, String),
 }
@@ -79,7 +83,7 @@ struct ViewerWindow {
     commit: u64,
 }
 
-pub struct Session<C> {
+pub struct Session<C, S = NoSharedMemory> {
     windows: Windows,
     apps: BTreeMap<AppId, App>,
     viewers: BTreeMap<ViewerId, Viewer>,
@@ -87,10 +91,19 @@ pub struct Session<C> {
     taken: BTreeMap<WindowId, u64>,
     last_serial: u64,
     compressor: C,
+    shared: S,
 }
 
 impl<C: Compressor> Session<C> {
+    /// A session whose apps can't share buffers (they send pixels inline).
     pub fn new(compressor: C) -> Self {
+        Self::with_shared_memory(compressor, NoSharedMemory)
+    }
+}
+
+impl<C: Compressor, S: SharedMemory> Session<C, S> {
+    /// A session that reads apps' shared buffers through `shared`.
+    pub fn with_shared_memory(compressor: C, shared: S) -> Self {
         Self {
             windows: Windows::default(),
             apps: BTreeMap::new(),
@@ -98,6 +111,7 @@ impl<C: Compressor> Session<C> {
             taken: BTreeMap::new(),
             last_serial: 0,
             compressor,
+            shared,
         }
     }
 
@@ -149,7 +163,22 @@ impl<C: Compressor> Session<C> {
                 .set_title(app, window, title.clone())
                 .map(|id| self.to_greeted_viewers(out, |_| vp::HostMessage::WindowTitle { window: id, title: title.clone() }))
                 .map_err(|e| e.to_string()),
-            ap::AppMessage::Commit(commit) => self.windows.commit(app, &commit).map(|_| self.pump(out)).map_err(|e| e.to_string()),
+            ap::AppMessage::Commit(commit) => match self.windows.commit(app, &mut self.shared, &commit) {
+                Ok(_) => {
+                    if commit.regions.iter().any(|r| matches!(r.source, ap::Source::Shared { .. })) {
+                        out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: commit.window }));
+                    }
+                    self.pump(out);
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            // The transport took the handle when the message arrived.
+            ap::AppMessage::AddBuffer { .. } => Ok(()),
+            ap::AppMessage::RemoveBuffer { buffer } => {
+                out.push(Effect::ForgetBuffer(app, buffer));
+                Ok(())
+            }
             ap::AppMessage::DestroyWindow { window } => {
                 self.windows.destroy(app, window).map(|id| self.window_removed(id, out)).map_err(|e| e.to_string())
             }

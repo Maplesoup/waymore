@@ -137,6 +137,10 @@ impl Message for ViewerMessage {
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
     }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
+    }
 }
 
 impl ViewerMessage {
@@ -176,6 +180,10 @@ impl Message for HostMessage {
 
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
+    }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
     }
 }
 

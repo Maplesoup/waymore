@@ -7,7 +7,9 @@
 //!
 //! Pictures are scaled to the window by nearest neighbour when the monitor's
 //! scale isn't the picture's (GPU presentation comes with the viewer SDK's
-//! wgpu path).
+//! wgpu path). A picture is dropped as soon as it's drawn (the compositor
+//! keeps showing the last buffer), so the SDK can change the next one in
+//! place instead of copying it.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -98,7 +100,10 @@ struct Native {
     remote: WindowId,
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    /// The picture waiting to be drawn.
     shown: Option<Shown>,
+    /// Something has been drawn (else a redraw paints the background).
+    drawn: bool,
 }
 
 struct App {
@@ -132,10 +137,14 @@ impl App {
             Err(e) => return tracing::error!(error = %e, "making a surface"),
         };
         self.by_remote.insert(id, window.id());
-        self.windows.insert(window.id(), Native { remote: id, window, surface, shown: None });
+        self.windows.insert(window.id(), Native { remote: id, window, surface, shown: None, drawn: false });
     }
 
     fn redraw(native: &mut Native) {
+        // Nothing new: the compositor still shows the last buffer.
+        if native.drawn && native.shown.is_none() {
+            return;
+        }
         let size = native.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         if native.surface.resize(w, h).is_err() {
@@ -168,8 +177,13 @@ impl App {
                 }
             }
         }
-        if let Err(e) = buffer.present() {
-            tracing::warn!(error = %e, "presenting");
+        match buffer.present() {
+            Ok(()) => {
+                native.drawn = true;
+                // Let the SDK have the picture back.
+                native.shown = None;
+            }
+            Err(e) => tracing::warn!(error = %e, "presenting"),
         }
     }
 

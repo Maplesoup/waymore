@@ -11,10 +11,12 @@
 //! collections), so the same pictures always give the same bytes.
 
 mod pixels;
+mod pool;
 
 use std::collections::BTreeMap;
 
-pub use pixels::{BAND_ROWS, Pixels};
+pub use pixels::{BAND_ROWS, Change, Pixels};
+pub use pool::BufferPool;
 use pw_proto::vp::{Compression, RowRun, Zone};
 
 /// Why a frame update couldn't be applied.
@@ -38,12 +40,14 @@ pub enum FrameError {
 pub trait Compressor {
     /// What the output is, for the frame header.
     fn compression(&self) -> Compression;
-    fn compress(&mut self, data: &[u8]) -> Vec<u8>;
+    /// Replaces `out`'s contents with `data` compressed, reusing its capacity.
+    fn compress_into(&mut self, data: &[u8], out: &mut Vec<u8>);
 }
 
-/// Decompresses frame payloads to exactly `len` bytes (outbound port).
+/// Decompresses frame payloads (outbound port).
 pub trait Decompressor {
-    fn decompress(&mut self, compression: Compression, data: &[u8], len: usize) -> Result<Vec<u8>, FrameError>;
+    /// Fills `out` exactly with `data` decompressed; any other size is an error.
+    fn decompress_into(&mut self, compression: Compression, data: &[u8], out: &mut [u8]) -> Result<(), FrameError>;
 }
 
 /// No compression: VP's `COMPRESSION_NONE`.
@@ -55,16 +59,20 @@ impl Compressor for Uncompressed {
         Compression::None
     }
 
-    fn compress(&mut self, data: &[u8]) -> Vec<u8> {
-        data.to_vec()
+    fn compress_into(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(data);
     }
 }
 
 impl Decompressor for Uncompressed {
-    fn decompress(&mut self, compression: Compression, data: &[u8], len: usize) -> Result<Vec<u8>, FrameError> {
+    fn decompress_into(&mut self, compression: Compression, data: &[u8], out: &mut [u8]) -> Result<(), FrameError> {
         match compression {
-            Compression::None if data.len() == len => Ok(data.to_vec()),
-            Compression::None => Err(FrameError::WrongSize { got: data.len(), expected: len }),
+            Compression::None if data.len() == out.len() => {
+                out.copy_from_slice(data);
+                Ok(())
+            }
+            Compression::None => Err(FrameError::WrongSize { got: data.len(), expected: out.len() }),
             other => Err(FrameError::Unsupported(other)),
         }
     }
@@ -156,8 +164,48 @@ pub fn write_delta(frame: &Pixels, prev: &Pixels, plan: &DeltaPlan, out: &mut Ve
     }
 }
 
-/// Applies a delta to the packed picture `current` (`width`×`height`), using
-/// `scratch` when rows move. Checks the layout first: a bad one changes nothing.
+/// Checks a delta's layout against a `width`×`height` picture: zones tile it,
+/// row runs are in order inside it, and `xor` holds exactly their rows.
+fn check_delta(width: u32, height: u32, zones: &[Zone], rows: &[RowRun], xor: &[u8]) -> Result<(), FrameError> {
+    let stride = width as usize * 4;
+    let mut next_row = 0u32;
+    for z in zones {
+        if z.first != next_row || z.last < z.first {
+            return Err(FrameError::BadZones);
+        }
+        next_row = z.last + 1;
+    }
+    if next_row != height {
+        return Err(FrameError::BadZones);
+    }
+    let mut after = 0u32;
+    let mut changed = 0usize;
+    for r in rows {
+        if r.first < after || r.last < r.first || r.last >= height {
+            return Err(FrameError::BadRows);
+        }
+        after = r.last + 1;
+        changed += (r.last - r.first + 1) as usize;
+    }
+    if xor.len() != changed * stride {
+        return Err(FrameError::WrongSize { got: xor.len(), expected: changed * stride });
+    }
+    Ok(())
+}
+
+/// XORs the delta's changed rows into `picture`.
+fn xor_rows(picture: &mut [u8], stride: usize, rows: &[RowRun], xor: &[u8]) {
+    let ys = rows.iter().flat_map(|r| r.first as usize..=r.last as usize);
+    for (y, d) in ys.zip(xor.chunks_exact(stride.max(1))) {
+        for (c, d) in picture[y * stride..][..stride].iter_mut().zip(d) {
+            *c ^= d;
+        }
+    }
+}
+
+/// Applies a delta in place to the packed picture `current` (`width`×`height`),
+/// using `scratch` when rows move (the two swap; both are reused). Checks the
+/// layout first: a bad one changes nothing.
 pub fn apply_delta(
     current: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
@@ -168,52 +216,52 @@ pub fn apply_delta(
     xor: &[u8],
 ) -> Result<(), FrameError> {
     let stride = width as usize * 4;
-    let h = height as usize;
-    if current.len() != stride * h {
+    if current.len() != stride * height as usize {
         return Err(FrameError::NoReference);
     }
-    let mut next_row = 0u32;
-    for z in zones {
-        if z.first != next_row || z.last < z.first {
-            return Err(FrameError::BadZones);
-        }
-        next_row = z.last + 1;
-    }
-    if next_row as usize != h {
-        return Err(FrameError::BadZones);
-    }
-    let mut after = 0u32;
-    let mut changed = 0usize;
-    for r in rows {
-        if r.first < after || r.last < r.first || r.last as usize >= h {
-            return Err(FrameError::BadRows);
-        }
-        after = r.last + 1;
-        changed += (r.last - r.first + 1) as usize;
-    }
-    if xor.len() != changed * stride {
-        return Err(FrameError::WrongSize { got: xor.len(), expected: changed * stride });
-    }
+    check_delta(width, height, zones, rows, xor)?;
     if zones.iter().any(|z| z.shift != 0) {
         scratch.resize(current.len(), 0);
-        for z in zones {
-            for y in z.first as usize..=z.last as usize {
-                let dst = &mut scratch[y * stride..][..stride];
-                match zone_source(y, z.shift, h) {
-                    Some(src) => dst.copy_from_slice(&current[src * stride..][..stride]),
-                    None => dst.fill(0),
-                }
-            }
-        }
+        move_zones(current, scratch, stride, height as usize, zones);
         std::mem::swap(current, scratch);
     }
-    let ys = rows.iter().flat_map(|r| r.first as usize..=r.last as usize);
-    for (y, d) in ys.zip(xor.chunks_exact(stride.max(1))) {
-        for (c, d) in current[y * stride..][..stride].iter_mut().zip(d) {
-            *c ^= d;
+    xor_rows(current, stride, rows, xor);
+    Ok(())
+}
+
+/// Builds the next picture in `next` from `prev` and a delta, in one pass
+/// (for when `prev` is still being shown and can't change in place).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_delta_into(
+    prev: &[u8],
+    next: &mut [u8],
+    width: u32,
+    height: u32,
+    zones: &[Zone],
+    rows: &[RowRun],
+    xor: &[u8],
+) -> Result<(), FrameError> {
+    let stride = width as usize * 4;
+    if prev.len() != stride * height as usize || next.len() != prev.len() {
+        return Err(FrameError::NoReference);
+    }
+    check_delta(width, height, zones, rows, xor)?;
+    move_zones(prev, next, stride, height as usize, zones);
+    xor_rows(next, stride, rows, xor);
+    Ok(())
+}
+
+/// Each row of `to` takes its zone's source row of `from` (zeros where uncovered).
+fn move_zones(from: &[u8], to: &mut [u8], stride: usize, height: usize, zones: &[Zone]) {
+    for z in zones {
+        for y in z.first as usize..=z.last as usize {
+            let dst = &mut to[y * stride..][..stride];
+            match zone_source(y, z.shift, height) {
+                Some(src) => dst.copy_from_slice(&from[src * stride..][..stride]),
+                None => dst.fill(0),
+            }
         }
     }
-    Ok(())
 }
 
 /// Splits the picture into a static part and a part that moved by `scroll`:
@@ -291,6 +339,9 @@ mod tests {
         let (mut shown, mut scratch) = (prev.to_packed(), Vec::new());
         apply_delta(&mut shown, &mut scratch, cur.width(), cur.height(), &plan.zones, &plan.rows, &xor).unwrap();
         assert_eq!(shown, cur.to_packed());
+        let mut next = vec![7; shown.len()];
+        apply_delta_into(&prev.to_packed(), &mut next, cur.width(), cur.height(), &plan.zones, &plan.rows, &xor).unwrap();
+        assert_eq!(next, shown, "both ways of applying a delta agree");
         plan
     }
 

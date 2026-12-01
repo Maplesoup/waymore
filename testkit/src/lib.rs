@@ -151,7 +151,7 @@ impl FakeApp {
             y: first as u32,
             width: self.canvas.width,
             height: (last - first + 1) as u32,
-            pixels: Bytes::copy_from_slice(&pixels[first * stride..(last + 1) * stride]),
+            source: ap::Source::Inline(Bytes::copy_from_slice(&pixels[first * stride..(last + 1) * stride])),
         };
         self.committed.push(pixels);
         let input_serial = self.inputs.last().map_or(0, |(s, _)| *s);

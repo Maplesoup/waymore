@@ -4,7 +4,7 @@
 
 use pw_frame::Compressor;
 use pw_session::{
-    Effect, Event, Session,
+    Effect, Event, Session, SharedMemory,
     ports::{AppPort, EventSink, ViewerPort},
 };
 use tokio::sync::mpsc;
@@ -27,9 +27,10 @@ pub fn channel() -> (Sink, mpsc::UnboundedReceiver<Event>) {
 
 /// Runs until every sink is dropped. Needs tokio's multi-threaded runtime:
 /// encoding runs in place on this task's thread.
-pub async fn run<C, A, V>(mut session: Session<C>, mut events: mpsc::UnboundedReceiver<Event>, mut apps: A, mut viewers: V)
+pub async fn run<C, S, A, V>(mut session: Session<C, S>, mut events: mpsc::UnboundedReceiver<Event>, mut apps: A, mut viewers: V)
 where
     C: Compressor,
+    S: SharedMemory,
     A: AppPort,
     V: ViewerPort,
 {
@@ -42,6 +43,7 @@ where
                     tracing::warn!(app = app.0, %reason, "closing app");
                     apps.close(app, &reason);
                 }
+                Effect::ForgetBuffer(app, buffer) => apps.forget_buffer(app, buffer),
                 Effect::ToViewer(viewer, msg) => viewers.send(viewer, msg),
                 Effect::CloseViewer(viewer, reason) => {
                     tracing::warn!(viewer = viewer.0, %reason, "closing viewer");

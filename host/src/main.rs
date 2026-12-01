@@ -40,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), "host ready");
     tokio::spawn(accept_apps);
     tokio::spawn(viewers.accept);
-    let session = pw_session::Session::new(pw_codec_zstd::Zstd::new(args.zstd_level)?);
+    let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(args.zstd_level)?, apps.shared_memory());
     pw_session_shell::run(session, events, apps, viewers.server).await;
     Ok(())
 }

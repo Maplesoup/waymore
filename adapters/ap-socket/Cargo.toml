@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 pw-proto.workspace = true
 pw-session.workspace = true
+rustix.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

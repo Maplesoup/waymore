@@ -5,7 +5,7 @@ Working name for a persistent, reattachable GUI session system written in Rust: 
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: **Stage 1, slices 1 and 2 done.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; the host keeps them, encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: frames from apps and bridges in shared memory (whole-window commits at 4K cost 14 ms through the socket), then accessibility trees and audio, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
+Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: accessibility trees and audio, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
 
 ## Run it
 
@@ -28,7 +28,7 @@ For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and
 scripts/ci.sh            # format, clippy, tests, architecture rules, cargo-deny (and Kani if installed)
 cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-free gate alone
 cargo run --release --bin pw-probe                            # type into the first window, report input-to-picture latency
-cargo run --release -p pw-testkit --example bridge_cost       # what crossing the AP socket costs per commit
+cargo run --release -p pw-testkit --example bridge_cost       # what a commit costs inline, by pread and mapped, with allocations
 ```
 
 ## Layout

@@ -26,7 +26,7 @@ members = [
     "testkit/probe",
     "xtask",
 ]
-exclude = ["spike"]
+exclude = ["spike", "patches"]
 
 [workspace.package]
 edition = "2024"
@@ -46,6 +46,7 @@ prost-build = "0.14"
 protox = "0.10"
 quinn = "0.11"
 rcgen = "0.14"
+rustix = { version = "1.1", features = ["net", "fs", "mm", "std"] }
 serde_json = "1"
 softbuffer = "0.4"
 thiserror = "2"
@@ -83,3 +84,10 @@ dbg_macro = "warn"
 
 [profile.release]
 debug = 1
+
+# Smithay 0.7.0 with an accessor for an SHM buffer's pool descriptor, so the
+# Wayland bridge passes clients' buffers to the host instead of copying them
+# (docs/upstream.md, 2026-12-01).
+[patch.crates-io]
+smithay = { path = "patches/smithay" }
+

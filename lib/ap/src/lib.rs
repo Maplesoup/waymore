@@ -17,24 +17,39 @@
 //! The connection is a Unix socket found through `$POST_WAYLAND_SOCKET`, else
 //! `$XDG_RUNTIME_DIR/post-wayland/host.sock`; the app never sees it in the
 //! protocol. A reader thread turns host messages into [`Event`]s.
+//!
+//! Pixels can travel two ways. [`Connection::commit`] copies the damaged
+//! rectangles into the message (simple; fine for small changes). For big
+//! changes, share a buffer once ([`Connection::add_buffer`], or a
+//! [`SharedBuffer`]) and commit rectangles of it
+//! ([`Connection::commit_regions`] with [`Source::Shared`]): the host reads
+//! them straight from the buffer and says so with [`Event::CommitCopied`],
+//! after which the app may change them again. Steady state allocates nothing:
+//! messages are encoded into one reused buffer and inline pixels are carved
+//! from a reused arena.
 
 use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
+    fs::File,
+    io::{IoSlice, Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::{fs::FileExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::BytesMut;
 use pw_proto::{
     Deframer, Message, VERSION,
     ap::{self, AppMessage, Commit, HostMessage},
     common::PixelFormat,
 };
 pub use pw_proto::{
-    ap::{LocalWindow as Window, Region},
+    ap::{BufferId, LocalWindow as Window, Region, Source},
     common::{InputEvent, Key, Modifiers},
 };
 
@@ -64,6 +79,9 @@ pub enum Event {
     Input { window: Window, serial: u64, event: InputEvent },
     /// A viewer asked to close the window.
     CloseRequested { window: Window },
+    /// The host copied the shared pixels of the window's oldest commit that
+    /// named any; that memory may change again.
+    CommitCopied { window: Window },
     /// The host went away.
     Disconnected,
 }
@@ -99,6 +117,12 @@ pub struct Connection {
     /// None when events go to a callback (`connect_with`).
     events: Option<mpsc::Receiver<Event>>,
     last_window: Window,
+    last_buffer: BufferId,
+    /// Every outgoing message is encoded here.
+    out: Vec<u8>,
+    /// Inline pixels are carved from here; its memory comes back once the
+    /// messages using it are sent.
+    arena: BytesMut,
 }
 
 impl Connection {
@@ -128,7 +152,7 @@ impl Connection {
         let reader = stream.try_clone()?;
         thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, on_event))?;
         match welcome_rx.recv_timeout(CONNECT_TIMEOUT) {
-            Ok(VERSION) => Ok(Self { stream, events: None, last_window: 0 }),
+            Ok(VERSION) => Ok(Self { stream, events: None, last_window: 0, last_buffer: 0, out: Vec::new(), arena: BytesMut::new() }),
             _ => Err(Error::Refused),
         }
     }
@@ -165,16 +189,17 @@ impl Connection {
         }
         let full = [Rect { x: 0, y: 0, width, height }];
         let damage = if damage.is_empty() { &full[..] } else { damage };
+        let arena = &mut self.arena;
         let regions = damage
             .iter()
             .filter_map(|r| r.clip(width, height))
             .map(|r| {
-                let mut out = Vec::with_capacity(r.width as usize * r.height as usize * 4);
+                arena.reserve(r.width as usize * r.height as usize * 4);
                 for y in r.y..r.y + r.height {
                     let row = &pixels[y as usize * stride..][..stride];
-                    out.extend_from_slice(&row[r.x as usize * 4..(r.x + r.width) as usize * 4]);
+                    arena.extend_from_slice(&row[r.x as usize * 4..(r.x + r.width) as usize * 4]);
                 }
-                Region { x: r.x, y: r.y, width: r.width, height: r.height, pixels: Bytes::from(out) }
+                Region { x: r.x, y: r.y, width: r.width, height: r.height, source: Source::Inline(arena.split().freeze()) }
             })
             .collect();
         self.send(&AppMessage::Commit(Commit { window, width, height, scale, format: PixelFormat::Bgrx8888, regions, input_serial }))
@@ -198,6 +223,30 @@ impl Connection {
 
     pub fn destroy_window(&mut self, window: Window) -> Result<(), Error> {
         self.send(&AppMessage::DestroyWindow { window })
+    }
+
+    /// Shares a buffer of memory (a memfd or other shared-memory file) with
+    /// the host; commits may then name rectangles of it. The host keeps its
+    /// own handle, so the app may close `fd` afterwards.
+    pub fn add_buffer(&mut self, fd: BorrowedFd<'_>) -> Result<BufferId, Error> {
+        self.last_buffer += 1;
+        let buffer = self.last_buffer;
+        self.out.clear();
+        AppMessage::AddBuffer { buffer }.encode_delimited_into(&mut self.out);
+        // The descriptor rides with the message's first bytes.
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+        let fds = [fd];
+        control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+        let sent = rustix::net::sendmsg(&self.stream, &[IoSlice::new(&self.out)], &mut control, rustix::net::SendFlags::empty())
+            .map_err(std::io::Error::from)?;
+        self.stream.write_all(&self.out[sent..])?;
+        Ok(buffer)
+    }
+
+    /// The host forgets the buffer once it has handled the commits before this.
+    pub fn remove_buffer(&mut self, buffer: BufferId) -> Result<(), Error> {
+        self.send(&AppMessage::RemoveBuffer { buffer })
     }
 
     /// Waits for the next event.
@@ -226,7 +275,9 @@ impl Connection {
     }
 
     fn send(&mut self, msg: &AppMessage) -> Result<(), Error> {
-        Ok(self.stream.write_all(&msg.encode_delimited())?)
+        self.out.clear();
+        msg.encode_delimited_into(&mut self.out);
+        Ok(self.stream.write_all(&self.out)?)
     }
 }
 
@@ -271,9 +322,38 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: i
                 ap::HostMessage::FrameDone { window } => Event::FrameDone { window },
                 ap::HostMessage::Input { window, serial, event } => Event::Input { window, serial, event },
                 ap::HostMessage::CloseRequested { window } => Event::CloseRequested { window },
+                ap::HostMessage::CommitCopied { window } => Event::CommitCopied { window },
             };
             on_event(event);
         }
     }
     on_event(Event::Disconnected);
+}
+
+/// A buffer of shared memory to commit from, for apps that don't map memory
+/// themselves: write pixels with [`SharedBuffer::write_at`], share it once
+/// with [`Connection::add_buffer`], then commit rectangles of it. A memfd,
+/// sealed so it can't shrink under the host.
+pub struct SharedBuffer {
+    file: File,
+}
+
+impl SharedBuffer {
+    pub fn new(len: u64) -> Result<Self, Error> {
+        use rustix::fs::{MemfdFlags, SealFlags};
+        let fd = rustix::fs::memfd_create("libap", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).map_err(std::io::Error::from)?;
+        let file = File::from(fd);
+        file.set_len(len)?;
+        rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::SEAL).map_err(std::io::Error::from)?;
+        Ok(Self { file })
+    }
+
+    /// Writes `data` at `offset` (writing past the end grows the buffer).
+    pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        Ok(self.file.write_all_at(data, offset)?)
+    }
+
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
 }

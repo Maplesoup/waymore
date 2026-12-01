@@ -10,10 +10,15 @@
 //! Pure: no I/O, clocks or threads. Decompression is a port
 //! ([`pw_frame::Decompressor`]); the presenter and UI events are the ports a
 //! platform adapter implements ([`Presenter`], [`UiEvent`]).
+//!
+//! Steady state allocates nothing: payloads decompress into reused buffers; a
+//! delta is applied in place when the presenter has let go of the picture,
+//! and otherwise builds the next picture in one pass into a spare buffer
+//! taken back from an earlier frame the presenter has since dropped.
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use pw_frame::{Decompressor, FrameError, apply_delta};
+use pw_frame::{Decompressor, FrameError, apply_delta, apply_delta_into};
 use pw_proto::{
     VERSION,
     common::InputEvent,
@@ -44,8 +49,8 @@ pub struct Picture {
     pub seq: u64,
     /// The last of this viewer's inputs it reflects.
     pub input_seq: u64,
-    /// Shared with the presenter; the next delta copies it only if the
-    /// presenter still holds it.
+    /// Shared with the presenter, which should drop it once drawn: the next
+    /// delta then changes it in place.
     pub pixels: Arc<Vec<u8>>,
 }
 
@@ -104,6 +109,49 @@ pub struct Viewer<D> {
     last_input: u64,
     decompressor: D,
     scratch: Vec<u8>,
+    /// A delta's decompressed rows.
+    xor: Vec<u8>,
+    pictures: Pictures,
+}
+
+/// Picture buffers coming back from the presenter.
+#[derive(Default)]
+struct Pictures {
+    /// Replaced pictures the presenter may still hold.
+    retired: Vec<Arc<Vec<u8>>>,
+    /// Unshared buffers ready for the next picture.
+    spares: Vec<Arc<Vec<u8>>>,
+}
+
+/// Retired pictures tracked at most (a presenter holding more is leaking
+/// them; they're then left to free themselves).
+const MAX_RETIRED: usize = 8;
+/// Spare picture buffers kept.
+const MAX_SPARES: usize = 2;
+
+impl Pictures {
+    fn retire(&mut self, picture: Arc<Vec<u8>>) {
+        if self.retired.len() == MAX_RETIRED {
+            self.retired.remove(0);
+        }
+        self.retired.push(picture);
+    }
+
+    /// An unshared buffer for the next picture (reused if one has come back).
+    fn spare(&mut self) -> Arc<Vec<u8>> {
+        let mut i = 0;
+        while i < self.retired.len() {
+            if Arc::strong_count(&self.retired[i]) == 1 {
+                let back = self.retired.swap_remove(i);
+                if self.spares.len() < MAX_SPARES {
+                    self.spares.push(back);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.spares.pop().unwrap_or_default()
+    }
 }
 
 impl<D: Decompressor> Viewer<D> {
@@ -116,6 +164,8 @@ impl<D: Decompressor> Viewer<D> {
             last_input: 0,
             decompressor,
             scratch: Vec::new(),
+            xor: Vec::new(),
+            pictures: Pictures::default(),
         }
     }
 
@@ -217,19 +267,46 @@ impl<D: Decompressor> Viewer<D> {
         }
         let err = |error| ViewerError::Frame { window: frame.window, seq: frame.seq, error };
         let len = frame.width as usize * frame.height as usize * frame.format.bytes_per_pixel();
+        let same_size = |p: &Picture| (p.width, p.height) == (frame.width, frame.height);
         let pixels = match frame.update {
-            Update::Keyframe { compression, pixels } => Arc::new(self.decompressor.decompress(compression, &pixels, len).map_err(err)?),
+            Update::Keyframe { compression, pixels: data } => {
+                // Reuse the current picture's buffer if the presenter let go of it.
+                let mut target = match window.picture.take() {
+                    Some(p) if Arc::strong_count(&p.pixels) == 1 => p.pixels,
+                    Some(p) => {
+                        self.pictures.retire(p.pixels);
+                        self.pictures.spare()
+                    }
+                    None => self.pictures.spare(),
+                };
+                let buf = Arc::get_mut(&mut target).expect("unshared");
+                buf.resize(len, 0);
+                self.decompressor.decompress_into(compression, &data, buf).map_err(err)?;
+                target
+            }
             Update::Delta(d) => {
-                let Some(prev) = window.picture.take().filter(|p| (p.width, p.height) == (frame.width, frame.height)) else {
+                let Some(prev) = window.picture.take().filter(same_size) else {
                     return Err(err(FrameError::NoReference));
                 };
                 let changed: usize = d.rows.iter().map(|r| (r.last.saturating_sub(r.first) + 1) as usize).sum();
                 let stride = frame.width as usize * frame.format.bytes_per_pixel();
-                let xor = self.decompressor.decompress(d.compression, &d.data, changed * stride).map_err(err)?;
+                self.xor.resize(changed * stride, 0);
+                self.decompressor.decompress_into(d.compression, &d.data, &mut self.xor).map_err(err)?;
                 let mut pixels = prev.pixels;
-                apply_delta(Arc::make_mut(&mut pixels), &mut self.scratch, frame.width, frame.height, &d.zones, &d.rows, &xor)
-                    .map_err(err)?;
-                pixels
+                match Arc::get_mut(&mut pixels) {
+                    Some(current) => {
+                        apply_delta(current, &mut self.scratch, frame.width, frame.height, &d.zones, &d.rows, &self.xor).map_err(err)?;
+                        pixels
+                    }
+                    None => {
+                        let mut next = self.pictures.spare();
+                        let buf = Arc::get_mut(&mut next).expect("unshared");
+                        buf.resize(len, 0);
+                        apply_delta_into(&pixels, buf, frame.width, frame.height, &d.zones, &d.rows, &self.xor).map_err(err)?;
+                        self.pictures.retire(pixels);
+                        next
+                    }
+                }
             }
         };
         window.picture = Some(Picture {
@@ -324,6 +401,42 @@ mod tests {
         assert!(matches!(v.handle(frame(2, key.clone())), Err(ViewerError::OutOfOrder { got: 2, expected: 1, .. })));
         let short = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 7]) };
         assert!(matches!(v.handle(frame(1, short)), Err(ViewerError::Frame { .. })));
+    }
+
+    #[test]
+    fn pictures_are_changed_in_place_or_built_into_a_spare() {
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded { window: 7, title: String::new(), width: 1, height: 2 }).unwrap();
+        let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1; 8]) };
+        v.handle(frame(1, key)).unwrap();
+        let first = v.window(7).unwrap().picture.as_ref().unwrap().pixels.as_ptr();
+        let delta = |seq| {
+            frame(
+                seq,
+                Update::Delta(Delta {
+                    zones: vec![Zone { first: 0, last: 1, shift: 0 }],
+                    rows: vec![RowRun { first: 0, last: 0 }],
+                    compression: Compression::None,
+                    data: Bytes::from_static(&[3; 4]),
+                }),
+            )
+        };
+        // Nobody holds the picture: the delta changes it in place.
+        v.handle(delta(2)).unwrap();
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().pixels.as_ptr(), first);
+        // The presenter holds it: the next goes into another buffer, and the held one is untouched.
+        let held = v.window(7).unwrap().picture.as_ref().unwrap().pixels.clone();
+        v.handle(delta(3)).unwrap();
+        let now = v.window(7).unwrap().picture.as_ref().unwrap().pixels.clone();
+        assert_ne!(now.as_ptr(), held.as_ptr());
+        assert_eq!((&held[..4], &now[..4]), (&[2u8; 4][..], &[1u8; 4][..]));
+        // Once the presenter lets go, its buffer comes back for the next spare.
+        let held_ptr = held.as_ptr();
+        drop((held, now));
+        let keep = v.window(7).unwrap().picture.as_ref().unwrap().pixels.clone();
+        v.handle(delta(4)).unwrap();
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().pixels.as_ptr(), held_ptr, "the dropped buffer was reused");
+        drop(keep);
     }
 
     #[test]

@@ -122,8 +122,10 @@ async fn serve<S: EventSink>(incoming: quinn::Incoming, viewer: ViewerId, sink: 
 
 async fn write_loop(conn: quinn::Connection, mut control: quinn::SendStream, mut rx: mpsc::UnboundedReceiver<Outgoing>) {
     let mut frames: BTreeMap<vp::WindowId, quinn::SendStream> = BTreeMap::new();
-    while let Some(out) = rx.recv().await {
-        let ok = match out {
+    // One buffer for every message: nothing allocated per message.
+    let mut out = Vec::new();
+    while let Some(next) = rx.recv().await {
+        let ok = match next {
             Outgoing::Msg(vp::HostMessage::Frame(frame)) => {
                 let window = frame.window;
                 let stream = match frames.entry(window) {
@@ -133,7 +135,9 @@ async fn write_loop(conn: quinn::Connection, mut control: quinn::SendStream, mut
                         Err(_) => break,
                     },
                 };
-                stream.write_all(&vp::HostMessage::Frame(frame).encode_delimited()).await.is_ok()
+                out.clear();
+                vp::HostMessage::Frame(frame).encode_delimited_into(&mut out);
+                stream.write_all(&out).await.is_ok()
             }
             Outgoing::Msg(msg) => {
                 if let vp::HostMessage::WindowRemoved { window } = &msg
@@ -141,7 +145,9 @@ async fn write_loop(conn: quinn::Connection, mut control: quinn::SendStream, mut
                 {
                     let _ = stream.finish();
                 }
-                control.write_all(&msg.encode_delimited()).await.is_ok()
+                out.clear();
+                msg.encode_delimited_into(&mut out);
+                control.write_all(&out).await.is_ok()
             }
             Outgoing::Close(reason) => {
                 conn.close(1u32.into(), reason.as_bytes());

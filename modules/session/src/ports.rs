@@ -18,6 +18,10 @@ pub trait AppPort {
     fn send(&mut self, app: AppId, msg: ap::HostMessage);
     /// Closes the connection; the adapter then reports `AppGone`.
     fn close(&mut self, app: AppId, reason: &str);
+    /// Drops the handle of a buffer the app removed (the session has handled
+    /// every commit naming it). An adapter drops all of an app's handles when
+    /// the app goes.
+    fn forget_buffer(&mut self, app: AppId, buffer: ap::BufferId);
 }
 
 /// Sends to viewers (implemented by the VP server adapter). Never blocks.

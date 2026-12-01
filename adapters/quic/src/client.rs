@@ -33,8 +33,11 @@ pub async fn connect(addr: SocketAddr, cert_der: &[u8]) -> Result<HostConnection
     // Writes; holds the endpoint so it lives as long as the connection.
     tokio::spawn(async move {
         let _endpoint = endpoint;
+        let mut out = Vec::new();
         while let Some(msg) = out_rx.recv().await {
-            if control.write_all(&msg.encode_delimited()).await.is_err() {
+            out.clear();
+            msg.encode_delimited_into(&mut out);
+            if control.write_all(&out).await.is_err() {
                 break;
             }
         }

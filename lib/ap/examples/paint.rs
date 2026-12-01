@@ -87,6 +87,8 @@ fn main() -> Result<(), pw_libap::Error> {
         match conn.next_event() {
             Event::Disconnected | Event::CloseRequested { .. } => return Ok(()),
             Event::FrameDone { .. } => waiting = false,
+            // Paint sends its pixels inline, so the host never holds its memory.
+            Event::CommitCopied { .. } => {}
             Event::Configure { width, height, .. } => {
                 canvas.resize(width, height);
                 damage = Some(Rect { x: 0, y: 0, width, height });

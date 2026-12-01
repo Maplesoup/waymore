@@ -1,18 +1,27 @@
-//! The compositor half: a headless Smithay compositor that never renders.
-//! Each toplevel becomes an AP window when it first shows a buffer; each
-//! commit sends only the damaged rectangles, cropped to the window geometry,
-//! with popups drawn in (AP has no popups yet; decision 26 makes menus data).
-//! A window's frame callbacks fire when the host says its last commit was
-//! taken (FrameDone), so apps draw at the pace viewers consume and go idle
-//! when none is attached. Input from the host goes to the Wayland seat, and
-//! each commit reports the last input applied before it.
+//! The compositor half: a headless Smithay compositor that never renders and
+//! never touches pixels. Each client buffer is shared with the host once (its
+//! shm pool's descriptor, through libap); each commit names the damaged
+//! rectangles of the window's picture in that buffer, cropped to the window
+//! geometry, and the host reads them from there with one copy. Popups are
+//! drawn in by naming rectangles of their own buffers after the toplevel's
+//! (AP has no popups yet; decision 26 makes menus data).
+//!
+//! A buffer goes back to its client once it's no longer the latest on its
+//! surface and the host has copied every commit naming it (CommitCopied), as
+//! Weston holds the buffer it shows. A window's frame callbacks fire when the
+//! host says its last commit was taken (FrameDone), so apps draw at the pace
+//! viewers consume and go idle when none is attached. Input from the host
+//! goes to the Wayland seat, and each commit reports the last input applied.
 
-use std::{ffi::OsString, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    ffi::OsString,
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
-use pw_frame::Pixels;
-use pw_libap::{Connection, Event as ApEvent, InputEvent, Region, Window as ApWindow};
+use pw_libap::{BufferId, Connection, Event as ApEvent, InputEvent, Region, Source, Window as ApWindow};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
     delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm,
@@ -36,7 +45,7 @@ use smithay::{
         },
         wayland_server::{
             Client, Display, DisplayHandle, Resource,
-            backend::ClientData,
+            backend::{ClientData, ObjectId},
             protocol::{wl_buffer::WlBuffer, wl_seat, wl_shm, wl_surface::WlSurface},
         },
     },
@@ -55,14 +64,14 @@ use smithay::{
             XdgToplevelSurfaceData,
             decoration::{XdgDecorationHandler, XdgDecorationState},
         },
-        shm::{ShmHandler, ShmState, with_buffer_contents},
+        shm::{ShmHandler, ShmState, with_buffer_fd},
         socket::ListeningSocketSource,
         viewporter::{ViewportCachedState, ViewporterState},
     },
 };
 use tracing::{debug, info, warn};
 
-use crate::capture::{self, Crop, Rect};
+use crate::capture::{self, Crop, Layout, Rect};
 
 /// Logical size offered to new windows until a viewer configures one.
 const INITIAL_SIZE: (i32, i32) = (1280, 800);
@@ -86,17 +95,23 @@ pub struct Options {
     pub repeat_rate: i32,
 }
 
+/// A surface's latest buffer: where its picture is.
+#[derive(Clone)]
+struct Shown {
+    id: BufferId,
+    layout: Layout,
+    crop: Crop,
+}
+
 struct Window {
     toplevel: ToplevelSurface,
     /// The AP window, once the toplevel has shown a buffer.
     ap: Option<ApWindow>,
     /// Where the window geometry starts in the surface (logical pixels).
     origin: (i32, i32),
-    /// The last picture (toplevel only, cropped) and how it was captured.
-    base: Option<Pixels>,
-    crop: Option<Crop>,
     /// Buffer pixels per logical pixel.
     ratio: f64,
+    shown: Option<Shown>,
     /// The size of the last picture the host has whole.
     sent: Option<(u32, u32)>,
 }
@@ -107,11 +122,22 @@ struct Layer {
     toplevel: WlSurface,
     /// Top-left in the toplevel's picture, picture pixels.
     pos: (i32, i32),
-    pixels: Pixels,
+    shown: Shown,
     /// The popup's window, logical pixels relative to the toplevel's window geometry.
     rect: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
     /// Where the popup surface's (0, 0) sits in toplevel surface coordinates.
     surface_origin: (f64, f64),
+}
+
+/// A client buffer shared with the host.
+struct Shared {
+    buffer: WlBuffer,
+    /// Commits naming it that the host hasn't copied yet.
+    in_flight: u32,
+    /// The latest buffer of its surface (needed to redraw under popups).
+    latest: bool,
+    /// Released to the client and not committed since.
+    released: bool,
 }
 
 pub struct Bridge {
@@ -129,6 +155,11 @@ pub struct Bridge {
     input_serial: u64,
     /// Surfaces that committed without a new buffer, waiting for frame callbacks.
     idle_frames: Vec<WlSurface>,
+    /// Client buffers shared with the host, by wl_buffer and by AP id.
+    buffer_ids: HashMap<ObjectId, BufferId>,
+    shared: BTreeMap<BufferId, Shared>,
+    /// Commits sent, oldest first, with the buffers each named.
+    in_flight: VecDeque<(ApWindow, Vec<BufferId>)>,
 
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
@@ -223,6 +254,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         scale: options.scale,
         input_serial: 0,
         idle_frames: Vec::new(),
+        buffer_ids: HashMap::new(),
+        shared: BTreeMap::new(),
+        in_flight: VecDeque::new(),
         seat_state,
         popups: PopupManager::default(),
         seat,
@@ -292,6 +326,18 @@ impl Bridge {
             ApEvent::CloseRequested { window } => {
                 if let Some(w) = self.by_ap(window) {
                     w.toplevel.send_close();
+                }
+            }
+            ApEvent::CommitCopied { window } => {
+                let Some(i) = self.in_flight.iter().position(|(w, _)| *w == window) else {
+                    return warn!(window, "CommitCopied for no commit");
+                };
+                let (_, ids) = self.in_flight.remove(i).expect("found");
+                for id in ids {
+                    if let Some(s) = self.shared.get_mut(&id) {
+                        s.in_flight -= 1;
+                    }
+                    self.maybe_release(id);
                 }
             }
             ApEvent::Disconnected => self.signal.stop(),
@@ -387,26 +433,27 @@ impl Bridge {
         }
     }
 
-    /// Sends a window's picture (its toplevel with popups drawn in): the
-    /// rectangles in `changed`, or all of it if the host lacks it at this size.
+    /// Sends a window's picture: the rectangles in `changed` from the
+    /// toplevel's buffer (all of it if the host lacks the picture at this
+    /// size), then every popup they touch, from the popup's buffer.
     fn send_window(&mut self, index: usize, changed: Vec<Rect>) {
         let window = &self.windows[index];
-        let Some(base) = &window.base else { return };
-        let (width, height) = (base.width(), base.height());
-        let mut picture = base.clone();
-        let mut changed = changed;
-        for layer in self.layers.iter().filter(|l| &l.toplevel == window.toplevel.wl_surface()) {
-            if let Some(r) = capture::draw_over(&mut picture, &layer.pixels, layer.pos) {
-                // Changes under a popup are covered by it; a popup over changed rows must be resent.
-                if changed.iter().any(|c| c.y < r.bottom() && r.y < c.bottom()) {
-                    changed.push(r);
-                }
-            }
-        }
+        let Some(shown) = window.shown.clone() else { return };
+        let (width, height) = (shown.crop.width as u32, shown.crop.height as u32);
+        let picture = Rect { x: 0, y: 0, width, height };
         let whole = window.sent != Some((width, height));
-        let rects = if whole { vec![Rect { x: 0, y: 0, width, height }] } else { changed };
+        let rects: Vec<Rect> = if whole { vec![picture] } else { changed.into_iter().filter_map(|r| r.intersect(picture)).collect() };
         if rects.is_empty() {
             return;
+        }
+        let mut regions: Vec<Region> = rects.iter().map(|&r| region(&shown, r, (0, 0))).collect();
+        let mut named = vec![shown.id];
+        for layer in self.layers.iter().filter(|l| &l.toplevel == window.toplevel.wl_surface()) {
+            let Some(area) = layer_rect(layer).and_then(|r| r.intersect(picture)) else { continue };
+            if rects.iter().any(|r| r.intersect(area).is_some()) {
+                regions.push(region(&layer.shown, area, layer.pos));
+                named.push(layer.shown.id);
+            }
         }
         let ap = match window.ap {
             Some(ap) => ap,
@@ -423,15 +470,18 @@ impl Bridge {
                 }
             }
         };
-        let regions = rects
-            .into_iter()
-            .map(|r| Region { x: r.x, y: r.y, width: r.width, height: r.height, pixels: Bytes::from(capture::pack_rect(&picture, r)) })
-            .collect();
         let ratio = self.windows[index].ratio;
-        match self.conn.commit_regions(ap, width, height, ratio, regions, self.input_serial) {
-            Ok(()) => self.windows[index].sent = Some((width, height)),
-            Err(e) => self.host_failed(e),
+        if let Err(e) = self.conn.commit_regions(ap, width, height, ratio, regions, self.input_serial) {
+            return self.host_failed(e);
         }
+        self.windows[index].sent = Some((width, height));
+        named.dedup();
+        for id in &named {
+            if let Some(s) = self.shared.get_mut(id) {
+                s.in_flight += 1;
+            }
+        }
+        self.in_flight.push_back((ap, named));
     }
 
     fn host_failed(&self, e: pw_libap::Error) {
@@ -439,11 +489,68 @@ impl Bridge {
         self.signal.stop();
     }
 
-    /// Records a popup's new picture and resends its toplevel's affected rows.
-    fn update_popup(&mut self, popup: PopupSurface, pixels: Pixels, popup_geo: (i32, i32)) {
+    /// Shares `buffer` with the host if it isn't yet, and marks it the latest
+    /// on its surface. Returns its layout, or None for buffers we can't share.
+    fn share(&mut self, buffer: &WlBuffer) -> Option<(BufferId, Layout, (usize, usize))> {
+        let (fd, data) = match with_buffer_fd(buffer, |fd, data| (fd.try_clone_to_owned(), data)) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "not an shm buffer");
+                return None;
+            }
+        };
+        if !matches!(data.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
+            warn!(format = ?data.format, "unsupported shm format");
+            return None;
+        }
+        if data.width <= 0 || data.height <= 0 || data.stride < data.width * 4 {
+            return None;
+        }
+        let id = match self.buffer_ids.get(&buffer.id()) {
+            Some(&id) => id,
+            None => {
+                let fd = fd.ok()?;
+                let id = match self.conn.add_buffer(std::os::fd::AsFd::as_fd(&fd)) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.host_failed(e);
+                        return None;
+                    }
+                };
+                self.buffer_ids.insert(buffer.id(), id);
+                self.shared.insert(id, Shared { buffer: buffer.clone(), in_flight: 0, latest: false, released: false });
+                id
+            }
+        };
+        let s = self.shared.get_mut(&id).expect("registered");
+        (s.latest, s.released) = (true, false);
+        Some((id, Layout { offset: data.offset as u64, stride: data.stride as u32 }, (data.width as usize, data.height as usize)))
+    }
+
+    /// A buffer stopped being the latest on its surface.
+    fn superseded(&mut self, id: BufferId) {
+        if let Some(s) = self.shared.get_mut(&id) {
+            s.latest = false;
+        }
+        self.maybe_release(id);
+    }
+
+    /// Releases a buffer to its client once nothing here or at the host needs it.
+    fn maybe_release(&mut self, id: BufferId) {
+        let Some(s) = self.shared.get_mut(&id) else { return };
+        if s.in_flight == 0 && !s.latest && !s.released {
+            s.released = true;
+            if s.buffer.is_alive() {
+                s.buffer.release();
+            }
+        }
+    }
+
+    /// Records a popup's new buffer and resends its toplevel's affected rectangles.
+    fn update_popup(&mut self, popup: PopupSurface, shown: Shown, popup_geo: (i32, i32)) {
         let kind = PopupKind::Xdg(popup.clone());
-        let Some(root) = smithay::desktop::find_popup_root_surface(&kind).ok() else { return };
-        let Some(index) = self.window_index(&root) else { return };
+        let Some(root) = smithay::desktop::find_popup_root_surface(&kind).ok() else { return self.superseded(shown.id) };
+        let Some(index) = self.window_index(&root) else { return self.superseded(shown.id) };
         let (origin, ratio) = (self.windows[index].origin, self.windows[index].ratio);
         let placed = with_states(popup.wl_surface(), |states| {
             states.data_map.get::<XdgPopupSurfaceData>().map(|d| d.lock().unwrap().current.geometry).unwrap_or_default()
@@ -454,28 +561,46 @@ impl Bridge {
             popup: popup.clone(),
             toplevel: root,
             pos: (px(loc.x), px(loc.y)),
-            pixels,
+            shown,
             rect: smithay::utils::Rectangle::new(loc, placed.size),
             surface_origin: (f64::from(origin.0 + loc.x - popup_geo.0), f64::from(origin.1 + loc.y - popup_geo.1)),
         };
-        let mut changed = vec![layer_rect(&layer)];
-        match self.layers.iter_mut().find(|l| l.popup == popup) {
+        let mut changed: Vec<Rect> = layer_rect(&layer).into_iter().collect();
+        let old = match self.layers.iter_mut().find(|l| l.popup == popup) {
             Some(existing) => {
-                changed.push(layer_rect(existing));
-                *existing = layer;
+                changed.extend(layer_rect(existing));
+                Some(std::mem::replace(existing, layer).shown.id)
             }
-            None => self.layers.push(layer),
-        }
-        let changed = changed.into_iter().flatten().collect();
+            None => {
+                self.layers.push(layer);
+                None
+            }
+        };
         self.send_window(index, changed);
+        if let Some(old) = old.filter(|old| self.layers.iter().all(|l| l.shown.id != *old)) {
+            self.superseded(old);
+        }
     }
 }
 
-/// The picture rectangle a popup layer covers (None if off the picture's top-left quadrant).
+/// A region of the picture at `area`, read from `shown`'s buffer, whose
+/// picture's top-left sits at `pos` in the window's picture.
+fn region(shown: &Shown, area: Rect, pos: (i32, i32)) -> Region {
+    let (x, y) = ((area.x as i32 - pos.0) as u32, (area.y as i32 - pos.1) as u32);
+    Region {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+        source: Source::Shared { buffer: shown.id, offset: shown.layout.at(shown.crop, x, y), stride: shown.layout.stride },
+    }
+}
+
+/// The picture rectangle a popup layer covers (None if entirely above or left of it).
 fn layer_rect(layer: &Layer) -> Option<Rect> {
     let (x0, y0) = (layer.pos.0.max(0), layer.pos.1.max(0));
-    let (x1, y1) = (layer.pos.0 + layer.pixels.width() as i32, layer.pos.1 + layer.pixels.height() as i32);
-    (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
+    let (x1, y1) = (layer.pos.0 + layer.shown.crop.width as i32, layer.pos.1 + layer.shown.crop.height as i32);
+    (x1 > x0 && y1 > y0).then_some(Rect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
 }
 
 #[derive(Default)]
@@ -528,61 +653,54 @@ impl CompositorHandler for Bridge {
             Some(PopupKind::Xdg(popup)) => Some(popup),
             _ => None,
         };
-        let geometry = geometry.map(|g| (g.loc.x, g.loc.y, g.size.w, g.size.h));
-        let prev = window.and_then(|i| self.windows[i].base.clone().zip(self.windows[i].crop));
-        let captured = with_buffer_contents(&buffer, |ptr, len, data| {
-            if !matches!(data.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
-                warn!(format = ?data.format, "unsupported shm format");
-                return None;
-            }
-            let (w, h, stride, offset) = (data.width as usize, data.height as usize, data.stride as usize, data.offset as usize);
-            if w == 0 || h == 0 || stride < w * 4 || offset + stride * h > len {
-                return None;
-            }
-            // SAFETY: smithay guarantees ptr..ptr+len is the mapped pool; bounds checked above.
-            #[allow(unsafe_code)]
-            let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
-            // Buffer pixels per logical pixel: from the viewport (fractional scaling), else the buffer scale.
-            let ratio = dst.map_or(f64::from(buffer_scale), |d| w as f64 / f64::from(d.w.max(1)));
-            let crop = Crop::new(geometry, ratio, w, h);
-            let rects: Vec<Rect> = damage
-                .iter()
-                .filter_map(|d| {
-                    let r = match d {
-                        Damage::Surface(r) => (
-                            f64::from(r.loc.x) * ratio,
-                            f64::from(r.loc.y) * ratio,
-                            f64::from(r.size.w) * ratio,
-                            f64::from(r.size.h) * ratio,
-                        ),
-                        Damage::Buffer(r) => (f64::from(r.loc.x), f64::from(r.loc.y), f64::from(r.size.w), f64::from(r.size.h)),
-                    };
-                    capture::damage_in_picture(r, crop)
-                })
-                .collect();
-            let prev = prev.as_ref().filter(|(_, c)| *c == crop).map(|(p, _)| p);
-            Some((capture::capture(pool, offset, stride, crop, prev, &rects), crop, ratio, rects))
-        })
-        .ok()
-        .flatten();
-        buffer.release();
-        let Some((pixels, crop, ratio, rects)) = captured else {
+        if window.is_none() && popup.is_none() {
+            // Subsurfaces and the like aren't shown yet: hand the buffer straight back.
+            buffer.release();
+            self.idle_frame(surface);
+            return;
+        }
+        let Some((id, layout, (w, h))) = self.share(&buffer) else {
+            buffer.release();
             self.idle_frame(surface);
             return;
         };
+        // Buffer pixels per logical pixel: from the viewport (fractional scaling), else the buffer scale.
+        let ratio = dst.map_or(f64::from(buffer_scale), |d| w as f64 / f64::from(d.w.max(1)));
+        let geometry = geometry.map(|g| (g.loc.x, g.loc.y, g.size.w, g.size.h));
+        let crop = Crop::new(geometry, ratio, w, h);
+        let shown = Shown { id, layout, crop };
         match (window, popup) {
             (Some(i), _) => {
+                let rects: Vec<Rect> = damage
+                    .iter()
+                    .filter_map(|d| {
+                        let r = match d {
+                            Damage::Surface(r) => (
+                                f64::from(r.loc.x) * ratio,
+                                f64::from(r.loc.y) * ratio,
+                                f64::from(r.size.w) * ratio,
+                                f64::from(r.size.h) * ratio,
+                            ),
+                            Damage::Buffer(r) => (f64::from(r.loc.x), f64::from(r.loc.y), f64::from(r.size.w), f64::from(r.size.h)),
+                        };
+                        capture::damage_in_picture(r, crop)
+                    })
+                    .collect();
                 let w = &mut self.windows[i];
                 w.origin = geometry.map_or((0, 0), |g| (g.0, g.1));
-                (w.base, w.crop, w.ratio) = (Some(pixels), Some(crop), ratio);
+                w.ratio = ratio;
+                let old = w.shown.replace(shown).map(|s| s.id).filter(|old| *old != id);
                 // Its frame callbacks fire on the host's FrameDone.
                 self.send_window(i, rects);
+                if let Some(old) = old {
+                    self.superseded(old);
+                }
             }
             (None, Some(popup)) => {
                 let popup_geo = geometry.map_or((0, 0), |g| (g.0, g.1));
-                self.update_popup(popup, pixels, popup_geo);
+                self.update_popup(popup, shown, popup_geo);
             }
-            _ => self.idle_frame(surface),
+            (None, None) => unreachable!("checked above"),
         }
     }
 }
@@ -610,7 +728,14 @@ impl Bridge {
 }
 
 impl BufferHandler for Bridge {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        let Some(id) = self.buffer_ids.remove(&buffer.id()) else { return };
+        self.shared.remove(&id);
+        // The host forgets it after the commits already sent; its handle keeps the memory alive till then.
+        if let Err(e) = self.conn.remove_buffer(id) {
+            self.host_failed(e);
+        }
+    }
 }
 
 impl ShmHandler for Bridge {
@@ -639,13 +764,17 @@ impl XdgShellHandler for Bridge {
                 s.states.set(edge);
             }
         });
-        self.windows.push(Window { toplevel, ap: None, origin: (0, 0), base: None, crop: None, ratio: self.scale, sent: None });
+        self.windows.push(Window { toplevel, ap: None, origin: (0, 0), ratio: self.scale, shown: None, sent: None });
     }
 
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
         if let Some(i) = self.windows.iter().position(|w| w.toplevel == toplevel) {
             let window = self.windows.remove(i);
+            let gone: Vec<BufferId> = self.layers.iter().filter(|l| &l.toplevel == toplevel.wl_surface()).map(|l| l.shown.id).collect();
             self.layers.retain(|l| &l.toplevel != toplevel.wl_surface());
+            for id in gone.into_iter().chain(window.shown.as_ref().map(|s| s.id)) {
+                self.superseded(id);
+            }
             if let Some(ap) = window.ap {
                 info!(window = ap, "window closed");
                 if let Err(e) = self.conn.destroy_window(ap) {
@@ -684,6 +813,7 @@ impl XdgShellHandler for Bridge {
         if let Some(i) = self.window_index(&layer.toplevel) {
             self.send_window(i, layer_rect(&layer).into_iter().collect());
         }
+        self.superseded(layer.shown.id);
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {

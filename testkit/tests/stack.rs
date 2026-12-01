@@ -1,11 +1,13 @@
 //! End to end through the real adapters: a libap app on the Unix socket, the
 //! session on its shell with zstd, and a viewer over QUIC on localhost. The
 //! viewer must see the app's picture, and the app must get the viewer's input
-//! and say which input its next picture reflects.
+//! and say which input its next picture reflects. The first picture goes
+//! inline; the redraw goes through a shared buffer (descriptor passing, the
+//! host's mapped read, CommitCopied).
 
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 
-use pw_libap::{Connection, Event as AppEvent, InputEvent, Rect};
+use pw_libap::{Connection, Event as AppEvent, InputEvent, Rect, Region, SharedBuffer, Source};
 use pw_proto::vp;
 use pw_viewer_sdk::{Effect, Viewer};
 
@@ -37,7 +39,7 @@ fn an_app_reaches_a_viewer_and_input_comes_back() {
         let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
-        let session = pw_session::Session::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });
@@ -49,19 +51,29 @@ fn an_app_reaches_a_viewer_and_input_comes_back() {
         let mut conn = Connection::connect_to(&app_socket, "org.post-wayland.StackTest").unwrap();
         let window = conn.create_window("Stack test", W, H).unwrap();
         conn.commit(window, W, H, 1.0, &pattern(10), &[], 0).unwrap();
+        let mut copied = false;
         loop {
             match conn.wait_event(WAIT).expect("an event in time") {
                 AppEvent::Input { serial, event: InputEvent::PointerButton { pressed: true, .. }, .. } => {
-                    // Redraw part of the window after the click.
+                    // Redraw part of the window after the click, through a shared buffer.
                     let damage = Rect { x: 0, y: 8, width: W, height: 4 };
                     let mut next = pattern(10);
                     for b in &mut next[(8 * W * 4) as usize..(12 * W * 4) as usize] {
                         *b = 200;
                     }
-                    conn.commit(window, W, H, 1.0, &next, &[damage], serial).unwrap();
+                    let shared = SharedBuffer::new(next.len() as u64).unwrap();
+                    shared.write_at(0, &next).unwrap();
+                    let buffer = conn.add_buffer(shared.fd()).unwrap();
+                    let source = Source::Shared { buffer, offset: u64::from(damage.y * W * 4), stride: W * 4 };
+                    let region = Region { x: damage.x, y: damage.y, width: damage.width, height: damage.height, source };
+                    conn.commit_regions(window, W, H, 1.0, vec![region], serial).unwrap();
                     app_done.send(next).unwrap();
                 }
-                AppEvent::CloseRequested { .. } => return,
+                AppEvent::CommitCopied { .. } => copied = true,
+                AppEvent::CloseRequested { .. } => {
+                    assert!(copied, "the host said it copied the shared pixels");
+                    return;
+                }
                 AppEvent::Disconnected => panic!("the host went away"),
                 _ => {}
             }

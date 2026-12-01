@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use pw_frame::Uncompressed;
 use pw_proto::{
-    ap::{AppMessage, Commit, Region},
+    ap::{AppMessage, Commit, Region, Source},
     common::{InputEvent, PixelFormat},
     vp::{HostMessage as V, Update, ViewerMessage},
 };
@@ -22,7 +22,7 @@ fn full_commit(value: u8, input_serial: u64) -> AppMessage {
         height: 4,
         scale: 1.0,
         format: PixelFormat::Bgrx8888,
-        regions: vec![Region { x: 0, y: 0, width: 4, height: 4, pixels: Bytes::from(vec![value; 64]) }],
+        regions: vec![Region { x: 0, y: 0, width: 4, height: 4, source: Source::Inline(Bytes::from(vec![value; 64])) }],
         input_serial,
     })
 }
@@ -175,4 +175,33 @@ fn protocol_errors_close_the_offender() {
     });
     let out = s.handle(Event::FromApp(APP, bad));
     assert!(matches!(&out[..], [Effect::CloseApp(APP, _), Effect::ToViewer(VIEWER, V::WindowRemoved { window: 1 })]));
+}
+
+#[test]
+fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
+    struct Ones;
+    impl SharedMemory for Ones {
+        fn read(&mut self, _: AppId, _: ap::BufferId, _: u64, dst: &mut [u8]) -> Result<(), String> {
+            dst.fill(1);
+            Ok(())
+        }
+    }
+    let mut s = Session::with_shared_memory(Uncompressed, Ones);
+    s.handle(Event::AppConnected(APP));
+    s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
+    s.handle(Event::FromApp(APP, AppMessage::CreateWindow { window: 1, title: "T".into(), width: 4, height: 4 }));
+    assert!(s.handle(Event::FromApp(APP, AppMessage::AddBuffer { buffer: 5 })).is_empty());
+    let region = Region { x: 0, y: 0, width: 4, height: 4, source: Source::Shared { buffer: 5, offset: 0, stride: 16 } };
+    let commit = AppMessage::Commit(Commit {
+        window: 1,
+        width: 4,
+        height: 4,
+        scale: 1.0,
+        format: PixelFormat::Bgrx8888,
+        regions: vec![region],
+        input_serial: 0,
+    });
+    assert_eq!(s.handle(Event::FromApp(APP, commit)), [Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 })]);
+    assert_eq!(s.windows().get(1).unwrap().picture.as_ref().unwrap().pixels.row(0), &[1; 16]);
+    assert_eq!(s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 5 })), [Effect::ForgetBuffer(APP, 5)]);
 }

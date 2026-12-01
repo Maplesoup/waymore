@@ -1,8 +1,7 @@
-//! Turning a committed buffer into a window picture: the crop to the window
+//! Where a window's picture is in a committed buffer: the crop to the window
 //! geometry (apps draw shadows outside it), damage in picture coordinates,
-//! and the copy of only the bands that changed.
-
-use pw_frame::Pixels;
+//! and the byte offset of a picture rectangle in the client's buffer (the
+//! host reads it from there; nothing is copied here).
 
 /// A rectangle in picture pixels: x, y, width, height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +15,16 @@ pub struct Rect {
 impl Rect {
     pub fn bottom(self) -> u32 {
         self.y + self.height
+    }
+
+    pub fn right(self) -> u32 {
+        self.x + self.width
+    }
+
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let (x0, y0) = (self.x.max(other.x), self.y.max(other.y));
+        let (x1, y1) = (self.right().min(other.right()), self.bottom().min(other.bottom()));
+        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
     }
 }
 
@@ -50,40 +59,19 @@ pub fn damage_in_picture(d: (f64, f64, f64, f64), crop: Crop) -> Option<Rect> {
     (x1 > x0 && y1 > y0).then_some(Rect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
 }
 
-/// The picture in `pool` (an shm buffer: packed 4-byte pixels at `stride`
-/// from `offset`) cropped to `crop`. With `prev` (the last picture, same
-/// size), only bands touching `damage` are copied; the rest are shared.
-pub fn capture(pool: &[u8], offset: usize, stride: usize, crop: Crop, prev: Option<&Pixels>, damage: &[Rect]) -> Pixels {
-    let changed = |first: usize, last: usize| damage.iter().any(|r| (r.y as usize) <= last && r.bottom() as usize > first);
-    Pixels::update(prev, crop.width as u32, crop.height as u32, changed, |y, row| {
-        let start = offset + (crop.y + y) * stride + crop.x * 4;
-        row.copy_from_slice(&pool[start..start + crop.width * 4]);
-    })
+/// A buffer's layout: where its first pixel is in the pool, and its stride.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub offset: u64,
+    pub stride: u32,
 }
 
-/// Packs a rectangle of `picture` (rows of 4-byte pixels).
-pub fn pack_rect(picture: &Pixels, r: Rect) -> Vec<u8> {
-    let mut out = Vec::with_capacity(r.width as usize * r.height as usize * 4);
-    for y in r.y..r.bottom() {
-        out.extend_from_slice(&picture.row(y as usize)[r.x as usize * 4..(r.x + r.width) as usize * 4]);
+impl Layout {
+    /// The byte offset in the pool of picture pixel (x, y), for a picture
+    /// cropped from this buffer at `crop`.
+    pub fn at(self, crop: Crop, x: u32, y: u32) -> u64 {
+        self.offset + (crop.y as u64 + u64::from(y)) * u64::from(self.stride) + (crop.x as u64 + u64::from(x)) * 4
     }
-    out
-}
-
-/// Draws `layer` over `picture` with its top-left at `pos` (picture pixels,
-/// possibly outside it); returns the rectangle it covered.
-pub fn draw_over(picture: &mut Pixels, layer: &Pixels, pos: (i32, i32)) -> Option<Rect> {
-    let (fw, fh) = (picture.width() as i32, picture.height() as i32);
-    let (x0, x1) = (pos.0.max(0), (pos.0 + layer.width() as i32).min(fw));
-    let (y0, y1) = (pos.1.max(0), (pos.1 + layer.height() as i32).min(fh));
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    for y in y0..y1 {
-        let src = &layer.row((y - pos.1) as usize)[((x0 - pos.0) * 4) as usize..((x1 - pos.0) * 4) as usize];
-        picture.row_mut(y as usize)[(x0 * 4) as usize..][..src.len()].copy_from_slice(src);
-    }
-    Some(Rect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
 }
 
 #[cfg(test)]
@@ -107,26 +95,13 @@ mod tests {
     }
 
     #[test]
-    fn capture_copies_only_damaged_bands() {
-        let (w, h, stride) = (4usize, 40usize, 20usize);
-        let mut pool: Vec<u8> = (0..stride * h).map(|i| (i / stride) as u8).collect();
-        let crop = Crop { x: 1, y: 0, width: w - 1, height: h };
-        let first = capture(&pool, 0, stride, crop, None, &[]);
-        assert_eq!(first.row(5), &[5; 12]);
-        pool[stride * 30 + 4] = 99;
-        let damage = [Rect { x: 0, y: 30, width: 1, height: 1 }];
-        let second = capture(&pool, 0, stride, crop, Some(&first), &damage);
-        assert!(second.shares_row(&first, 0));
-        assert_eq!(second.row(30)[0], 99);
-    }
-
-    #[test]
-    fn layers_draw_clipped() {
-        let mut base = Pixels::update(None, 4, 4, |_, _| true, |_, row| row.fill(1));
-        let layer = Pixels::update(None, 2, 2, |_, _| true, |_, row| row.fill(7));
-        assert_eq!(draw_over(&mut base, &layer, (3, -1)), Some(Rect { x: 3, y: 0, width: 1, height: 1 }));
-        assert_eq!(base.row(0)[12..16], [7; 4]);
-        assert_eq!(pack_rect(&base, Rect { x: 2, y: 0, width: 2, height: 1 }), [1, 1, 1, 1, 7, 7, 7, 7]);
-        assert_eq!(draw_over(&mut base, &layer, (9, 9)), None);
+    fn rectangles_map_into_the_buffer() {
+        let layout = Layout { offset: 4096, stride: 400 };
+        let crop = Crop { x: 10, y: 5, width: 50, height: 50 };
+        assert_eq!(layout.at(crop, 0, 0), 4096 + 5 * 400 + 40);
+        assert_eq!(layout.at(crop, 2, 1), 4096 + 6 * 400 + 48);
+        let a = Rect { x: 0, y: 0, width: 10, height: 10 };
+        assert_eq!(a.intersect(Rect { x: 5, y: 8, width: 10, height: 10 }), Some(Rect { x: 5, y: 8, width: 5, height: 2 }));
+        assert_eq!(a.intersect(Rect { x: 10, y: 0, width: 1, height: 1 }), None);
     }
 }

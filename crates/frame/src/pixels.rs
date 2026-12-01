@@ -5,8 +5,20 @@
 
 use std::sync::Arc;
 
+use crate::BufferPool;
+
 /// Rows per band: 16 rows of a 4K window is ~240 KB.
 pub const BAND_ROWS: usize = 16;
+
+/// What an update does to one band of rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Unchanged,
+    /// Some of its pixels change: it starts as the previous band.
+    Partly,
+    /// Every pixel is written: its old contents don't matter.
+    Wholly,
+}
 
 /// Tightly packed BGRX (stride = width * 4), in bands of [`BAND_ROWS`] rows
 /// (the last may be shorter).
@@ -34,11 +46,47 @@ impl Pixels {
         Self { width, height, bands: bgrx.chunks(stride * BAND_ROWS).map(|b| Arc::new(b.to_vec())).collect() }
     }
 
-    /// A picture of `width`×`height` built from `prev` (same size): bands for
-    /// which `changed(first_row, last_row)` is false are shared with `prev`;
-    /// every other band is filled row by row by `fill(y, row)`, starting from
-    /// `prev`'s row if there is one. Without a `prev` of the same size, every
-    /// band is filled from zeros.
+    /// A picture of `width`×`height` built from `prev` (same size) with band
+    /// buffers from `pool`. `change(first_row, last_row)` says what happens to
+    /// each band: unchanged bands are shared with `prev`; a band that changes
+    /// partly starts as `prev`'s (zeros without one) and a band that changes
+    /// wholly starts unspecified; then `fill(first_row, band)` writes it
+    /// (`band` holds its rows packed). Without a `prev` of the same size,
+    /// every band is filled. Stops at the first error.
+    pub fn update_in<E>(
+        prev: Option<&Pixels>,
+        width: u32,
+        height: u32,
+        pool: &mut BufferPool,
+        change: impl Fn(usize, usize) -> Change,
+        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let stride = width as usize * 4;
+        let prev = prev.filter(|p| (p.width, p.height) == (width, height));
+        if stride == 0 {
+            return Ok(Self { width, height, bands: Vec::new() });
+        }
+        let mut bands = Vec::with_capacity((height as usize).div_ceil(BAND_ROWS));
+        for b in 0..(height as usize).div_ceil(BAND_ROWS) {
+            let (first, last) = (b * BAND_ROWS, ((b + 1) * BAND_ROWS).min(height as usize) - 1);
+            let band = match (prev, change(first, last)) {
+                (Some(prev), Change::Unchanged) => prev.bands[b].clone(),
+                (prev, change) => pool.fill((last - first + 1) * stride, |band| {
+                    match (prev, change) {
+                        (_, Change::Wholly) => {}
+                        (Some(prev), _) => band.copy_from_slice(&prev.bands[b]),
+                        (None, _) => band.fill(0),
+                    }
+                    fill(first, band)
+                })?,
+            };
+            bands.push(band);
+        }
+        Ok(Self { width, height, bands })
+    }
+
+    /// [`Pixels::update_in`] for one-off pictures (tests, tools): no pool,
+    /// rows filled one at a time, `changed` meaning partly.
     pub fn update(
         prev: Option<&Pixels>,
         width: u32,
@@ -46,30 +94,18 @@ impl Pixels {
         changed: impl Fn(usize, usize) -> bool,
         mut fill: impl FnMut(usize, &mut [u8]),
     ) -> Self {
-        let stride = width as usize * 4;
-        let prev = prev.filter(|p| (p.width, p.height) == (width, height));
-        if stride == 0 {
-            return Self { width, height, bands: Vec::new() };
-        }
-        let bands = (0..(height as usize).div_ceil(BAND_ROWS))
-            .map(|b| {
-                let (first, last) = (b * BAND_ROWS, ((b + 1) * BAND_ROWS).min(height as usize) - 1);
-                match prev {
-                    Some(prev) if !changed(first, last) => prev.bands[b].clone(),
-                    _ => {
-                        let mut band = match prev {
-                            Some(prev) => prev.bands[b].to_vec(),
-                            None => vec![0; (last - first + 1) * stride],
-                        };
-                        for (i, row) in band.chunks_exact_mut(stride).enumerate() {
-                            fill(first + i, row);
-                        }
-                        Arc::new(band)
-                    }
+        let stride = (width as usize * 4).max(1);
+        let change = |first, last| if changed(first, last) { Change::Partly } else { Change::Unchanged };
+        let result: Result<Self, std::convert::Infallible> =
+            Self::update_in(prev, width, height, &mut BufferPool::default(), change, |first, band| {
+                for (i, row) in band.chunks_exact_mut(stride).enumerate() {
+                    fill(first + i, row);
                 }
-            })
-            .collect();
-        Self { width, height, bands }
+                Ok(())
+            });
+        match result {
+            Ok(p) => p,
+        }
     }
 
     pub fn width(&self) -> u32 {

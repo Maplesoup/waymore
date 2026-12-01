@@ -1,14 +1,17 @@
 //! The window model: every app's windows, with their titles, logical sizes
 //! and latest pictures. Commits replace only the regions an app sends; the
 //! rest of the picture is shared with the previous one (`pw_frame::Pixels`).
+//! Pixels an app left in shared memory are read through a port
+//! ([`SharedMemory`]) straight into band buffers recycled from a pool, so a
+//! commit copies each changed byte once and allocates nothing in steady state.
 //!
 //! Pure: apps' messages come in as values, and results go out as values.
 
 use std::collections::BTreeMap;
 
-use pw_frame::Pixels;
+use pw_frame::{BufferPool, Change, Pixels};
 use pw_proto::{
-    ap::{Commit, LocalWindow},
+    ap::{BufferId, Commit, LocalWindow, Source},
     common::PixelFormat,
     vp::WindowId,
 };
@@ -60,6 +63,26 @@ pub enum WindowError {
     RegionSize { got: usize, expected: usize },
     #[error("the first commit, and any that changes the size, must include a region covering the whole buffer")]
     NeedsFullRegion,
+    #[error("shared pixels: {0}")]
+    Shared(String),
+}
+
+/// Reads pixels apps left in shared buffers (outbound port on the frame path,
+/// implemented by the AP transport, which holds the buffers' handles).
+pub trait SharedMemory {
+    /// Fills `dst` from `offset` bytes into the app's buffer. An unknown buffer
+    /// or a read past its end is an error, never a crash.
+    fn read(&mut self, app: AppId, buffer: BufferId, offset: u64, dst: &mut [u8]) -> Result<(), String>;
+}
+
+/// For hosts and tests with no shared buffers: every read fails.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSharedMemory;
+
+impl SharedMemory for NoSharedMemory {
+    fn read(&mut self, _: AppId, buffer: BufferId, _: u64, _: &mut [u8]) -> Result<(), String> {
+        Err(format!("no shared buffer {buffer}"))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +90,8 @@ pub struct Windows {
     windows: BTreeMap<WindowId, Window>,
     index: BTreeMap<(AppId, LocalWindow), WindowId>,
     last_id: WindowId,
+    /// Band buffers for every window's pictures.
+    pool: BufferPool,
 }
 
 impl Windows {
@@ -90,8 +115,9 @@ impl Windows {
         Ok(window.id)
     }
 
-    /// Applies a commit: regions in order over the previous picture.
-    pub fn commit(&mut self, app: AppId, commit: &Commit) -> Result<WindowId, WindowError> {
+    /// Applies a commit: regions in order over the previous picture, shared
+    /// pixels read through `shared`.
+    pub fn commit(&mut self, app: AppId, shared: &mut impl SharedMemory, commit: &Commit) -> Result<WindowId, WindowError> {
         let (w, h) = (commit.width, commit.height);
         if !valid_size(w, h) {
             return Err(WindowError::BadSize(w, h));
@@ -105,34 +131,73 @@ impl Windows {
             {
                 return Err(WindowError::RegionOutOfBounds(w, h));
             }
-            let expected = r.width as usize * r.height as usize * bpp;
-            if r.pixels.len() != expected {
-                return Err(WindowError::RegionSize { got: r.pixels.len(), expected });
+            let row = r.width as usize * bpp;
+            match &r.source {
+                Source::Inline(pixels) if pixels.len() != row * r.height as usize => {
+                    return Err(WindowError::RegionSize { got: pixels.len(), expected: row * r.height as usize });
+                }
+                Source::Shared { stride, offset, .. }
+                    if (*stride as usize) < row || offset.checked_add(u64::from(*stride) * u64::from(r.height)).is_none() =>
+                {
+                    return Err(WindowError::Shared(format!("stride {stride} for rows of {row} bytes")));
+                }
+                _ => {}
             }
         }
-        let window = self.find_mut(app, commit.window)?;
+        let Some(&id) = self.index.get(&(app, commit.window)) else { return Err(WindowError::UnknownWindow(commit.window)) };
+        let window = self.windows.get_mut(&id).expect("index and windows agree");
         let prev = window.picture.as_ref().filter(|p| (p.pixels.width(), p.pixels.height()) == (w, h) && p.format == commit.format);
         if prev.is_none() && !commit.regions.iter().any(|r| (r.x, r.y, r.width, r.height) == (0, 0, w, h)) {
             return Err(WindowError::NeedsFullRegion);
         }
         let regions = &commit.regions;
-        let pixels = Pixels::update(
-            prev.map(|p| &p.pixels),
-            w,
-            h,
-            |first, last| regions.iter().any(|r| r.y as usize <= last && (r.y + r.height) as usize > first),
-            |y, row| {
-                for r in regions.iter().filter(|r| (r.y as usize..(r.y + r.height) as usize).contains(&y)) {
-                    let stride = r.width as usize * bpp;
-                    let src = &r.pixels[(y - r.y as usize) * stride..][..stride];
-                    row[r.x as usize * bpp..][..stride].copy_from_slice(src);
+        let stride = w as usize * bpp;
+        let change = |first: usize, last: usize| {
+            let overlaps = |r: &&pw_proto::ap::Region| r.y as usize <= last && (r.y + r.height) as usize > first;
+            if !regions.iter().any(|r| overlaps(&r)) {
+                Change::Unchanged
+            } else if regions.iter().any(|r| r.x == 0 && r.width == w && r.y as usize <= first && (r.y + r.height) as usize > last) {
+                Change::Wholly
+            } else {
+                Change::Partly
+            }
+        };
+        let fill = |first: usize, band: &mut [u8]| -> Result<(), WindowError> {
+            let last = first + band.len() / stride - 1;
+            for r in regions.iter().filter(|r| r.y as usize <= last && (r.y + r.height) as usize > first) {
+                let (y0, y1) = ((r.y as usize).max(first), ((r.y + r.height) as usize).min(last + 1));
+                let row = r.width as usize * bpp;
+                let x = r.x as usize * bpp;
+                match &r.source {
+                    Source::Inline(pixels) => {
+                        for y in y0..y1 {
+                            band[(y - first) * stride + x..][..row].copy_from_slice(&pixels[(y - r.y as usize) * row..][..row]);
+                        }
+                    }
+                    Source::Shared { buffer, offset, stride: src_stride } => {
+                        let at = |y: usize| offset + (y - r.y as usize) as u64 * u64::from(*src_stride);
+                        if x == 0 && row == stride && *src_stride as usize == stride {
+                            // Whole rows, packed both sides: one read for the run.
+                            shared
+                                .read(app, *buffer, at(y0), &mut band[(y0 - first) * stride..(y1 - first) * stride])
+                                .map_err(WindowError::Shared)?;
+                        } else {
+                            for y in y0..y1 {
+                                shared
+                                    .read(app, *buffer, at(y), &mut band[(y - first) * stride + x..][..row])
+                                    .map_err(WindowError::Shared)?;
+                            }
+                        }
+                    }
                 }
-            },
-        );
+            }
+            Ok(())
+        };
+        let pixels = Pixels::update_in(prev.map(|p| &p.pixels), w, h, &mut self.pool, change, fill)?;
         let commit_count = window.picture.as_ref().map_or(0, |p| p.commit) + 1;
         window.picture =
             Some(Picture { pixels, scale: commit.scale, format: commit.format, commit: commit_count, input_serial: commit.input_serial });
-        Ok(window.id)
+        Ok(id)
     }
 
     /// Records the logical size a viewer gave the window.
@@ -191,7 +256,20 @@ mod tests {
     const APP: AppId = AppId(1);
 
     fn region(x: u32, y: u32, width: u32, height: u32, value: u8) -> Region {
-        Region { x, y, width, height, pixels: Bytes::from(vec![value; (width * height * 4) as usize]) }
+        Region { x, y, width, height, source: Source::Inline(Bytes::from(vec![value; (width * height * 4) as usize])) }
+    }
+
+    /// Shared buffers as plain vectors.
+    #[derive(Default)]
+    struct Buffers(BTreeMap<BufferId, Vec<u8>>);
+
+    impl SharedMemory for Buffers {
+        fn read(&mut self, _: AppId, buffer: BufferId, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+            let b = self.0.get(&buffer).ok_or("unknown buffer")?;
+            let src = b.get(offset as usize..offset as usize + dst.len()).ok_or("read past the end")?;
+            dst.copy_from_slice(src);
+            Ok(())
+        }
     }
 
     fn commit(width: u32, height: u32, regions: Vec<Region>) -> Commit {
@@ -202,10 +280,13 @@ mod tests {
     fn commits_replace_only_their_regions() {
         let mut windows = Windows::default();
         let id = windows.create(APP, 1, "Paint".into(), 4, 40).unwrap();
-        assert_eq!(windows.commit(APP, &commit(4, 40, vec![region(1, 1, 1, 1, 9)])), Err(WindowError::NeedsFullRegion));
-        windows.commit(APP, &commit(4, 40, vec![region(0, 0, 4, 40, 1)])).unwrap();
+        assert_eq!(
+            windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(1, 1, 1, 1, 9)])),
+            Err(WindowError::NeedsFullRegion)
+        );
+        windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(0, 0, 4, 40, 1)])).unwrap();
         let first = windows.get(id).unwrap().picture.clone().unwrap();
-        windows.commit(APP, &commit(4, 40, vec![region(1, 20, 2, 1, 7)])).unwrap();
+        windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(1, 20, 2, 1, 7)])).unwrap();
         let second = windows.get(id).unwrap().picture.clone().unwrap();
         assert_eq!(second.commit, 2);
         assert_eq!(second.pixels.row(20), &[1, 1, 1, 1, 7, 7, 7, 7, 7, 7, 7, 7, 1, 1, 1, 1]);
@@ -219,13 +300,61 @@ mod tests {
         windows.create(APP, 1, String::new(), 4, 4).unwrap();
         assert_eq!(windows.create(APP, 1, String::new(), 4, 4), Err(WindowError::DuplicateWindow(1)));
         assert_eq!(windows.create(APP, 2, String::new(), 0, 4), Err(WindowError::BadSize(0, 4)));
-        assert_eq!(windows.commit(APP, &commit(4, 4, vec![region(3, 0, 2, 1, 0)])), Err(WindowError::RegionOutOfBounds(4, 4)));
+        assert_eq!(
+            windows.commit(APP, &mut NoSharedMemory, &commit(4, 4, vec![region(3, 0, 2, 1, 0)])),
+            Err(WindowError::RegionOutOfBounds(4, 4))
+        );
         let mut short = region(0, 0, 4, 4, 0);
-        short.pixels = Bytes::from_static(&[0; 3]);
-        assert_eq!(windows.commit(APP, &commit(4, 4, vec![short])), Err(WindowError::RegionSize { got: 3, expected: 64 }));
-        assert_eq!(windows.commit(AppId(2), &commit(4, 4, vec![region(0, 0, 4, 4, 0)])), Err(WindowError::UnknownWindow(1)));
+        short.source = Source::Inline(Bytes::from_static(&[0; 3]));
+        assert_eq!(
+            windows.commit(APP, &mut NoSharedMemory, &commit(4, 4, vec![short])),
+            Err(WindowError::RegionSize { got: 3, expected: 64 })
+        );
+        assert_eq!(
+            windows.commit(AppId(2), &mut NoSharedMemory, &commit(4, 4, vec![region(0, 0, 4, 4, 0)])),
+            Err(WindowError::UnknownWindow(1))
+        );
         assert_eq!(windows.remove_app(APP), vec![1]);
         assert_eq!(windows.iter().count(), 0);
+    }
+
+    #[test]
+    fn shared_pixels_are_read_in_place() {
+        let mut windows = Windows::default();
+        let id = windows.create(APP, 1, String::new(), 4, 40).unwrap();
+        // The app's buffer: 4x40 pixels with a 32-byte stride (padding after each row).
+        let buffer: Vec<u8> = (0..40 * 32).map(|i| (i / 32) as u8).collect();
+        let mut shared = Buffers(BTreeMap::from([(7, buffer)]));
+        let whole = Region { x: 0, y: 0, width: 4, height: 40, source: Source::Shared { buffer: 7, offset: 0, stride: 32 } };
+        windows.commit(APP, &mut shared, &commit(4, 40, vec![whole])).unwrap();
+        let first = windows.get(id).unwrap().picture.clone().unwrap();
+        assert_eq!(first.pixels.row(5), &[5; 16]);
+        // Two pixels of row 20, from wherever the app says they are.
+        shared.0.get_mut(&7).unwrap()[20 * 32 + 4..20 * 32 + 12].fill(99);
+        let part = Region { x: 1, y: 20, width: 2, height: 1, source: Source::Shared { buffer: 7, offset: 20 * 32 + 4, stride: 32 } };
+        windows.commit(APP, &mut shared, &commit(4, 40, vec![part])).unwrap();
+        let second = windows.get(id).unwrap().picture.clone().unwrap();
+        assert_eq!(&second.pixels.row(20)[..12], &[20, 20, 20, 20, 99, 99, 99, 99, 99, 99, 99, 99]);
+        assert!(second.pixels.shares_row(&first.pixels, 0));
+        // Reading past the end, or a buffer that isn't there, refuses the commit.
+        let past = Region { x: 0, y: 39, width: 4, height: 1, source: Source::Shared { buffer: 7, offset: 40 * 32, stride: 32 } };
+        assert!(matches!(windows.commit(APP, &mut shared, &commit(4, 40, vec![past])), Err(WindowError::Shared(_))));
+        let missing = Region { x: 0, y: 0, width: 1, height: 1, source: Source::Shared { buffer: 8, offset: 0, stride: 4 } };
+        assert!(matches!(windows.commit(APP, &mut shared, &commit(4, 40, vec![missing])), Err(WindowError::Shared(_))));
+        let narrow = Region { x: 0, y: 0, width: 4, height: 1, source: Source::Shared { buffer: 7, offset: 0, stride: 8 } };
+        assert!(matches!(windows.commit(APP, &mut shared, &commit(4, 40, vec![narrow])), Err(WindowError::Shared(_))));
+    }
+
+    #[test]
+    fn steady_commits_reuse_band_buffers() {
+        let mut windows = Windows::default();
+        windows.create(APP, 1, String::new(), 64, 64).unwrap();
+        windows.commit(APP, &mut NoSharedMemory, &commit(64, 64, vec![region(0, 0, 64, 64, 0)])).unwrap();
+        for v in 1..50 {
+            windows.commit(APP, &mut NoSharedMemory, &commit(64, 64, vec![region(0, 0, 64, 64, v)])).unwrap();
+        }
+        // Two pictures' worth at most (the current one and the one being built).
+        assert!(windows.pool.made() <= 8, "{} band buffers made", windows.pool.made());
     }
 
     proptest! {
@@ -233,16 +362,24 @@ mod tests {
         /// order onto a plain buffer.
         #[test]
         fn pictures_match_a_reference_painter(
-            ops in prop::collection::vec((0u32..20, 0u32..50, 1u32..20, 1u32..50, any::<u8>()), 1..15)
+            ops in prop::collection::vec((0u32..20, 0u32..50, 1u32..20, 1u32..50, any::<u8>(), any::<bool>()), 1..15)
         ) {
             let (w, h) = (20u32, 50u32);
             let mut windows = Windows::default();
             let id = windows.create(APP, 1, String::new(), w, h).unwrap();
             let mut reference = vec![0u8; (w * h * 4) as usize];
-            windows.commit(APP, &commit(w, h, vec![region(0, 0, w, h, 0)])).unwrap();
-            for (x, y, rw, rh, v) in ops {
+            windows.commit(APP, &mut NoSharedMemory, &commit(w, h, vec![region(0, 0, w, h, 0)])).unwrap();
+            for (x, y, rw, rh, v, from_shared) in ops {
                 let (rw, rh) = (rw.min(w - x), rh.min(h - y));
-                windows.commit(APP, &commit(w, h, vec![region(x, y, rw, rh, v)])).unwrap();
+                // The same rectangle inline, or in a padded shared buffer.
+                let (r, mut shared) = if from_shared {
+                    let stride = rw * 4 + 12;
+                    let r = Region { x, y, width: rw, height: rh, source: Source::Shared { buffer: 1, offset: 8, stride } };
+                    (r, Buffers(BTreeMap::from([(1, vec![v; (8 + stride * rh) as usize])])))
+                } else {
+                    (region(x, y, rw, rh, v), Buffers::default())
+                };
+                windows.commit(APP, &mut shared, &commit(w, h, vec![r])).unwrap();
                 for yy in y..y + rh {
                     for xx in x..x + rw {
                         let at = ((yy * w + xx) * 4) as usize;

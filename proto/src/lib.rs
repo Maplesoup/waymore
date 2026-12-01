@@ -17,7 +17,8 @@ use bytes::{Buf, Bytes, BytesMut};
 
 /// The protocol draft this crate speaks, carried in both Hellos. AP, VP and
 /// `common` are versioned together; drafts of v0 count from 1 (0 means unset).
-pub const VERSION: u32 = 1;
+/// Draft 2 added shared buffers to AP.
+pub const VERSION: u32 = 2;
 
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.
@@ -51,6 +52,10 @@ pub trait Message: Sized {
     /// Encodes the message with its varint length prefix, for byte streams
     /// (in one pass: pixel payloads are copied once).
     fn encode_delimited(&self) -> Vec<u8>;
+
+    /// Appends the length-delimited encoding to `out`, reusing its capacity:
+    /// writers keep one buffer and allocate nothing per message.
+    fn encode_delimited_into(&self, out: &mut Vec<u8>);
 }
 
 #[cfg(test)]

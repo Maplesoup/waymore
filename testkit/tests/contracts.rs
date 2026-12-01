@@ -256,3 +256,38 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
     viewer_port_contract(&mut QuicViewers { port: listening.server, viewer, host, sink, runtime });
 }
+
+/// AppPort: a buffer the app shared can be read until the session tells the
+/// adapter to forget it, and not after.
+#[test]
+fn the_socket_adapter_forgets_buffers_when_told() {
+    use pw_session::SharedMemory;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let path = temp_dir("ap-buffers").join("host.sock");
+    let sink = VecSink::default();
+    let (mut port, accept) = {
+        let _guard = runtime.enter();
+        pw_ap_socket::bind(&path, sink.clone()).unwrap()
+    };
+    runtime.spawn(accept);
+    let mut shared = port.shared_memory();
+    // The adapter doesn't answer Hello (the session does), so speak AP by hand.
+    let client = UnixStream::connect(&path).unwrap();
+    let app = wait_for(&sink, |e| if let Event::AppConnected(a) = e { Some(*a) } else { None });
+    let buffer = pw_libap::SharedBuffer::new(16).unwrap();
+    buffer.write_at(0, &[5; 16]).unwrap();
+    let mut out = Vec::new();
+    ap::AppMessage::AddBuffer { buffer: 1 }.encode_delimited_into(&mut out);
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    let fds = [buffer.fd()];
+    control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(&client, &[std::io::IoSlice::new(&out)], &mut control, rustix::net::SendFlags::empty()).unwrap();
+    wait_for(&sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 1 }) if *a == app).then_some(()));
+    let mut dst = [0u8; 8];
+    shared.read(app, 1, 4, &mut dst).unwrap();
+    assert_eq!(dst, [5; 8]);
+    port.forget_buffer(app, 1);
+    assert!(shared.read(app, 1, 0, &mut dst).is_err());
+}

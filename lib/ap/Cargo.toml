@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 pw-proto.workspace = true
+rustix.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 
