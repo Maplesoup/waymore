@@ -25,7 +25,12 @@ use std::{collections::BTreeMap, sync::Arc};
 pub mod predict;
 
 pub use pw_a11y::{Tree as A11yTree, TreeError};
-use pw_frame::{Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, video};
+use pw_frame::{
+    Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, tiles::TileStore, video,
+};
+
+/// Tile cache slots a viewer keeps by default: 32 MB.
+pub const DEFAULT_TILE_SLOTS: u32 = 2048;
 use pw_proto::{
     VERSION,
     common::{
@@ -446,6 +451,8 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     decompressor: D,
     /// Measures text for predictive echo (the platform's fonts).
     measure: Box<dyn predict::TextMeasure>,
+    /// Tiles frames refer to (VP draft 8); kept across reattaches.
+    tiles: TileStore,
     scratch: Vec<u8>,
     /// A delta's decompressed rows.
     xor: Vec<u8>,
@@ -547,6 +554,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             layout: (vp::LayoutRecord::default(), false),
             decompressor,
             measure: Box::new(predict::CaretCells),
+            tiles: TileStore::new(DEFAULT_TILE_SLOTS),
             scratch: Vec::new(),
             xor: Vec::new(),
             pictures: Pictures::default(),
@@ -555,7 +563,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
 
     /// The first message to send.
     pub fn hello(&self, name: &str) -> ViewerMessage {
-        ViewerMessage::Hello { version: VERSION, name: name.to_string() }
+        let tiles = (self.tiles.capacity() > 0).then(|| vp::TileCacheOffer { slots: self.tiles.capacity(), held: self.tiles.held() });
+        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles }
     }
 
     /// What to send on (re)connecting: the Hello, and what the host keeps per
@@ -880,6 +889,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         ViewerMessage::Input(vp::Input { seq, window, event })
     }
 
+    /// How many tiles to keep for frames to refer to (each 16 KB; 0: none).
+    /// Takes effect at the next (re)connection.
+    pub fn set_tile_slots(&mut self, slots: u32) {
+        self.tiles = TileStore::new(slots);
+    }
+
     /// Measures text in the apps' fonts for predictive echo (a platform
     /// adapter); without one, characters advance by the caret's width.
     pub fn set_text_measure(&mut self, measure: Box<dyn predict::TextMeasure>) {
@@ -926,7 +941,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
-        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, .. } = self;
+        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, tiles, .. } = self;
         let window = windows.get_mut(&frame.window).expect("caller checked");
         let expected = window.picture.as_ref().map_or(1, |p| p.seq + 1);
         if frame.seq != expected {
@@ -942,6 +957,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         let prev = window.picture.take();
         // How far the content scrolled (a delta's), for scroll prediction.
         let mut scrolled = None;
+        // A delta's cached tiles to put in place, and new ones to keep.
+        let mut tile_ops = None;
         if !matches!(frame.update, Update::Delta(_) | Update::Refresh { .. }) {
             window.predict.rows.forget();
         }
@@ -954,41 +971,55 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 decompressor.decompress_into(compression, &data, buf).map_err(err)?;
                 target
             }
-            Update::Delta(d) => {
+            Update::Delta(mut d) => {
                 let changed: usize = d.rows.iter().map(|r| (r.last.saturating_sub(r.first) + 1) as usize).sum();
                 xor.resize(changed * stride, 0);
                 decompressor.decompress_into(d.compression, &d.data, xor).map_err(err)?;
-                // Rows this delta scrolls out are remembered first: it's applied in place.
-                match prev.as_ref().filter(|p| same_size(p) && state.lossless.is_none()) {
-                    Some(p) => window.predict.rows.before_delta(&p.pixels, stride, height, &d.zones, &d.rows),
-                    None => window.predict.rows.forget(),
-                }
-                scrolled = Some(predict::delta_scroll(&d.zones).map_or(0, |z| z.shift));
-                if let Some(mut lossless) = state.lossless.take().filter(|l| l.len() == len) {
-                    // Lossless again: the delta is against the picture kept through lossy mode.
-                    apply_delta(&mut lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                if d.blank {
+                    // Against zeros: an attach's first frame, made of cached tiles.
+                    state.lossless = None;
+                    window.predict.rows.forget();
                     let mut target = pictures.reuse(prev);
                     let buf = Arc::get_mut(&mut target).expect("unshared");
                     buf.clear();
-                    buf.extend_from_slice(&lossless);
+                    buf.resize(len, 0);
+                    apply_delta(buf, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                    tile_ops = Some((d.tiles, d.store));
                     target
                 } else {
-                    let Some(prev) = prev.filter(same_size) else {
-                        return Err(err(FrameError::NoReference));
-                    };
-                    let mut pixels = prev.pixels;
-                    match Arc::get_mut(&mut pixels) {
-                        Some(current) => {
-                            apply_delta(current, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
-                            pixels
-                        }
-                        None => {
-                            let mut next = pictures.spare();
-                            let buf = Arc::get_mut(&mut next).expect("unshared");
-                            buf.resize(len, 0);
-                            apply_delta_into(&pixels, buf, width, height, &d.zones, &d.rows, xor).map_err(err)?;
-                            pictures.retire(pixels);
-                            next
+                    tile_ops = Some((std::mem::take(&mut d.tiles), std::mem::take(&mut d.store)));
+                    // Rows this delta scrolls out are remembered first: it's applied in place.
+                    match prev.as_ref().filter(|p| same_size(p) && state.lossless.is_none()) {
+                        Some(p) => window.predict.rows.before_delta(&p.pixels, stride, height, &d.zones, &d.rows),
+                        None => window.predict.rows.forget(),
+                    }
+                    scrolled = Some(predict::delta_scroll(&d.zones).map_or(0, |z| z.shift));
+                    if let Some(mut lossless) = state.lossless.take().filter(|l| l.len() == len) {
+                        // Lossless again: the delta is against the picture kept through lossy mode.
+                        apply_delta(&mut lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                        let mut target = pictures.reuse(prev);
+                        let buf = Arc::get_mut(&mut target).expect("unshared");
+                        buf.clear();
+                        buf.extend_from_slice(&lossless);
+                        target
+                    } else {
+                        let Some(prev) = prev.filter(same_size) else {
+                            return Err(err(FrameError::NoReference));
+                        };
+                        let mut pixels = prev.pixels;
+                        match Arc::get_mut(&mut pixels) {
+                            Some(current) => {
+                                apply_delta(current, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                                pixels
+                            }
+                            None => {
+                                let mut next = pictures.spare();
+                                let buf = Arc::get_mut(&mut next).expect("unshared");
+                                buf.resize(len, 0);
+                                apply_delta_into(&pixels, buf, width, height, &d.zones, &d.rows, xor).map_err(err)?;
+                                pictures.retire(pixels);
+                                next
+                            }
                         }
                     }
                 }
@@ -1036,6 +1067,18 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 target
             }
         };
+        let mut pixels = pixels;
+        if let Some((refs, store)) = tile_ops {
+            let buf = Arc::get_mut(&mut pixels).expect("a delta's result is unshared");
+            for t in &refs {
+                if !tiles.paste(t.slot, buf, stride, t.x as usize, t.y as usize) {
+                    return Err(err(FrameError::NoReference));
+                }
+            }
+            for t in &store {
+                tiles.keep(t.slot, buf, stride, t.x as usize, t.y as usize);
+            }
+        }
         if scrolled.is_some() {
             window.predict.rows.after_delta(&pixels);
         }
@@ -1144,7 +1187,7 @@ mod tests {
             v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: id, width: 1, height: 2, ..Default::default() })).unwrap();
         }
         v.reattaching();
-        assert_eq!(v.greeting("v")[1], ViewerMessage::ScreenReader { active: true }, "the new connection hears of the screen reader");
+        assert!(v.greeting("v").contains(&ViewerMessage::ScreenReader { active: true }), "the new connection hears of the screen reader");
         assert!(matches!(v.handle(HostMessage::WindowAdded(vp::AddedWindow::default())), Err(ViewerError::NotWelcomed)));
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         let out = v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
@@ -1246,6 +1289,92 @@ mod tests {
     }
 
     #[test]
+    fn content_seen_before_comes_back_from_the_tile_cache_exactly() {
+        use pw_encode::WindowEncoder;
+        use pw_frame::{Pixels, tiles::TileIndex};
+        // 128 x 128: four tiles. Two pictures that differ everywhere, A B A.
+        let pattern = |seed: u8| {
+            Pixels::update(
+                None,
+                128,
+                128,
+                |_, _| true,
+                |y, row| {
+                    for (x, b) in row.iter_mut().enumerate() {
+                        *b = ((x as u32 * u32::from(seed) + y as u32 * 31 + (x as u32 / 256) * 77) % 251) as u8;
+                    }
+                },
+            )
+        };
+        let (a, b) = (pattern(3), pattern(5));
+        let mut enc = WindowEncoder::default();
+        let mut index = TileIndex::new(16);
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 128, height: 128, ..Default::default() })).unwrap();
+        let mut seq = 0;
+        let mut send = |v: &mut Viewer<Uncompressed>, update: Update| {
+            seq += 1;
+            let f = vp::Frame {
+                window: 7,
+                seq,
+                width: 128,
+                height: 128,
+                scale: 1.0,
+                format: PixelFormat::Bgrx8888,
+                input_seq: 0,
+                pts_us: 0,
+                update,
+            };
+            v.handle(HostMessage::Frame(f)).unwrap();
+        };
+        let mode = pw_encode::CodecMode::Lossless;
+        let path = pw_encode::PathNow::default();
+        let mut frame =
+            |p: &Pixels, index: &mut TileIndex| enc.encode_for(p, &mut Uncompressed, &pw_frame::NoVideo, mode, &path, 0, Some(index));
+        // The first frame, with a cache: a blank delta keeping every tile.
+        let first = frame(&a, &mut index);
+        assert!(matches!(&first, Update::Delta(d) if d.blank && d.store.len() == 4 && d.tiles.is_empty()));
+        send(&mut v, first);
+        let second = frame(&b, &mut index);
+        assert!(matches!(&second, Update::Delta(d) if d.store.len() == 4 && d.tiles.is_empty()));
+        send(&mut v, second);
+        // A again: all four tiles from the cache, no pixels.
+        let third = frame(&a, &mut index);
+        let Update::Delta(d) = &third else { panic!("{third:?}") };
+        assert_eq!(d.tiles.len(), 4);
+        assert!(d.data.iter().all(|&b| b == 0), "no pixels left to send (all zero, compressing to nothing)");
+        send(&mut v, third);
+        assert_eq!(*v.window(7).unwrap().picture.as_ref().unwrap().pixels, a.to_packed());
+        // A reattach: the viewer offers its tiles; the first frame is made of them.
+        v.reattaching();
+        let ViewerMessage::Hello { tiles: Some(offer), .. } = v.greeting("v").remove(0) else { panic!() };
+        assert_eq!(offer.held.len(), 8);
+        let mut fresh = TileIndex::new(offer.slots);
+        for (slot, hash) in offer.held {
+            fresh.offer(slot, hash);
+        }
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 128, height: 128, ..Default::default() })).unwrap();
+        let mut enc = WindowEncoder::default();
+        let back = enc.encode_for(&b, &mut Uncompressed, &pw_frame::NoVideo, mode, &path, 0, Some(&mut fresh));
+        let Update::Delta(d) = &back else { panic!() };
+        assert!(d.blank && d.tiles.len() == 4);
+        let f = vp::Frame {
+            window: 7,
+            seq: 1,
+            width: 128,
+            height: 128,
+            scale: 1.0,
+            format: PixelFormat::Bgrx8888,
+            input_seq: 0,
+            pts_us: 0,
+            update: back,
+        };
+        v.handle(HostMessage::Frame(f)).unwrap();
+        assert_eq!(*v.window(7).unwrap().picture.as_ref().unwrap().pixels, b.to_packed());
+    }
+
+    #[test]
     fn lossy_frames_then_a_banded_refresh_end_with_the_exact_picture() {
         use pw_encode::{CodecMode, PathNow, REFRESH_DELAY_US, WindowEncoder};
         use pw_frame::{FakeVideo, Pixels};
@@ -1274,11 +1403,11 @@ mod tests {
         };
         let shown = |v: &Viewer<Uncompressed, FakeVideo>| v.window(7).unwrap().picture.as_ref().unwrap().pixels.to_vec();
         let first: Vec<u8> = (0..40).map(|i| i * 3).collect();
-        send(&mut v, enc.encode_for(&picture(&first), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), 0));
+        send(&mut v, enc.encode_for(&picture(&first), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), 0, None));
         assert_eq!(shown(&v), picture(&first).to_packed());
         // Scrolled by 5 rows with new ones below: too much for the path, so lossy.
         let scrolled: Vec<u8> = (5..45).map(|i| i * 3 + 1).collect();
-        let update = enc.encode_for(&picture(&scrolled), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &slow, 1);
+        let update = enc.encode_for(&picture(&scrolled), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &slow, 1, None);
         assert!(matches!(update, Update::Lossy { .. }));
         send(&mut v, update);
         assert_ne!(shown(&v), picture(&scrolled).to_packed(), "lossy is approximate");
@@ -1293,7 +1422,7 @@ mod tests {
         assert_eq!(shown(&v), picture(&scrolled).to_packed(), "the refresh ends with the exact picture");
         // And lossless deltas follow on from it.
         let next: Vec<u8> = (5..45).map(|i| i * 3 + 2).collect();
-        send(&mut v, enc.encode_for(&picture(&next), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), now));
+        send(&mut v, enc.encode_for(&picture(&next), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), now, None));
         assert_eq!(shown(&v), picture(&next).to_packed());
     }
 
@@ -1327,6 +1456,7 @@ mod tests {
             rows: vec![RowRun { first: 1, last: 1 }],
             compression: Compression::None,
             data: Bytes::from_static(&[9, 9, 9, 9]),
+            ..Default::default()
         });
         v.handle(frame(2, delta)).unwrap();
         assert_eq!(&v.window(7).unwrap().picture.as_ref().unwrap().pixels[..], &[5, 6, 7, 8, 9, 9, 9, 9]);
@@ -1391,6 +1521,7 @@ mod tests {
                     rows: vec![RowRun { first: 0, last: 0 }],
                     compression: Compression::None,
                     data: Bytes::from_static(&[3; 4]),
+                    ..Default::default()
                 }),
             )
         };

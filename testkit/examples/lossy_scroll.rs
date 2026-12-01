@@ -37,7 +37,7 @@ fn main() {
     let mut au = Vec::new();
     for i in 0..8u32 {
         let p = picture(i * rows);
-        let update = enc.encode_for(&p, &mut Uncompressed, &codec, CodecMode::Lossy, &path, u64::from(i));
+        let update = enc.encode_for(&p, &mut Uncompressed, &codec, CodecMode::Lossy, &path, u64::from(i), None);
         let (ring_bytes, ring) = match update {
             Update::Lossy { data, ring, key } => (format!("{}{}", data.len(), if key { " (key)" } else { "" }), ring),
             other => panic!("{other:?}"),

@@ -254,3 +254,38 @@ fn the_accessibility_tiers_round_trip() {
     use crate::wire::ap::v0 as w;
     assert!(app(w::app_message::Msg::A11yAnnounce(w::A11yAnnounce { window: 1, text: String::new(), assertive: false })).is_err());
 }
+
+#[test]
+fn the_tile_cache_round_trips() {
+    let delta = vp::Delta {
+        zones: vec![vp::Zone { first: 0, last: 63, shift: 0 }],
+        rows: vec![vp::RowRun { first: 0, last: 63 }],
+        compression: vp::Compression::None,
+        data: Bytes::from(vec![0u8; 64 * 64 * 4]),
+        tiles: vec![vp::TileRef { x: 0, y: 0, slot: 7 }],
+        store: vec![vp::TileRef { x: 0, y: 0, slot: 8 }],
+        blank: true,
+    };
+    let frame = vp::Frame {
+        window: 1,
+        seq: 1,
+        width: 64,
+        height: 64,
+        scale: 1.0,
+        format: crate::common::PixelFormat::Bgrx8888,
+        input_seq: 0,
+        pts_us: 0,
+        update: vp::Update::Delta(delta),
+    };
+    rt(vp::HostMessage::Frame(frame));
+    let tiles = Some(vp::TileCacheOffer { slots: 2048, held: vec![(3, 0xdead_beef_0123_4567)] });
+    rt(vp::ViewerMessage::Hello { version: crate::VERSION, name: "v".into(), tiles });
+    // Holding a slot it doesn't have is refused.
+    use crate::wire::vp::v0 as w;
+    use prost::Message as _;
+    let cache = w::TileCache { slots: 2, held: vec![w::TileHeld { slot: 2, hash: 1 }] };
+    let bad = w::ViewerMessage {
+        msg: Some(w::viewer_message::Msg::Hello(w::Hello { version: 1, name: String::new(), tile_cache: Some(cache) })),
+    };
+    assert!(vp::ViewerMessage::decode(bad.encode_to_vec().into()).is_err());
+}

@@ -123,6 +123,8 @@ struct Viewer<E> {
     path: PathNow,
     /// Its device's keyboard layout, if it sent one (decision 23).
     keyboard: Option<pw_proto::common::KeyboardLayout>,
+    /// The model of its tile cache, if it keeps one (VP draft 8).
+    tiles: Option<pw_frame::tiles::TileIndex>,
 }
 
 /// One window as one viewer has it.
@@ -398,6 +400,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         flow_open: true,
                         path: PathNow::default(),
                         keyboard: None,
+                        tiles: None,
                         input: Reorder::new(1),
                         log: InputLog::default(),
                         windows: BTreeMap::new(),
@@ -497,8 +500,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let Some(state) = self.viewers.get_mut(&viewer) else { return };
         if !state.greeted {
             match msg {
-                vp::ViewerMessage::Hello { version: VERSION, .. } => {
+                vp::ViewerMessage::Hello { version: VERSION, tiles, .. } => {
                     state.greeted = true;
+                    // Its tile cache: frames may refer to what it holds from the first.
+                    state.tiles = tiles.map(|t| {
+                        let mut index = pw_frame::tiles::TileIndex::new(t.slots);
+                        for (slot, hash) in t.held {
+                            index.offer(slot, hash);
+                        }
+                        index
+                    });
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
                     for w in self.windows.iter() {
                         state.windows.insert(w.id, ViewerWindow::default());
@@ -702,7 +713,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if vw.sent - vw.acked >= MAX_UNACKED {
                     continue;
                 }
-                let update = vw.encoder.encode_for(&picture.pixels, compressor, video, *mode, &state.path, now);
+                let update = vw.encoder.encode_for(&picture.pixels, compressor, video, *mode, &state.path, now, state.tiles.as_mut());
                 vw.sent += 1;
                 vw.commit = picture.commit;
                 out.push(Effect::ToViewer(

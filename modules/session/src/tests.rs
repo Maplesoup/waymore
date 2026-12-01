@@ -41,7 +41,7 @@ fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, 
 
 fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewer: ViewerId) -> Vec<Effect> {
     s.handle(Event::ViewerConnected(viewer));
-    s.handle(Event::FromViewer(viewer, ViewerMessage::Hello { version: VERSION, name: "v".into() }))
+    s.handle(Event::FromViewer(viewer, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None }))
 }
 
 fn frames(effects: &[Effect]) -> Vec<&vp::Frame> {

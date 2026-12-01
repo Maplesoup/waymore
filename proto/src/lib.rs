@@ -29,8 +29,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// tokens, capabilities, the layout record, the control channel, alpha;
 /// draft 7 the remaining accessibility tiers: per-character geometry on
 /// request (with widths splices), focus moves as datagrams, announcements and
-/// the system flag on host-made windows.
-pub const VERSION: u32 = 7;
+/// the system flag on host-made windows; draft 8 the tile cache (deltas that
+/// refer to and keep content-addressed tiles, blank deltas, the viewer's
+/// cache offered in its Hello).
+pub const VERSION: u32 = 8;
 
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.

@@ -14,6 +14,7 @@
 
 mod pixels;
 mod pool;
+pub mod tiles;
 pub mod video;
 
 use std::collections::BTreeMap;

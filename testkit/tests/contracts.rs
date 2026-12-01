@@ -447,7 +447,7 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
         .block_on(pw_quic::client::connect(listening.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default))
         .unwrap();
     // The host sees a viewer once it speaks.
-    host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "contract".into() }).unwrap();
+    host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "contract".into(), tiles: None }).unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
     viewer_port_contract(&mut QuicViewers { port: listening.server, viewer, host, sink, runtime });
 }

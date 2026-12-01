@@ -242,6 +242,8 @@ message Hello {
   uint32 version = 1;
   // A name for the viewer device, for display.
   string name = 2;
+  // Its tile cache, if it keeps one: absent, frames use no tiles.
+  TileCache tile_cache = 3;
 }
 
 // Numbered by the viewer from 1 in the order events happened. The host
@@ -628,6 +630,23 @@ message Delta {
   repeated RowRun rows = 2;
   Compression compression = 3;
   bytes data = 4;
+  // The tile cache (draft 8): after the zones and rows, put the tile kept
+  // in each `tiles` slot at its place (its XOR bytes are zero), then keep
+  // each `store` tile of the resulting picture in its slot. Tiles are 64
+  // pixels square on the picture's grid, full ones only; the host assigns
+  // slots, so it knows what the viewer holds.
+  repeated TileRef tiles = 5;
+  repeated TileRef store = 6;
+  // Against an all-zero picture of this size rather than the previous one
+  // (after an attach, when cached tiles make it smaller than a keyframe).
+  bool blank = 7;
+}
+
+// Tile column x, row y (in tiles), and a cache slot.
+message TileRef {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 slot = 3;
 }
 
 message Zone {
@@ -663,4 +682,18 @@ message A11yAnnouncement {
   string text = 2;
   bool assertive = 3;
   bool system = 4;
+}
+
+// A viewer keeps tiles for frames to refer to (draft 8): how many slots it
+// has (at most 8192 are used), and what it holds already (after a
+// reattach), as each slot's content hash (XXH3-64 over the tile's rows).
+// Part of the Hello, so even the first frames can use it.
+message TileCache {
+  uint32 slots = 1;
+  repeated TileHeld held = 2;
+}
+
+message TileHeld {
+  uint32 slot = 1;
+  fixed64 hash = 2;
 }

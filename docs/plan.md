@@ -349,6 +349,8 @@ Measuring also found that every bound the bridge sent for GTK 4 apps was 20 px o
 
 Details in `docs/design/prediction.md`. Still to come: fonts and surrounding text from the bridge, so GUI apps' proportional text can be predicted; font files sent to viewers; beyond scrolling.
 
+**Progress: frames as commands, the tile cache (2026-12-01, VP draft 8).** Deltas now also refer to content-addressed 64-pixel tiles the viewer kept, and tell it which new ones to keep. The host assigns the slots, so it knows what each viewer holds; viewers offer their cache in the Hello, so even the first frames after a reattach use it. A window's first frame to a viewer with a cache is a blank delta made of the tiles it holds. Damage is checked tile by tile, on top of the row hashes that already covered damage across skipped frames. A warm reattach's first picture fell from 25.8 KB to 1.1 KB (352 → 65 ms at 3 Mbit/s), and content flipping between two screens from 1,252 to 129 kbit/s. Scrolling gains nothing from tiles; the viewer's row cache covers it. See `docs/design/tile-cache.md`.
+
 ## Stage 2 — Session semantics
 
 **Goal:** the product promise. Sessions survive anything short of a host reboot, several viewers can attach at once, and access is secure from anywhere.

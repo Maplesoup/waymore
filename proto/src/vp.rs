@@ -22,6 +22,8 @@ pub enum ViewerMessage {
     Hello {
         version: u32,
         name: String,
+        /// Its tile cache, if it keeps one (VP draft 8).
+        tiles: Option<TileCacheOffer>,
     },
     Input(Input),
     FrameAck {
@@ -457,13 +459,37 @@ pub struct Ring {
 
 /// Zones of rows moved from the previous frame, then changed rows XORed in
 /// (see `schema/vp.proto`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Delta {
     pub zones: Vec<Zone>,
     pub rows: Vec<RowRun>,
     pub compression: Compression,
     pub data: Bytes,
+    /// Cached tiles put in place, then tiles of the result to keep.
+    pub tiles: Vec<TileRef>,
+    pub store: Vec<TileRef>,
+    /// Against an all-zero picture (no reference).
+    pub blank: bool,
 }
+
+/// A viewer's tile cache, offered in its Hello: its slots, and (slot, hash)
+/// for what it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TileCacheOffer {
+    pub slots: u32,
+    pub held: Vec<(u32, u64)>,
+}
+
+/// Tile column `x`, row `y`, and a cache slot (see `schema/vp.proto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileRef {
+    pub x: u32,
+    pub y: u32,
+    pub slot: u32,
+}
+
+/// The most tiles one frame refers to or keeps.
+pub const MAX_FRAME_TILES: usize = 1 << 16;
 
 /// Rows `first..=last` take their reference from the previous frame `shift`
 /// rows further down (up if negative), or zeros where that falls outside it.
@@ -481,8 +507,9 @@ pub struct RowRun {
     pub last: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Compression {
+    #[default]
     None,
     Zstd,
 }
@@ -510,7 +537,18 @@ impl Message for ViewerMessage {
     fn decode(buf: Bytes) -> Result<Self, DecodeError> {
         use w::viewer_message::Msg;
         Ok(match required(w::ViewerMessage::decode(buf)?.msg, "viewer message")? {
-            Msg::Hello(h) => ViewerMessage::Hello { version: h.version, name: h.name },
+            Msg::Hello(h) => {
+                let tiles = h
+                    .tile_cache
+                    .map(|t| {
+                        if t.held.len() > t.slots.min(1 << 16) as usize || t.held.iter().any(|h| h.slot >= t.slots) {
+                            return Err(DecodeError::Invalid("tile cache"));
+                        }
+                        Ok(TileCacheOffer { slots: t.slots, held: t.held.into_iter().map(|h| (h.slot, h.hash)).collect() })
+                    })
+                    .transpose()?;
+                ViewerMessage::Hello { version: h.version, name: h.name, tiles }
+            }
             Msg::Input(i) => {
                 if i.seq == 0 {
                     return Err(DecodeError::Invalid("input seq 0"));
@@ -569,7 +607,14 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name } => Msg::Hello(w::Hello { version: *version, name: name.clone() }),
+            ViewerMessage::Hello { version, name, tiles } => Msg::Hello(w::Hello {
+                version: *version,
+                name: name.clone(),
+                tile_cache: tiles.as_ref().map(|t| w::TileCache {
+                    slots: t.slots,
+                    held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
+                }),
+            }),
             ViewerMessage::Input(i) => Msg::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
             ViewerMessage::FrameAck { window, seq } => Msg::FrameAck(w::FrameAck { window: *window, seq: *seq }),
             ViewerMessage::ResizeWindow { window, width, height } => {
@@ -882,6 +927,9 @@ impl Delta {
             rows: d.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect(),
             compression: Compression::from_wire(d.compression)?,
             data: d.data,
+            tiles: tile_refs(d.tiles)?,
+            store: tile_refs(d.store)?,
+            blank: d.blank,
         })
     }
 
@@ -891,8 +939,18 @@ impl Delta {
             rows: self.rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
             compression: self.compression.to_wire(),
             data: self.data.clone(),
+            tiles: self.tiles.iter().map(|t| w::TileRef { x: t.x, y: t.y, slot: t.slot }).collect(),
+            store: self.store.iter().map(|t| w::TileRef { x: t.x, y: t.y, slot: t.slot }).collect(),
+            blank: self.blank,
         }
     }
+}
+
+fn tile_refs(refs: Vec<w::TileRef>) -> Result<Vec<TileRef>, DecodeError> {
+    if refs.len() > MAX_FRAME_TILES {
+        return Err(DecodeError::Invalid("too many tiles in a frame"));
+    }
+    Ok(refs.into_iter().map(|t| TileRef { x: t.x, y: t.y, slot: t.slot }).collect())
 }
 
 impl AudioCodec {
@@ -1008,7 +1066,7 @@ mod tests {
 
     #[test]
     fn every_message_round_trips() {
-        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "laptop".into() });
+        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "laptop".into(), tiles: None });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {
             seq: 8,
@@ -1117,6 +1175,7 @@ mod tests {
                 rows: vec![RowRun { first: 0, last: 1 }],
                 compression: Compression::Zstd,
                 data: Bytes::from_static(b"xyz"),
+                ..Default::default()
             }),
         }));
     }
@@ -1137,8 +1196,13 @@ mod tests {
             })
         };
         round_trip(frame(Update::Lossy { key: true, ring: Ring { first: 2, len: 8, offset: 3 }, data: Bytes::from_static(b"au") }));
-        let delta =
-            Delta { zones: vec![Zone { first: 0, last: 9, shift: 0 }], rows: vec![], compression: Compression::None, data: Bytes::new() };
+        let delta = Delta {
+            zones: vec![Zone { first: 0, last: 9, shift: 0 }],
+            rows: vec![],
+            compression: Compression::None,
+            data: Bytes::new(),
+            ..Default::default()
+        };
         round_trip(frame(Update::Refresh { first: 0, last: 4, delta: delta.clone() }));
         let bad_ring = frame(Update::Lossy { key: true, ring: Ring { first: 4, len: 8, offset: 0 }, data: Bytes::new() });
         assert!(HostMessage::decode(Bytes::from(bad_ring.encode())).is_err(), "a ring past the bottom");

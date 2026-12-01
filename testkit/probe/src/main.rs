@@ -71,24 +71,40 @@ struct Args {
     /// up and the rest down, and report scroll predictions.
     #[arg(long)]
     wheel: bool,
+    /// Tile cache slots to keep (16 KB each; 0: none).
+    #[arg(long, default_value_t = pw_viewer_sdk::DEFAULT_TILE_SLOTS)]
+    tile_slots: u32,
 }
 
 /// Attaches `n` times; reports connect-to-first-picture (from the second
 /// attach on, so warm runs all resume a session).
 async fn reattach(args: &Args, cert: &[u8], n: u32) -> anyhow::Result<()> {
     let mut client = pw_quic::client::Client::new(cert, pw_fec_rs::ReedSolomon::default)?;
-    let (mut samples, mut early) = (Vec::new(), 0);
+    let (mut samples, mut early, mut first_bytes) = (Vec::new(), 0, Vec::new());
+    // One viewer throughout, as a real one that reconnects: its tile cache
+    // carries over (a cold run starts each attach afresh).
+    let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
+    viewer.set_tile_slots(args.tile_slots);
     for i in 0..n {
         if args.cold {
             client = pw_quic::client::Client::new(cert, pw_fec_rs::ReedSolomon::default)?;
+            viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
+            viewer.set_tile_slots(args.tile_slots);
+        } else if i > 0 {
+            viewer.reattaching();
         }
         let started = Instant::now();
         let mut host = client.connect(args.connect).await?;
-        let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
-        host.outgoing.send(viewer.hello("pw-probe"))?;
+        for msg in viewer.greeting("pw-probe") {
+            host.outgoing.send(msg)?;
+        }
+        let mut bytes = 0;
         'attach: loop {
             let msg =
                 tokio::time::timeout(Duration::from_secs(10), host.incoming.recv()).await?.context("the host closed the connection")?;
+            if let vp::HostMessage::Frame(_) = &msg {
+                bytes += msg.encode().len();
+            }
             for effect in viewer.handle(msg)? {
                 match effect {
                     Effect::Send(m) => host.outgoing.send(m)?,
@@ -101,6 +117,7 @@ async fn reattach(args: &Args, cert: &[u8], n: u32) -> anyhow::Result<()> {
         if i > 0 {
             samples.push(took.as_micros() as i64);
             early += usize::from(host.early);
+            first_bytes.push(bytes as i64);
         }
         tracing::info!(attach = i, ?took, early = host.early, "first picture");
         // Stay a second (the host's session tickets come after two round
@@ -126,6 +143,12 @@ async fn reattach(args: &Args, cert: &[u8], n: u32) -> anyhow::Result<()> {
         if args.cold { "cold" } else { "warm" },
         samples.len(),
         percentiles(&mut samples)
+    );
+    first_bytes.sort_unstable();
+    println!(
+        "reattach first picture's frames: {} bytes at the median (tile cache {} slots)",
+        first_bytes.get(first_bytes.len() / 2).copied().unwrap_or(0),
+        args.tile_slots
     );
     Ok(())
 }
@@ -189,7 +212,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let mut host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
     let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
-    host.outgoing.send(viewer.hello("pw-probe"))?;
+    viewer.set_tile_slots(args.tile_slots);
+    for msg in viewer.greeting("pw-probe") {
+        host.outgoing.send(msg)?;
+    }
     // Measure accessibility too: act as a viewer whose screen reader runs.
     host.outgoing.send(viewer.screen_reader(true))?;
 

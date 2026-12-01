@@ -25,12 +25,16 @@ use bytes::{Bytes, BytesMut};
 pub use lossy::{
     CodecMode, CodecPolicy, MAX_LOSSLESS_DRAIN_US, PathNow, REFRESH_DELAY_US, REFRESH_DRAIN_US, RateControl, RefreshBands, RefreshPlan,
 };
+use pw_frame::tiles::{TILE, TileIndex, tile_hash, tile_uniform};
 use pw_frame::{
     Compressor, Pixels, VideoCodec, VideoEncoder, plan_delta, row_hashes,
     video::{self, NoVideoCoder},
     write_delta,
 };
-use pw_proto::vp::{Delta, Ring, Update};
+use pw_proto::vp::{Delta, Ring, RowRun, TileRef, Update, Zone};
+
+/// The most new tiles one frame asks the viewer to keep.
+pub const MAX_STORES: usize = 256;
 
 /// Encodes one window for one viewer. Every buffer is reused from frame to
 /// frame; payloads are carved from an arena whose memory comes back once the
@@ -53,6 +57,12 @@ pub struct WindowEncoder<V = NoVideoCoder> {
     lossy: Lossy<V>,
     policy: CodecPolicy,
     bands: RefreshBands,
+    /// The tile cache plan of the lossless candidate: tiles the viewer has
+    /// (column, row, slot), new ones worth keeping (column, row, hash), and
+    /// where each changed row sits in `raw`.
+    tile_refs: Vec<(u32, u32, u32)>,
+    tile_new: Vec<(u32, u32, u64)>,
+    row_at: Vec<u32>,
 }
 
 /// The lossy codec's state for the window.
@@ -89,6 +99,9 @@ impl<V> Default for WindowEncoder<V> {
             },
             policy: CodecPolicy::default(),
             bands: RefreshBands::default(),
+            tile_refs: Vec::new(),
+            tile_new: Vec::new(),
+            row_at: Vec::new(),
         }
     }
 }
@@ -97,17 +110,21 @@ impl<V> Default for WindowEncoder<V> {
 enum Lossless {
     Key,
     Delta(pw_frame::DeltaPlan),
+    /// Against an all-zero picture, with cached tiles (in `key_packed`).
+    Blank,
 }
 
 impl WindowEncoder<NoVideoCoder> {
     /// Encodes `picture` losslessly against the last one sent.
     pub fn encode<C: Compressor>(&mut self, picture: &Pixels, compressor: &mut C) -> Update {
-        self.encode_for(picture, compressor, &pw_frame::NoVideo, CodecMode::Lossless, &PathNow::default(), 0)
+        self.encode_for(picture, compressor, &pw_frame::NoVideo, CodecMode::Lossless, &PathNow::default(), 0, None)
     }
 }
 
 impl<V: VideoEncoder> WindowEncoder<V> {
-    /// Encodes `picture` for the path as it is (at `now`, microseconds).
+    /// Encodes `picture` for the path as it is (at `now`, microseconds),
+    /// using and filling the viewer's tile cache if it has one.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_for<C: Compressor, F: VideoCodec<Encoder = V>>(
         &mut self,
         picture: &Pixels,
@@ -116,6 +133,7 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         mode: CodecMode,
         path: &PathNow,
         now: u64,
+        tiles: Option<&mut TileIndex>,
     ) -> Update {
         row_hashes(picture, self.seen.as_ref().map(|(p, h)| (p, h.as_slice())), &mut self.hashes);
         let can_lossy = mode != CodecMode::Lossless && !self.lossy.unavailable;
@@ -123,15 +141,16 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         // A lossy window tries lossless again once frames are on time.
         let try_lossless = mode == CodecMode::Lossless || !can_lossy || (mode == CodecMode::Auto && (!lossy_now || !path.late));
         if try_lossless {
-            let candidate = self.lossless(picture, compressor);
+            let candidate = self.lossless(picture, compressor, tiles.as_deref());
             let bytes = match candidate {
                 Lossless::Key if self.reference.is_some() => self.key_packed.len(),
                 Lossless::Key => self.packed.len(),
                 Lossless::Delta(_) => self.packed.len(),
+                Lossless::Blank => self.key_packed.len(),
             };
             let fits = if lossy_now { CodecPolicy::lossless_returns(bytes, path) } else { CodecPolicy::lossless_fits(bytes, path) };
             if !can_lossy || mode == CodecMode::Lossless || fits {
-                return self.commit_lossless(picture, candidate, compressor);
+                return self.commit_lossless(picture, candidate, compressor, tiles);
             }
             if !lossy_now {
                 // Too big for the path: the viewer's lossy picture (if any) is stale.
@@ -146,21 +165,26 @@ impl<V: VideoEncoder> WindowEncoder<V> {
                 update
             }
             None => {
-                let candidate = self.lossless(picture, compressor);
-                self.commit_lossless(picture, candidate, compressor)
+                let candidate = self.lossless(picture, compressor, tiles.as_deref());
+                self.commit_lossless(picture, candidate, compressor, tiles)
             }
         }
     }
 
     /// Computes the lossless encoding of `picture` into the buffers.
-    fn lossless<C: Compressor>(&mut self, picture: &Pixels, compressor: &mut C) -> Lossless {
+    fn lossless<C: Compressor>(&mut self, picture: &Pixels, compressor: &mut C, tiles: Option<&TileIndex>) -> Lossless {
         let height = picture.height() as usize;
+        self.tile_refs.clear();
+        self.tile_new.clear();
         let reference = self.reference.as_ref().filter(|(p, _)| (p.width(), p.height()) == (picture.width(), picture.height()));
         match reference {
             Some((prev, prev_hashes)) => {
                 let plan = plan_delta(&self.hashes, prev_hashes);
                 self.raw.clear();
                 write_delta(picture, prev, &plan, &mut self.raw);
+                if let Some(index) = tiles {
+                    plan_tiles(picture, &plan.rows, index, &mut self.raw, &mut self.row_at, &mut self.tile_refs, &mut self.tile_new);
+                }
                 compressor.compress_into(&self.raw, &mut self.packed);
                 let key_smaller = plan.changed_rows > height / 2 && {
                     self.raw.clear();
@@ -174,12 +198,45 @@ impl<V: VideoEncoder> WindowEncoder<V> {
                 self.raw.clear();
                 picture.pack_into(&mut self.raw);
                 compressor.compress_into(&self.raw, &mut self.packed);
-                Lossless::Key
+                // A viewer with a tile cache gets a blank delta instead: the
+                // same data with cached tiles left out, and tiles to keep.
+                let Some(index) = tiles.filter(|i| i.capacity() > 0) else { return Lossless::Key };
+                let all = [RowRun { first: 0, last: height.saturating_sub(1) as u32 }];
+                plan_tiles(
+                    picture,
+                    &all[..usize::from(height > 0)],
+                    index,
+                    &mut self.raw,
+                    &mut self.row_at,
+                    &mut self.tile_refs,
+                    &mut self.tile_new,
+                );
+                compressor.compress_into(&self.raw, &mut self.key_packed);
+                Lossless::Blank
             }
         }
     }
 
-    fn commit_lossless<C: Compressor>(&mut self, picture: &Pixels, candidate: Lossless, compressor: &mut C) -> Update {
+    fn commit_lossless<C: Compressor>(
+        &mut self,
+        picture: &Pixels,
+        candidate: Lossless,
+        compressor: &mut C,
+        tiles: Option<&mut TileIndex>,
+    ) -> Update {
+        // The tile plan takes effect: slots used, new tiles given slots.
+        let (mut refs, mut store) = (Vec::new(), Vec::new());
+        if let (Some(index), Lossless::Delta(_) | Lossless::Blank) = (tiles, &candidate) {
+            for &(x, y, slot) in &self.tile_refs {
+                index.touch(slot);
+                refs.push(TileRef { x, y, slot });
+            }
+            for &(x, y, hash) in &self.tile_new {
+                if let Some(slot) = index.insert(hash) {
+                    store.push(TileRef { x, y, slot });
+                }
+            }
+        }
         let had_reference = self.reference.as_ref().is_some_and(|(p, _)| (p.width(), p.height()) == (picture.width(), picture.height()));
         let update = match candidate {
             Lossless::Key => {
@@ -191,7 +248,22 @@ impl<V: VideoEncoder> WindowEncoder<V> {
                 rows: plan.rows,
                 compression: compressor.compression(),
                 data: carve(&mut self.arena, &self.packed),
+                tiles: refs,
+                store,
+                blank: false,
             }),
+            Lossless::Blank => {
+                let last = picture.height().saturating_sub(1);
+                Update::Delta(Delta {
+                    zones: vec![Zone { first: 0, last, shift: 0 }],
+                    rows: if picture.height() > 0 { vec![RowRun { first: 0, last }] } else { Vec::new() },
+                    compression: compressor.compression(),
+                    data: carve(&mut self.arena, &self.key_packed),
+                    tiles: refs,
+                    store,
+                    blank: true,
+                })
+            }
         };
         self.policy.sent_lossless();
         // Both copies of the hashes reuse their allocations.
@@ -272,8 +344,8 @@ impl<V: VideoEncoder> WindowEncoder<V> {
             // The viewer has no lossless picture of this size: send it whole.
             self.hashes.clone_from(&target_hashes);
             self.reference = None;
-            let candidate = self.lossless(&target, compressor);
-            return Some(self.commit_lossless(&target, candidate, compressor));
+            let candidate = self.lossless(&target, compressor, None);
+            return Some(self.commit_lossless(&target, candidate, compressor, None));
         };
         let plan = RefreshPlan::new(&target_hashes, &ref_hashes);
         let start = self.policy.refreshed();
@@ -292,6 +364,7 @@ impl<V: VideoEncoder> WindowEncoder<V> {
             rows: delta_plan.rows,
             compression: compressor.compression(),
             data: carve(&mut self.arena, &self.packed),
+            ..Default::default()
         };
         self.policy.sent_band(end, height, now);
         // The last band's frame is the target: keep the target itself, whose
@@ -322,6 +395,67 @@ fn carve(arena: &mut BytesMut, data: &[u8]) -> Bytes {
     arena.split().freeze()
 }
 
+/// Plans the tile cache for a lossless frame whose changed rows are `rows`,
+/// XORed into `raw` in order: changed tiles the viewer holds become
+/// references (their XOR bytes zeroed: the viewer puts the tile there), and
+/// changed tiles it doesn't, unless one colour, are candidates to keep.
+#[allow(clippy::too_many_arguments)]
+fn plan_tiles(
+    picture: &Pixels,
+    rows: &[RowRun],
+    index: &TileIndex,
+    raw: &mut [u8],
+    row_at: &mut Vec<u32>,
+    refs: &mut Vec<(u32, u32, u32)>,
+    new: &mut Vec<(u32, u32, u64)>,
+) {
+    let (width, height, stride) = (picture.width() as usize, picture.height() as usize, picture.stride());
+    let (across, down) = (width / TILE, height / TILE);
+    if across == 0 || down == 0 || rows.is_empty() {
+        return;
+    }
+    // Where each changed row's XOR sits in `raw` (u32::MAX: unchanged).
+    row_at.clear();
+    row_at.resize(height, u32::MAX);
+    let mut at = 0u32;
+    for run in rows {
+        for y in run.first..=run.last {
+            row_at[y as usize] = at;
+            at += 1;
+        }
+    }
+    let row = |y: usize| picture.row(y);
+    let (first_ty, last_ty) = (rows[0].first as usize / TILE, (rows[rows.len() - 1].last as usize / TILE).min(down - 1));
+    for ty in first_ty..=last_ty {
+        let band = ty * TILE..(ty + 1) * TILE;
+        if band.clone().all(|y| row_at[y] == u32::MAX) {
+            continue;
+        }
+        for tx in 0..across {
+            let cols = tx * TILE * 4..(tx + 1) * TILE * 4;
+            // Unchanged where every changed row's XOR is zero here.
+            let unchanged =
+                band.clone().all(|y| row_at[y] == u32::MAX || raw[row_at[y] as usize * stride..][cols.clone()].iter().all(|&b| b == 0));
+            if unchanged {
+                continue;
+            }
+            let hash = tile_hash(row, tx, ty);
+            match index.find(hash) {
+                Some(slot) => {
+                    refs.push((tx as u32, ty as u32, slot));
+                    for y in band.clone().filter(|&y| row_at[y] != u32::MAX) {
+                        raw[row_at[y] as usize * stride..][cols.clone()].fill(0);
+                    }
+                }
+                None if new.len() < MAX_STORES && !tile_uniform(row, tx, ty) && !new.iter().any(|n| n.2 == hash) => {
+                    new.push((tx as u32, ty as u32, hash));
+                }
+                None => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,7 +484,7 @@ mod tests {
     const SLOW: PathNow = PathNow { rate: Some(1_000), queued: 0, late: true };
 
     fn auto(enc: &mut WindowEncoder<<FakeVideo as VideoCodec>::Encoder>, p: &Pixels, path: &PathNow, now: u64) -> Update {
-        enc.encode_for(p, &mut Uncompressed, &FakeVideo, CodecMode::Auto, path, now)
+        enc.encode_for(p, &mut Uncompressed, &FakeVideo, CodecMode::Auto, path, now, None)
     }
 
     #[test]
@@ -367,7 +501,7 @@ mod tests {
         // Without a video codec, never lossy.
         let mut plain = WindowEncoder::default();
         plain.encode(&picture(4, &rows), &mut Uncompressed);
-        let update = plain.encode_for(&picture(4, &[3; 40]), &mut Uncompressed, &pw_frame::NoVideo, CodecMode::Auto, &SLOW, 3);
+        let update = plain.encode_for(&picture(4, &[3; 40]), &mut Uncompressed, &pw_frame::NoVideo, CodecMode::Auto, &SLOW, 3, None);
         assert!(matches!(update, Update::Keyframe { .. } | Update::Delta(_)));
     }
 
@@ -437,7 +571,7 @@ mod tests {
         let mut enc = WindowEncoder::default();
         let p = picture(4, &[5; 40]);
         assert!(matches!(
-            enc.encode_for(&p, &mut Uncompressed, &FakeVideo, CodecMode::Lossy, &PathNow::default(), 0),
+            enc.encode_for(&p, &mut Uncompressed, &FakeVideo, CodecMode::Lossy, &PathNow::default(), 0, None),
             Update::Lossy { key: true, .. }
         ));
         assert!(enc.refresh_at().is_none());
