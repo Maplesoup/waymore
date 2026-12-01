@@ -1,4 +1,6 @@
-//! Remote windows as native windows (winit), drawn on the CPU (softbuffer):
+//! Remote windows as native windows (winit), drawn on the CPU (softbuffer),
+//! with their accessibility trees served to the platform's screen reader
+//! through AccessKit, from a mirror here, so no query crosses the network:
 //! per-window mode, one native window per remote window. The presenter half
 //! ([`WinitPresenter`]) runs on the viewer shell's thread and posts to the
 //! event loop, which owns the main thread; the loop keeps only the newest
@@ -11,6 +13,8 @@
 //! keeps showing the last buffer), so the SDK can change the next one in
 //! place instead of copying it.
 
+mod a11y;
+
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroU32,
@@ -19,7 +23,7 @@ use std::{
 };
 
 use pw_proto::{
-    common::{InputEvent, Key as KeyEvent, Modifiers},
+    common::{A11yUpdate, InputEvent, Key as KeyEvent, Modifiers},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
@@ -49,7 +53,15 @@ enum Command {
     Remove(WindowId),
     Title(WindowId, String),
     Present(WindowId, Shown),
+    A11y(WindowId, A11yUpdate),
+    AccessKit(accesskit_winit::Event),
     Quit,
+}
+
+impl From<accesskit_winit::Event> for Command {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Command::AccessKit(event)
+    }
 }
 
 /// The presenter: posts to the event loop. Cheap to clone.
@@ -85,14 +97,19 @@ impl Presenter for WinitPresenter {
             let _ = self.proxy.send_event(Command::Present(w.id, shown));
         }
     }
+
+    fn accessibility_changed(&mut self, w: &RemoteWindow, update: &A11yUpdate) {
+        let _ = self.proxy.send_event(Command::A11y(w.id, update.clone()));
+    }
 }
 
 /// Runs the event loop on this (the main) thread. `start` gets the presenter
 /// and should start the connection on another thread; user input goes to `ui`.
 pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(WinitPresenter)) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
-    start(WinitPresenter { proxy: event_loop.create_proxy() });
-    let mut app = App { ui, context: None, windows: HashMap::new(), by_remote: BTreeMap::new(), modifiers: ModifiersState::empty() };
+    let proxy = event_loop.create_proxy();
+    start(WinitPresenter { proxy: proxy.clone() });
+    let mut app = App { ui, proxy, context: None, windows: HashMap::new(), by_remote: BTreeMap::new(), modifiers: ModifiersState::empty() };
     event_loop.run_app(&mut app)
 }
 
@@ -104,10 +121,15 @@ struct Native {
     shown: Option<Shown>,
     /// Something has been drawn (else a redraw paints the background).
     drawn: bool,
+    title: String,
+    /// AccessKit's view of the window, and the tree it serves.
+    accesskit: accesskit_winit::Adapter,
+    tree: pw_a11y::Tree,
 }
 
 struct App {
     ui: mpsc::UnboundedSender<UiEvent>,
+    proxy: EventLoopProxy<Command>,
     context: Option<softbuffer::Context<Rc<Window>>>,
     windows: HashMap<NativeId, Native>,
     by_remote: BTreeMap<WindowId, NativeId>,
@@ -120,11 +142,15 @@ impl App {
     }
 
     fn add(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: String, width: u32, height: u32) {
-        let attrs = Window::default_attributes().with_title(title).with_inner_size(LogicalSize::new(width, height));
+        // Invisible until AccessKit's adapter is attached (it must come first).
+        let attrs =
+            Window::default_attributes().with_title(title.clone()).with_inner_size(LogicalSize::new(width, height)).with_visible(false);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => return tracing::error!(error = %e, "creating a window"),
         };
+        let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
+        window.set_visible(true);
         let context = match &self.context {
             Some(c) => c,
             None => match softbuffer::Context::new(window.clone()) {
@@ -137,7 +163,10 @@ impl App {
             Err(e) => return tracing::error!(error = %e, "making a surface"),
         };
         self.by_remote.insert(id, window.id());
-        self.windows.insert(window.id(), Native { remote: id, window, surface, shown: None, drawn: false });
+        self.windows.insert(
+            window.id(),
+            Native { remote: id, window, surface, shown: None, drawn: false, title, accesskit, tree: pw_a11y::Tree::default() },
+        );
     }
 
     fn redraw(native: &mut Native) {
@@ -232,8 +261,36 @@ impl ApplicationHandler<Command> for App {
                 }
             }
             Command::Title(id, title) => {
-                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.window.set_title(&title);
+                    native.title = title;
+                }
+            }
+            Command::A11y(id, update) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    // The core checked it; apply to the copy AccessKit is served from.
+                    if native.tree.apply(&update).is_ok() {
+                        let scale = native.window.scale_factor();
+                        let (tree, title) = (&native.tree, &native.title);
+                        native.accesskit.update_if_active(|| a11y::incremental(tree, &update, title, scale));
+                    }
+                }
+            }
+            Command::AccessKit(event) => {
+                let Some(native) = self.windows.get_mut(&event.window_id) else { return };
+                match event.window_event {
+                    accesskit_winit::WindowEvent::InitialTreeRequested => {
+                        let scale = native.window.scale_factor();
+                        let (tree, title) = (&native.tree, &native.title);
+                        native.accesskit.update_if_active(|| a11y::full(tree, title, scale));
+                    }
+                    accesskit_winit::WindowEvent::ActionRequested(request) => {
+                        if let Some(action) = a11y::action(&request) {
+                            let window = native.remote;
+                            self.send(UiEvent::A11yAction { window, action });
+                        }
+                    }
+                    accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
                 }
             }
             Command::Present(id, shown) => {
@@ -248,6 +305,7 @@ impl ApplicationHandler<Command> for App {
 
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: NativeId, event: WindowEvent) {
         let Some(native) = self.windows.get_mut(&id) else { return };
+        native.accesskit.process_event(&native.window, &event);
         let (remote, scale) = (native.remote, native.window.scale_factor());
         let logical = |p: PhysicalPosition<f64>| (p.x / scale, p.y / scale);
         match event {

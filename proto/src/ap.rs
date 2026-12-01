@@ -5,7 +5,7 @@ use prost::Message as _;
 
 use crate::{
     DecodeError, Message,
-    common::{self, InputEvent, PixelFormat},
+    common::{self, A11yAction, A11yUpdate, InputEvent, PixelFormat},
     required,
     wire::ap::v0 as w,
 };
@@ -40,6 +40,12 @@ pub enum AppMessage {
     },
     RemoveBuffer {
         buffer: BufferId,
+    },
+    /// A change to the window's accessibility tree (draft).
+    A11yUpdate {
+        window: LocalWindow,
+        update: A11yUpdate,
+        input_serial: u64,
     },
 }
 
@@ -104,6 +110,11 @@ pub enum HostMessage {
     CommitCopied {
         window: LocalWindow,
     },
+    /// A viewer's assistive technology asked a node of the window's tree to act.
+    A11yAction {
+        window: LocalWindow,
+        action: A11yAction,
+    },
 }
 
 impl Message for AppMessage {
@@ -128,6 +139,9 @@ impl Message for AppMessage {
             Msg::DestroyWindow(d) => AppMessage::DestroyWindow { window: d.window },
             Msg::AddBuffer(b) => AppMessage::AddBuffer { buffer: b.buffer },
             Msg::RemoveBuffer(b) => AppMessage::RemoveBuffer { buffer: b.buffer },
+            Msg::A11yUpdate(u) => {
+                AppMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_serial: u.input_serial }
+            }
         })
     }
 
@@ -165,6 +179,9 @@ impl AppMessage {
             AppMessage::DestroyWindow { window } => Msg::DestroyWindow(w::DestroyWindow { window: *window }),
             AppMessage::AddBuffer { buffer } => Msg::AddBuffer(w::AddBuffer { buffer: *buffer }),
             AppMessage::RemoveBuffer { buffer } => Msg::RemoveBuffer(w::RemoveBuffer { buffer: *buffer }),
+            AppMessage::A11yUpdate { window, update, input_serial } => {
+                Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_serial: *input_serial })
+            }
         };
         w::AppMessage { msg: Some(msg) }
     }
@@ -184,6 +201,7 @@ impl Message for HostMessage {
             Msg::Input(i) => HostMessage::Input { window: i.window, serial: i.serial, event: InputEvent::from_wire(i.event)? },
             Msg::CloseRequested(c) => HostMessage::CloseRequested { window: c.window },
             Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
+            Msg::A11yAction(a) => HostMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
         })
     }
 
@@ -214,6 +232,9 @@ impl HostMessage {
             }
             HostMessage::CloseRequested { window } => Msg::CloseRequested(w::CloseRequested { window: *window }),
             HostMessage::CommitCopied { window } => Msg::CommitCopied(w::CommitCopied { window: *window }),
+            HostMessage::A11yAction { window, action } => {
+                Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
+            }
         };
         w::HostMessage { msg: Some(msg) }
     }

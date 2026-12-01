@@ -18,7 +18,14 @@ message ViewerMessage {
     FrameAck frame_ack = 3;
     ResizeWindow resize_window = 4;
     CloseWindow close_window = 5;
+    A11yActionRequest a11y_action = 6;
   }
+}
+
+// The viewer's assistive technology asked a node of the window's tree to act.
+message A11yActionRequest {
+  uint64 window = 1;
+  common.v0.A11yAction action = 2;
 }
 
 message Hello {
@@ -64,7 +71,18 @@ message HostMessage {
     WindowRemoved window_removed = 3;
     WindowTitle window_title = 4;
     Frame frame = 5;
+    A11yTreeUpdate a11y_update = 6;
   }
+}
+
+// A change to a window's accessibility tree (draft, see common.proto). Sent
+// on the control stream, ahead of frames; a viewer that attaches gets each
+// window's whole tree (`reset`) after its WindowAdded.
+message A11yTreeUpdate {
+  uint64 window = 1;
+  common.v0.A11yUpdate update = 2;
+  // The last of this viewer's Input the app had applied when it changed.
+  uint64 input_seq = 3;
 }
 
 message Welcome {

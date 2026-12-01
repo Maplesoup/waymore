@@ -7,6 +7,7 @@ members = [
     "proto",
     "crates/frame",
     "crates/keymap",
+    "crates/a11y",
     "bridges/wayland",
     "modules/windows",
     "modules/input",
@@ -36,6 +37,9 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.99"
 
 [workspace.dependencies]
+accesskit = "0.25"
+accesskit_winit = "0.34"
+atspi = { version = "0.30", default-features = false, features = ["proxies", "connection", "wrappers", "tokio"] }
 anyhow = "1"
 bytes = "1"
 bytemuck = "1"
@@ -61,6 +65,7 @@ zstd = "0.14"
 pw-proto = { path = "proto" }
 pw-frame = { path = "crates/frame" }
 pw-keymap = { path = "crates/keymap" }
+pw-a11y = { path = "crates/a11y" }
 pw-windows = { path = "modules/windows" }
 pw-input = { path = "modules/input" }
 pw-encode = { path = "modules/encode" }

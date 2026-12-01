@@ -5,7 +5,7 @@ use prost::Message as _;
 
 use crate::{
     DecodeError, Message,
-    common::{self, InputEvent, PixelFormat},
+    common::{self, A11yAction, A11yUpdate, InputEvent, PixelFormat},
     required,
     wire::vp::v0 as w,
 };
@@ -16,11 +16,28 @@ pub type WindowId = u64;
 /// Viewer -> host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewerMessage {
-    Hello { version: u32, name: String },
+    Hello {
+        version: u32,
+        name: String,
+    },
     Input(Input),
-    FrameAck { window: WindowId, seq: u64 },
-    ResizeWindow { window: WindowId, width: u32, height: u32 },
-    CloseWindow { window: WindowId },
+    FrameAck {
+        window: WindowId,
+        seq: u64,
+    },
+    ResizeWindow {
+        window: WindowId,
+        width: u32,
+        height: u32,
+    },
+    CloseWindow {
+        window: WindowId,
+    },
+    /// The viewer's assistive technology asked a node to act (draft).
+    A11yAction {
+        window: WindowId,
+        action: A11yAction,
+    },
 }
 
 /// Numbered by the viewer from 1; the host applies each once, in order.
@@ -34,11 +51,29 @@ pub struct Input {
 /// Host -> viewer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostMessage {
-    Welcome { version: u32 },
-    WindowAdded { window: WindowId, title: String, width: u32, height: u32 },
-    WindowRemoved { window: WindowId },
-    WindowTitle { window: WindowId, title: String },
+    Welcome {
+        version: u32,
+    },
+    WindowAdded {
+        window: WindowId,
+        title: String,
+        width: u32,
+        height: u32,
+    },
+    WindowRemoved {
+        window: WindowId,
+    },
+    WindowTitle {
+        window: WindowId,
+        title: String,
+    },
     Frame(Frame),
+    /// A change to a window's accessibility tree (draft), on the control stream.
+    A11yUpdate {
+        window: WindowId,
+        update: A11yUpdate,
+        input_seq: u64,
+    },
 }
 
 /// A window's picture, whole or as a change to the previous frame.
@@ -127,6 +162,7 @@ impl Message for ViewerMessage {
             Msg::FrameAck(a) => ViewerMessage::FrameAck { window: a.window, seq: a.seq },
             Msg::ResizeWindow(r) => ViewerMessage::ResizeWindow { window: r.window, width: r.width, height: r.height },
             Msg::CloseWindow(c) => ViewerMessage::CloseWindow { window: c.window },
+            Msg::A11yAction(a) => ViewerMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
         })
     }
 
@@ -154,6 +190,9 @@ impl ViewerMessage {
                 Msg::ResizeWindow(w::ResizeWindow { window: *window, width: *width, height: *height })
             }
             ViewerMessage::CloseWindow { window } => Msg::CloseWindow(w::CloseWindow { window: *window }),
+            ViewerMessage::A11yAction { window, action } => {
+                Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
+            }
         };
         w::ViewerMessage { msg: Some(msg) }
     }
@@ -171,6 +210,9 @@ impl Message for HostMessage {
             Msg::WindowRemoved(r) => HostMessage::WindowRemoved { window: r.window },
             Msg::WindowTitle(t) => HostMessage::WindowTitle { window: t.window, title: t.title },
             Msg::Frame(f) => HostMessage::Frame(Frame::from_wire(f)?),
+            Msg::A11yUpdate(u) => {
+                HostMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_seq: u.input_seq }
+            }
         })
     }
 
@@ -198,6 +240,9 @@ impl HostMessage {
             HostMessage::WindowRemoved { window } => Msg::WindowRemoved(w::WindowRemoved { window: *window }),
             HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
             HostMessage::Frame(f) => Msg::Frame(f.to_wire()),
+            HostMessage::A11yUpdate { window, update, input_seq } => {
+                Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_seq: *input_seq })
+            }
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -284,6 +329,19 @@ mod tests {
         round_trip(HostMessage::WindowAdded { window: 3, title: "Paint".into(), width: 800, height: 600 });
         round_trip(HostMessage::WindowRemoved { window: 3 });
         round_trip(HostMessage::WindowTitle { window: 3, title: "x".into() });
+        let node = crate::common::A11yNode {
+            id: 2,
+            role: "Button".into(),
+            label: "Open".into(),
+            bounds: [1.0, 2.0, 30.0, 20.0],
+            states: crate::common::A11yNode::FOCUSABLE,
+            actions: crate::common::A11yNode::CAN_CLICK,
+            ..Default::default()
+        };
+        let update = A11yUpdate { nodes: vec![node], removed: vec![9], root: 1, focus: 2, reset: false };
+        round_trip(HostMessage::A11yUpdate { window: 3, update, input_seq: 7 });
+        round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::SetValue { node: 2, value: "hi".into() } });
+        round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::Click { node: 2 } });
         round_trip(HostMessage::Frame(Frame {
             window: 3,
             seq: 1,

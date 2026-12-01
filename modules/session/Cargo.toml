@@ -12,6 +12,7 @@ pw-frame.workspace = true
 pw-windows.workspace = true
 pw-input.workspace = true
 pw-encode.workspace = true
+pw-a11y.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]

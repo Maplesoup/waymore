@@ -44,6 +44,7 @@ where
                         Effect::WindowRemoved(id) => presenter.window_removed(id),
                         Effect::TitleChanged(id) => if let Some(w) = viewer.window(id) { presenter.title_changed(w) },
                         Effect::Present(id) => if let Some(w) = viewer.window(id) { presenter.present(w) },
+                        Effect::A11yChanged { window, update, .. } => if let Some(w) = viewer.window(window) { presenter.accessibility_changed(w, &update) },
                     }
                 }
             }
@@ -53,6 +54,7 @@ where
                     UiEvent::Input { window, event } => viewer.input(window, event),
                     UiEvent::Resize { window, width, height } => viewer.resize(window, width, height),
                     UiEvent::Close { window } => viewer.close(window),
+                    UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
                 })?;
             }
         }

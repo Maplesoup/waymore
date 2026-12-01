@@ -50,7 +50,7 @@ use pw_proto::{
 };
 pub use pw_proto::{
     ap::{BufferId, LocalWindow as Window, Region, Source},
-    common::{InputEvent, Key, Modifiers},
+    common::{A11yAction, A11yNode, A11yUpdate, InputEvent, Key, Modifiers},
 };
 
 /// How long [`Connection::connect`] waits for the host's Welcome.
@@ -82,6 +82,9 @@ pub enum Event {
     /// The host copied the shared pixels of the window's oldest commit that
     /// named any; that memory may change again.
     CommitCopied { window: Window },
+    /// A viewer's assistive technology asked a node of the window's
+    /// accessibility tree to act.
+    A11yAction { window: Window, action: A11yAction },
     /// The host went away.
     Disconnected,
 }
@@ -249,6 +252,13 @@ impl Connection {
         self.send(&AppMessage::RemoveBuffer { buffer })
     }
 
+    /// Changes the window's accessibility tree (draft): nodes whole, ids
+    /// removed, root and focus; `input_serial` is the last input it reflects.
+    /// The host refuses (and disconnects) a tree that doesn't hang together.
+    pub fn a11y_update(&mut self, window: Window, update: A11yUpdate, input_serial: u64) -> Result<(), Error> {
+        self.send(&AppMessage::A11yUpdate { window, update, input_serial })
+    }
+
     /// Waits for the next event.
     pub fn next_event(&self) -> Event {
         self.events.as_ref().and_then(|e| e.recv().ok()).unwrap_or(Event::Disconnected)
@@ -323,6 +333,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: i
                 ap::HostMessage::Input { window, serial, event } => Event::Input { window, serial, event },
                 ap::HostMessage::CloseRequested { window } => Event::CloseRequested { window },
                 ap::HostMessage::CommitCopied { window } => Event::CommitCopied { window },
+                ap::HostMessage::A11yAction { window, action } => Event::A11yAction { window, action },
             };
             on_event(event);
         }

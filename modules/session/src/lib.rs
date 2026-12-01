@@ -17,6 +17,7 @@ pub mod ports;
 
 use std::collections::BTreeMap;
 
+use pw_a11y::Tree;
 use pw_encode::WindowEncoder;
 use pw_frame::Compressor;
 use pw_input::{InputLog, Reorder};
@@ -89,6 +90,8 @@ pub struct Session<C, S = NoSharedMemory> {
     viewers: BTreeMap<ViewerId, Viewer>,
     /// Per window, the last commit an app was told was taken.
     taken: BTreeMap<WindowId, u64>,
+    /// Per window, its accessibility tree, for viewers that attach later.
+    trees: BTreeMap<WindowId, Tree>,
     last_serial: u64,
     compressor: C,
     shared: S,
@@ -109,6 +112,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             apps: BTreeMap::new(),
             viewers: BTreeMap::new(),
             taken: BTreeMap::new(),
+            trees: BTreeMap::new(),
             last_serial: 0,
             compressor,
             shared,
@@ -179,6 +183,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
                 out.push(Effect::ForgetBuffer(app, buffer));
                 Ok(())
             }
+            ap::AppMessage::A11yUpdate { window, update, input_serial } => self.a11y_update(app, window, update, input_serial, out),
             ap::AppMessage::DestroyWindow { window } => {
                 self.windows.destroy(app, window).map(|id| self.window_removed(id, out)).map_err(|e| e.to_string())
             }
@@ -198,6 +203,12 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
                     for w in self.windows.iter() {
                         state.windows.insert(w.id, ViewerWindow::default());
                         out.push(Effect::ToViewer(viewer, window_added(w)));
+                        if let Some(tree) = self.trees.get(&w.id).filter(|t| !t.is_empty()) {
+                            out.push(Effect::ToViewer(
+                                viewer,
+                                vp::HostMessage::A11yUpdate { window: w.id, update: tree.snapshot(), input_seq: 0 },
+                            ));
+                        }
                     }
                     self.pump(out);
                 }
@@ -238,6 +249,13 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             vp::ViewerMessage::CloseWindow { window } => {
                 if let Some(w) = self.windows.get(window) {
                     out.push(Effect::ToApp(w.app, ap::HostMessage::CloseRequested { window: w.local }));
+                }
+            }
+            vp::ViewerMessage::A11yAction { window, action } => {
+                // Only nodes the tree has: the app needn't trust viewers' ids.
+                let known = self.trees.get(&window).is_some_and(|t| t.get(action.node()).is_some());
+                if let (true, Some(w)) = (known, self.windows.get(window)) {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::A11yAction { window: w.local, action }));
                 }
             }
         }
@@ -287,8 +305,30 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
         }
     }
 
+    /// Applies an app's change to a window's tree and passes it on, telling
+    /// each viewer which of its inputs the change reflects.
+    fn a11y_update(
+        &mut self,
+        app: AppId,
+        window: ap::LocalWindow,
+        update: pw_proto::common::A11yUpdate,
+        input_serial: u64,
+        out: &mut Vec<Effect>,
+    ) -> Result<(), String> {
+        let Some(id) = self.windows.iter().find(|w| w.app == app && w.local == window).map(|w| w.id) else {
+            return Err(format!("no window {window}"));
+        };
+        self.trees.entry(id).or_default().apply(&update).map_err(|e| format!("accessibility tree of window {window}: {e}"))?;
+        for (&viewer, state) in self.viewers.iter().filter(|(_, v)| v.greeted) {
+            let input_seq = state.log.seq_at(input_serial);
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: update.clone(), input_seq }));
+        }
+        Ok(())
+    }
+
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         self.taken.remove(&id);
+        self.trees.remove(&id);
         for state in self.viewers.values_mut() {
             state.windows.remove(&id);
         }

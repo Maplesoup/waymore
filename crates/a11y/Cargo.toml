@@ -1,0 +1,17 @@
+[package]
+name = "pw-a11y"
+description = "Accessibility tree mirror: applies and validates tree updates, and snapshots a tree for a newcomer. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

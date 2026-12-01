@@ -67,3 +67,62 @@ message Key {
 message Text {
   string text = 1;
 }
+
+// --- Accessibility (draft: decisions 18 and 19; may change until Stage 1 exit) ---
+//
+// Each window has a tree of nodes in AccessKit's vocabulary. Updates carry
+// nodes whole (new or changed), the ids removed, and the root and focus.
+// Viewers mirror the tree and answer every screen-reader query from the
+// mirror; actions go back to the app and take effect asynchronously.
+
+// One node of a window's accessibility tree.
+message A11yNode {
+  uint64 id = 1;
+  // An AccessKit Role name, e.g. "Button", "TextInput", "Label", "Window".
+  string role = 2;
+  string label = 3;
+  string description = 4;
+  // A text field's contents, a slider's value.
+  string value = 5;
+  // Logical pixels from the window's top-left corner.
+  A11yRect bounds = 6;
+  // Bits: 1 focusable, 2 disabled, 4 checked, 8 mixed, 16 expanded,
+  // 32 collapsed, 64 selected, 128 editable, 256 multiline, 512 read-only,
+  // 1024 protected (a password), 2048 offscreen, 4096 required.
+  uint32 states = 7;
+  repeated uint64 children = 8;
+  // Bits: 1 focus, 2 click (the default action), 4 set value.
+  uint32 actions = 9;
+}
+
+message A11yRect {
+  double x = 1;
+  double y = 2;
+  double width = 3;
+  double height = 4;
+}
+
+// A change to a window's tree. With `reset`, the nodes are the whole tree.
+// After applying it, every child named must exist and the root must exist
+// (a tree with root 0 is empty).
+message A11yUpdate {
+  repeated A11yNode nodes = 1;
+  repeated uint64 removed = 2;
+  uint64 root = 3;
+  uint64 focus = 4;
+  bool reset = 5;
+}
+
+// Something an assistive technology asked a node to do.
+message A11yAction {
+  uint64 node = 1;
+  oneof action {
+    A11yFocus focus = 2;
+    A11yClick click = 3;
+    string set_value = 4;
+  }
+}
+
+message A11yFocus {}
+
+message A11yClick {}

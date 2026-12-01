@@ -127,3 +127,152 @@ fn finite(v: f64) -> Result<f64, DecodeError> {
 pub(crate) fn scale(v: f64) -> Result<f64, DecodeError> {
     if v.is_finite() && v > 0.0 { Ok(v) } else { Err(DecodeError::Invalid("scale")) }
 }
+
+/// One node of a window's accessibility tree, in AccessKit's vocabulary
+/// (draft, decisions 18 and 19).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct A11yNode {
+    pub id: u64,
+    /// An AccessKit `Role` name, e.g. "Button".
+    pub role: String,
+    pub label: String,
+    pub description: String,
+    pub value: String,
+    /// Logical pixels from the window's top-left corner: x, y, width, height.
+    pub bounds: [f64; 4],
+    /// [`A11yNode::FOCUSABLE`] and friends.
+    pub states: u32,
+    pub children: Vec<u64>,
+    /// [`A11yNode::CAN_FOCUS`] and friends.
+    pub actions: u32,
+}
+
+impl A11yNode {
+    pub const FOCUSABLE: u32 = 1;
+    pub const DISABLED: u32 = 2;
+    pub const CHECKED: u32 = 4;
+    pub const MIXED: u32 = 8;
+    pub const EXPANDED: u32 = 16;
+    pub const COLLAPSED: u32 = 32;
+    pub const SELECTED: u32 = 64;
+    pub const EDITABLE: u32 = 128;
+    pub const MULTILINE: u32 = 256;
+    pub const READ_ONLY: u32 = 512;
+    pub const PROTECTED: u32 = 1024;
+    pub const OFFSCREEN: u32 = 2048;
+    pub const REQUIRED: u32 = 4096;
+
+    pub const CAN_FOCUS: u32 = 1;
+    pub const CAN_CLICK: u32 = 2;
+    pub const CAN_SET_VALUE: u32 = 4;
+
+    pub fn has(&self, state: u32) -> bool {
+        self.states & state == state
+    }
+
+    pub(crate) fn to_wire(&self) -> w::A11yNode {
+        let [x, y, width, height] = self.bounds;
+        w::A11yNode {
+            id: self.id,
+            role: self.role.clone(),
+            label: self.label.clone(),
+            description: self.description.clone(),
+            value: self.value.clone(),
+            bounds: Some(w::A11yRect { x, y, width, height }),
+            states: self.states,
+            children: self.children.clone(),
+            actions: self.actions,
+        }
+    }
+
+    pub(crate) fn from_wire(n: w::A11yNode) -> Result<Self, DecodeError> {
+        let b = n.bounds.unwrap_or_default();
+        let bounds = [finite(b.x)?, finite(b.y)?, finite(b.width)?, finite(b.height)?];
+        if n.id == 0 {
+            return Err(DecodeError::Invalid("accessibility node id 0"));
+        }
+        Ok(A11yNode {
+            id: n.id,
+            role: n.role,
+            label: n.label,
+            description: n.description,
+            value: n.value,
+            bounds,
+            states: n.states,
+            children: n.children,
+            actions: n.actions,
+        })
+    }
+}
+
+/// A change to a window's accessibility tree; with `reset`, the whole tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct A11yUpdate {
+    pub nodes: Vec<A11yNode>,
+    pub removed: Vec<u64>,
+    /// 0: the tree is empty.
+    pub root: u64,
+    /// 0: no node has focus.
+    pub focus: u64,
+    pub reset: bool,
+}
+
+impl A11yUpdate {
+    pub(crate) fn to_wire(&self) -> w::A11yUpdate {
+        w::A11yUpdate {
+            nodes: self.nodes.iter().map(A11yNode::to_wire).collect(),
+            removed: self.removed.clone(),
+            root: self.root,
+            focus: self.focus,
+            reset: self.reset,
+        }
+    }
+
+    pub(crate) fn from_wire(u: Option<w::A11yUpdate>) -> Result<Self, DecodeError> {
+        let u = required(u, "accessibility update")?;
+        Ok(A11yUpdate {
+            nodes: u.nodes.into_iter().map(A11yNode::from_wire).collect::<Result<_, _>>()?,
+            removed: u.removed,
+            root: u.root,
+            focus: u.focus,
+            reset: u.reset,
+        })
+    }
+}
+
+/// Something an assistive technology asked a node to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum A11yAction {
+    Focus { node: u64 },
+    Click { node: u64 },
+    SetValue { node: u64, value: String },
+}
+
+impl A11yAction {
+    pub fn node(&self) -> u64 {
+        match self {
+            A11yAction::Focus { node } | A11yAction::Click { node } | A11yAction::SetValue { node, .. } => *node,
+        }
+    }
+
+    pub(crate) fn to_wire(&self) -> w::A11yAction {
+        use w::a11y_action::Action;
+        let action = match self {
+            A11yAction::Focus { .. } => Action::Focus(w::A11yFocus {}),
+            A11yAction::Click { .. } => Action::Click(w::A11yClick {}),
+            A11yAction::SetValue { value, .. } => Action::SetValue(value.clone()),
+        };
+        w::A11yAction { node: self.node(), action: Some(action) }
+    }
+
+    pub(crate) fn from_wire(a: Option<w::A11yAction>) -> Result<Self, DecodeError> {
+        use w::a11y_action::Action;
+        let a = required(a, "accessibility action")?;
+        let node = a.node;
+        Ok(match required(a.action, "accessibility action")? {
+            Action::Focus(_) => A11yAction::Focus { node },
+            Action::Click(_) => A11yAction::Click { node },
+            Action::SetValue(value) => A11yAction::SetValue { node, value },
+        })
+    }
+}

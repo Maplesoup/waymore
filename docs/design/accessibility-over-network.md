@@ -81,9 +81,36 @@ Mirror tiers keep large apps in budget. Chromium does the same: `AXMode` makes i
 
 A stateful serializer per viewer (like Chromium's `AXTreeSerializer`) knows what each mirror holds, so the focus closure costs tens of bytes and meets RTT + 50 ms. A lost packet on a reliable stream adds an RTT, so also send focus changes and announcements as duplicated datagrams, as the spike does for input.
 
+## Spike results (2026-12-01)
+
+Built in the Stage 1 workspace as a draft of the schema (AP/VP draft 3: `A11yTreeUpdate`, `A11yActionRequest`, nodes in AccessKit's vocabulary). The Wayland bridge reads each app's AT-SPI tree (`bridges/wayland/src/a11y.rs`); the host keeps a mirror per window and relays updates and actions; the viewer SDK keeps its own mirror and the reference viewer serves it to the platform through AccessKit (`adapters/winit-window/src/a11y.rs`). Both mirrors check every update (`crates/a11y`). Measured with Nautilus (GTK 4, ~170 nodes) in the bridge, the probe typing into it, and a scripted screen reader (`scripts/a11y-reader.py`, an AT-SPI walk timing each query, then a click) against the viewer.
+
+| Measure | Loopback | 150 ms RTT |
+|---|---|---|
+| Screen-reader queries on the viewer (role, name, states, extents, children: ~995 per walk of 168 nodes) | p50 0.055 ms, p99 0.126 ms | p50 0.066 ms, p99 0.121 ms |
+| Keypress to tree update on the viewer | p50 32–34 ms, p99 68–70 ms | p50 174 ms, p99 183–189 ms |
+| Keypress to picture, same runs | p50 2.4–3.0 ms, p99 28–31 ms | p50 229–234 ms, p99 475–478 ms |
+| Click from the viewer's screen reader until the tree shows its effect | ~535 ms | ~569 ms |
+| Tree bytes per keypress (whole-node updates) | ~2.0 KB | ~3.7 KB |
+| First tree | 8.5 KB, read in 70–90 ms | same |
+
+What it shows:
+
+- **The mirror works.** Every query a screen reader makes is answered locally, at memory speed, whatever the RTT. No query crossed the network.
+- **Trees arrive ahead of video at distance.** At 150 ms the tree update reached the viewer 55 ms before the picture at the median and ~290 ms before it at p99: updates are small and ride the control stream, untouched by frame backpressure. On loopback the tree trails the picture by ~30 ms, which is the bridge's AT-SPI round trips to a busy app.
+- **Whole-node updates are too big.** 2–3.7 KB a keypress is 110–200 kbit/s at 6.7 keys/s, 5–10 times the 20 kbit/s budget. Property-level diffs with text splices (Suggested changes) are needed, as estimated above.
+- **AT-SPI is a firehose with gaps.** Nautilus emits ~260 events per keystroke while filtering its list. Re-reading the window on events about unknown nodes took ~300 ms against the busy app; refreshing only nodes the tree knows (a new node always arrives through its parent's children-changed event) brought updates to 32 ms. Nodes move between parents within one batch, so the bridge repairs its model (one parent per child, no dangling children) before sending.
+- **Strict validation catches real bugs, but closing the app is too harsh.** The host's check caught the bridge's reparenting bug and closed the bridge's connection, taking every window it served. A broken tree should instead reset that window's tree and ask the app for a fresh one.
+- **Actions work end to end** (viewer AccessKit, VP, host, AP, bridge, AT-SPI): a click took effect and came back in ~0.5 s, dominated by the app opening its menu and the bridge's reads. GTK 4 refuses `Component.GrabFocus` on some widgets (NotSupported), so focus needs a fallback.
+- **Gaps for the text tier:** only editable fields' text is sent (no runs or per-character geometry), so character and word navigation in remote text fields won't work yet. AccessKit on Linux exposes trees only while `org.a11y.Status.IsEnabled` is set (screen readers set it).
+- **A client pitfall:** the bridge's AT-SPI connection stalled until its event stream was drained in its own task: zbus stops reading a connection, method replies included, when a message stream's queue is full, and the desktop's own apps keep the accessibility bus busy (`docs/upstream.md`).
+
+Not done: a person listening with Orca. The plumbing is in place: start the host, the bridge with an accessible app, and `pw-viewer`, then Orca.
+
 ## Suggested changes
 
 - **Decision 18.** Replace "carried ahead of video" with the mirror contract: viewers answer every synchronous platform query locally, actions are async, and trees arrive in the tiers above. Add host-made prompts as `system` trees.
+- **Tree errors.** A tree update that doesn't hang together resets that window's tree and asks the app for a whole one (a resync message), rather than closing the connection (a bridge serves many windows).
 - **Decision 19.** Add the one-speaker rule. The AT role's key pre-filter applies per input path, not globally, and is skipped for viewers that report an active screen reader. AT speech is a tagged audio stream.
 - **Stage 1 schema:**
   - AccessKit's roles, properties and actions as the vocabulary, versioned with the protocol.

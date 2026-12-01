@@ -16,7 +16,10 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -71,7 +74,10 @@ use smithay::{
 };
 use tracing::{debug, info, warn};
 
-use crate::capture::{self, Crop, Layout, Rect};
+use crate::{
+    a11y,
+    capture::{self, Crop, Layout, Rect},
+};
 
 /// Logical size offered to new windows until a viewer configures one.
 const INITIAL_SIZE: (i32, i32) = (1280, 800);
@@ -151,8 +157,11 @@ pub struct Bridge {
     pointer_on_popup: bool,
     output: Output,
     scale: f64,
-    /// The last host input applied, reported with each commit.
+    /// The last host input applied, reported with each commit (and shared
+    /// with the accessibility reader, which stamps its updates with it).
     input_serial: u64,
+    shared_serial: Arc<AtomicU64>,
+    a11y: tokio::sync::mpsc::UnboundedSender<a11y::Request>,
     /// Surfaces that committed without a new buffer, waiting for frame callbacks.
     idle_frames: Vec<WlSurface>,
     /// Client buffers shared with the host, by wl_buffer and by AP id.
@@ -236,6 +245,19 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             ChannelEvent::Closed => bridge.signal.stop(),
         })
         .map_err(|e| e.error)?;
+    // Apps' accessibility trees, read on their own thread.
+    let shared_serial = Arc::new(AtomicU64::new(0));
+    let (a11y_tx, a11y_rx) = smithay::reexports::calloop::channel::channel::<a11y::Output>();
+    let a11y = a11y::spawn(a11y_tx, shared_serial.clone());
+    handle
+        .insert_source(a11y_rx, |event, _, bridge| {
+            if let ChannelEvent::Msg(out) = event
+                && let Err(e) = bridge.conn.a11y_update(out.window, out.update, out.input_serial)
+            {
+                bridge.host_failed(e);
+            }
+        })
+        .map_err(|e| e.error)?;
 
     let mut bridge = Bridge {
         start: Instant::now(),
@@ -253,6 +275,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         output,
         scale: options.scale,
         input_serial: 0,
+        shared_serial,
+        a11y,
         idle_frames: Vec::new(),
         buffer_ids: HashMap::new(),
         shared: BTreeMap::new(),
@@ -322,6 +346,10 @@ impl Bridge {
             ApEvent::Input { window, serial, event } => {
                 self.handle_input(window, event);
                 self.input_serial = serial;
+                self.shared_serial.store(serial, Ordering::Relaxed);
+            }
+            ApEvent::A11yAction { window, action } => {
+                let _ = self.a11y.send(a11y::Request::Action { window, action });
             }
             ApEvent::CloseRequested { window } => {
                 if let Some(w) = self.by_ap(window) {
@@ -464,6 +492,18 @@ impl Bridge {
                     Ok(ap) => {
                         info!(window = ap, %title, width, height, "window opened");
                         self.windows[index].ap = Some(ap);
+                        // Find the app's accessibility tree by the Wayland client's process.
+                        let surface = self.windows[index].toplevel.wl_surface().clone();
+                        let pid = self
+                            .display_handle
+                            .get_client(surface.id())
+                            .ok()
+                            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                            .map(|c| c.pid);
+                        if let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) {
+                            let origin = self.windows[index].origin;
+                            let _ = self.a11y.send(a11y::Request::Track { window: ap, pid, title: title.clone(), origin });
+                        }
                         ap
                     }
                     Err(e) => return self.host_failed(e),
@@ -777,6 +817,7 @@ impl XdgShellHandler for Bridge {
             }
             if let Some(ap) = window.ap {
                 info!(window = ap, "window closed");
+                let _ = self.a11y.send(a11y::Request::Untrack { window: ap });
                 if let Err(e) = self.conn.destroy_window(ap) {
                     self.host_failed(e);
                 }

@@ -1,6 +1,7 @@
 //! A headless viewer that types into the session's first window (a, then
 //! Backspace, alternately, like the spike's probe) and reports how long each
-//! keypress took to show up in a decoded picture.
+//! keypress took to show up in a decoded picture, and in the window's
+//! accessibility tree (when the app has one), with the bytes each cost.
 //!
 //!     pw-probe --count 200 --interval-ms 150
 
@@ -8,7 +9,11 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use clap::Parser;
-use pw_proto::common::{InputEvent, Key, Modifiers};
+use pw_proto::{
+    Message,
+    common::{InputEvent, Key, Modifiers},
+    vp,
+};
 use pw_testkit::latency::Latency;
 use pw_viewer_sdk::{Effect, Viewer};
 use tokio::time::Instant;
@@ -47,6 +52,8 @@ async fn main() -> anyhow::Result<()> {
 
     let start = Instant::now();
     let mut latency = Latency::default();
+    let mut a11y_latency = Latency::default();
+    let (mut frame_bytes, mut a11y_bytes, mut a11y_updates, mut a11y_reset_bytes) = (0usize, 0usize, 0usize, 0usize);
     let mut window = None;
     let mut typed = 0u32;
     let mut next_key: Option<Instant> = None;
@@ -56,9 +63,23 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {
             msg = host.incoming.recv() => {
                 let msg = msg.context("the host closed the connection")?;
+                match &msg {
+                    vp::HostMessage::Frame(_) => frame_bytes += msg.encode().len(),
+                    vp::HostMessage::A11yUpdate { update, .. } if update.reset => a11y_reset_bytes += msg.encode().len(),
+                    vp::HostMessage::A11yUpdate { .. } => {
+                        a11y_bytes += msg.encode().len();
+                        a11y_updates += 1;
+                    }
+                    _ => {}
+                }
                 for effect in viewer.handle(msg)? {
                     match effect {
                         Effect::Send(m) => host.outgoing.send(m)?,
+                        Effect::A11yChanged { input_seq, update, .. } => {
+                            if !update.reset {
+                                a11y_latency.picture(input_seq, start.elapsed());
+                            }
+                        }
                         Effect::Present(id) => {
                             let picture = viewer.window(id).and_then(|w| w.picture.as_ref()).expect("presented");
                             latency.picture(picture.input_seq, start.elapsed());
@@ -80,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
                     let press = viewer.input(id, key(true));
                     if let pw_proto::vp::ViewerMessage::Input(i) = &press {
                         latency.sent(i.seq, start.elapsed());
+                        a11y_latency.sent(i.seq, start.elapsed());
                     }
                     host.outgoing.send(press)?;
                     host.outgoing.send(viewer.input(id, key(false)))?;
@@ -92,6 +114,18 @@ async fn main() -> anyhow::Result<()> {
                     }
                 } else {
                     println!("latency {}", latency.summary());
+                    let tree = window.and_then(|id| viewer.window(id)).map_or(0, |w| w.a11y.len());
+                    if tree > 0 {
+                        println!("a11y latency {}", a11y_latency.summary());
+                        println!(
+                            "a11y tree {tree} nodes, first tree {} bytes; {a11y_updates} updates, {} bytes ({:.0} bytes a keypress); frames {} bytes ({:.0} a keypress)",
+                            a11y_reset_bytes,
+                            a11y_bytes,
+                            a11y_bytes as f64 / f64::from(args.count),
+                            frame_bytes,
+                            frame_bytes as f64 / f64::from(args.count)
+                        );
+                    }
                     return Ok(());
                 }
             }

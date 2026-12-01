@@ -5,7 +5,7 @@ Working name for a persistent, reattachable GUI session system written in Rust: 
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: accessibility trees and audio, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
+Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees (a draft) flow from apps, through the bridge's AT-SPI reader, to the viewer, which serves them to the local screen reader through AccessKit. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: accessibility in the schema for real (property-level diffs, a text tier, resync on errors), audio, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
 
 ## Run it
 
@@ -29,6 +29,7 @@ scripts/ci.sh            # format, clippy, tests, architecture rules, cargo-deny
 cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-free gate alone
 cargo run --release --bin pw-probe                            # type into the first window, report input-to-picture latency
 cargo run --release -p pw-testkit --example bridge_cost       # what a commit costs inline, by pread and mapped, with allocations
+scripts/a11y-reader.py <viewer pid>                         # a scripted screen reader: times queries on the viewer's mirror, then a click
 ```
 
 ## Layout
@@ -38,6 +39,7 @@ cargo run --release -p pw-testkit --example bridge_cost       # what a commit co
 | `proto/` | pure | AP and VP: the protobuf schema (`schema/*.proto`), generated wire types, idiomatic Rust types (`docs/design/schema-format.md`) |
 | `crates/frame` | pure | Pictures as shared bands of rows; the lossless delta (scroll zones, changed rows) both ends compute |
 | `crates/keymap` | pure | W3C key codes to and from Linux evdev codes |
+| `crates/a11y` | pure | Accessibility tree mirror: applies and checks updates, snapshots for newcomers |
 | `modules/windows`, `input`, `encode`, `session` | pure | Host modules. `session` is the host's core state machine: apps, viewers, frame flow, input routing |
 | `modules/session/shell` | shell | Runs the session core on tokio |
 | `sdk/viewer` | pure | Viewer SDK core: the session mirror and decoding |

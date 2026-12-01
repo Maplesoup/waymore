@@ -17,8 +17,8 @@ use bytes::{Buf, Bytes, BytesMut};
 
 /// The protocol draft this crate speaks, carried in both Hellos. AP, VP and
 /// `common` are versioned together; drafts of v0 count from 1 (0 means unset).
-/// Draft 2 added shared buffers to AP.
-pub const VERSION: u32 = 2;
+/// Draft 2 added shared buffers to AP; draft 3 accessibility trees (a draft within the draft).
+pub const VERSION: u32 = 3;
 
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.

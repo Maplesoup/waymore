@@ -18,10 +18,11 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub use pw_a11y::{Tree as A11yTree, TreeError};
 use pw_frame::{Decompressor, FrameError, apply_delta, apply_delta_into};
 use pw_proto::{
     VERSION,
-    common::InputEvent,
+    common::{A11yAction, A11yUpdate, InputEvent},
     vp::{self, HostMessage, Update, ViewerMessage, WindowId},
 };
 
@@ -38,6 +39,9 @@ pub struct RemoteWindow {
     pub width: u32,
     pub height: u32,
     pub picture: Option<Picture>,
+    /// The window's accessibility tree, which the platform's screen reader
+    /// queries locally (decision 18).
+    pub a11y: A11yTree,
 }
 
 /// A decoded picture: packed BGRX, `width`×`height` buffer pixels at `scale`.
@@ -65,6 +69,13 @@ pub enum Effect {
     TitleChanged(WindowId),
     /// The window has a new picture to show.
     Present(WindowId),
+    /// The window's accessibility tree changed (already applied to
+    /// [`RemoteWindow::a11y`]); `input_seq` is the last input it reflects.
+    A11yChanged {
+        window: WindowId,
+        update: A11yUpdate,
+        input_seq: u64,
+    },
 }
 
 /// The host broke the protocol; the connection can't continue.
@@ -80,14 +91,30 @@ pub enum ViewerError {
     TooEarly(WindowId),
     #[error("frame {seq} of window {window}: {error}")]
     Frame { window: WindowId, seq: u64, error: FrameError },
+    #[error("accessibility tree of window {window}: {error}")]
+    A11y { window: WindowId, error: TreeError },
 }
 
 /// Something the user did, for the shell to pass on (sent by a platform adapter).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
-    Input { window: WindowId, event: InputEvent },
-    Resize { window: WindowId, width: u32, height: u32 },
-    Close { window: WindowId },
+    Input {
+        window: WindowId,
+        event: InputEvent,
+    },
+    Resize {
+        window: WindowId,
+        width: u32,
+        height: u32,
+    },
+    Close {
+        window: WindowId,
+    },
+    /// The platform's assistive technology asked a node to act.
+    A11yAction {
+        window: WindowId,
+        action: A11yAction,
+    },
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -98,6 +125,8 @@ pub trait Presenter {
     fn title_changed(&mut self, window: &RemoteWindow);
     /// The window has a new picture; a presenter slower than this shows only the newest.
     fn present(&mut self, window: &RemoteWindow);
+    /// The window's accessibility tree changed by `update` (valid: the core checked it).
+    fn accessibility_changed(&mut self, window: &RemoteWindow, update: &A11yUpdate);
 }
 
 pub struct Viewer<D> {
@@ -200,7 +229,7 @@ impl<D: Decompressor> Viewer<D> {
             HostMessage::Welcome { .. } => {}
             HostMessage::WindowAdded { window, title, width, height } => {
                 self.max_announced = self.max_announced.max(window);
-                self.windows.insert(window, RemoteWindow { id: window, title, width, height, picture: None });
+                self.windows.insert(window, RemoteWindow { id: window, title, width, height, picture: None, a11y: A11yTree::default() });
                 out.push(Effect::WindowAdded(window));
                 for frame in self.early.remove(&window).unwrap_or_default() {
                     self.frame(frame, &mut out)?;
@@ -216,6 +245,13 @@ impl<D: Decompressor> Viewer<D> {
                 if let Some(w) = self.windows.get_mut(&window) {
                     w.title = title;
                     out.push(Effect::TitleChanged(window));
+                }
+            }
+            HostMessage::A11yUpdate { window, update, input_seq } => {
+                // Like frames, trees of removed windows may still be in flight.
+                if let Some(w) = self.windows.get_mut(&window) {
+                    w.a11y.apply(&update).map_err(|error| ViewerError::A11y { window, error })?;
+                    out.push(Effect::A11yChanged { window, update, input_seq });
                 }
             }
             HostMessage::Frame(frame) => {
@@ -247,6 +283,11 @@ impl<D: Decompressor> Viewer<D> {
 
     pub fn close(&self, window: WindowId) -> ViewerMessage {
         ViewerMessage::CloseWindow { window }
+    }
+
+    /// The platform's assistive technology asked a node to act.
+    pub fn a11y_action(&self, window: WindowId, action: A11yAction) -> ViewerMessage {
+        ViewerMessage::A11yAction { window, action }
     }
 
     /// Keeps a frame of a window not yet announced.

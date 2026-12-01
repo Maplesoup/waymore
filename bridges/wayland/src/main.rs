@@ -5,6 +5,7 @@
 //!     pw-bridge-wayland -- foot
 //!     pw-bridge-wayland --scale 1.5 -- chromium --ozone-platform=wayland
 
+mod a11y;
 mod bridge;
 mod capture;
 
