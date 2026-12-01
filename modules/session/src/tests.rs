@@ -207,32 +207,42 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
 }
 
 #[test]
-fn accessibility_trees_reach_viewers_now_and_later_and_actions_go_back() {
-    use pw_proto::common::{A11yAction, A11yNode, A11yUpdate};
+fn accessibility_trees_reach_screen_readers_and_actions_go_back() {
+    use pw_proto::common::{A11yAction, A11yNodeChange, A11yProperty as P, A11yUpdate};
+    let node =
+        |id, role: &str, children: Vec<u64>| A11yNodeChange { id, set: vec![P::Role(role.into()), P::Children(children)], cleared: vec![] };
     let mut s = session();
     app_with_window(&mut s);
     attach(&mut s, VIEWER);
-    let button = A11yNode { id: 2, role: "Button".into(), label: "Open".into(), actions: A11yNode::CAN_CLICK, ..Default::default() };
-    let window = A11yNode { id: 1, role: "Window".into(), children: vec![2], ..Default::default() };
-    let update = A11yUpdate { nodes: vec![window, button], removed: vec![], root: 1, focus: 2, reset: true };
-    let out = s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: update.clone(), input_serial: 0 }));
-    assert_eq!(out, [Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, update: update.clone(), input_seq: 0 })]);
-    // A viewer attaching later gets the whole tree after the window.
-    let out = attach(&mut s, ViewerId(2));
-    let trees: Vec<_> = out.iter().filter(|e| matches!(e, Effect::ToViewer(_, V::A11yUpdate { .. }))).collect();
-    assert_eq!(trees.len(), 1);
+    let update =
+        A11yUpdate { nodes: vec![node(1, "Window", vec![2]), node(2, "Button", vec![])], removed: vec![], root: 1, focus: 2, reset: true };
+    // No screen reader on the viewer: no tree goes to it.
+    assert!(s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: update.clone(), input_serial: 0 })).is_empty());
+    // Its screen reader starts: whole trees, then changes.
+    let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::ScreenReader { active: true }));
+    assert!(
+        matches!(&out[..], [Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, update, .. })] if update.reset && update.nodes.len() == 2)
+    );
+    let change = A11yUpdate {
+        nodes: vec![A11yNodeChange { id: 2, set: vec![P::Label("Open".into())], cleared: vec![] }],
+        removed: vec![],
+        root: 1,
+        focus: 2,
+        reset: false,
+    };
+    let out = s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: change.clone(), input_serial: 0 }));
+    assert_eq!(out, [Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, update: change, input_seq: 0 })]);
     // Actions on known nodes go to the app; on unknown ones, nowhere.
     let click = |node| Event::FromViewer(VIEWER, ViewerMessage::A11yAction { window: 1, action: A11yAction::Click { node } });
     assert_eq!(s.handle(click(2)), [Effect::ToApp(APP, ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 2 } })]);
     assert!(s.handle(click(99)).is_empty());
-    // A malformed tree closes the app.
-    let broken = A11yUpdate {
-        nodes: vec![A11yNode { id: 1, children: vec![42], ..Default::default() }],
-        removed: vec![],
-        root: 1,
-        focus: 0,
-        reset: false,
-    };
+    // A broken tree is dropped and asked for again; the app stays connected.
+    let broken = A11yUpdate { nodes: vec![node(1, "Window", vec![42])], removed: vec![], root: 1, focus: 0, reset: false };
     let out = s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: broken, input_serial: 0 }));
-    assert!(matches!(&out[0], Effect::CloseApp(APP, _)));
+    assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::A11yResync { window: 1 }));
+    assert!(matches!(&out[1], Effect::ToViewer(VIEWER, V::A11yUpdate { update, .. }) if update.reset && update.nodes.is_empty()));
+    assert!(s.handle(click(2)).is_empty(), "the dropped tree has no nodes to act on");
+    // The screen reader stops: no more trees.
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::ScreenReader { active: false }));
+    assert!(s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update, input_serial: 0 })).is_empty());
 }

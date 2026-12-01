@@ -68,6 +68,8 @@ struct App {
 #[derive(Debug)]
 struct Viewer {
     greeted: bool,
+    /// Its own screen reader runs: it gets accessibility trees.
+    screen_reader: bool,
     input: Reorder<vp::Input>,
     log: InputLog,
     windows: BTreeMap<WindowId, ViewerWindow>,
@@ -133,8 +135,16 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             Event::FromApp(app, msg) => self.on_app(app, msg, &mut out),
             Event::AppGone(app) => self.drop_app(app, &mut out),
             Event::ViewerConnected(viewer) => {
-                self.viewers
-                    .insert(viewer, Viewer { greeted: false, input: Reorder::new(1), log: InputLog::default(), windows: BTreeMap::new() });
+                self.viewers.insert(
+                    viewer,
+                    Viewer {
+                        greeted: false,
+                        screen_reader: false,
+                        input: Reorder::new(1),
+                        log: InputLog::default(),
+                        windows: BTreeMap::new(),
+                    },
+                );
             }
             Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, &mut out),
             Event::ViewerGone(viewer) => {
@@ -183,7 +193,10 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
                 out.push(Effect::ForgetBuffer(app, buffer));
                 Ok(())
             }
-            ap::AppMessage::A11yUpdate { window, update, input_serial } => self.a11y_update(app, window, update, input_serial, out),
+            ap::AppMessage::A11yUpdate { window, update, input_serial } => {
+                self.a11y_update(app, window, update, input_serial, out);
+                Ok(())
+            }
             ap::AppMessage::DestroyWindow { window } => {
                 self.windows.destroy(app, window).map(|id| self.window_removed(id, out)).map_err(|e| e.to_string())
             }
@@ -203,12 +216,6 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
                     for w in self.windows.iter() {
                         state.windows.insert(w.id, ViewerWindow::default());
                         out.push(Effect::ToViewer(viewer, window_added(w)));
-                        if let Some(tree) = self.trees.get(&w.id).filter(|t| !t.is_empty()) {
-                            out.push(Effect::ToViewer(
-                                viewer,
-                                vp::HostMessage::A11yUpdate { window: w.id, update: tree.snapshot(), input_seq: 0 },
-                            ));
-                        }
                     }
                     self.pump(out);
                 }
@@ -250,6 +257,18 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
                 if let Some(w) = self.windows.get(window) {
                     out.push(Effect::ToApp(w.app, ap::HostMessage::CloseRequested { window: w.local }));
                 }
+            }
+            vp::ViewerMessage::ScreenReader { active } => {
+                // Trees flow only while the viewer's own screen reader runs; it starts from whole trees.
+                if active && !state.screen_reader {
+                    for (&id, tree) in self.trees.iter().filter(|(_, t)| !t.is_empty()) {
+                        out.push(Effect::ToViewer(
+                            viewer,
+                            vp::HostMessage::A11yUpdate { window: id, update: tree.snapshot(), input_seq: 0 },
+                        ));
+                    }
+                }
+                state.screen_reader = active;
             }
             vp::ViewerMessage::A11yAction { window, action } => {
                 // Only nodes the tree has: the app needn't trust viewers' ids.
@@ -305,8 +324,11 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
         }
     }
 
-    /// Applies an app's change to a window's tree and passes it on, telling
-    /// each viewer which of its inputs the change reflects.
+    /// Applies an app's change to a window's tree and passes it to viewers
+    /// whose screen reader runs, telling each which of its inputs the change
+    /// reflects. A change that doesn't hang together drops the window's tree
+    /// (viewers get it empty) and asks the app for it whole: a bridge serves
+    /// many windows, so its connection stays up.
     fn a11y_update(
         &mut self,
         app: AppId,
@@ -314,16 +336,21 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
         update: pw_proto::common::A11yUpdate,
         input_serial: u64,
         out: &mut Vec<Effect>,
-    ) -> Result<(), String> {
-        let Some(id) = self.windows.iter().find(|w| w.app == app && w.local == window).map(|w| w.id) else {
-            return Err(format!("no window {window}"));
+    ) {
+        let Some(id) = self.windows.iter().find(|w| w.app == app && w.local == window).map(|w| w.id) else { return };
+        let tree = self.trees.entry(id).or_default();
+        let update = match tree.apply(&update) {
+            Ok(()) => update,
+            Err(_) => {
+                *tree = Tree::default();
+                out.push(Effect::ToApp(app, ap::HostMessage::A11yResync { window }));
+                pw_proto::common::A11yUpdate { reset: true, ..Default::default() }
+            }
         };
-        self.trees.entry(id).or_default().apply(&update).map_err(|e| format!("accessibility tree of window {window}: {e}"))?;
-        for (&viewer, state) in self.viewers.iter().filter(|(_, v)| v.greeted) {
+        for (&viewer, state) in self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader) {
             let input_seq = state.log.seq_at(input_serial);
             out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: update.clone(), input_seq }));
         }
-        Ok(())
     }
 
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {

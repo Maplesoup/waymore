@@ -3,7 +3,7 @@
 //! viewer draws chrome, so it owns the root). Bounds go from logical pixels
 //! to the window's physical pixels.
 
-use accesskit::{Action, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
+use accesskit::{Action, Node, NodeId, Rect, Role, TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate};
 use pw_a11y::Tree;
 use pw_proto::common::{A11yAction, A11yNode, A11yUpdate};
 
@@ -22,8 +22,9 @@ pub fn incremental(tree: &Tree, update: &A11yUpdate, title: &str, scale: f64) ->
     if update.reset {
         return full(tree, title, scale);
     }
+    // The tree already has the changes applied: AccessKit takes nodes whole.
     let mut nodes: Vec<(NodeId, Node)> =
-        update.nodes.iter().filter(|n| tree.get(n.id).is_some()).map(|n| (NodeId(n.id), node(n, scale))).collect();
+        update.nodes.iter().filter_map(|c| tree.get(c.id)).map(|n| (NodeId(n.id), node(n, scale))).collect();
     nodes.push((WINDOW_NODE, window(tree, title)));
     TreeUpdate { nodes, tree: None, tree_id: TreeId::ROOT, focus: focus(tree) }
 }
@@ -64,7 +65,8 @@ fn node(a: &A11yNode, scale: f64) -> Node {
     if !a.description.is_empty() {
         n.set_description(a.description.as_str());
     }
-    if !a.value.is_empty() {
+    // A text run always has a value, empty or not (AccessKit unwraps it).
+    if !a.value.is_empty() || role == Role::TextRun {
         n.set_value(a.value.as_str());
     }
     let [x, y, w, h] = a.bounds;
@@ -95,6 +97,18 @@ fn node(a: &A11yNode, scale: f64) -> Node {
         n.set_toggled(Toggled::True);
     } else if matches!(role, Role::CheckBox | Role::Switch | Role::RadioButton | Role::MenuItemCheckBox | Role::MenuItemRadio) {
         n.set_toggled(Toggled::False);
+    }
+    if !a.character_lengths.is_empty() {
+        n.set_character_lengths(a.character_lengths.clone());
+    }
+    if !a.word_starts.is_empty() {
+        n.set_word_starts(a.word_starts.clone());
+    }
+    if let Some(t) = a.text_selection {
+        n.set_text_selection(TextSelection {
+            anchor: TextPosition { node: NodeId(t.anchor_node), character_index: t.anchor_character as usize },
+            focus: TextPosition { node: NodeId(t.focus_node), character_index: t.focus_character as usize },
+        });
     }
     for (bit, action) in
         [(A11yNode::CAN_FOCUS, Action::Focus), (A11yNode::CAN_CLICK, Action::Click), (A11yNode::CAN_SET_VALUE, Action::SetValue)]
@@ -149,7 +163,8 @@ mod tests {
             ..Default::default()
         };
         let root = A11yNode { id: 1, role: "Pane".into(), children: vec![2], ..Default::default() };
-        tree.apply(&A11yUpdate { nodes: vec![root, button], removed: vec![], root: 1, focus: 2, reset: true }).unwrap();
+        let nodes = [root, button].iter().map(pw_a11y::whole).collect();
+        tree.apply(&A11yUpdate { nodes, removed: vec![], root: 1, focus: 2, reset: true }).unwrap();
         let update = full(&tree, "Files", 1.5);
         assert_eq!(update.focus, NodeId(2));
         let window = &update.nodes.iter().find(|(id, _)| *id == WINDOW_NODE).unwrap().1;

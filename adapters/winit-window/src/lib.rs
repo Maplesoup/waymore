@@ -109,7 +109,15 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(WinitPresenter
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     start(WinitPresenter { proxy: proxy.clone() });
-    let mut app = App { ui, proxy, context: None, windows: HashMap::new(), by_remote: BTreeMap::new(), modifiers: ModifiersState::empty() };
+    let mut app = App {
+        ui,
+        proxy,
+        screen_reader: false,
+        context: None,
+        windows: HashMap::new(),
+        by_remote: BTreeMap::new(),
+        modifiers: ModifiersState::empty(),
+    };
     event_loop.run_app(&mut app)
 }
 
@@ -130,6 +138,9 @@ struct Native {
 struct App {
     ui: mpsc::UnboundedSender<UiEvent>,
     proxy: EventLoopProxy<Command>,
+    /// The platform's screen reader is on (AccessKit asked for a tree): the
+    /// host sends trees only while it is.
+    screen_reader: bool,
     context: Option<softbuffer::Context<Rc<Window>>>,
     windows: HashMap<NativeId, Native>,
     by_remote: BTreeMap<WindowId, NativeId>,
@@ -283,6 +294,10 @@ impl ApplicationHandler<Command> for App {
                         let scale = native.window.scale_factor();
                         let (tree, title) = (&native.tree, &native.title);
                         native.accesskit.update_if_active(|| a11y::full(tree, title, scale));
+                        if !self.screen_reader {
+                            self.screen_reader = true;
+                            self.send(UiEvent::ScreenReader { active: true });
+                        }
                     }
                     accesskit_winit::WindowEvent::ActionRequested(request) => {
                         if let Some(action) = a11y::action(&request) {
@@ -290,7 +305,12 @@ impl ApplicationHandler<Command> for App {
                             self.send(UiEvent::A11yAction { window, action });
                         }
                     }
-                    accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+                    accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                        if self.screen_reader {
+                            self.screen_reader = false;
+                            self.send(UiEvent::ScreenReader { active: false });
+                        }
+                    }
                 }
             }
             Command::Present(id, shown) => {

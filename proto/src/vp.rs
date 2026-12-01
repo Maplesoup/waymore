@@ -33,10 +33,14 @@ pub enum ViewerMessage {
     CloseWindow {
         window: WindowId,
     },
-    /// The viewer's assistive technology asked a node to act (draft).
+    /// The viewer's assistive technology asked a node to act.
     A11yAction {
         window: WindowId,
         action: A11yAction,
+    },
+    /// The viewer's own screen reader started or stopped: trees flow only while it runs.
+    ScreenReader {
+        active: bool,
     },
 }
 
@@ -163,6 +167,7 @@ impl Message for ViewerMessage {
             Msg::ResizeWindow(r) => ViewerMessage::ResizeWindow { window: r.window, width: r.width, height: r.height },
             Msg::CloseWindow(c) => ViewerMessage::CloseWindow { window: c.window },
             Msg::A11yAction(a) => ViewerMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
+            Msg::ScreenReader(s) => ViewerMessage::ScreenReader { active: s.active },
         })
     }
 
@@ -193,6 +198,7 @@ impl ViewerMessage {
             ViewerMessage::A11yAction { window, action } => {
                 Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
             }
+            ViewerMessage::ScreenReader { active } => Msg::ScreenReader(w::ScreenReader { active: *active }),
         };
         w::ViewerMessage { msg: Some(msg) }
     }
@@ -329,19 +335,26 @@ mod tests {
         round_trip(HostMessage::WindowAdded { window: 3, title: "Paint".into(), width: 800, height: 600 });
         round_trip(HostMessage::WindowRemoved { window: 3 });
         round_trip(HostMessage::WindowTitle { window: 3, title: "x".into() });
-        let node = crate::common::A11yNode {
+        use crate::common::{A11yNodeChange, A11yProperty as P, A11yPropertyKind, A11yTextSelection};
+        let node = A11yNodeChange {
             id: 2,
-            role: "Button".into(),
-            label: "Open".into(),
-            bounds: [1.0, 2.0, 30.0, 20.0],
-            states: crate::common::A11yNode::FOCUSABLE,
-            actions: crate::common::A11yNode::CAN_CLICK,
-            ..Default::default()
+            set: vec![
+                P::Role("TextRun".into()),
+                P::Value("héllo".into()),
+                P::Bounds([1.0, 2.0, 30.0, 20.0]),
+                P::Children(vec![3, 4]),
+                P::CharacterLengths(vec![1, 2, 1, 1, 1]),
+                P::WordStarts(vec![0]),
+                P::TextSelection(A11yTextSelection { anchor_node: 2, anchor_character: 1, focus_node: 2, focus_character: 3 }),
+                P::ValueSplice { start: 1, delete: 2, insert: "a".into() },
+            ],
+            cleared: vec![A11yPropertyKind::Description],
         };
         let update = A11yUpdate { nodes: vec![node], removed: vec![9], root: 1, focus: 2, reset: false };
         round_trip(HostMessage::A11yUpdate { window: 3, update, input_seq: 7 });
         round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::SetValue { node: 2, value: "hi".into() } });
         round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::Click { node: 2 } });
+        round_trip(ViewerMessage::ScreenReader { active: true });
         round_trip(HostMessage::Frame(Frame {
             window: 3,
             seq: 1,

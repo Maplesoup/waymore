@@ -9,11 +9,18 @@
 //! reachable from the root are dropped, so a sender that forgets to list a
 //! removed subtree can't leak it.
 //!
+//! Changes are property-level ([`A11yNodeChange`]): [`diff`] makes the
+//! smallest change between two versions of a node (a splice for an edited
+//! value), and [`text_runs`] lays any text out as AccessKit text runs.
+//!
 //! Pure.
+
+mod text;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pw_proto::common::{A11yNode, A11yUpdate};
+use pw_proto::common::{A11yNode, A11yNodeChange, A11yProperty, A11yPropertyKind, A11yUpdate};
+pub use text::{TextRun, position_in_runs, text_runs};
 
 /// The most nodes a tree may hold (a 60 K-node browser page fits).
 pub const MAX_NODES: usize = 200_000;
@@ -32,6 +39,12 @@ pub enum TreeError {
     RootIsChild(u64),
     #[error("more than {MAX_NODES} nodes")]
     TooBig,
+    #[error("node {0}: a splice outside its value")]
+    BadSplice(u64),
+    #[error("text run {0}: {1}")]
+    BadTextRun(u64, &'static str),
+    #[error("node {0}: its text selection names {1}, which isn't a text run in the tree")]
+    BadSelection(u64, u64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,8 +61,9 @@ impl Tree {
         for id in &update.removed {
             next.nodes.remove(id);
         }
-        for node in &update.nodes {
-            next.nodes.insert(node.id, node.clone());
+        for change in &update.nodes {
+            let node = next.nodes.entry(change.id).or_insert_with(|| A11yNode { id: change.id, ..Default::default() });
+            apply_change(node, change)?;
         }
         (next.root, next.focus) = (update.root, update.focus);
         next.check()?;
@@ -60,7 +74,7 @@ impl Tree {
 
     /// The whole tree as one update, for a viewer that attaches.
     pub fn snapshot(&self) -> A11yUpdate {
-        A11yUpdate { nodes: self.nodes.values().cloned().collect(), removed: Vec::new(), root: self.root, focus: self.focus, reset: true }
+        A11yUpdate { nodes: self.nodes.values().map(whole).collect(), removed: Vec::new(), root: self.root, focus: self.focus, reset: true }
     }
 
     pub fn get(&self, id: u64) -> Option<&A11yNode> {
@@ -113,6 +127,35 @@ impl Tree {
         if self.focus != 0 && !self.nodes.contains_key(&self.focus) {
             return Err(TreeError::MissingFocus(self.focus));
         }
+        // Text runs and selections as AccessKit requires them (it panics otherwise).
+        for node in self.nodes.values() {
+            if node.role == "TextRun" {
+                let lengths: usize = node.character_lengths.iter().map(|&l| usize::from(l)).sum();
+                if lengths != node.value.len() {
+                    return Err(TreeError::BadTextRun(node.id, "character lengths don't sum to the value's length"));
+                }
+                let mut offset = 0;
+                for &l in &node.character_lengths {
+                    offset += usize::from(l);
+                    if l == 0 || !node.value.is_char_boundary(offset) {
+                        return Err(TreeError::BadTextRun(node.id, "a character length splits a character"));
+                    }
+                }
+                if !node.word_starts.windows(2).all(|w| w[0] < w[1])
+                    || node.word_starts.last().is_some_and(|&w| usize::from(w) >= node.character_lengths.len())
+                {
+                    return Err(TreeError::BadTextRun(node.id, "word starts out of order or past the end"));
+                }
+            }
+            if let Some(s) = node.text_selection {
+                for (run, index) in [(s.anchor_node, s.anchor_character), (s.focus_node, s.focus_character)] {
+                    match self.nodes.get(&run) {
+                        Some(r) if r.role == "TextRun" && index as usize <= r.character_lengths.len() => {}
+                        _ => return Err(TreeError::BadSelection(node.id, run)),
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -136,6 +179,115 @@ impl Tree {
     }
 }
 
+/// Applies a change to a node.
+fn apply_change(node: &mut A11yNode, change: &A11yNodeChange) -> Result<(), TreeError> {
+    for kind in &change.cleared {
+        match kind {
+            A11yPropertyKind::Role => node.role.clear(),
+            A11yPropertyKind::Label => node.label.clear(),
+            A11yPropertyKind::Description => node.description.clear(),
+            A11yPropertyKind::Value => node.value.clear(),
+            A11yPropertyKind::Bounds => node.bounds = [0.0; 4],
+            A11yPropertyKind::States => node.states = 0,
+            A11yPropertyKind::Children => node.children.clear(),
+            A11yPropertyKind::Actions => node.actions = 0,
+            A11yPropertyKind::CharacterLengths => node.character_lengths.clear(),
+            A11yPropertyKind::WordStarts => node.word_starts.clear(),
+            A11yPropertyKind::TextSelection => node.text_selection = None,
+        }
+    }
+    for p in &change.set {
+        match p {
+            A11yProperty::Role(v) => node.role.clone_from(v),
+            A11yProperty::Label(v) => node.label.clone_from(v),
+            A11yProperty::Description(v) => node.description.clone_from(v),
+            A11yProperty::Value(v) => node.value.clone_from(v),
+            A11yProperty::Bounds(v) => node.bounds = *v,
+            A11yProperty::States(v) => node.states = *v,
+            A11yProperty::Children(v) => node.children.clone_from(v),
+            A11yProperty::Actions(v) => node.actions = *v,
+            A11yProperty::CharacterLengths(v) => node.character_lengths.clone_from(v),
+            A11yProperty::WordStarts(v) => node.word_starts.clone_from(v),
+            A11yProperty::TextSelection(v) => node.text_selection = Some(*v),
+            A11yProperty::ValueSplice { start, delete, insert } => {
+                let (start, delete) = (*start as usize, *delete as usize);
+                let chars = node.value.chars().count();
+                if start.checked_add(delete).is_none_or(|end| end > chars) {
+                    return Err(TreeError::BadSplice(node.id));
+                }
+                let at = |c: usize| node.value.char_indices().nth(c).map_or(node.value.len(), |(i, _)| i);
+                let (from, to) = (at(start), at(start + delete));
+                node.value.replace_range(from..to, insert);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A change that builds `node` from nothing: every property it sets.
+pub fn whole(node: &A11yNode) -> A11yNodeChange {
+    diff(&A11yNode { id: node.id, ..Default::default() }, node).unwrap_or(A11yNodeChange { id: node.id, ..Default::default() })
+}
+
+/// Values shorter than this are sent whole rather than spliced.
+const SPLICE_FROM: usize = 16;
+
+/// The smallest change from `old` to `new` (same id), or None if they're the
+/// same. An edited value goes as a splice when that's shorter.
+pub fn diff(old: &A11yNode, new: &A11yNode) -> Option<A11yNodeChange> {
+    let mut set = Vec::new();
+    let mut cleared = Vec::new();
+    macro_rules! field {
+        ($f:ident, $prop:ident, $kind:ident, $empty:expr) => {
+            if old.$f != new.$f {
+                if new.$f == $empty {
+                    cleared.push(A11yPropertyKind::$kind);
+                } else {
+                    set.push(A11yProperty::$prop(new.$f.clone()));
+                }
+            }
+        };
+    }
+    field!(role, Role, Role, "");
+    field!(label, Label, Label, "");
+    field!(description, Description, Description, "");
+    if old.value != new.value {
+        if new.value.is_empty() {
+            cleared.push(A11yPropertyKind::Value);
+        } else {
+            set.push(value_change(&old.value, &new.value));
+        }
+    }
+    field!(bounds, Bounds, Bounds, [0.0; 4]);
+    field!(states, States, States, 0);
+    field!(children, Children, Children, Vec::<u64>::new());
+    field!(actions, Actions, Actions, 0);
+    field!(character_lengths, CharacterLengths, CharacterLengths, Vec::<u8>::new());
+    field!(word_starts, WordStarts, WordStarts, Vec::<u8>::new());
+    if old.text_selection != new.text_selection {
+        match new.text_selection {
+            Some(t) => set.push(A11yProperty::TextSelection(t)),
+            None => cleared.push(A11yPropertyKind::TextSelection),
+        }
+    }
+    (!set.is_empty() || !cleared.is_empty()).then_some(A11yNodeChange { id: new.id, set, cleared })
+}
+
+/// The value whole, or a splice of the part that changed if that's shorter.
+fn value_change(old: &str, new: &str) -> A11yProperty {
+    if old.is_empty() || new.len() < SPLICE_FROM {
+        return A11yProperty::Value(new.to_string());
+    }
+    let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let prefix = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suffix = o[prefix..].iter().rev().zip(n[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let insert: String = n[prefix..n.len() - suffix].iter().collect();
+    if insert.len() + 8 >= new.len() {
+        return A11yProperty::Value(new.to_string());
+    }
+    A11yProperty::ValueSplice { start: prefix as u32, delete: (o.len() - prefix - suffix) as u32, insert }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,7 +298,87 @@ mod tests {
     }
 
     fn update(nodes: Vec<A11yNode>, removed: &[u64], root: u64, focus: u64, reset: bool) -> A11yUpdate {
-        A11yUpdate { nodes, removed: removed.to_vec(), root, focus, reset }
+        A11yUpdate { nodes: nodes.iter().map(whole).collect(), removed: removed.to_vec(), root, focus, reset }
+    }
+
+    #[test]
+    fn text_runs_must_be_what_accesskit_expects() {
+        let run = |value: &str, lengths: Vec<u8>, words: Vec<u8>| A11yNode {
+            id: 2,
+            role: "TextRun".into(),
+            value: value.into(),
+            character_lengths: lengths,
+            word_starts: words,
+            ..Default::default()
+        };
+        let field =
+            |selection| A11yNode { id: 1, role: "TextInput".into(), children: vec![2], text_selection: selection, ..Default::default() };
+        let caret = |node, character| {
+            Some(pw_proto::common::A11yTextSelection {
+                anchor_node: node,
+                anchor_character: character,
+                focus_node: node,
+                focus_character: character,
+            })
+        };
+        let mut t = Tree::default();
+        assert!(t.apply(&update(vec![field(caret(2, 0)), run("", vec![], vec![])], &[], 1, 1, true)).is_ok(), "an empty run is fine");
+        assert!(t.apply(&update(vec![field(caret(2, 2)), run("hé", vec![1, 2], vec![0])], &[], 1, 1, true)).is_ok());
+        assert!(matches!(
+            t.apply(&update(vec![field(None), run("hé", vec![1, 1], vec![])], &[], 1, 1, true)),
+            Err(TreeError::BadTextRun(2, _))
+        ));
+        assert!(matches!(
+            t.apply(&update(vec![field(None), run("hé", vec![2, 1], vec![])], &[], 1, 1, true)),
+            Err(TreeError::BadTextRun(2, _))
+        ));
+        assert!(matches!(
+            t.apply(&update(vec![field(None), run("ab", vec![1, 1], vec![1, 0])], &[], 1, 1, true)),
+            Err(TreeError::BadTextRun(2, _))
+        ));
+        assert_eq!(
+            t.apply(&update(vec![field(caret(2, 3)), run("ab", vec![1, 1], vec![])], &[], 1, 1, true)),
+            Err(TreeError::BadSelection(1, 2))
+        );
+        assert_eq!(
+            t.apply(&update(vec![field(caret(1, 0)), run("ab", vec![1, 1], vec![])], &[], 1, 1, true)),
+            Err(TreeError::BadSelection(1, 1))
+        );
+    }
+
+    #[test]
+    fn diffs_send_only_what_changed_and_splice_long_values() {
+        let old =
+            A11yNode { id: 5, role: "TextInput".into(), label: "Search".into(), value: "the quick brown fox".into(), ..Default::default() };
+        let mut new = old.clone();
+        assert_eq!(diff(&old, &new), None);
+        new.value = "the quick brown fox!".into();
+        new.label.clear();
+        let change = diff(&old, &new).unwrap();
+        assert_eq!(change.set, [A11yProperty::ValueSplice { start: 19, delete: 0, insert: "!".into() }]);
+        assert_eq!(change.cleared, [A11yPropertyKind::Label]);
+        // Applying the change to the old node gives the new one.
+        let mut t = Tree::default();
+        t.apply(&update(vec![old.clone()], &[], 5, 0, true)).unwrap();
+        t.apply(&A11yUpdate { nodes: vec![change], removed: vec![], root: 5, focus: 0, reset: false }).unwrap();
+        assert_eq!(t.get(5), Some(&new));
+        // Splices count characters, not bytes.
+        let mut t2 = Tree::default();
+        let accented = A11yNode { id: 5, role: "TextInput".into(), value: "héllo wörld, again".into(), ..Default::default() };
+        let mut edited = accented.clone();
+        edited.value = "héllo wörld, again and again".into();
+        t2.apply(&update(vec![accented.clone()], &[], 5, 0, true)).unwrap();
+        t2.apply(&A11yUpdate { nodes: vec![diff(&accented, &edited).unwrap()], removed: vec![], root: 5, focus: 0, reset: false }).unwrap();
+        assert_eq!(t2.get(5).unwrap().value, edited.value);
+        let bad = A11yNodeChange {
+            id: 5,
+            set: vec![A11yProperty::ValueSplice { start: 100, delete: 1, insert: String::new() }],
+            cleared: vec![],
+        };
+        assert_eq!(
+            t2.apply(&A11yUpdate { nodes: vec![bad], removed: vec![], root: 5, focus: 0, reset: false }),
+            Err(TreeError::BadSplice(5))
+        );
     }
 
     #[test]
@@ -194,6 +426,17 @@ mod tests {
                 n.children.extend(&kids);
                 nodes.push(n);
                 prop_assert!(t.apply(&update(nodes, &[], 1, 0, false)).is_ok());
+                // A change made by diff reproduces any node from any other.
+                if let (Some(a), Some(b)) = (t.get(1).cloned(), t.get(id).cloned()) {
+                    let mut b2 = b.clone();
+                    b2.id = a.id;
+                    let mut x = Tree::default();
+                    x.apply(&update(vec![A11yNode { children: vec![], ..a.clone() }], &[], a.id, 0, true)).unwrap();
+                    if let Some(c) = diff(&A11yNode { children: vec![], ..a.clone() }, &A11yNode { children: vec![], ..b2.clone() }) {
+                        x.apply(&A11yUpdate { nodes: vec![c], removed: vec![], root: a.id, focus: 0, reset: false }).unwrap();
+                    }
+                    prop_assert_eq!(x.get(a.id).map(|n| &n.label), Some(&b2.label));
+                }
             }
             let mut copy = Tree::default();
             copy.apply(&t.snapshot()).unwrap();

@@ -129,11 +129,11 @@ pub(crate) fn scale(v: f64) -> Result<f64, DecodeError> {
 }
 
 /// One node of a window's accessibility tree, in AccessKit's vocabulary
-/// (draft, decisions 18 and 19).
+/// (decisions 18 and 19). Defaults mean "not set".
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11yNode {
     pub id: u64,
-    /// An AccessKit `Role` name, e.g. "Button".
+    /// An AccessKit `Role` name, e.g. "Button", "TextRun".
     pub role: String,
     pub label: String,
     pub description: String,
@@ -145,6 +145,11 @@ pub struct A11yNode {
     pub children: Vec<u64>,
     /// [`A11yNode::CAN_FOCUS`] and friends.
     pub actions: u32,
+    /// Text runs: each character's length in UTF-8 bytes.
+    pub character_lengths: Vec<u8>,
+    /// Text runs: the character index where each word starts.
+    pub word_starts: Vec<u8>,
+    pub text_selection: Option<A11yTextSelection>,
 }
 
 impl A11yNode {
@@ -169,46 +174,158 @@ impl A11yNode {
     pub fn has(&self, state: u32) -> bool {
         self.states & state == state
     }
+}
 
-    pub(crate) fn to_wire(&self) -> w::A11yNode {
-        let [x, y, width, height] = self.bounds;
-        w::A11yNode {
-            id: self.id,
-            role: self.role.clone(),
-            label: self.label.clone(),
-            description: self.description.clone(),
-            value: self.value.clone(),
-            bounds: Some(w::A11yRect { x, y, width, height }),
-            states: self.states,
-            children: self.children.clone(),
-            actions: self.actions,
-        }
-    }
+/// A caret (anchor = focus) or selection in a text field's runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A11yTextSelection {
+    pub anchor_node: u64,
+    pub anchor_character: u32,
+    pub focus_node: u64,
+    pub focus_character: u32,
+}
 
-    pub(crate) fn from_wire(n: w::A11yNode) -> Result<Self, DecodeError> {
-        let b = n.bounds.unwrap_or_default();
-        let bounds = [finite(b.x)?, finite(b.y)?, finite(b.width)?, finite(b.height)?];
-        if n.id == 0 {
-            return Err(DecodeError::Invalid("accessibility node id 0"));
-        }
-        Ok(A11yNode {
-            id: n.id,
-            role: n.role,
-            label: n.label,
-            description: n.description,
-            value: n.value,
-            bounds,
-            states: n.states,
-            children: n.children,
-            actions: n.actions,
+/// One property of a node, as a change sets it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum A11yProperty {
+    Role(String),
+    Label(String),
+    Description(String),
+    Value(String),
+    Bounds([f64; 4]),
+    States(u32),
+    Children(Vec<u64>),
+    Actions(u32),
+    CharacterLengths(Vec<u8>),
+    WordStarts(Vec<u8>),
+    TextSelection(A11yTextSelection),
+    /// `delete` characters at character `start` of the value become `insert`.
+    ValueSplice {
+        start: u32,
+        delete: u32,
+        insert: String,
+    },
+}
+
+/// Which property, for clearing one (the schema's field numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum A11yPropertyKind {
+    Role = 1,
+    Label = 2,
+    Description = 3,
+    Value = 4,
+    Bounds = 5,
+    States = 6,
+    Children = 7,
+    Actions = 8,
+    CharacterLengths = 9,
+    WordStarts = 10,
+    TextSelection = 11,
+}
+
+impl A11yPropertyKind {
+    fn from_wire(v: u32) -> Result<Self, DecodeError> {
+        use A11yPropertyKind::*;
+        Ok(match v {
+            1 => Role,
+            2 => Label,
+            3 => Description,
+            4 => Value,
+            5 => Bounds,
+            6 => States,
+            7 => Children,
+            8 => Actions,
+            9 => CharacterLengths,
+            10 => WordStarts,
+            11 => TextSelection,
+            _ => return Err(DecodeError::Invalid("accessibility property to clear")),
         })
     }
 }
 
-/// A change to a window's accessibility tree; with `reset`, the whole tree.
+/// A node created (from no properties) or changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct A11yNodeChange {
+    pub id: u64,
+    pub set: Vec<A11yProperty>,
+    pub cleared: Vec<A11yPropertyKind>,
+}
+
+impl A11yNodeChange {
+    pub(crate) fn to_wire(&self) -> w::A11yNodeChange {
+        w::A11yNodeChange {
+            id: self.id,
+            set: self.set.iter().map(property_to_wire).collect(),
+            cleared: self.cleared.iter().map(|k| *k as u32).collect(),
+        }
+    }
+
+    pub(crate) fn from_wire(c: w::A11yNodeChange) -> Result<Self, DecodeError> {
+        if c.id == 0 {
+            return Err(DecodeError::Invalid("accessibility node id 0"));
+        }
+        Ok(A11yNodeChange {
+            id: c.id,
+            set: c.set.into_iter().map(property_from_wire).collect::<Result<_, _>>()?,
+            cleared: c.cleared.into_iter().map(A11yPropertyKind::from_wire).collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+fn property_to_wire(p: &A11yProperty) -> w::A11yProperty {
+    use w::a11y_property::Property as V;
+    let value = match p {
+        A11yProperty::Role(v) => V::Role(v.clone()),
+        A11yProperty::Label(v) => V::Label(v.clone()),
+        A11yProperty::Description(v) => V::Description(v.clone()),
+        A11yProperty::Value(v) => V::Value(v.clone()),
+        A11yProperty::Bounds([x, y, width, height]) => V::Bounds(w::A11yRect { x: *x, y: *y, width: *width, height: *height }),
+        A11yProperty::States(v) => V::States(*v),
+        A11yProperty::Children(ids) => V::Children(w::A11yChildren { ids: ids.clone() }),
+        A11yProperty::Actions(v) => V::Actions(*v),
+        A11yProperty::CharacterLengths(v) => V::CharacterLengths(v.clone().into()),
+        A11yProperty::WordStarts(v) => V::WordStarts(v.clone().into()),
+        A11yProperty::TextSelection(t) => V::TextSelection(w::A11yTextSelection {
+            anchor_node: t.anchor_node,
+            anchor_character: t.anchor_character,
+            focus_node: t.focus_node,
+            focus_character: t.focus_character,
+        }),
+        A11yProperty::ValueSplice { start, delete, insert } => {
+            V::ValueSplice(w::A11yTextSplice { start: *start, delete: *delete, insert: insert.clone() })
+        }
+    };
+    w::A11yProperty { property: Some(value) }
+}
+
+fn property_from_wire(p: w::A11yProperty) -> Result<A11yProperty, DecodeError> {
+    use w::a11y_property::Property as V;
+    Ok(match required(p.property, "accessibility property")? {
+        V::Role(v) => A11yProperty::Role(v),
+        V::Label(v) => A11yProperty::Label(v),
+        V::Description(v) => A11yProperty::Description(v),
+        V::Value(v) => A11yProperty::Value(v),
+        V::Bounds(b) => A11yProperty::Bounds([finite(b.x)?, finite(b.y)?, finite(b.width)?, finite(b.height)?]),
+        V::States(v) => A11yProperty::States(v),
+        V::Children(c) => A11yProperty::Children(c.ids),
+        V::Actions(v) => A11yProperty::Actions(v),
+        V::CharacterLengths(v) => A11yProperty::CharacterLengths(v.to_vec()),
+        V::WordStarts(v) => A11yProperty::WordStarts(v.to_vec()),
+        V::TextSelection(t) => A11yProperty::TextSelection(A11yTextSelection {
+            anchor_node: t.anchor_node,
+            anchor_character: t.anchor_character,
+            focus_node: t.focus_node,
+            focus_character: t.focus_character,
+        }),
+        V::ValueSplice(s) => A11yProperty::ValueSplice { start: s.start, delete: s.delete, insert: s.insert },
+    })
+}
+
+/// A change to a window's accessibility tree; with `reset`, from empty.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11yUpdate {
-    pub nodes: Vec<A11yNode>,
+    pub nodes: Vec<A11yNodeChange>,
     pub removed: Vec<u64>,
     /// 0: the tree is empty.
     pub root: u64,
@@ -220,7 +337,7 @@ pub struct A11yUpdate {
 impl A11yUpdate {
     pub(crate) fn to_wire(&self) -> w::A11yUpdate {
         w::A11yUpdate {
-            nodes: self.nodes.iter().map(A11yNode::to_wire).collect(),
+            nodes: self.nodes.iter().map(A11yNodeChange::to_wire).collect(),
             removed: self.removed.clone(),
             root: self.root,
             focus: self.focus,
@@ -231,7 +348,7 @@ impl A11yUpdate {
     pub(crate) fn from_wire(u: Option<w::A11yUpdate>) -> Result<Self, DecodeError> {
         let u = required(u, "accessibility update")?;
         Ok(A11yUpdate {
-            nodes: u.nodes.into_iter().map(A11yNode::from_wire).collect::<Result<_, _>>()?,
+            nodes: u.nodes.into_iter().map(A11yNodeChange::from_wire).collect::<Result<_, _>>()?,
             removed: u.removed,
             root: u.root,
             focus: u.focus,

@@ -351,6 +351,10 @@ impl Bridge {
             ApEvent::A11yAction { window, action } => {
                 let _ = self.a11y.send(a11y::Request::Action { window, action });
             }
+            ApEvent::A11yResync { window } => {
+                warn!(window, "the host dropped this window's accessibility tree; sending it whole");
+                let _ = self.a11y.send(a11y::Request::Resync { window });
+            }
             ApEvent::CloseRequested { window } => {
                 if let Some(w) = self.by_ap(window) {
                     w.toplevel.send_close();

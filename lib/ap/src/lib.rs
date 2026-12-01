@@ -50,7 +50,7 @@ use pw_proto::{
 };
 pub use pw_proto::{
     ap::{BufferId, LocalWindow as Window, Region, Source},
-    common::{A11yAction, A11yNode, A11yUpdate, InputEvent, Key, Modifiers},
+    common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers},
 };
 
 /// How long [`Connection::connect`] waits for the host's Welcome.
@@ -85,6 +85,9 @@ pub enum Event {
     /// A viewer's assistive technology asked a node of the window's
     /// accessibility tree to act.
     A11yAction { window: Window, action: A11yAction },
+    /// The window's accessibility tree didn't hang together and the host
+    /// dropped it: send it whole (an update with reset).
+    A11yResync { window: Window },
     /// The host went away.
     Disconnected,
 }
@@ -252,9 +255,10 @@ impl Connection {
         self.send(&AppMessage::RemoveBuffer { buffer })
     }
 
-    /// Changes the window's accessibility tree (draft): nodes whole, ids
-    /// removed, root and focus; `input_serial` is the last input it reflects.
-    /// The host refuses (and disconnects) a tree that doesn't hang together.
+    /// Changes the window's accessibility tree: node changes (properties set
+    /// and cleared), ids removed, root and focus; `input_serial` is the last
+    /// input it reflects. A tree that doesn't hang together is dropped and
+    /// asked for again ([`Event::A11yResync`]).
     pub fn a11y_update(&mut self, window: Window, update: A11yUpdate, input_serial: u64) -> Result<(), Error> {
         self.send(&AppMessage::A11yUpdate { window, update, input_serial })
     }
@@ -334,6 +338,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: i
                 ap::HostMessage::CloseRequested { window } => Event::CloseRequested { window },
                 ap::HostMessage::CommitCopied { window } => Event::CommitCopied { window },
                 ap::HostMessage::A11yAction { window, action } => Event::A11yAction { window, action },
+                ap::HostMessage::A11yResync { window } => Event::A11yResync { window },
             };
             on_event(event);
         }

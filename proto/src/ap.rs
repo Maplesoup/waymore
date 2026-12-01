@@ -115,6 +115,10 @@ pub enum HostMessage {
         window: LocalWindow,
         action: A11yAction,
     },
+    /// The window's tree didn't hang together and was dropped: send it whole.
+    A11yResync {
+        window: LocalWindow,
+    },
 }
 
 impl Message for AppMessage {
@@ -202,6 +206,7 @@ impl Message for HostMessage {
             Msg::CloseRequested(c) => HostMessage::CloseRequested { window: c.window },
             Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
             Msg::A11yAction(a) => HostMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
+            Msg::A11yResync(r) => HostMessage::A11yResync { window: r.window },
         })
     }
 
@@ -235,6 +240,7 @@ impl HostMessage {
             HostMessage::A11yAction { window, action } => {
                 Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
             }
+            HostMessage::A11yResync { window } => Msg::A11yResync(w::A11yResync { window: *window }),
         };
         w::HostMessage { msg: Some(msg) }
     }

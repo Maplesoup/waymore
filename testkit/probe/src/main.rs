@@ -33,6 +33,20 @@ struct Args {
     /// Seconds to wait after the first picture (the app settling).
     #[arg(long, default_value_t = 2.0)]
     warmup_secs: f64,
+    /// Type this text (lower-case letters, digits and spaces, repeated) instead
+    /// of alternating a and Backspace.
+    #[arg(long)]
+    text: Option<String>,
+}
+
+/// The W3C code and key for one typed character.
+fn key_for(c: char) -> Option<(String, String)> {
+    match c {
+        'a'..='z' => Some((format!("Key{}", c.to_ascii_uppercase()), c.to_string())),
+        '0'..='9' => Some((format!("Digit{c}"), c.to_string())),
+        ' ' => Some(("Space".into(), " ".into())),
+        _ => None,
+    }
 }
 
 /// How long to wait after the last keypress for late pictures.
@@ -49,6 +63,8 @@ async fn main() -> anyhow::Result<()> {
     let mut host = pw_quic::client::connect(args.connect, &cert).await?;
     let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1)?);
     host.outgoing.send(viewer.hello("pw-probe"))?;
+    // Measure accessibility too: act as a viewer whose screen reader runs.
+    host.outgoing.send(viewer.screen_reader(true))?;
 
     let start = Instant::now();
     let mut latency = Latency::default();
@@ -96,8 +112,12 @@ async fn main() -> anyhow::Result<()> {
             _ = tokio::time::sleep_until(wake) => {
                 if next_key.is_some() {
                     let id = window.expect("typing starts after the first picture");
-                    let code = if typed.is_multiple_of(2) { ("KeyA", "a") } else { ("Backspace", "Backspace") };
-                    let key = |pressed| InputEvent::Key(Key { code: code.0.into(), key: code.1.into(), pressed, repeat: false, modifiers: Modifiers::default() });
+                                        let code = match &args.text {
+                        Some(text) => text.chars().filter_map(key_for).nth(typed as usize % text.chars().filter_map(key_for).count().max(1)).unwrap_or(("Space".into(), " ".into())),
+                        None if typed.is_multiple_of(2) => ("KeyA".into(), "a".into()),
+                        None => ("Backspace".into(), "Backspace".into()),
+                    };
+                    let key = |pressed| InputEvent::Key(Key { code: code.0.clone(), key: code.1.clone(), pressed, repeat: false, modifiers: Modifiers::default() });
                     let press = viewer.input(id, key(true));
                     if let pw_proto::vp::ViewerMessage::Input(i) = &press {
                         latency.sent(i.seq, start.elapsed());

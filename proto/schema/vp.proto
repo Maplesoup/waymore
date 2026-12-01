@@ -19,7 +19,16 @@ message ViewerMessage {
     ResizeWindow resize_window = 4;
     CloseWindow close_window = 5;
     A11yActionRequest a11y_action = 6;
+    ScreenReader screen_reader = 7;
   }
+}
+
+// The viewer's own screen reader started or stopped. While it runs, the host
+// sends this viewer every window's accessibility tree (whole when it starts,
+// then changes), and host-side assistive tools stay silent for this viewer
+// (decision 19). A viewer without one receives no trees at all.
+message ScreenReader {
+  bool active = 1;
 }
 
 // The viewer's assistive technology asked a node of the window's tree to act.
@@ -75,9 +84,10 @@ message HostMessage {
   }
 }
 
-// A change to a window's accessibility tree (draft, see common.proto). Sent
-// on the control stream, ahead of frames; a viewer that attaches gets each
-// window's whole tree (`reset`) after its WindowAdded.
+// A change to a window's accessibility tree (see common.proto), for viewers
+// whose screen reader is active. Sent on the control stream, ahead of
+// frames; a viewer gets each window's whole tree (`reset`) when its screen
+// reader starts, and after WindowAdded while it runs.
 message A11yTreeUpdate {
   uint64 window = 1;
   common.v0.A11yUpdate update = 2;

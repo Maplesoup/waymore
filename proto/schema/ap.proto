@@ -23,7 +23,7 @@ message AppMessage {
   }
 }
 
-// A change to a window's accessibility tree (draft, see common.proto).
+// A change to a window's accessibility tree (see common.proto).
 message A11yTreeUpdate {
   uint32 window = 1;
   common.v0.A11yUpdate update = 2;
@@ -120,7 +120,14 @@ message HostMessage {
     CloseRequested close_requested = 5;
     CommitCopied commit_copied = 6;
     A11yActionRequest a11y_action = 7;
+    A11yResync a11y_resync = 8;
   }
+}
+
+// The window's accessibility tree didn't hang together, so the host dropped
+// it: send it whole (an update with reset). The connection stays up.
+message A11yResync {
+  uint32 window = 1;
 }
 
 // An assistive technology on a viewer asked a node of the window's tree to act.

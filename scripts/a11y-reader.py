@@ -73,3 +73,32 @@ for acc, role, name in focusable:
     else:
         print(f"action: click on {role} {name!r}: no change within 3 s")
     break
+
+# Text: what a screen reader reads from a text field, character and word.
+def find_text(acc):
+    try:
+        role = acc.get_role_name()
+    except Exception:
+        return None
+    if role in ("entry", "text", "terminal") and acc.get_text_iface() is not None:
+        return acc
+    for i in range(acc.get_child_count()):
+        c = acc.get_child_at_index(i)
+        found = c is not None and find_text(c)
+        if found:
+            return found
+    return None
+
+field = find_text(app)
+if field is None:
+    print("text: no text field in the tree")
+else:
+    count = Atspi.Text.get_character_count(field)
+    caret = Atspi.Text.get_caret_offset(field)
+    whole = Atspi.Text.get_text(field, 0, count)
+    t = time.perf_counter()
+    word = Atspi.Text.get_string_at_offset(field, max(caret - 1, 0), Atspi.TextGranularity.WORD)
+    char = Atspi.Text.get_string_at_offset(field, max(caret - 1, 0), Atspi.TextGranularity.CHAR)
+    took = (time.perf_counter() - t) * 1000
+    print(f"text: {count} characters, caret at {caret}, text {whole[-40:]!r}")
+    print(f"text: before the caret, character {char.content!r}, word {word.content!r} ({took:.2f} ms for both)")

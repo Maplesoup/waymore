@@ -6,8 +6,13 @@
 //! back to the bridge's loop. Actions from viewers are carried out through
 //! AT-SPI (grab focus, the default action, set text).
 //!
-//! Spike-grade: one D-Bus round trip per property, events coalesced for
-//! [`SETTLE`], text only for editable fields (no per-character geometry yet).
+//! Updates are property-level diffs against what the host already has
+//! (`sent`), with splices for edited text. Editable text fields carry their
+//! text as AccessKit text runs (`pw_a11y::text_runs`) with the caret and
+//! selection, so screen readers move by character and word on the viewer.
+//! Per-character geometry is a later tier.
+//!
+//! One D-Bus round trip per property; events coalesced for [`SETTLE`].
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -30,7 +35,8 @@ use atspi::{
     },
 };
 use futures_util::StreamExt;
-use pw_libap::{A11yAction, A11yNode, A11yUpdate, Window as ApWindow};
+use pw_a11y::{diff, position_in_runs, text_runs, whole};
+use pw_libap::{A11yAction, A11yNode, A11yNodeChange, A11yTextSelection, A11yUpdate, Window as ApWindow};
 use smithay::reexports::calloop::channel::Sender;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -79,6 +85,10 @@ pub enum Request {
         window: ApWindow,
         action: A11yAction,
     },
+    /// The host dropped the window's tree: read it again and send it whole.
+    Resync {
+        window: ApWindow,
+    },
 }
 
 pub struct Output {
@@ -112,10 +122,28 @@ struct Tracked {
     origin: (i32, i32),
     ids: HashMap<OwnedObjectPath, u64>,
     paths: HashMap<u64, OwnedObjectPath>,
+    /// The model, and the nodes as the host has them (changes are diffs between the two).
     nodes: BTreeMap<u64, A11yNode>,
+    sent: BTreeMap<u64, A11yNode>,
+    /// Text runs' ids, by their field and index.
+    run_ids: HashMap<(OwnedObjectPath, usize), u64>,
     focus: u64,
+    sent_focus: u64,
     dirty: Vec<OwnedObjectPath>,
     focused: Option<OwnedObjectPath>,
+}
+
+/// A node fetched during a walk: id, path, properties, children's paths, text.
+type Walked = (u64, OwnedObjectPath, A11yNode, Vec<OwnedObjectPath>, Option<FieldText>);
+
+/// What identifies a node apart from its id and position (see [`recycle`]).
+type Shape = (String, String, String, String, u32, u32, Vec<u8>, Vec<u64>);
+
+/// A text field's text, caret and selection (character offsets).
+struct FieldText {
+    text: String,
+    caret: usize,
+    selection: Option<(usize, usize)>,
 }
 
 struct Reader {
@@ -173,7 +201,14 @@ async fn run(
                     reader.tracked.remove(&window);
                     reader.pending.remove(&window);
                 }
-                Some(Request::Action { window, action }) => reader.act(window, action).await,
+                                Some(Request::Action { window, action }) => reader.act(window, action).await,
+                Some(Request::Resync { window }) => {
+                    if let Some(t) = reader.tracked.get_mut(&window) {
+                        t.nodes.clear();
+                        t.sent.clear();
+                    }
+                    reader.send_whole(window).await;
+                }
             },
             event = events.recv() => {
                 let Some(event) = event else { return Ok(()) };
@@ -210,7 +245,10 @@ impl Reader {
                         ids: HashMap::new(),
                         paths: HashMap::new(),
                         nodes: BTreeMap::new(),
+                        sent: BTreeMap::new(),
+                        run_ids: HashMap::new(),
                         focus: 0,
+                        sent_focus: 0,
                         dirty: Vec::new(),
                         focused: None,
                     };
@@ -316,7 +354,25 @@ impl Reader {
                 t.focus = 0;
             }
             let root = t.ids.get(&t.root).copied().unwrap_or(0);
-            let update = A11yUpdate { nodes: changed, removed, root, focus: t.focus, reset: false };
+            let renamed = recycle(t);
+            let touched: BTreeSet<u64> =
+                changed.iter().map(|n| n.id).chain(removed.iter().copied()).map(|id| renamed.get(&id).copied().unwrap_or(id)).collect();
+            let touched: BTreeSet<u64> = touched.into_iter().chain(renamed.values().copied()).collect();
+            let fresh = touched.iter().filter(|id| !t.sent.contains_key(id) && t.nodes.contains_key(id)).count();
+            let (nodes, removed) = outgoing(t, touched);
+            debug!(
+                window,
+                new = fresh,
+                changed = nodes.len() - fresh,
+                removed = removed.len(),
+                recycled = renamed.len(),
+                "accessibility changes"
+            );
+            if nodes.is_empty() && removed.is_empty() && t.sent_focus == t.focus {
+                continue;
+            }
+            t.sent_focus = t.focus;
+            let update = A11yUpdate { nodes, removed, root, focus: t.focus, reset: false };
             debug!(window, took = ?started.elapsed(), nodes = update.nodes.len(), removed = update.removed.len(), focus = update.focus, "accessibility update");
             self.send(window, update);
         }
@@ -327,7 +383,7 @@ impl Reader {
         let Some(t) = self.tracked.get(&window) else { return };
         let Some(&id) = t.ids.get(path) else { return };
         let (bus, origin) = (t.bus.clone(), t.origin);
-        let Some((mut node, children)) = self.fetch(&bus, path, origin).await else { return };
+        let Some((mut node, children, text)) = self.fetch(&bus, path, origin).await else { return };
         node.id = id;
         let old: BTreeSet<u64> = self.tracked[&window].nodes.get(&id).map(|n| n.children.iter().copied().collect()).unwrap_or_default();
         let mut kids = Vec::new();
@@ -342,6 +398,12 @@ impl Reader {
             }
         }
         node.children = kids;
+        if let Some(text) = text {
+            for run in self.attach_runs(window, path, &mut node, text, removed) {
+                changed.retain(|n| n.id != run.id);
+                changed.push(run);
+            }
+        }
         let kept: BTreeSet<u64> = node.children.iter().copied().collect();
         for gone in old.difference(&kept) {
             self.forget(window, *gone, removed);
@@ -364,6 +426,7 @@ impl Reader {
             }
             if let Some(path) = t.paths.remove(&id) {
                 t.ids.remove(&path);
+                t.run_ids.retain(|(field, _), _| *field != path);
             }
         }
     }
@@ -376,7 +439,7 @@ impl Reader {
         };
         let top = self.id_for(window, &path);
         let mut queue = std::collections::VecDeque::from([(path, top)]);
-        let mut fetched: Vec<(u64, A11yNode, Vec<OwnedObjectPath>)> = Vec::new();
+        let mut fetched: Vec<Walked> = Vec::new();
         let mut seen = BTreeSet::new();
         while let Some((path, id)) = queue.pop_front() {
             if !seen.insert(id) {
@@ -385,28 +448,97 @@ impl Reader {
             if self.tracked.get(&window)?.nodes.len() + fetched.len() >= MAX_NODES {
                 break;
             }
-            let Some((mut node, children)) = self.fetch(&bus, &path, origin).await else { continue };
+            let Some((mut node, children, text)) = self.fetch(&bus, &path, origin).await else { continue };
             node.id = id;
             let mut kids = Vec::new();
             for child in &children {
                 let cid = self.id_for(window, child);
                 kids.push((child.clone(), cid));
             }
-            fetched.push((id, node, kids.iter().map(|(p, _)| p.clone()).collect()));
+            fetched.push((id, path, node, kids.iter().map(|(p, _)| p.clone()).collect(), text));
             queue.extend(kids);
         }
         // Keep only children that were fetched, so the tree hangs together.
-        let have: BTreeSet<u64> = fetched.iter().map(|(id, _, _)| *id).collect();
-        let t = self.tracked.get_mut(&window)?;
+        let have: BTreeSet<u64> = fetched.iter().map(|(id, ..)| *id).collect();
         let mut first = None;
-        for (id, mut node, kid_paths) in fetched {
+        let mut runs_removed = Vec::new();
+        for (id, path, mut node, kid_paths, text) in fetched {
+            let t = self.tracked.get_mut(&window)?;
             node.children =
                 kid_paths.iter().filter_map(|p| t.ids.get(p).copied()).filter(|c| have.contains(c) || t.nodes.contains_key(c)).collect();
+            if let Some(text) = text {
+                changed.extend(self.attach_runs(window, &path, &mut node, text, &mut runs_removed));
+            }
             first.get_or_insert(id);
-            t.nodes.insert(id, node.clone());
+            self.tracked.get_mut(&window)?.nodes.insert(id, node.clone());
             changed.push(node);
         }
         first
+    }
+
+    /// Lays a field's text out as text runs under it (stable ids per field and
+    /// index), with the caret and selection on the field. Returns the runs;
+    /// runs the text no longer needs are forgotten into `removed`.
+    fn attach_runs(
+        &mut self,
+        window: ApWindow,
+        path: &OwnedObjectPath,
+        node: &mut A11yNode,
+        text: FieldText,
+        removed: &mut Vec<u64>,
+    ) -> Vec<A11yNode> {
+        let runs = text_runs(&text.text);
+        let mut ids = Vec::with_capacity(runs.len());
+        for i in 0..runs.len() {
+            let t = self.tracked.get_mut(&window).expect("tracked");
+            let id = match t.run_ids.get(&(path.clone(), i)) {
+                Some(&id) => id,
+                None => {
+                    self.last_id += 1;
+                    t.run_ids.insert((path.clone(), i), self.last_id);
+                    self.last_id
+                }
+            };
+            ids.push(id);
+        }
+        let t = self.tracked.get_mut(&window).expect("tracked");
+        // Runs past the end of shorter text go.
+        let stale: Vec<u64> = t.run_ids.iter().filter(|((field, i), _)| field == path && *i >= runs.len()).map(|(_, &id)| id).collect();
+        t.run_ids.retain(|(field, i), _| !(field == path && *i >= runs.len()));
+        for id in stale {
+            if t.nodes.remove(&id).is_some() {
+                removed.push(id);
+            }
+        }
+        let at = |offset: usize| {
+            let (run, character) = position_in_runs(&runs, offset);
+            (ids[run], character as u32)
+        };
+        let (focus_node, focus_character) = at(text.caret);
+        let (anchor_node, anchor_character) = match text.selection {
+            Some((start, end)) if text.caret == start => at(end),
+            Some((start, _)) => at(start),
+            None => (focus_node, focus_character),
+        };
+        node.text_selection = Some(A11yTextSelection { anchor_node, anchor_character, focus_node, focus_character });
+        node.children.extend(&ids);
+        let nodes: Vec<A11yNode> = runs
+            .into_iter()
+            .zip(&ids)
+            .map(|(run, &id)| A11yNode {
+                id,
+                role: "TextRun".into(),
+                value: run.text,
+                bounds: node.bounds,
+                character_lengths: run.character_lengths,
+                word_starts: run.word_starts,
+                ..Default::default()
+            })
+            .collect();
+        for n in &nodes {
+            t.nodes.insert(n.id, n.clone());
+        }
+        nodes
     }
 
     fn id_for(&mut self, window: ApWindow, path: &OwnedObjectPath) -> u64 {
@@ -421,7 +553,12 @@ impl Reader {
     }
 
     /// One node's properties (its id unset) and its children's paths on the same bus.
-    async fn fetch(&self, bus: &OwnedUniqueName, path: &OwnedObjectPath, origin: (i32, i32)) -> Option<(A11yNode, Vec<OwnedObjectPath>)> {
+    async fn fetch(
+        &self,
+        bus: &OwnedUniqueName,
+        path: &OwnedObjectPath,
+        origin: (i32, i32),
+    ) -> Option<(A11yNode, Vec<OwnedObjectPath>, Option<FieldText>)> {
         let proxy = AccessibleProxy::builder(&self.conn)
             .destination(bus.as_ref())
             .ok()?
@@ -484,13 +621,27 @@ impl Reader {
         let builder = |p: &str| (bus.as_str().to_string(), p.to_string());
         let (dest, p) = builder(path.as_str());
         if interfaces.contains(Interface::Component)
-            && let Ok(c) = ComponentProxy::builder(&self.conn).destination(dest.clone()).ok()?.path(p.clone()).ok()?.build().await
+            && let Ok(c) = ComponentProxy::builder(&self.conn)
+                .destination(dest.clone())
+                .ok()?
+                .path(p.clone())
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
             && let Some((x, y, w, h)) = timed("extents", c.get_extents(CoordType::Window)).await
         {
             node.bounds = [f64::from(x - origin.0), f64::from(y - origin.1), f64::from(w), f64::from(h)];
         }
         if interfaces.contains(Interface::Action)
-            && let Ok(a) = ActionProxy::builder(&self.conn).destination(dest.clone()).ok()?.path(p.clone()).ok()?.build().await
+            && let Ok(a) = ActionProxy::builder(&self.conn)
+                .destination(dest.clone())
+                .ok()?
+                .path(p.clone())
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
             && timed("actions", a.n_actions()).await.is_some_and(|n| n > 0)
         {
             node.actions |= A11yNode::CAN_CLICK;
@@ -498,26 +649,44 @@ impl Reader {
         if interfaces.contains(Interface::EditableText) {
             node.actions |= A11yNode::CAN_SET_VALUE;
         }
-        // Text fields' contents (never a password's).
+        // Text fields' contents, caret and selection (never a password's).
+        let mut field = None;
         if interfaces.contains(Interface::Text)
             && states.contains(State::Editable)
             && role != Role::PasswordText
-            && let Ok(t) = TextProxy::builder(&self.conn).destination(dest).ok()?.path(p).ok()?.build().await
+            && let Ok(t) = TextProxy::builder(&self.conn)
+                .destination(dest)
+                .ok()?
+                .path(p)
+                .ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
             && let Some(count) = timed("text length", t.character_count()).await
             && let Some(text) = timed("text", t.get_text(0, count.min(MAX_TEXT))).await
         {
-            node.value = text;
+            let caret = timed("caret", t.caret_offset()).await.unwrap_or(0).max(0) as usize;
+            let selection = match timed("selections", t.get_n_selections()).await {
+                Some(n) if n > 0 => timed("selection", t.get_selection(0)).await.map(|(a, b)| (a.max(0) as usize, b.max(0) as usize)),
+                _ => None,
+            };
+            node.value.clone_from(&text);
+            field = Some(FieldText { text, caret, selection });
         }
-        Some((node, children))
+        Some((node, children, field))
     }
 
     async fn send_whole(&mut self, window: ApWindow) {
         let Some(root) = self.tracked.get(&window).map(|t| t.root.clone()) else { return };
-        let mut nodes = Vec::new();
+        let mut walked = Vec::new();
         let started = std::time::Instant::now();
-        let Some(root_id) = self.walk(window, root, &mut nodes).await else { return };
+        let Some(root_id) = self.walk(window, root, &mut walked).await else { return };
         let t = self.tracked.get_mut(&window).expect("tracked");
-        info!(window, nodes = nodes.len(), took = ?started.elapsed(), "accessibility tree read");
+        repair(t, &mut walked);
+        info!(window, nodes = t.nodes.len(), took = ?started.elapsed(), "accessibility tree read");
+        t.sent = t.nodes.clone();
+        t.sent_focus = t.focus;
+        let nodes = t.nodes.values().map(whole).collect();
         let update = A11yUpdate { nodes, removed: Vec::new(), root: root_id, focus: t.focus, reset: true };
         self.send(window, update);
     }
@@ -534,11 +703,34 @@ impl Reader {
         let result: Result<bool, zbus::Error> = async {
             match &action {
                 A11yAction::Focus { .. } => {
-                    ComponentProxy::builder(&self.conn).destination(dest)?.path(p)?.build().await?.grab_focus().await
+                    ComponentProxy::builder(&self.conn)
+                        .destination(dest)?
+                        .path(p)?
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build()
+                        .await?
+                        .grab_focus()
+                        .await
                 }
-                A11yAction::Click { .. } => ActionProxy::builder(&self.conn).destination(dest)?.path(p)?.build().await?.do_action(0).await,
+                A11yAction::Click { .. } => {
+                    ActionProxy::builder(&self.conn)
+                        .destination(dest)?
+                        .path(p)?
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build()
+                        .await?
+                        .do_action(0)
+                        .await
+                }
                 A11yAction::SetValue { value, .. } => {
-                    EditableTextProxy::builder(&self.conn).destination(dest)?.path(p)?.build().await?.set_text_contents(value).await
+                    EditableTextProxy::builder(&self.conn)
+                        .destination(dest)?
+                        .path(p)?
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build()
+                        .await?
+                        .set_text_contents(value)
+                        .await
                 }
             }
         }
@@ -586,6 +778,119 @@ fn repair(t: &mut Tracked, changed: &mut Vec<A11yNode>) {
         }
     }
     changed.retain(|c| t.nodes.contains_key(&c.id));
+}
+
+/// What identifies a node apart from its id and position, for recycling.
+fn shape(n: &A11yNode) -> Shape {
+    (
+        n.role.clone(),
+        n.label.clone(),
+        n.description.clone(),
+        n.value.clone(),
+        n.states,
+        n.actions,
+        n.word_starts.clone(),
+        n.children.clone(),
+    )
+}
+
+/// Gives re-created nodes their old ids. Toolkits rebuild a filtered list's
+/// rows as new objects on every keystroke (Nautilus: ~16 rows a key), and new
+/// nodes go whole; a new node shaped like one just removed (same properties
+/// and, after its own children were matched, the same children) takes the
+/// removed one's id, so only what really differs, usually the position, goes
+/// out. Deepest nodes first, so parents compare matched children. Returns
+/// new id -> old id.
+fn recycle(t: &mut Tracked) -> HashMap<u64, u64> {
+    let mut renamed = HashMap::new();
+    let mut gone: HashMap<Shape, Vec<u64>> = HashMap::new();
+    for (id, n) in &t.sent {
+        if !t.nodes.contains_key(id) {
+            gone.entry(shape(n)).or_default().push(*id);
+        }
+    }
+    if gone.is_empty() {
+        return renamed;
+    }
+    let parent_of: HashMap<u64, u64> = t.nodes.values().flat_map(|n| n.children.iter().map(move |c| (*c, n.id))).collect();
+    let depth = |mut id: u64| {
+        let mut d = 0;
+        while let Some(&p) = parent_of.get(&id) {
+            id = p;
+            d += 1;
+        }
+        d
+    };
+    let mut fresh: Vec<(usize, u64)> = t.nodes.keys().filter(|id| !t.sent.contains_key(id)).map(|&id| (depth(id), id)).collect();
+    if tracing::enabled!(tracing::Level::TRACE) {
+        for (_, id) in fresh.iter().take(6) {
+            tracing::trace!(node = ?t.nodes[id], "new");
+        }
+        for id in t.sent.keys().filter(|id| !t.nodes.contains_key(id)).take(6) {
+            tracing::trace!(node = ?t.sent[id], "gone");
+        }
+    }
+    fresh.sort_by(|a, b| b.cmp(a));
+    for (_, new_id) in fresh {
+        let Some(node) = t.nodes.get(&new_id) else { continue };
+        let Some(old_id) = gone.get_mut(&shape(node)).and_then(Vec::pop) else { continue };
+        let mut node = t.nodes.remove(&new_id).expect("present");
+        node.id = old_id;
+        t.nodes.insert(old_id, node);
+        if let Some(path) = t.paths.remove(&new_id) {
+            t.ids.insert(path.clone(), old_id);
+            t.paths.insert(old_id, path);
+        }
+        for id in t.run_ids.values_mut().filter(|id| **id == new_id) {
+            *id = old_id;
+        }
+        if let Some(&parent) = parent_of.get(&new_id) {
+            let parent = renamed.get(&parent).copied().unwrap_or(parent);
+            if let Some(p) = t.nodes.get_mut(&parent) {
+                for c in p.children.iter_mut().filter(|c| **c == new_id) {
+                    *c = old_id;
+                }
+            }
+        }
+        for n in t.nodes.values_mut() {
+            if let Some(s) = n.text_selection.as_mut() {
+                for id in [&mut s.anchor_node, &mut s.focus_node] {
+                    if *id == new_id {
+                        *id = old_id;
+                    }
+                }
+            }
+        }
+        if t.focus == new_id {
+            t.focus = old_id;
+        }
+        renamed.insert(new_id, old_id);
+    }
+    renamed
+}
+
+/// The changes that take the host from `sent` to the model for the nodes
+/// touched, and the ids it should drop; `sent` then matches the model.
+fn outgoing(t: &mut Tracked, touched: BTreeSet<u64>) -> (Vec<A11yNodeChange>, Vec<u64>) {
+    let (mut changes, mut removed) = (Vec::new(), Vec::new());
+    for id in touched {
+        match (t.sent.get(&id), t.nodes.get(&id)) {
+            (old, Some(new)) => {
+                let change = match old {
+                    Some(old) => diff(old, new),
+                    None => Some(whole(new)),
+                };
+                changes.extend(change);
+                t.sent.insert(id, new.clone());
+            }
+            (Some(_), None) => {
+                removed.push(id);
+                t.sent.remove(&id);
+            }
+            (None, None) => {}
+        }
+    }
+    (changes, removed)
 }
 
 /// AT-SPI roles as AccessKit role names (the AP vocabulary).
@@ -664,10 +969,37 @@ mod tests {
             ids: HashMap::new(),
             paths: HashMap::new(),
             nodes: nodes.iter().map(|n| (n.id, n.clone())).collect(),
+            sent: BTreeMap::new(),
+            run_ids: HashMap::new(),
             focus: 0,
+            sent_focus: 0,
             dirty: Vec::new(),
             focused: None,
         }
+    }
+
+    #[test]
+    fn re_created_rows_take_their_old_ids() {
+        // A list (1) had rows 2 and 3 (each with a label child); a refilter
+        // rebuilt row 3 as 13 (with child 14) and dropped row 2.
+        let row = |id, label: &str, kids: &[u64]| A11yNode {
+            id,
+            role: "ListItem".into(),
+            label: label.into(),
+            children: kids.to_vec(),
+            ..Default::default()
+        };
+        let text = |id, label: &str| A11yNode { id, role: "Label".into(), label: label.into(), ..Default::default() };
+        let before = [node(1, &[2, 3]), row(2, "a.txt", &[4]), text(4, "a.txt"), row(3, "b.txt", &[5]), text(5, "b.txt")];
+        let mut t = tracked(&[node(1, &[13]), row(13, "b.txt", &[14]), text(14, "b.txt")]);
+        t.sent = before.iter().map(|n| (n.id, n.clone())).collect();
+        let renamed = recycle(&mut t);
+        assert_eq!(renamed.get(&14), Some(&5));
+        assert_eq!(renamed.get(&13), Some(&3));
+        assert_eq!(t.nodes[&1].children, [3]);
+        let (changes, removed) = outgoing(&mut t, [1, 2, 3, 4, 5].into_iter().collect());
+        assert_eq!(removed, [2, 4]);
+        assert_eq!(changes.len(), 1, "only the list's children changed: {changes:?}");
     }
 
     #[test]
@@ -684,9 +1016,8 @@ mod tests {
         assert_eq!(sent, [(1, vec![2]), (2, vec![3])]);
         // What goes out applies cleanly to a mirror of what came before.
         let mut mirror = pw_a11y::Tree::default();
-        mirror
-            .apply(&A11yUpdate { nodes: vec![node(1, &[2]), node(2, &[3]), node(3, &[])], removed: vec![], root: 1, focus: 0, reset: true })
-            .unwrap();
-        mirror.apply(&A11yUpdate { nodes: changed, removed: vec![], root: 1, focus: 0, reset: false }).unwrap();
+        let all = vec![whole(&node(1, &[2])), whole(&node(2, &[3])), whole(&node(3, &[]))];
+        mirror.apply(&A11yUpdate { nodes: all, removed: vec![], root: 1, focus: 0, reset: true }).unwrap();
+        mirror.apply(&A11yUpdate { nodes: changed.iter().map(whole).collect(), removed: vec![], root: 1, focus: 0, reset: false }).unwrap();
     }
 }

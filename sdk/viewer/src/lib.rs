@@ -115,6 +115,10 @@ pub enum UiEvent {
         window: WindowId,
         action: A11yAction,
     },
+    /// The platform's screen reader started or stopped (trees flow only while it runs).
+    ScreenReader {
+        active: bool,
+    },
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -288,6 +292,12 @@ impl<D: Decompressor> Viewer<D> {
     /// The platform's assistive technology asked a node to act.
     pub fn a11y_action(&self, window: WindowId, action: A11yAction) -> ViewerMessage {
         ViewerMessage::A11yAction { window, action }
+    }
+
+    /// The platform's screen reader started or stopped: the host sends trees
+    /// only while it runs (a viewer without one pays nothing for them).
+    pub fn screen_reader(&self, active: bool) -> ViewerMessage {
+        ViewerMessage::ScreenReader { active }
     }
 
     /// Keeps a frame of a window not yet announced.

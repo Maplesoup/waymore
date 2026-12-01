@@ -107,6 +107,29 @@ What it shows:
 
 Not done: a person listening with Orca. The plumbing is in place: start the host, the bridge with an accessible app, and `pw-viewer`, then Orca.
 
+## The schema (2026-12-01, draft 4)
+
+What the spike's findings turned into (`proto/schema/common.proto`, `crates/a11y`):
+
+- **Property-level changes.** A node change sets only the properties that changed (a new node starts from none) and clears others by field number; values change by splices counted in Unicode scalar values. Bridges diff against what the host already has and send nothing for nodes that didn't change. A new subtree shaped exactly like one removed in the same batch takes over the removed ids (keyed diffing for toolkits that rebuild rows as new objects).
+- **Text tier.** Editable fields carry their text as AccessKit text runs: one per line, at most 255 characters (AccessKit's word starts are bytes), with each character's UTF-8 length and the word starts, and a caret and selection as positions in the runs.
+- **Trees only for screen readers.** A viewer says when its own screen reader starts or stops (`ScreenReader`); the host sends it whole trees when it starts and changes while it runs, and nothing otherwise, so viewers without one pay nothing. The same flag is what decision 19's one-speaker rule needs.
+- **Resync instead of disconnect.** A change that doesn't hang together drops the window's tree (viewers get it empty) and asks the app for it whole (`A11yResync`).
+- **Checked before AccessKit sees it.** The mirror also checks text runs (character lengths sum to the value and fall on character boundaries, word starts in order, selections inside runs), after an empty run without a value crashed AccessKit's consumer in testing.
+
+Measured with the same probe and scripted screen reader:
+
+| | Loopback | 150 ms RTT |
+|---|---|---|
+| Typing into a text view (zenity), tree bytes per keypress | 109 | 109 |
+| ... at 6.7 keys/s | 5.8 kbit/s | 5.8 kbit/s |
+| ... keypress to tree update, p50 / p99 | 15.9 / 19.0 ms | 166.0 / 169.9 ms |
+| ... keypress to picture, p50 / p99 | 14.7 / 23.2 ms | 163.5 / 171.7 ms |
+| Nautilus, a and Backspace (search opens and closes every key), bytes per keypress | 1.27–1.33 KB (was 2.0) | 3.0–3.3 KB (was 3.7) |
+| Screen reader reading the remote text field (text, caret, character and word at the caret) | — | correct, 0.4 ms |
+
+Typing text is well inside the 20 kbit/s budget, near the estimate above (~6 kbit/s). Nautilus's search pattern stays expensive because the window genuinely changes: each keystroke swaps the header bar between path and search and refilters the grid, ~16 new nodes a key; recycling matched only 1–3% of them (the old nodes leave in an earlier batch than their replacements arrive). Budget for structural churn as well as text: it's the price of an app that rebuilds its UI.
+
 ## Suggested changes
 
 - **Decision 18.** Replace "carried ahead of video" with the mirror contract: viewers answer every synchronous platform query locally, actions are async, and trees arrive in the tiers above. Add host-made prompts as `system` trees.
