@@ -48,16 +48,12 @@ pub trait Message: Sized {
     /// Encodes the message without a length prefix.
     fn encode(&self) -> Vec<u8>;
 
-    /// Encodes the message with its varint length prefix, for byte streams.
-    fn encode_delimited(&self) -> Vec<u8> {
-        let body = self.encode();
-        let mut out = Vec::with_capacity(body.len() + 10);
-        put_varint(&mut out, body.len() as u64);
-        out.extend_from_slice(&body);
-        out
-    }
+    /// Encodes the message with its varint length prefix, for byte streams
+    /// (in one pass: pixel payloads are copied once).
+    fn encode_delimited(&self) -> Vec<u8>;
 }
 
+#[cfg(test)]
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);

@@ -83,6 +83,16 @@ impl Message for AppMessage {
     }
 
     fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+}
+
+impl AppMessage {
+    fn wire(&self) -> w::AppMessage {
         use w::app_message::Msg;
         let msg = match self {
             AppMessage::Hello { version, app_id } => Msg::Hello(w::Hello { version: *version, app_id: app_id.clone() }),
@@ -105,7 +115,7 @@ impl Message for AppMessage {
             }),
             AppMessage::DestroyWindow { window } => Msg::DestroyWindow(w::DestroyWindow { window: *window }),
         };
-        w::AppMessage { msg: Some(msg) }.encode_to_vec()
+        w::AppMessage { msg: Some(msg) }
     }
 }
 
@@ -126,6 +136,16 @@ impl Message for HostMessage {
     }
 
     fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+}
+
+impl HostMessage {
+    fn wire(&self) -> w::HostMessage {
         use w::host_message::Msg;
         let msg = match self {
             HostMessage::Welcome { version } => Msg::Welcome(w::Welcome { version: *version }),
@@ -138,6 +158,6 @@ impl Message for HostMessage {
             }
             HostMessage::CloseRequested { window } => Msg::CloseRequested(w::CloseRequested { window: *window }),
         };
-        w::HostMessage { msg: Some(msg) }.encode_to_vec()
+        w::HostMessage { msg: Some(msg) }
     }
 }

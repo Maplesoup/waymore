@@ -1,0 +1,26 @@
+[package]
+name = "pw-probe"
+description = "Testkit tool: a headless viewer that types into a session's first window and reports input-to-picture latency."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pw-probe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pw-codec-zstd.workspace = true
+pw-proto.workspace = true
+pw-quic.workspace = true
+pw-testkit.workspace = true
+pw-viewer-sdk.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

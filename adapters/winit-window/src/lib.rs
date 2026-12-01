@@ -192,8 +192,13 @@ impl App {
             _ => "Unidentified".to_string(),
         };
         let pressed = key.state == ElementState::Pressed;
-        // winit names its key codes after W3C KeyboardEvent.code.
-        let event = KeyEvent { code: format!("{code:?}"), key: logical, pressed, repeat: key.repeat, modifiers: self.modifiers() };
+        // winit names its key codes after W3C KeyboardEvent.code, except Super for Meta.
+        let code = match format!("{code:?}").as_str() {
+            "SuperLeft" => "MetaLeft".to_string(),
+            "SuperRight" => "MetaRight".to_string(),
+            other => other.to_string(),
+        };
+        let event = KeyEvent { code, key: logical, pressed, repeat: key.repeat, modifiers: self.modifiers() };
         self.send(UiEvent::Input { window, event: InputEvent::Key(event) });
         if let Some(text) = key.text.filter(|t| pressed && !t.chars().any(char::is_control)) {
             self.send(UiEvent::Input { window, event: InputEvent::Text(text.to_string()) });

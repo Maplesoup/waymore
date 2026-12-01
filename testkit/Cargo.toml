@@ -20,6 +20,7 @@ pw-codec-zstd.workspace = true
 pw-libap.workspace = true
 pw-quic.workspace = true
 pw-session-shell.workspace = true
+pw-windows.workspace = true
 tokio.workspace = true
 
 [lints]

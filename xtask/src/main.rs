@@ -8,14 +8,16 @@
 //! - Every workspace crate has a layer, from its path: pure (`proto/`,
 //!   `crates/`, module cores in `modules/*`, the viewer SDK core in
 //!   `sdk/viewer`), shell (`*/shell`), adapter (`adapters/`), library
-//!   (`lib/`), composition root (`host/`, `viewers/`), testkit, tool.
+//!   (`lib/`), bridge (`bridges/`), composition root (`host/`, `viewers/`),
+//!   testkit (`testkit/`, with its tools), tool.
 //! - Workspace dependencies point inward: pure crates use only pure crates;
-//!   shells, adapters and libraries use pure crates; composition roots use
-//!   anything but other roots; nothing uses a root, the testkit or a tool.
+//!   shells, adapters and libraries use pure crates; bridges (separate
+//!   processes, AP clients) use pure crates and libap; composition roots use
+//!   anything but other roots; nothing uses a root, bridge, testkit or tool.
 //! - Pure crates depend only on allow-listed external crates (no tokio,
 //!   quinn, zstd, rand, ...); shells only on the async runtime and logging.
-//! - No crate reaches `wayland-*` or Smithay, except the Linux guest viewer
-//!   and its window adapter (the Wayland bridge joins them in slice 2).
+//! - No crate reaches `wayland-*` or Smithay, except the Wayland bridge, the
+//!   Linux guest viewer and its window adapter.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,7 +35,7 @@ const PURE_DEV: &[&str] = &["bytes", "proptest"];
 /// External crates shells may use.
 const SHELL_EXTERNAL: &[&str] = &["tokio", "tracing", "thiserror"];
 /// Crates allowed to reach Wayland: the Linux guest viewer and its window adapter.
-const WAYLAND_EXCEPTIONS: &[&str] = &["pw-viewer-linux", "pw-winit-window"];
+const WAYLAND_EXCEPTIONS: &[&str] = &["pw-bridge-wayland", "pw-viewer-linux", "pw-winit-window"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Layer {
@@ -41,6 +43,7 @@ enum Layer {
     Shell,
     Adapter,
     Library,
+    Bridge,
     Root,
     Testkit,
     Tool,
@@ -53,8 +56,9 @@ fn layer(rel: &str) -> Option<Layer> {
         ["proto"] | ["crates", _] | ["modules", _] | ["sdk", "viewer"] => Layer::Pure,
         ["adapters", _] => Layer::Adapter,
         ["lib", _] => Layer::Library,
+        ["bridges", _] => Layer::Bridge,
         ["host"] | ["viewers", _] => Layer::Root,
-        ["testkit"] => Layer::Testkit,
+        ["testkit", ..] => Layer::Testkit,
         ["xtask"] => Layer::Tool,
         _ => return None,
     })
@@ -64,13 +68,15 @@ fn layer(rel: &str) -> Option<Layer> {
 fn allowed(from: Layer, to: Layer, dev: bool) -> bool {
     use Layer::*;
     match (from, to) {
-        (_, Root | Tool) => false,
+        (_, Root | Tool | Bridge) => false,
         (Testkit, _) => true,
         (_, Testkit) => false,
         (Pure, Pure) => true,
         (Pure, _) => false,
         (Shell | Adapter | Library, Pure) => true,
         (Shell | Adapter | Library, _) => dev && to == Pure,
+        (Bridge, Pure | Library) => true,
+        (Bridge, _) => false,
         (Root, _) => true,
         (Tool, _) => false,
     }
@@ -204,6 +210,8 @@ mod tests {
         assert_eq!(layer("sdk/viewer/shell"), Some(Layer::Shell));
         assert_eq!(layer("adapters/quic"), Some(Layer::Adapter));
         assert_eq!(layer("viewers/reference-linux"), Some(Layer::Root));
+        assert_eq!(layer("bridges/wayland"), Some(Layer::Bridge));
+        assert_eq!(layer("testkit/probe"), Some(Layer::Testkit));
         assert_eq!(layer("somewhere/else"), None);
     }
 
@@ -216,5 +224,8 @@ mod tests {
         assert!(!allowed(Layer::Root, Layer::Root, false));
         assert!(!allowed(Layer::Shell, Layer::Testkit, true));
         assert!(allowed(Layer::Testkit, Layer::Adapter, true));
+        assert!(allowed(Layer::Bridge, Layer::Library, false));
+        assert!(!allowed(Layer::Bridge, Layer::Adapter, false));
+        assert!(!allowed(Layer::Root, Layer::Bridge, false));
     }
 }

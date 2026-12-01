@@ -6,6 +6,8 @@ resolver = "3"
 members = [
     "proto",
     "crates/frame",
+    "crates/keymap",
+    "bridges/wayland",
     "modules/windows",
     "modules/input",
     "modules/encode",
@@ -21,6 +23,7 @@ members = [
     "host",
     "viewers/reference-linux",
     "testkit",
+    "testkit/probe",
     "xtask",
 ]
 exclude = ["spike"]
@@ -50,11 +53,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winit = "0.30"
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.14"
 
 pw-proto = { path = "proto" }
 pw-frame = { path = "crates/frame" }
+pw-keymap = { path = "crates/keymap" }
 pw-windows = { path = "modules/windows" }
 pw-input = { path = "modules/input" }
 pw-encode = { path = "modules/encode" }

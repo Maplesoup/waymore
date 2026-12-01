@@ -30,11 +30,11 @@ use std::{
 use bytes::Bytes;
 use pw_proto::{
     Deframer, Message, VERSION,
-    ap::{self, AppMessage, Commit, HostMessage, Region},
+    ap::{self, AppMessage, Commit, HostMessage},
     common::PixelFormat,
 };
 pub use pw_proto::{
-    ap::LocalWindow as Window,
+    ap::{LocalWindow as Window, Region},
     common::{InputEvent, Key, Modifiers},
 };
 
@@ -96,7 +96,8 @@ impl Rect {
 /// A connection to the host.
 pub struct Connection {
     stream: UnixStream,
-    events: mpsc::Receiver<Event>,
+    /// None when events go to a callback (`connect_with`).
+    events: Option<mpsc::Receiver<Event>>,
     last_window: Window,
 }
 
@@ -106,16 +107,28 @@ impl Connection {
         Self::connect_to(&default_socket_path().ok_or(Error::NoSocket)?, app_id)
     }
 
-    /// Connects to the host's socket at `path` as `app_id`.
+    /// Connects to the host's socket at `path` as `app_id`; events wait for
+    /// [`Connection::next_event`] and friends.
     pub fn connect_to(path: &Path, app_id: &str) -> Result<Self, Error> {
+        let (events_tx, events) = mpsc::channel();
+        let mut conn = Self::connect_with(path, app_id, move |e| {
+            let _ = events_tx.send(e);
+        })?;
+        conn.events = Some(events);
+        Ok(conn)
+    }
+
+    /// Connects to the host's socket at `path` as `app_id`, handing each event
+    /// to `on_event` on libap's reader thread (to feed another event loop).
+    /// The `*_event` methods then report [`Event::Disconnected`].
+    pub fn connect_with(path: &Path, app_id: &str, on_event: impl FnMut(Event) + Send + 'static) -> Result<Self, Error> {
         let mut stream = UnixStream::connect(path)?;
         stream.write_all(&AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited())?;
         let (welcome_tx, welcome_rx) = mpsc::channel();
-        let (events_tx, events) = mpsc::channel();
         let reader = stream.try_clone()?;
-        thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, events_tx))?;
+        thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, on_event))?;
         match welcome_rx.recv_timeout(CONNECT_TIMEOUT) {
-            Ok(VERSION) => Ok(Self { stream, events, last_window: 0 }),
+            Ok(VERSION) => Ok(Self { stream, events: None, last_window: 0 }),
             _ => Err(Error::Refused),
         }
     }
@@ -167,18 +180,35 @@ impl Connection {
         self.send(&AppMessage::Commit(Commit { window, width, height, scale, format: PixelFormat::Bgrx8888, regions, input_serial }))
     }
 
+    /// Shows a new picture made of `regions` over the previous one (each
+    /// region's pixels packed BGRX); the first commit, and any that changes the
+    /// size, must include one covering the whole buffer. For callers that have
+    /// the changed pixels at hand, such as a bridge reading an app's buffer.
+    pub fn commit_regions(
+        &mut self,
+        window: Window,
+        width: u32,
+        height: u32,
+        scale: f64,
+        regions: Vec<Region>,
+        input_serial: u64,
+    ) -> Result<(), Error> {
+        self.send(&AppMessage::Commit(Commit { window, width, height, scale, format: PixelFormat::Bgrx8888, regions, input_serial }))
+    }
+
     pub fn destroy_window(&mut self, window: Window) -> Result<(), Error> {
         self.send(&AppMessage::DestroyWindow { window })
     }
 
     /// Waits for the next event.
     pub fn next_event(&self) -> Event {
-        self.events.recv().unwrap_or(Event::Disconnected)
+        self.events.as_ref().and_then(|e| e.recv().ok()).unwrap_or(Event::Disconnected)
     }
 
     /// The next event if one is waiting.
     pub fn poll_event(&self) -> Option<Event> {
-        match self.events.try_recv() {
+        let Some(events) = &self.events else { return Some(Event::Disconnected) };
+        match events.try_recv() {
             Ok(e) => Some(e),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(Event::Disconnected),
@@ -187,7 +217,8 @@ impl Connection {
 
     /// Waits up to `timeout` for the next event.
     pub fn wait_event(&self, timeout: Duration) -> Option<Event> {
-        match self.events.recv_timeout(timeout) {
+        let Some(events) = &self.events else { return Some(Event::Disconnected) };
+        match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Event::Disconnected),
@@ -213,7 +244,7 @@ pub fn default_socket_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(|d| Path::new(&d).join("post-wayland").join("host.sock")))
 }
 
-fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, events: mpsc::Sender<Event>) {
+fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: impl FnMut(Event)) {
     let mut deframer = Deframer::for_message::<HostMessage>();
     let mut buf = vec![0u8; 64 << 10];
     loop {
@@ -226,10 +257,10 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, events: mpsc::S
             let msg = match deframer.next_message() {
                 Ok(Some(bytes)) => match HostMessage::decode(bytes) {
                     Ok(msg) => msg,
-                    Err(_) => return finish(&events),
+                    Err(_) => return on_event(Event::Disconnected),
                 },
                 Ok(None) => break,
-                Err(_) => return finish(&events),
+                Err(_) => return on_event(Event::Disconnected),
             };
             let event = match msg {
                 HostMessage::Welcome { version } => {
@@ -241,14 +272,8 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, events: mpsc::S
                 ap::HostMessage::Input { window, serial, event } => Event::Input { window, serial, event },
                 ap::HostMessage::CloseRequested { window } => Event::CloseRequested { window },
             };
-            if events.send(event).is_err() {
-                return;
-            }
+            on_event(event);
         }
     }
-    finish(&events);
-}
-
-fn finish(events: &mpsc::Sender<Event>) {
-    let _ = events.send(Event::Disconnected);
+    on_event(Event::Disconnected);
 }

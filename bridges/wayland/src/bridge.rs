@@ -1,0 +1,762 @@
+//! The compositor half: a headless Smithay compositor that never renders.
+//! Each toplevel becomes an AP window when it first shows a buffer; each
+//! commit sends only the damaged rectangles, cropped to the window geometry,
+//! with popups drawn in (AP has no popups yet; decision 26 makes menus data).
+//! A window's frame callbacks fire when the host says its last commit was
+//! taken (FrameDone), so apps draw at the pace viewers consume and go idle
+//! when none is attached. Input from the host goes to the Wayland seat, and
+//! each commit reports the last input applied before it.
+
+use std::{ffi::OsString, sync::Arc, time::Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use pw_frame::Pixels;
+use pw_libap::{Connection, Event as ApEvent, InputEvent, Region, Window as ApWindow};
+use smithay::{
+    backend::input::{Axis, AxisSource, ButtonState, KeyState},
+    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm,
+    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    desktop::{PopupKind, PopupManager, utils::send_frames_surface_tree},
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{FilterResult, Keycode, XkbConfig},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+    },
+    output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        calloop::{
+            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction,
+            channel::Event as ChannelEvent,
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode, shell::server::xdg_toplevel,
+        },
+        wayland_server::{
+            Client, Display, DisplayHandle, Resource,
+            backend::ClientData,
+            protocol::{wl_buffer::WlBuffer, wl_seat, wl_shm, wl_surface::WlSurface},
+        },
+    },
+    utils::{SERIAL_COUNTER, Serial, Transform},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, with_states},
+        fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
+        output::{OutputHandler, OutputManagerState},
+        selection::{
+            SelectionHandler,
+            data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus},
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler, XdgShellState,
+            XdgToplevelSurfaceData,
+            decoration::{XdgDecorationHandler, XdgDecorationState},
+        },
+        shm::{ShmHandler, ShmState, with_buffer_contents},
+        socket::ListeningSocketSource,
+        viewporter::{ViewportCachedState, ViewporterState},
+    },
+};
+use tracing::{debug, info, warn};
+
+use crate::capture::{self, Crop, Rect};
+
+/// Logical size offered to new windows until a viewer configures one.
+const INITIAL_SIZE: (i32, i32) = (1280, 800);
+/// Logical pixels per wheel notch in AP scroll events (the reference viewer's
+/// line), and Wayland's value per notch (libinput's 15 degrees).
+const NOTCH_PIXELS: f64 = 40.0;
+const WAYLAND_NOTCH: f64 = 15.0;
+/// How long a commit without a new buffer waits for its frame callbacks.
+const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// How the bridge presents itself to apps.
+pub struct Options {
+    pub socket: Option<std::path::PathBuf>,
+    /// Output scale: apps that support fractional scaling draw at exactly this.
+    pub scale: f64,
+    pub kb_layout: String,
+    pub kb_variant: String,
+    pub kb_options: Option<String>,
+    /// Key repeat: delay (ms) and rate (per second). Apps repeat keys themselves.
+    pub repeat_delay: i32,
+    pub repeat_rate: i32,
+}
+
+struct Window {
+    toplevel: ToplevelSurface,
+    /// The AP window, once the toplevel has shown a buffer.
+    ap: Option<ApWindow>,
+    /// Where the window geometry starts in the surface (logical pixels).
+    origin: (i32, i32),
+    /// The last picture (toplevel only, cropped) and how it was captured.
+    base: Option<Pixels>,
+    crop: Option<Crop>,
+    /// Buffer pixels per logical pixel.
+    ratio: f64,
+    /// The size of the last picture the host has whole.
+    sent: Option<(u32, u32)>,
+}
+
+/// A popup drawn into its toplevel's picture.
+struct Layer {
+    popup: PopupSurface,
+    toplevel: WlSurface,
+    /// Top-left in the toplevel's picture, picture pixels.
+    pos: (i32, i32),
+    pixels: Pixels,
+    /// The popup's window, logical pixels relative to the toplevel's window geometry.
+    rect: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    /// Where the popup surface's (0, 0) sits in toplevel surface coordinates.
+    surface_origin: (f64, f64),
+}
+
+pub struct Bridge {
+    start: Instant,
+    display_handle: DisplayHandle,
+    handle: LoopHandle<'static, Bridge>,
+    signal: LoopSignal,
+    conn: Connection,
+    windows: Vec<Window>,
+    layers: Vec<Layer>,
+    pointer_on_popup: bool,
+    output: Output,
+    scale: f64,
+    /// The last host input applied, reported with each commit.
+    input_serial: u64,
+    /// Surfaces that committed without a new buffer, waiting for frame callbacks.
+    idle_frames: Vec<WlSurface>,
+
+    compositor_state: CompositorState,
+    xdg_shell_state: XdgShellState,
+    shm_state: ShmState,
+    seat_state: SeatState<Bridge>,
+    data_device_state: DataDeviceState,
+    popups: PopupManager,
+    seat: Seat<Bridge>,
+}
+
+pub fn run(options: Options, command: Vec<String>) -> Result<()> {
+    let mut event_loop: EventLoop<'static, Bridge> = EventLoop::try_new()?;
+    let display: Display<Bridge> = Display::new()?;
+    let dh = display.handle();
+
+    // The host connection; its events wake this loop.
+    let (ap_tx, ap_rx) = smithay::reexports::calloop::channel::channel::<ApEvent>();
+    let socket =
+        options.socket.clone().or_else(pw_libap::default_socket_path).context("no host socket: pass --socket or set XDG_RUNTIME_DIR")?;
+    let conn = Connection::connect_with(&socket, "org.post-wayland.WaylandBridge", move |e| {
+        let _ = ap_tx.send(e);
+    })
+    .with_context(|| format!("connecting to the host at {}", socket.display()))?;
+
+    let _decorations = XdgDecorationState::new::<Bridge>(&dh);
+    let _outputs = OutputManagerState::new_with_xdg_output::<Bridge>(&dh);
+    let _viewporter = ViewporterState::new::<Bridge>(&dh);
+    let _fractional_scale = FractionalScaleManagerState::new::<Bridge>(&dh);
+
+    let mut seat_state = SeatState::new();
+    let mut seat: Seat<Bridge> = seat_state.new_wl_seat(&dh, "post-wayland");
+    let xkb =
+        XkbConfig { layout: &options.kb_layout, variant: &options.kb_variant, options: options.kb_options.clone(), ..XkbConfig::default() };
+    if let Err(e) = seat.add_keyboard(xkb, options.repeat_delay, options.repeat_rate) {
+        warn!("keymap with options {:?} failed ({e}); retrying without options", options.kb_options);
+        let xkb = XkbConfig { layout: &options.kb_layout, variant: &options.kb_variant, ..XkbConfig::default() };
+        seat.add_keyboard(xkb, options.repeat_delay, options.repeat_rate)?;
+    }
+    seat.add_pointer();
+
+    let output = Output::new(
+        "post-wayland-0".into(),
+        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "post-wayland".into(), model: "bridge".into() },
+    );
+    let _output_global = output.create_global::<Bridge>(&dh);
+    let mode = OutputMode { size: (1920, 1080).into(), refresh: 60_000 };
+    let scale = if options.scale == 1.0 { Scale::Integer(1) } else { Scale::Fractional(options.scale) };
+    output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
+    output.set_preferred(mode);
+
+    let listening = ListeningSocketSource::new_auto()?;
+    let socket_name: OsString = listening.socket_name().to_os_string();
+    let handle = event_loop.handle();
+    handle
+        .insert_source(listening, |stream, _, bridge| {
+            if let Err(e) = bridge.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+                warn!("client insert failed: {e}");
+            }
+        })
+        .map_err(|e| e.error)?;
+    handle
+        .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, bridge| {
+            // SAFETY: the display is never dropped while the source is registered.
+            #[allow(unsafe_code)]
+            unsafe {
+                display.get_mut().dispatch_clients(bridge).unwrap()
+            };
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| e.error)?;
+    handle
+        .insert_source(ap_rx, |event, _, bridge| match event {
+            ChannelEvent::Msg(event) => bridge.handle_host(event),
+            ChannelEvent::Closed => bridge.signal.stop(),
+        })
+        .map_err(|e| e.error)?;
+
+    let mut bridge = Bridge {
+        start: Instant::now(),
+        compositor_state: CompositorState::new::<Bridge>(&dh),
+        xdg_shell_state: XdgShellState::new::<Bridge>(&dh),
+        shm_state: ShmState::new::<Bridge>(&dh, vec![]),
+        data_device_state: DataDeviceState::new::<Bridge>(&dh),
+        display_handle: dh,
+        handle: handle.clone(),
+        signal: event_loop.get_signal(),
+        conn,
+        windows: Vec::new(),
+        layers: Vec::new(),
+        pointer_on_popup: false,
+        output,
+        scale: options.scale,
+        input_serial: 0,
+        idle_frames: Vec::new(),
+        seat_state,
+        popups: PopupManager::default(),
+        seat,
+    };
+
+    info!(host = %socket.display(), wayland = ?socket_name, "bridge ready: run Wayland apps with WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
+    launch(&command, &socket_name);
+    event_loop.run(None, &mut bridge, |bridge| {
+        let _ = bridge.display_handle.flush_clients();
+    })?;
+    info!("the host went away");
+    Ok(())
+}
+
+fn launch(command: &[String], socket_name: &OsString) {
+    if let Some((program, args)) = command.split_first() {
+        match std::process::Command::new(program).args(args).env("WAYLAND_DISPLAY", socket_name).env_remove("DISPLAY").spawn() {
+            Ok(child) => info!(pid = child.id(), %program, "launched"),
+            Err(e) => warn!(%program, "launch failed: {e}"),
+        }
+    }
+}
+
+impl Bridge {
+    fn now_ms(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn window_index(&self, surface: &WlSurface) -> Option<usize> {
+        self.windows.iter().position(|w| w.toplevel.wl_surface() == surface)
+    }
+
+    fn by_ap(&self, ap: ApWindow) -> Option<&Window> {
+        self.windows.iter().find(|w| w.ap == Some(ap))
+    }
+
+    fn title(toplevel: &ToplevelSurface) -> String {
+        with_states(toplevel.wl_surface(), |states| {
+            states.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().unwrap().title.clone()).unwrap_or_default()
+        })
+    }
+
+    /// Fires the frame callbacks of `surface` and its subsurfaces.
+    fn send_frames(&self, surface: &WlSurface) {
+        send_frames_surface_tree(surface, &self.output, self.start.elapsed(), None, |_, _| Some(self.output.clone()));
+    }
+
+    fn handle_host(&mut self, event: ApEvent) {
+        match event {
+            ApEvent::Configure { window, width, height, .. } => {
+                if let Some(w) = self.by_ap(window) {
+                    w.toplevel.with_pending_state(|s| s.size = Some((width as i32, height as i32).into()));
+                    w.toplevel.send_pending_configure();
+                }
+            }
+            ApEvent::FrameDone { window } => {
+                let Some(surface) = self.by_ap(window).map(|w| w.toplevel.wl_surface().clone()) else { return };
+                self.send_frames(&surface);
+                for layer in self.layers.iter().filter(|l| l.toplevel == surface) {
+                    self.send_frames(layer.popup.wl_surface());
+                }
+            }
+            ApEvent::Input { window, serial, event } => {
+                self.handle_input(window, event);
+                self.input_serial = serial;
+            }
+            ApEvent::CloseRequested { window } => {
+                if let Some(w) = self.by_ap(window) {
+                    w.toplevel.send_close();
+                }
+            }
+            ApEvent::Disconnected => self.signal.stop(),
+        }
+    }
+
+    fn focus(&mut self, surface: &WlSurface, serial: Serial) {
+        let keyboard = self.seat.get_keyboard().expect("the seat has a keyboard");
+        if keyboard.current_focus().as_ref() == Some(surface) {
+            return;
+        }
+        keyboard.set_focus(self, Some(surface.clone()), serial);
+        for w in &self.windows {
+            w.toplevel.with_pending_state(|s| {
+                if w.toplevel.wl_surface() == surface {
+                    s.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    s.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            w.toplevel.send_pending_configure();
+        }
+    }
+
+    fn handle_input(&mut self, window: ApWindow, event: InputEvent) {
+        let Some((surface, origin)) = self.by_ap(window).map(|w| (w.toplevel.wl_surface().clone(), w.origin)) else { return };
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.now_ms();
+        let pointer = self.seat.get_pointer().expect("the seat has a pointer");
+        match event {
+            InputEvent::Key(key) => {
+                // Apps repeat held keys themselves (the repeat info the seat sends).
+                if key.repeat {
+                    return;
+                }
+                let Some(evdev) = pw_keymap::evdev_from_code(&key.code) else {
+                    return debug!(code = %key.code, "key with no evdev code");
+                };
+                self.focus(&surface, serial);
+                let state = if key.pressed { KeyState::Pressed } else { KeyState::Released };
+                let keyboard = self.seat.get_keyboard().expect("the seat has a keyboard");
+                // XKB keycodes are evdev + 8.
+                keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, serial, time, |_, _, _| FilterResult::Forward);
+            }
+            // Text input (zwp_text_input_v3) comes in a later slice; keys carry typing meanwhile.
+            InputEvent::Text(_) => {}
+            InputEvent::PointerMotion { x, y } => {
+                let location = (x + f64::from(origin.0), y + f64::from(origin.1));
+                // The topmost popup under the pointer, else the toplevel.
+                let (wx, wy) = (x as i32, y as i32);
+                let hit = self
+                    .layers
+                    .iter()
+                    .rev()
+                    .find(|l| l.toplevel == surface && l.rect.contains((wx, wy)))
+                    .map(|l| (l.popup.wl_surface().clone(), l.surface_origin));
+                self.pointer_on_popup = hit.is_some();
+                let focus = hit.unwrap_or((surface, (0.0, 0.0)));
+                pointer.motion(self, Some((focus.0, focus.1.into())), &MotionEvent { location: location.into(), serial, time });
+                pointer.frame(self);
+            }
+            InputEvent::PointerLeave => {
+                pointer.motion(self, None, &MotionEvent { location: (0.0, 0.0).into(), serial, time });
+                pointer.frame(self);
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                let Some(button) = pw_keymap::evdev_button(button) else { return };
+                if pressed {
+                    self.focus(&surface, serial);
+                    // A click outside a window's popups dismisses them, as a desktop does.
+                    if !self.pointer_on_popup {
+                        for layer in self.layers.iter().filter(|l| l.toplevel == surface) {
+                            layer.popup.send_popup_done();
+                        }
+                    }
+                }
+                let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+                pointer.button(self, &ButtonEvent { button, state, serial, time });
+                pointer.frame(self);
+            }
+            InputEvent::Scroll { dx, dy } => {
+                // Browsers scroll by notches (v120), terminals by value.
+                let mut frame = AxisFrame::new(time).source(AxisSource::Wheel);
+                for (axis, d) in [(Axis::Horizontal, dx), (Axis::Vertical, dy)] {
+                    if d != 0.0 {
+                        let notches = d / NOTCH_PIXELS;
+                        frame = frame.value(axis, notches * WAYLAND_NOTCH).v120(axis, (notches * 120.0).round() as i32);
+                    }
+                }
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+        }
+    }
+
+    /// Sends a window's picture (its toplevel with popups drawn in): the
+    /// rectangles in `changed`, or all of it if the host lacks it at this size.
+    fn send_window(&mut self, index: usize, changed: Vec<Rect>) {
+        let window = &self.windows[index];
+        let Some(base) = &window.base else { return };
+        let (width, height) = (base.width(), base.height());
+        let mut picture = base.clone();
+        let mut changed = changed;
+        for layer in self.layers.iter().filter(|l| &l.toplevel == window.toplevel.wl_surface()) {
+            if let Some(r) = capture::draw_over(&mut picture, &layer.pixels, layer.pos) {
+                // Changes under a popup are covered by it; a popup over changed rows must be resent.
+                if changed.iter().any(|c| c.y < r.bottom() && r.y < c.bottom()) {
+                    changed.push(r);
+                }
+            }
+        }
+        let whole = window.sent != Some((width, height));
+        let rects = if whole { vec![Rect { x: 0, y: 0, width, height }] } else { changed };
+        if rects.is_empty() {
+            return;
+        }
+        let ap = match window.ap {
+            Some(ap) => ap,
+            None => {
+                let (lw, lh) = ((f64::from(width) / window.ratio).round() as u32, (f64::from(height) / window.ratio).round() as u32);
+                let title = Self::title(&window.toplevel);
+                match self.conn.create_window(&title, lw.max(1), lh.max(1)) {
+                    Ok(ap) => {
+                        info!(window = ap, %title, width, height, "window opened");
+                        self.windows[index].ap = Some(ap);
+                        ap
+                    }
+                    Err(e) => return self.host_failed(e),
+                }
+            }
+        };
+        let regions = rects
+            .into_iter()
+            .map(|r| Region { x: r.x, y: r.y, width: r.width, height: r.height, pixels: Bytes::from(capture::pack_rect(&picture, r)) })
+            .collect();
+        let ratio = self.windows[index].ratio;
+        match self.conn.commit_regions(ap, width, height, ratio, regions, self.input_serial) {
+            Ok(()) => self.windows[index].sent = Some((width, height)),
+            Err(e) => self.host_failed(e),
+        }
+    }
+
+    fn host_failed(&self, e: pw_libap::Error) {
+        warn!(error = %e, "lost the host");
+        self.signal.stop();
+    }
+
+    /// Records a popup's new picture and resends its toplevel's affected rows.
+    fn update_popup(&mut self, popup: PopupSurface, pixels: Pixels, popup_geo: (i32, i32)) {
+        let kind = PopupKind::Xdg(popup.clone());
+        let Some(root) = smithay::desktop::find_popup_root_surface(&kind).ok() else { return };
+        let Some(index) = self.window_index(&root) else { return };
+        let (origin, ratio) = (self.windows[index].origin, self.windows[index].ratio);
+        let placed = with_states(popup.wl_surface(), |states| {
+            states.data_map.get::<XdgPopupSurfaceData>().map(|d| d.lock().unwrap().current.geometry).unwrap_or_default()
+        });
+        let loc = smithay::desktop::get_popup_toplevel_coords(&kind) + placed.loc;
+        let px = |v: i32| (f64::from(v) * ratio).round() as i32;
+        let layer = Layer {
+            popup: popup.clone(),
+            toplevel: root,
+            pos: (px(loc.x), px(loc.y)),
+            pixels,
+            rect: smithay::utils::Rectangle::new(loc, placed.size),
+            surface_origin: (f64::from(origin.0 + loc.x - popup_geo.0), f64::from(origin.1 + loc.y - popup_geo.1)),
+        };
+        let mut changed = vec![layer_rect(&layer)];
+        match self.layers.iter_mut().find(|l| l.popup == popup) {
+            Some(existing) => {
+                changed.push(layer_rect(existing));
+                *existing = layer;
+            }
+            None => self.layers.push(layer),
+        }
+        let changed = changed.into_iter().flatten().collect();
+        self.send_window(index, changed);
+    }
+}
+
+/// The picture rectangle a popup layer covers (None if off the picture's top-left quadrant).
+fn layer_rect(layer: &Layer) -> Option<Rect> {
+    let (x0, y0) = (layer.pos.0.max(0), layer.pos.1.max(0));
+    let (x1, y1) = (layer.pos.0 + layer.pixels.width() as i32, layer.pos.1 + layer.pixels.height() as i32);
+    (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
+}
+
+#[derive(Default)]
+struct ClientState {
+    compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {}
+
+impl CompositorHandler for Bridge {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().expect("every client has our state").compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        if let Some(i) = self.window_index(surface)
+            && !self.windows[i].toplevel.is_initial_configure_sent()
+        {
+            self.windows[i].toplevel.send_configure();
+        }
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
+            && !popup.is_initial_configure_sent()
+        {
+            let _ = popup.send_configure();
+        }
+
+        // The new buffer, the damage since the last one, and the window geometry.
+        let (buffer, geometry, damage, dst, buffer_scale) = with_states(surface, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = attrs.current();
+            let buffer = attrs.buffer.take();
+            let damage =
+                if matches!(buffer, Some(BufferAssignment::NewBuffer(_))) { std::mem::take(&mut attrs.damage) } else { Vec::new() };
+            let dst = states.cached_state.get::<ViewportCachedState>().current().dst;
+            let geometry = states.cached_state.get::<SurfaceCachedState>().current().geometry;
+            (buffer, geometry, damage, dst, attrs.buffer_scale)
+        });
+        let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
+            // Nothing to send; don't hold the app back for long.
+            self.idle_frame(surface);
+            return;
+        };
+        let window = self.window_index(surface);
+        let popup = match self.popups.find_popup(surface) {
+            Some(PopupKind::Xdg(popup)) => Some(popup),
+            _ => None,
+        };
+        let geometry = geometry.map(|g| (g.loc.x, g.loc.y, g.size.w, g.size.h));
+        let prev = window.and_then(|i| self.windows[i].base.clone().zip(self.windows[i].crop));
+        let captured = with_buffer_contents(&buffer, |ptr, len, data| {
+            if !matches!(data.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888) {
+                warn!(format = ?data.format, "unsupported shm format");
+                return None;
+            }
+            let (w, h, stride, offset) = (data.width as usize, data.height as usize, data.stride as usize, data.offset as usize);
+            if w == 0 || h == 0 || stride < w * 4 || offset + stride * h > len {
+                return None;
+            }
+            // SAFETY: smithay guarantees ptr..ptr+len is the mapped pool; bounds checked above.
+            #[allow(unsafe_code)]
+            let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
+            // Buffer pixels per logical pixel: from the viewport (fractional scaling), else the buffer scale.
+            let ratio = dst.map_or(f64::from(buffer_scale), |d| w as f64 / f64::from(d.w.max(1)));
+            let crop = Crop::new(geometry, ratio, w, h);
+            let rects: Vec<Rect> = damage
+                .iter()
+                .filter_map(|d| {
+                    let r = match d {
+                        Damage::Surface(r) => (
+                            f64::from(r.loc.x) * ratio,
+                            f64::from(r.loc.y) * ratio,
+                            f64::from(r.size.w) * ratio,
+                            f64::from(r.size.h) * ratio,
+                        ),
+                        Damage::Buffer(r) => (f64::from(r.loc.x), f64::from(r.loc.y), f64::from(r.size.w), f64::from(r.size.h)),
+                    };
+                    capture::damage_in_picture(r, crop)
+                })
+                .collect();
+            let prev = prev.as_ref().filter(|(_, c)| *c == crop).map(|(p, _)| p);
+            Some((capture::capture(pool, offset, stride, crop, prev, &rects), crop, ratio, rects))
+        })
+        .ok()
+        .flatten();
+        buffer.release();
+        let Some((pixels, crop, ratio, rects)) = captured else {
+            self.idle_frame(surface);
+            return;
+        };
+        match (window, popup) {
+            (Some(i), _) => {
+                let w = &mut self.windows[i];
+                w.origin = geometry.map_or((0, 0), |g| (g.0, g.1));
+                (w.base, w.crop, w.ratio) = (Some(pixels), Some(crop), ratio);
+                // Its frame callbacks fire on the host's FrameDone.
+                self.send_window(i, rects);
+            }
+            (None, Some(popup)) => {
+                let popup_geo = geometry.map_or((0, 0), |g| (g.0, g.1));
+                self.update_popup(popup, pixels, popup_geo);
+            }
+            _ => self.idle_frame(surface),
+        }
+    }
+}
+
+impl Bridge {
+    /// Fires a surface's frame callbacks soon, for commits that send nothing.
+    fn idle_frame(&mut self, surface: &WlSurface) {
+        if self.idle_frames.is_empty() {
+            let timer = self.handle.insert_source(Timer::from_duration(IDLE_FRAME), |_, _, bridge| {
+                for surface in std::mem::take(&mut bridge.idle_frames) {
+                    if surface.is_alive() {
+                        bridge.send_frames(&surface);
+                    }
+                }
+                TimeoutAction::Drop
+            });
+            if let Err(e) = timer {
+                warn!("frame timer: {e}");
+            }
+        }
+        if !self.idle_frames.contains(surface) {
+            self.idle_frames.push(surface.clone());
+        }
+    }
+}
+
+impl BufferHandler for Bridge {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl ShmHandler for Bridge {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl XdgShellHandler for Bridge {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|s| {
+            s.size = Some(INITIAL_SIZE.into());
+            s.states.set(xdg_toplevel::State::Activated);
+            // Tiled on every edge: the viewer decides the size, so apps fill it
+            // exactly (foot would otherwise snap to whole character cells).
+            for edge in [
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ] {
+                s.states.set(edge);
+            }
+        });
+        self.windows.push(Window { toplevel, ap: None, origin: (0, 0), base: None, crop: None, ratio: self.scale, sent: None });
+    }
+
+    fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
+        if let Some(i) = self.windows.iter().position(|w| w.toplevel == toplevel) {
+            let window = self.windows.remove(i);
+            self.layers.retain(|l| &l.toplevel != toplevel.wl_surface());
+            if let Some(ap) = window.ap {
+                info!(window = ap, "window closed");
+                if let Err(e) = self.conn.destroy_window(ap) {
+                    self.host_failed(e);
+                }
+            }
+        }
+    }
+
+    fn title_changed(&mut self, toplevel: ToplevelSurface) {
+        let Some(ap) = self.windows.iter().find(|w| w.toplevel == toplevel).and_then(|w| w.ap) else { return };
+        if let Err(e) = self.conn.set_title(ap, &Self::title(&toplevel)) {
+            self.host_failed(e);
+        }
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        // Keep popups inside their toplevel (flip, slide, resize): they're drawn
+        // into its picture, so anything outside would be lost.
+        let kind = PopupKind::Xdg(surface.clone());
+        let parent_offset = smithay::desktop::get_popup_toplevel_coords(&kind);
+        let window_size = smithay::desktop::find_popup_root_surface(&kind)
+            .ok()
+            .and_then(|root| self.windows.iter().find(|w| *w.toplevel.wl_surface() == root))
+            .and_then(|w| w.toplevel.current_state().size)
+            .unwrap_or_else(|| INITIAL_SIZE.into());
+        let target = smithay::utils::Rectangle::new((-parent_offset.x, -parent_offset.y).into(), window_size);
+        surface.with_pending_state(|s| s.geometry = positioner.get_unconstrained_geometry(target));
+        let _ = self.popups.track_popup(kind);
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        let Some(pos) = self.layers.iter().position(|l| l.popup == surface) else { return };
+        let layer = self.layers.remove(pos);
+        self.pointer_on_popup = false;
+        if let Some(i) = self.window_index(&layer.toplevel) {
+            self.send_window(i, layer_rect(&layer).into_iter().collect());
+        }
+    }
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        surface.with_pending_state(|s| {
+            s.geometry = positioner.get_geometry();
+            s.positioner = positioner;
+        });
+        surface.send_repositioned(token);
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+}
+
+/// Viewers draw window chrome (decision 5), so decorations are server-side.
+impl XdgDecorationHandler for Bridge {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.request_mode(toplevel, DecorationMode::ServerSide);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        toplevel.with_pending_state(|s| s.decoration_mode = Some(DecorationMode::ServerSide));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.request_mode(toplevel, DecorationMode::ServerSide);
+    }
+}
+
+impl SeatHandler for Bridge {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Bridge> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        set_data_device_focus(&self.display_handle, seat, client);
+    }
+}
+
+impl SelectionHandler for Bridge {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Bridge {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for Bridge {}
+impl ServerDndGrabHandler for Bridge {}
+impl OutputHandler for Bridge {}
+
+impl FractionalScaleHandler for Bridge {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.scale;
+        with_states(&surface, |states| with_fractional_scale(states, |fs| fs.set_preferred_scale(scale)));
+    }
+}
+
+delegate_compositor!(Bridge);
+delegate_shm!(Bridge);
+delegate_xdg_shell!(Bridge);
+delegate_xdg_decoration!(Bridge);
+delegate_seat!(Bridge);
+delegate_data_device!(Bridge);
+delegate_output!(Bridge);
+delegate_viewporter!(Bridge);
+delegate_fractional_scale!(Bridge);

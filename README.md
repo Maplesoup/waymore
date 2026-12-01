@@ -5,15 +5,18 @@ Working name for a persistent, reattachable GUI session system written in Rust: 
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: **Stage 1, slice 1 (walking skeleton) done.** A native app draws a window through libap; the host keeps it, encodes it losslessly per viewer and sends it over QUIC; the reference viewer shows it as a native window and sends input back. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next slices: the Wayland bridge, accessibility trees and audio, the spike's transport and lossy-mode work, then the session records (`docs/plan.md`, Stage 1).
+Status: **Stage 1, slices 1 and 2 done.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; the host keeps them, encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: frames from apps and bridges in shared memory (whole-window commits at 4K cost 14 ms through the socket), then accessibility trees and audio, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
 
 ## Run it
 
 ```sh
-cargo run --bin pw-host                      # the host: apps on a Unix socket, viewers on QUIC (127.0.0.1:4433)
-cargo run -p pw-libap --example paint        # an app: drag to paint, keys 1-5 pick a colour, C clears
-cargo run --bin pw-viewer                    # a viewer: each remote window as a native window
+cargo run --release --bin pw-host                      # the host: apps on a Unix socket, viewers on QUIC (127.0.0.1:4433)
+cargo run --release --bin pw-bridge-wayland -- foot    # Wayland apps, through the bridge (any command after --)
+cargo run --release -p pw-libap --example paint        # or a native app: drag to paint, keys 1-5 pick a colour, C clears
+cargo run --release --bin pw-viewer                    # a viewer: each remote window as a native window
 ```
+
+The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. GPU buffers aren't offered yet, so GPU apps fall back to shared memory or fail (`chromium --disable-gpu` works).
 
 Quit the viewer and start it again: the app keeps running and the window comes back. Several viewers can attach at once.
 
@@ -24,6 +27,8 @@ For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and
 ```sh
 scripts/ci.sh            # format, clippy, tests, architecture rules, cargo-deny (and Kani if installed)
 cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-free gate alone
+cargo run --release --bin pw-probe                            # type into the first window, report input-to-picture latency
+cargo run --release -p pw-testkit --example bridge_cost       # what crossing the AP socket costs per commit
 ```
 
 ## Layout
@@ -32,12 +37,14 @@ cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-fr
 |---|---|---|
 | `proto/` | pure | AP and VP: the protobuf schema (`schema/*.proto`), generated wire types, idiomatic Rust types (`docs/design/schema-format.md`) |
 | `crates/frame` | pure | Pictures as shared bands of rows; the lossless delta (scroll zones, changed rows) both ends compute |
+| `crates/keymap` | pure | W3C key codes to and from Linux evdev codes |
 | `modules/windows`, `input`, `encode`, `session` | pure | Host modules. `session` is the host's core state machine: apps, viewers, frame flow, input routing |
 | `modules/session/shell` | shell | Runs the session core on tokio |
 | `sdk/viewer` | pure | Viewer SDK core: the session mirror and decoding |
 | `sdk/viewer/shell` | shell | Runs the viewer core on tokio |
 | `adapters/ap-socket`, `quic`, `codec-zstd`, `winit-window` | adapter | Unix-socket AP server, VP over quinn, zstd, native windows with winit and softbuffer |
 | `lib/ap` | library | libap, the app library (C ABI later in Stage 1) |
+| `bridges/wayland` | bridge | The Wayland bridge: a headless Smithay compositor in its own process, an AP client through libap |
 | `host/`, `viewers/reference-linux` | root | Composition roots: wiring only |
-| `testkit/` | testkit | Port fakes, fake app and viewer, deterministic simulation; contract and end-to-end tests |
+| `testkit/` | testkit | Port fakes, fake app and viewer, deterministic simulation; contract and end-to-end tests; `testkit/probe` (`pw-probe`), the latency probe |
 | `xtask/` | tool | `cargo xtask check-arch` |

@@ -131,6 +131,16 @@ impl Message for ViewerMessage {
     }
 
     fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+}
+
+impl ViewerMessage {
+    fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
             ViewerMessage::Hello { version, name } => Msg::Hello(w::Hello { version: *version, name: name.clone() }),
@@ -141,7 +151,7 @@ impl Message for ViewerMessage {
             }
             ViewerMessage::CloseWindow { window } => Msg::CloseWindow(w::CloseWindow { window: *window }),
         };
-        w::ViewerMessage { msg: Some(msg) }.encode_to_vec()
+        w::ViewerMessage { msg: Some(msg) }
     }
 }
 
@@ -161,6 +171,16 @@ impl Message for HostMessage {
     }
 
     fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+}
+
+impl HostMessage {
+    fn wire(&self) -> w::HostMessage {
         use w::host_message::Msg;
         let msg = match self {
             HostMessage::Welcome { version } => Msg::Welcome(w::Welcome { version: *version }),
@@ -171,7 +191,7 @@ impl Message for HostMessage {
             HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
             HostMessage::Frame(f) => Msg::Frame(f.to_wire()),
         };
-        w::HostMessage { msg: Some(msg) }.encode_to_vec()
+        w::HostMessage { msg: Some(msg) }
     }
 }
 
@@ -281,6 +301,19 @@ mod tests {
                 data: Bytes::from_static(b"xyz"),
             }),
         }));
+    }
+
+    #[test]
+    fn delimited_messages_deframe() {
+        let msgs = [ViewerMessage::FrameAck { window: 1, seq: 2 }, ViewerMessage::CloseWindow { window: 300 }];
+        let mut d = crate::Deframer::for_message::<ViewerMessage>();
+        for m in &msgs {
+            d.push(&m.encode_delimited());
+        }
+        for m in msgs {
+            assert_eq!(ViewerMessage::decode(d.next_message().unwrap().unwrap()).unwrap(), m);
+        }
+        assert_eq!(d.pending(), 0);
     }
 
     #[test]

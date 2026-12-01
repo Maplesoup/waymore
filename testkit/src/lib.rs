@@ -2,6 +2,7 @@
 //!
 //! - [`fakes`]: an in-memory fake for every session port.
 //! - [`FakeApp`] and [`FakeViewer`]: scripted ends of AP and VP.
+//! - [`latency`]: input-to-picture latency, as the probe (`pw-probe`) measures it.
 //! - [`sim`]: the session core, one fake app and fake viewers wired together
 //!   by links that a seeded random schedule drives, with input that can
 //!   arrive out of order and twice. Same seed, same run.
@@ -11,6 +12,7 @@
 //! real adapters.
 
 pub mod fakes;
+pub mod latency;
 pub mod sim;
 
 use bytes::Bytes;
