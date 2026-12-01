@@ -1,0 +1,27 @@
+[package]
+name = "pw-viewer-capi"
+description = "The viewer SDK's C ABI (include/pw_viewer.h): a viewer in any language, with the SDK's core, shell and QUIC transport behind it."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+pw-viewer-sdk.workspace = true
+pw-viewer-shell.workspace = true
+pw-proto.workspace = true
+pw-quic.workspace = true
+pw-fec-rs.workspace = true
+pw-codec-zstd.workspace = true
+pw-codec-ffmpeg.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cbindgen.workspace = true
+
+[lints]
+workspace = true

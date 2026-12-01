@@ -53,6 +53,9 @@ fn layer(rel: &str) -> Option<Layer> {
     let parts: Vec<&str> = rel.split('/').collect();
     Some(match parts.as_slice() {
         [.., "shell"] => Layer::Shell,
+        // The viewer SDK's C ABI composes the SDK with its adapters, as a
+        // viewer's root would.
+        ["sdk", "viewer", "capi"] => Layer::Root,
         ["proto"] | ["crates", _] | ["modules", _] | ["sdk", "viewer"] => Layer::Pure,
         ["adapters", _] => Layer::Adapter,
         ["lib", _] => Layer::Library,
@@ -208,6 +211,7 @@ mod tests {
         assert_eq!(layer("modules/session/shell"), Some(Layer::Shell));
         assert_eq!(layer("sdk/viewer"), Some(Layer::Pure));
         assert_eq!(layer("sdk/viewer/shell"), Some(Layer::Shell));
+        assert_eq!(layer("sdk/viewer/capi"), Some(Layer::Root));
         assert_eq!(layer("adapters/quic"), Some(Layer::Adapter));
         assert_eq!(layer("viewers/reference-linux"), Some(Layer::Root));
         assert_eq!(layer("bridges/wayland"), Some(Layer::Bridge));

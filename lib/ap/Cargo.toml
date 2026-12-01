@@ -1,16 +1,23 @@
 [package]
 name = "pw-libap"
-description = "libap: the library apps use to talk to the host (AP). Blocking, std only; the C ABI comes later in Stage 1."
+description = "libap: the library apps use to talk to the host (AP). Blocking, std only, with a C ABI (include/pw_ap.h)."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
 license.workspace = true
+
+[lib]
+# The Rust library, and the C ABI as shared and static libraries.
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 pw-proto.workspace = true
 rustix.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+cbindgen.workspace = true
 
 [lints]
 workspace = true

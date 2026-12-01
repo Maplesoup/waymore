@@ -56,6 +56,9 @@ use pw_proto::{
     ap::{self, AppMessage, Commit, HostMessage},
     common::PixelFormat,
 };
+/// The C ABI (`include/pw_ap.h`).
+pub mod capi;
+
 pub use pw_proto::{
     ap::{AUDIO_RATES, AudioStream, BufferId, LocalWindow as Window, NewWindow, Region, Source},
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},

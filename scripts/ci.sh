@@ -8,6 +8,19 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo xtask check-arch
+# The C ABIs: their headers compile as C11 and C++17 with every warning an
+# error, and the C examples build against the libraries (the headers are
+# checked current by the crates' tests).
+if command -v cc >/dev/null && command -v c++ >/dev/null; then
+    cargo build --locked -p pw-libap -p pw-viewer-capi
+    out=$(mktemp -d)
+    cc -std=c11 -Wall -Wextra -Werror -I lib/ap/include lib/ap/examples/hello.c target/debug/libpw_libap.a -lpthread -ldl -lm -o "$out/hello"
+    cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I sdk/viewer/capi/include sdk/viewer/capi/examples/tour.c target/debug/libpw_viewer_capi.so -o "$out/tour"
+    printf '#include "pw_ap.h"\n#include "pw_viewer.h"\nint main() { return 0; }\n' | c++ -std=c++17 -Wall -Werror -x c++ -fsyntax-only -I lib/ap/include -I sdk/viewer/capi/include -
+    rm -r "$out"
+else
+    echo "ci: no C compiler, skipping the C ABI checks" >&2
+fi
 if cargo deny --version >/dev/null 2>&1; then
     cargo deny --locked check
 else
