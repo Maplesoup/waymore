@@ -84,6 +84,11 @@ pub enum Codec {
     /// largest moving zone's shift from the previous frame, when the host
     /// tracked it (not for frames it never saw on the CPU).
     H264Delta { scroll: Option<i32>, ring: Ring },
+    /// One band of a lossy window's lossless refresh: a delta like
+    /// [`Codec::ZstdDelta`] against the last lossless frame, but only display
+    /// rows `first..=last` show it; every other row keeps the lossy picture
+    /// until a later band reaches it (see [`lossy::RefreshPlan`]).
+    ZstdRefresh { first: u32, last: u32 },
 }
 
 /// First input sequence number; 0 means "no input applied yet".
@@ -328,6 +333,12 @@ impl DatagramSender {
         due - now
     }
 
+    /// When everything booked into the pacer so far will have left.
+    pub fn idle_at(&self) -> Instant {
+        let now = Instant::now();
+        self.paced.lock().unwrap().next_free.map_or(now, |t| t.max(now))
+    }
+
     /// Records a frame train the viewer measured; the frame was handed to the
     /// transport when its pacer ran at `transport_rate` bytes per second.
     pub fn on_train(&self, datagrams: u16, bytes: u64, span: Duration, transport_rate: u64) {
@@ -532,6 +543,20 @@ impl Encoder {
     /// can come out bigger than a keyframe, so both are tried. Rows `frame`
     /// shares with `prev` aren't hashed again.
     pub fn encode(&mut self, frame: &Pixels, prev: Option<&Pixels>) -> Result<(Codec, Vec<u8>)> {
+        self.encode_with(frame, prev, true)
+    }
+
+    /// A delta against `prev`, even where a keyframe would be smaller: for a
+    /// band of a lossless refresh, whose other rows the viewer doesn't show.
+    pub fn encode_delta(&mut self, frame: &Pixels, prev: &Pixels) -> Result<Vec<u8>> {
+        ensure!(
+            (prev.width(), prev.height()) == (frame.width(), frame.height()) && self.prev_hashes.len() == frame.height() as usize,
+            "a delta needs the previous frame"
+        );
+        Ok(self.encode_with(frame, Some(prev), false)?.1)
+    }
+
+    fn encode_with(&mut self, frame: &Pixels, prev: Option<&Pixels>, allow_key: bool) -> Result<(Codec, Vec<u8>)> {
         let stride = frame.width() as usize * 4;
         let height = frame.height() as usize;
         ensure!(stride > 0 && height > 0, "empty frame");
@@ -581,7 +606,7 @@ impl Encoder {
                 delta.extend_from_slice(&self.zstd.compress(&self.scratch)?);
                 stats.compress = t.elapsed();
                 let changed: usize = layout.rows.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
-                let key = if changed > height / 2 {
+                let key = if allow_key && changed > height / 2 {
                     let t = std::time::Instant::now();
                     self.scratch.clear();
                     frame.pack_into(&mut self.scratch);
@@ -668,7 +693,7 @@ impl Decoder {
                 let n = zstd.decompress_to_buffer(payload, &mut self.current).context("zstd decompress")?;
                 ensure!(n == expected, "frame size mismatch");
             }
-            Codec::ZstdDelta { .. } => {
+            Codec::ZstdDelta { .. } | Codec::ZstdRefresh { .. } => {
                 ensure!(self.current.len() == expected, "delta without matching keyframe");
                 let (layout, rest) = postcard::take_from_bytes::<DeltaLayout>(payload).context("delta layout")?;
                 // Zones must tile the frame top to bottom; runs must be in order, inside it.

@@ -52,6 +52,10 @@ struct Args {
     /// With --probe: send wheel notches instead of keypresses (checks scroll prediction).
     #[arg(long)]
     probe_scroll: bool,
+    /// With --probe-scroll: pause this many milliseconds after each PageDown,
+    /// so the next scroll comes while a lossy window's refresh is going out.
+    #[arg(long, default_value_t = 0)]
+    probe_scroll_pause_ms: u64,
     /// Write the latest frame of each window as PPM into this directory (at most 1/s).
     #[arg(long)]
     dump: Option<PathBuf>,
@@ -123,6 +127,7 @@ fn main() -> Result<()> {
         probe_interval: Duration::from_millis(args.probe_interval_ms),
         probe_warmup: Duration::from_secs_f64(args.probe_warmup_secs),
         probe_scroll: args.probe_scroll,
+        probe_scroll_pause: Duration::from_millis(args.probe_scroll_pause_ms),
         probe_drag: args.probe_drag,
         resize: args.resize,
         send_keys: args.send_keys,

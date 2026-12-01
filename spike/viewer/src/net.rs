@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
 use bytes::Bytes;
 use spike_proto::{
@@ -113,6 +113,7 @@ pub struct Options {
     pub probe_warmup: Duration,
     /// Scripted wheel events instead of keypresses: check scroll prediction headless.
     pub probe_scroll: bool,
+    pub probe_scroll_pause: Duration,
     /// Scripted drags (a text selection) instead of keypresses: time pointer
     /// motion with a button held to the frame that shows it.
     pub probe_drag: bool,
@@ -476,7 +477,7 @@ async fn session(
             Some(count) if opts.probe_scroll => {
                 // After a quiet spell, like a reader who starts scrolling a while after attaching.
                 tokio::time::sleep(opts.probe_warmup).await;
-                run_scroll_probe(&shared, &input, count, opts.probe_interval).await
+                run_scroll_probe(&shared, &input, count, opts.probe_interval, opts.probe_scroll_pause).await
             }
             Some(count) if opts.probe_drag => run_drag_probe(&shared, &input, count, opts.probe_interval).await,
             Some(count) => run_probe(&shared, &input, count, opts.probe_interval, opts.probe_warmup).await,
@@ -699,25 +700,36 @@ fn rebuild(assembler: &mut fec::Assembler, datagram: &Bytes, shared: &Shared) ->
 struct WindowDecoder {
     zstd: Decoder,
     h264: Option<H264Decoder>,
-    /// An H.264 picture rotated back into display order.
-    unrung: Vec<u8>,
+    /// The last lossy picture in display order (rows rotated back from the
+    /// ring), with the bands of a lossless refresh drawn over it.
+    lossy: Vec<u8>,
 }
 
 impl WindowDecoder {
     fn decode(&mut self, header: &FrameHeader, payload: &[u8]) -> Result<&[u8]> {
         match header.codec {
             Codec::ZstdKey | Codec::ZstdDelta { .. } => self.zstd.decode(header, payload),
+            Codec::ZstdRefresh { first, last } => {
+                let lossless = self.zstd.decode(header, payload)?;
+                if self.lossy.len() != lossless.len() {
+                    // No lossy picture of this size to refresh: show it all.
+                    return Ok(lossless);
+                }
+                let stride = header.width as usize * 4;
+                let rows = first as usize * stride..(last as usize + 1) * stride;
+                ensure!(rows.end <= lossless.len(), "refresh band outside the frame");
+                self.lossy[rows.clone()].copy_from_slice(&lossless[rows]);
+                Ok(&self.lossy)
+            }
             Codec::H264Key { ring } | Codec::H264Delta { ring, .. } => {
                 // A keyframe starts a new stream (possibly at a new size): start a fresh decoder.
                 if header.codec.is_key() || self.h264.is_none() {
                     self.h264 = Some(H264Decoder::new()?);
                 }
                 let picture = self.h264.as_mut().unwrap().decode(payload, header.width, header.height)?;
-                if ring.len == 0 {
-                    return Ok(picture);
-                }
-                ring.unpack(picture, header.width as usize * 4, &mut self.unrung);
-                Ok(&self.unrung)
+                // Copied even without a ring: a refresh draws over it.
+                ring.unpack(picture, header.width as usize * 4, &mut self.lossy);
+                Ok(&self.lossy)
             }
         }
     }
@@ -829,6 +841,7 @@ fn check_attached(shared: &Shared, frame: Option<(&FrameHeader, Instant)>) {
 fn scroll_shift(codec: Codec) -> Option<i32> {
     match codec {
         Codec::ZstdDelta { scroll } => Some(scroll),
+        Codec::ZstdRefresh { .. } => Some(0),
         Codec::H264Delta { scroll, .. } => scroll,
         _ => None,
     }
@@ -915,7 +928,7 @@ async fn run_probe(shared: &Shared, input: &InputSender, count: u32, interval: D
 
 /// Sends `count` wheel notches (ten down, six up, ...) to the first window and
 /// reports how often scroll prediction would have been right.
-async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration) -> Result<()> {
+async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, interval: Duration, pause: Duration) -> Result<()> {
     let window = loop {
         let first = shared.windows.lock().unwrap().first().copied();
         if let Some(id) = first {
@@ -934,11 +947,15 @@ async fn run_scroll_probe(shared: &Shared, input: &InputSender, count: u32, inte
         let dy = if i % 16 < 10 { step } else { -step };
         let seq = input.send_timed(window, ViewerMsg::Scroll { window, dx: 0.0, dy });
         shared.scroll_probe.lock().unwrap().wheel(seq, dy);
+        if !pause.is_zero() && i % 24 == 0 && i > 0 {
+            info!(input_seq = seq, "scroll after a pause");
+        }
         // Now and then a jump (PageDown), which replaces the whole screen.
         if i % 24 == 23 {
             const KEY_PAGEDOWN: u32 = 109;
             input.send(ViewerMsg::Key { window, evdev: KEY_PAGEDOWN, pressed: true });
             input.send(ViewerMsg::Key { window, evdev: KEY_PAGEDOWN, pressed: false });
+            tokio::time::sleep(pause).await;
         }
         // In bursts, like a wheel spin: the app merges some notches into one
         // frame, so steps come in different sizes.

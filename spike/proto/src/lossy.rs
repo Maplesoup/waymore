@@ -9,9 +9,12 @@
 //! behind what's already queued (at the delivery rate measured from frame
 //! trains, [`crate::rate`]) goes out as H.264 instead, and so does
 //! every frame after it until the window has been still for [`REFRESH_DELAY`].
-//! Then the last frame is sent again losslessly (a delta against the last
-//! lossless frame the viewer holds) and the window is lossless again. A path
-//! with no measured limit never goes lossy.
+//! Then the last frame is sent again losslessly, in bands of rows sized to
+//! cross the path in [`REFRESH_DRAIN`] each ([`RefreshPlan`]), and once the
+//! last band is out the window is lossless again. A new frame during the
+//! refresh waits for one band, not the whole refresh, and goes lossy (the
+//! refresh starts over once the window is still again). A path with no
+//! measured limit never goes lossy.
 //!
 //! Hardware encoders search a short way for motion (this machine's VCN about
 //! 32 rows), so a 300-row scroll costs a P-frame nearly the size of a keyframe.
@@ -21,6 +24,7 @@
 
 use std::{
     collections::VecDeque,
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -38,6 +42,10 @@ pub const MAX_LOSSLESS_DRAIN: Duration = Duration::from_millis(100);
 pub const REFRESH_DELAY: Duration = Duration::from_millis(250);
 /// A lossy frame should cross the path in about this.
 pub const LOSSY_DRAIN: Duration = Duration::from_millis(16);
+/// Each band of a lossless refresh should cross the path in about this: a
+/// frame that comes during the refresh waits for at most one band (sent
+/// whole, a 4K refresh held a scroll back up to ~150 ms at 20 Mbit/s).
+pub const REFRESH_DRAIN: Duration = Duration::from_millis(16);
 /// A keyframe may take longer.
 pub const KEY_DRAIN: Duration = Duration::from_millis(50);
 /// The most the QP is raised over the configured QP.
@@ -49,6 +57,9 @@ const QP_PER_HALVING: f64 = 10.0;
 /// a 4K browser page, and rows brought in by a scroll. Learned per window after.
 const KEY_BYTES_PER_PIXEL: f64 = 0.04;
 const ROW_BYTES_PER_PIXEL: f64 = 0.04;
+/// Starting guess at the lossless codec's bytes per coded pixel (300 new rows
+/// of a 3804-wide browser page took 126 KB). Learned per window after.
+const LOSSLESS_BYTES_PER_PIXEL: f64 = 0.1;
 
 /// Where a window's rows sit in its lossy picture: rows `first..first+len`
 /// form a ring rotated by `offset`; all others are in place. Any ring decodes
@@ -176,6 +187,11 @@ impl Motion {
     pub fn reset(&mut self) {
         self.prev = None;
     }
+
+    /// Row hashes of the last frame tracked or remembered.
+    pub fn hashes(&self) -> &[u64] {
+        &self.hashes
+    }
 }
 
 /// The largest zone that moved.
@@ -241,6 +257,101 @@ impl RateControl {
     }
 }
 
+/// How the lossless frame the viewer holds becomes the refresh's target:
+/// where each target row's content is in that frame once its scroll zone has
+/// moved, and which rows have content it doesn't hold at all (the only rows
+/// that cost bytes).
+///
+/// A refresh goes out as bands of rows, each a delta against the previous
+/// band's frame ([`RefreshPlan::compose`]). The first band's frame also moves
+/// every zone by its scroll, so the bands after it see no motion and can go in
+/// any order; the viewer shows each band's rows and keeps the lossy picture
+/// for the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshPlan {
+    /// Per row: the lossless frame's row its content comes from, None where a
+    /// scroll uncovered it.
+    pub sources: Vec<Option<usize>>,
+    /// Per row: its content isn't its source's, so a band must code it.
+    pub coded: Vec<bool>,
+}
+
+impl RefreshPlan {
+    /// From the row hashes of the target and of the lossless frame (same height).
+    pub fn new(target: &[u64], lossless: &[u64]) -> Self {
+        let height = target.len();
+        assert_eq!(height, lossless.len(), "a refresh plan needs frames of one size");
+        let zones = plan_zones(target, lossless, detect_scroll(target, lossless));
+        let mut sources = Vec::with_capacity(height);
+        for z in &zones {
+            sources.extend((z.first as usize..=z.last as usize).map(|y| zone_source(y, z.shift, height)));
+        }
+        let coded = sources.iter().enumerate().map(|(y, s)| s.is_none_or(|s| target[y] != lossless[s])).collect();
+        Self { sources, coded }
+    }
+
+    /// The frame a band sends: the target's rows in `band`, and elsewhere the
+    /// lossless frame's rows where the plan moves them (uncovered rows blank,
+    /// so the delta codes them as nothing). Unmoved bands of rows are shared
+    /// with `lossless`.
+    pub fn compose(&self, lossless: &Pixels, target: &Pixels, band: Range<usize>) -> Pixels {
+        let moved = |y: usize| band.contains(&y) || self.sources[y] != Some(y);
+        Pixels::update(Some(lossless), target.width(), target.height(), |first, last| (first..=last).any(moved), |y, row| {
+            if band.contains(&y) {
+                row.copy_from_slice(target.row(y));
+            } else {
+                match self.sources[y] {
+                    Some(s) => row.copy_from_slice(lossless.row(s)),
+                    None => row.fill(0),
+                }
+            }
+        })
+    }
+}
+
+/// Sizes the bands of a lossless refresh to cross the path in about
+/// [`REFRESH_DRAIN`], from a prediction of bytes per coded pixel learned from
+/// the bands before.
+#[derive(Debug, Clone)]
+pub struct RefreshBands {
+    bpp: f64,
+}
+
+impl Default for RefreshBands {
+    fn default() -> Self {
+        Self { bpp: LOSSLESS_BYTES_PER_PIXEL }
+    }
+}
+
+impl RefreshBands {
+    /// Where the band starting at row `start` ends (exclusive): before the
+    /// first coded row that would take it past the budget, but with at least
+    /// one coded row (rows with nothing to code ride along free). Without a
+    /// measured rate, every row left.
+    pub fn end(&self, start: usize, coded: &[bool], width: u32, rate: Option<u64>) -> usize {
+        let Some(rate) = rate else { return coded.len() };
+        let budget = rate as f64 * REFRESH_DRAIN.as_secs_f64();
+        let row_bytes = self.bpp * width as f64;
+        let mut bytes = 0.0;
+        for (y, _) in coded.iter().enumerate().skip(start).filter(|(_, c)| **c) {
+            if bytes > 0.0 && bytes + row_bytes > budget {
+                return y;
+            }
+            bytes += row_bytes;
+        }
+        coded.len()
+    }
+
+    /// A band coding `coded_rows` rows `width` wide came out at `bytes`.
+    pub fn update(&mut self, coded_rows: usize, width: u32, bytes: usize) {
+        let pixels = coded_rows as u64 * u64::from(width);
+        if pixels < 16 * 1024 {
+            return;
+        }
+        self.bpp = 0.5 * self.bpp + 0.5 * bytes as f64 / pixels as f64;
+    }
+}
+
 /// What the host knows about the path as it encodes a frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PathNow {
@@ -278,10 +389,13 @@ impl Lateness {
     }
 }
 
-/// Whether a window is lossless or lossy, and when its refresh is due.
+/// Whether a window is lossless or lossy, when its refresh's next band is
+/// due, and how far the refresh has got.
 #[derive(Debug, Clone, Default)]
 pub struct CodecPolicy {
     refresh_at: Option<Instant>,
+    /// Rows above this have been refreshed.
+    refreshed: usize,
 }
 
 impl CodecPolicy {
@@ -299,15 +413,35 @@ impl CodecPolicy {
 
     pub fn sent_lossless(&mut self) {
         self.refresh_at = None;
+        self.refreshed = 0;
     }
 
+    /// A lossy frame went out: the refresh (re)starts from the top once the
+    /// window has been still for [`REFRESH_DELAY`].
     pub fn sent_lossy(&mut self, now: Instant) {
         self.refresh_at = Some(now + REFRESH_DELAY);
+        self.refreshed = 0;
     }
 
-    /// When the window's lossless refresh is due, while it's lossy.
+    /// A refresh band ending at row `end` of `height` went out: the next band
+    /// is due at once (the caller paces it), or the window is lossless again.
+    pub fn sent_band(&mut self, end: usize, height: usize, now: Instant) {
+        if end >= height {
+            self.sent_lossless();
+        } else {
+            self.refreshed = end;
+            self.refresh_at = Some(now);
+        }
+    }
+
+    /// When the next band of the window's lossless refresh is due, while it's lossy.
     pub fn refresh_at(&self) -> Option<Instant> {
         self.refresh_at
+    }
+
+    /// The row the next refresh band starts at.
+    pub fn refreshed(&self) -> usize {
+        self.refreshed
     }
 }
 
@@ -445,5 +579,89 @@ mod tests {
         assert_eq!(policy.refresh_at(), Some(now + REFRESH_DELAY));
         policy.sent_lossless();
         assert!(!policy.lossy());
+    }
+
+    #[test]
+    fn a_refresh_goes_band_by_band_and_a_lossy_frame_restarts_it() {
+        let mut policy = CodecPolicy::default();
+        let now = Instant::now();
+        policy.sent_lossy(now);
+        policy.sent_band(36, 40, now);
+        assert_eq!((policy.refreshed(), policy.refresh_at()), (36, Some(now)));
+        policy.sent_lossy(now);
+        assert_eq!((policy.refreshed(), policy.refresh_at()), (0, Some(now + REFRESH_DELAY)));
+        policy.sent_band(36, 40, now);
+        policy.sent_band(40, 40, now);
+        assert!(!policy.lossy());
+        assert_eq!(policy.refreshed(), 0);
+    }
+
+    /// A 40-row page under a toolbar row, scrolled up 5 rows (5 new rows at
+    /// the bottom), with one row changed.
+    fn scrolled_page() -> (Vec<u8>, Vec<u8>) {
+        let before: Vec<u8> = (1..=40).collect();
+        let mut after = vec![before[0]];
+        after.extend(&before[6..]);
+        after.extend(100..105);
+        after[10] = 200;
+        (before, after)
+    }
+
+    #[test]
+    fn a_refresh_plan_codes_only_rows_the_lossless_frame_lacks() {
+        let (before, after) = scrolled_page();
+        let hashes = |rows: &[u8]| -> Vec<u64> {
+            let f = frame(rows);
+            (0..rows.len()).map(|y| row_hash(f.row(y))).collect()
+        };
+        let plan = RefreshPlan::new(&hashes(&after), &hashes(&before));
+        assert_eq!(plan.sources[0], Some(0));
+        assert_eq!(plan.sources[1], Some(6));
+        assert_eq!(plan.sources[34], Some(39));
+        assert_eq!(plan.sources[35], None);
+        let coded: Vec<usize> = (0..40).filter(|&y| plan.coded[y]).collect();
+        assert_eq!(coded, [10, 35, 36, 37, 38, 39]);
+        // 0.2 bytes a coded row at 2 pixels wide: two rows fit a band at 30 B/s.
+        let bands = RefreshBands::default();
+        assert_eq!(bands.end(0, &plan.coded, 2, Some(30)), 36);
+        assert_eq!(bands.end(36, &plan.coded, 2, Some(30)), 38);
+        assert_eq!(bands.end(38, &plan.coded, 2, Some(30)), 40);
+        assert_eq!(bands.end(0, &plan.coded, 2, None), 40);
+    }
+
+    #[test]
+    fn a_refresh_in_bands_rebuilds_the_target_losslessly() {
+        let (before, after) = scrolled_page();
+        let (lossless, target) = (frame(&before), frame(&after));
+        let (mut encoder, mut decoder) = (crate::Encoder::new(1).unwrap(), crate::Decoder::default());
+        let header = |seq, codec, len: usize| crate::FrameHeader {
+            window: 1,
+            seq,
+            width: 2,
+            height: 40,
+            codec,
+            encode_us: 0,
+            input_seq: 0,
+            payload_len: len as u32,
+        };
+        let (codec, key) = encoder.encode(&lossless, None).unwrap();
+        decoder.decode(&header(0, codec, key.len()), &key).unwrap();
+        let target_hashes: Vec<u64> = (0..40).map(|y| row_hash(target.row(y))).collect();
+        // What the viewer shows: a lossy picture (here all wrong) until bands replace it.
+        let mut shown = vec![7u8; 40 * 8];
+        let (mut prev, mut start, mut seq) = (lossless, 0, 1);
+        while start < 40 {
+            let plan = RefreshPlan::new(&target_hashes, encoder.row_hashes());
+            let end = RefreshBands::default().end(start, &plan.coded, 2, Some(30));
+            let band = plan.compose(&prev, &target, start..end);
+            let payload = encoder.encode_delta(&band, &prev).unwrap();
+            let codec = crate::Codec::ZstdRefresh { first: start as u32, last: end as u32 - 1 };
+            let decoded = decoder.decode(&header(seq, codec, payload.len()), &payload).unwrap();
+            assert_eq!(decoded, band.to_packed(), "the viewer's lossless frame follows the host's");
+            shown[start * 8..end * 8].copy_from_slice(&decoded[start * 8..end * 8]);
+            (prev, start, seq) = (band, end, seq + 1);
+        }
+        assert_eq!(seq, 4, "three bands");
+        assert_eq!(shown, target.to_packed());
     }
 }

@@ -16,9 +16,9 @@ use smithay::reexports::calloop::channel::Sender as LoopSender;
 use bytes::Bytes;
 use spike_proto::{
     fec,
-    lossy::{CodecPolicy, Lateness, Motion, PathNow, RateControl},
+    lossy::{CodecPolicy, Lateness, Motion, PathNow, RateControl, RefreshBands, RefreshPlan},
     Codec, Ring, Congestion, DatagramSender, Encoder, FIRST_INPUT_SEQ, Feedback, FrameHeader, HostMsg, InputEnvelope, Pixels, Reorder, SERVER_NAME, ViewerMsg,
-    WindowId, from_datagram, read_msg, write_frame, write_msg,
+    WindowId, from_datagram, read_msg, row_hash, write_frame, write_msg,
 };
 use spike_video::{EncoderOptions, H264Encoder};
 use tokio::sync::{mpsc, watch};
@@ -478,7 +478,9 @@ async fn stream_window(
         let room = !config.backpressure || unacked.is_empty() || in_flight as u64 <= limit;
         let timeout = conn.rtt() * 2 + Duration::from_millis(50);
         let next_timeout = unacked.iter().filter(|s| s.payload.is_some()).map(|s| s.at + timeout).min();
-        let refresh_at = encoder.refresh_at();
+        // A refresh band waits for the pacer to empty, so a new frame never
+        // queues behind more than one band.
+        let refresh_at = encoder.refresh_at().map(|at| fast_path.as_ref().map_or(at, |f| at.max(f.idle_at().into_std())));
         // A new frame goes before a refresh of the old one.
         let next = tokio::select! {
             biased;
@@ -536,7 +538,8 @@ async fn stream_window(
             }
             _ = tokio::time::sleep_until(refresh_at.unwrap_or_else(Instant::now).into()), if room && refresh_at.is_some() => {
                 let started = Instant::now();
-                tokio::task::block_in_place(|| encoder.refresh(id))?.map(|(raw, codec, payload)| (raw, codec, payload, started))
+                let rate = fast_path.as_ref().and_then(|f| f.rate());
+                tokio::task::block_in_place(|| encoder.refresh(id, rate, started))?.map(|(raw, codec, payload)| (raw, codec, payload, started))
             }
         };
         let Some((raw, codec, payload, started)) = next else { continue };
@@ -633,8 +636,9 @@ impl Drop for EncoderLease {
 struct WindowEncoder {
     zstd: Option<ZstdState>,
     h264: Option<H264State>,
-    /// With both: whether the window is lossy, and when its lossless refresh is due.
+    /// With both: whether the window is lossy, and how its lossless refresh is going.
     policy: CodecPolicy,
+    bands: RefreshBands,
 }
 
 impl WindowEncoder {
@@ -646,7 +650,7 @@ impl WindowEncoder {
             VideoCodec::Zstd => (Some(zstd()?), None),
             VideoCodec::H264 => (None, Some(h264())),
         };
-        Ok(Self { zstd, h264, policy: CodecPolicy::default() })
+        Ok(Self { zstd, h264, policy: CodecPolicy::default(), bands: RefreshBands::default() })
     }
 
     fn restart(&mut self) {
@@ -690,27 +694,56 @@ impl WindowEncoder {
         Ok(out)
     }
 
-    /// When a lossy window's lossless refresh is due.
+    /// When the next band of a lossy window's lossless refresh is due.
     fn refresh_at(&self) -> Option<Instant> {
         self.policy.refresh_at()
     }
 
-    /// The last lossy frame again, losslessly: a delta against the last
-    /// lossless frame, which the viewer still holds.
-    fn refresh(&mut self, id: WindowId) -> Result<Option<(Arc<RawFrame>, Codec, Vec<u8>)>> {
+    /// The next band of the last lossy frame's lossless refresh, sized for a
+    /// path delivering `rate`: a delta against the last lossless frame, which
+    /// the viewer still holds, whose rows outside the band the viewer doesn't
+    /// show yet (`spike_proto::lossy::RefreshPlan`).
+    fn refresh(&mut self, id: WindowId, rate: Option<u64>, now: Instant) -> Result<Option<(Arc<RawFrame>, Codec, Vec<u8>)>> {
         let (Some(zstd), Some(h264)) = (&mut self.zstd, &mut self.h264) else { return Ok(None) };
-        self.policy.sent_lossless();
-        let Some(raw) = h264.last.clone() else { return Ok(None) };
-        let (codec, payload) = zstd.encode(id, &raw)?;
-        zstd.prev = Some(raw.clone());
-        h264.motion.remember(&raw.pixels, zstd.encoder.row_hashes());
-        info!(window = id, bytes = payload.len(), "lossless refresh");
-        // The viewer already shows this frame: nothing moved.
-        let codec = match codec {
-            Codec::ZstdDelta { .. } => Codec::ZstdDelta { scroll: 0 },
-            key => key,
+        let Some(target) = h264.last.clone().filter(|t| !t.pixels.is_empty()) else {
+            self.policy.sent_lossless();
+            return Ok(None);
         };
-        Ok(Some((raw, codec, payload)))
+        let (width, height) = (target.width, target.height as usize);
+        let prev = zstd.prev.clone().filter(|p| (p.width, p.height) == (target.width, target.height) && zstd.encoder.row_hashes().len() == height);
+        let Some(prev) = prev else {
+            // The viewer has no lossless frame of this size: send it whole.
+            let (codec, payload) = zstd.encode(id, &target)?;
+            zstd.prev = Some(target.clone());
+            self.policy.sent_lossless();
+            info!(window = id, bytes = payload.len(), "lossless refresh (whole)");
+            return Ok(Some((target, codec, payload)));
+        };
+        let computed;
+        let target_hashes = match h264.motion.hashes() {
+            h if h.len() == height => h,
+            _ => {
+                computed = (0..height).map(|y| row_hash(target.pixels.row(y))).collect::<Vec<_>>();
+                &computed
+            }
+        };
+        let plan = RefreshPlan::new(target_hashes, zstd.encoder.row_hashes());
+        let start = self.policy.refreshed();
+        let end = self.bands.end(start, &plan.coded, width, rate);
+        let coded = plan.coded[start..end].iter().filter(|&&c| c).count();
+        let band = plan.compose(&prev.pixels, &target.pixels, start..end);
+        let payload = zstd.encoder.encode_delta(&band, &prev.pixels)?;
+        self.bands.update(coded, width, payload.len());
+        self.policy.sent_band(end, height, now);
+        // The last band's frame is the target: keep the target itself, whose
+        // rows the next frames share.
+        let done = end >= height;
+        zstd.prev = Some(if done { target.clone() } else { Arc::new(RawFrame { pixels: band, gpu: None, ..*target }) });
+        tracing::debug!(window = id, start, end, coded, bytes = payload.len(), "lossless refresh band");
+        if done {
+            info!(window = id, "lossless refresh done");
+        }
+        Ok(Some((target, Codec::ZstdRefresh { first: start as u32, last: end as u32 - 1 }, payload)))
     }
 }
 
