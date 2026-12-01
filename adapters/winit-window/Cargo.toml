@@ -1,0 +1,18 @@
+[package]
+name = "pw-winit-window"
+description = "Adapter: shows remote windows as native windows with winit and softbuffer (pw_viewer_sdk::Presenter), and turns user input into UI events."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-viewer-sdk.workspace = true
+softbuffer.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

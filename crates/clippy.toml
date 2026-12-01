@@ -1,0 +1,27 @@
+# Module cores and shared pure crates are sans-IO and deterministic (CLAUDE.md
+# rule 8): time, randomness, configuration and I/O come in as values. The same
+# file is in proto/, crates/ and sdk/viewer/; shells have their own clippy.toml.
+disallowed-types = [
+    { path = "std::time::Instant", reason = "cores take the time as a value" },
+    { path = "std::time::SystemTime", reason = "cores take the time as a value" },
+    { path = "std::collections::HashMap", reason = "iteration order is random; use BTreeMap so runs replay" },
+    { path = "std::collections::HashSet", reason = "iteration order is random; use BTreeSet so runs replay" },
+    { path = "std::fs::File", reason = "no I/O in cores" },
+    { path = "std::net::TcpStream", reason = "no I/O in cores" },
+    { path = "std::net::TcpListener", reason = "no I/O in cores" },
+    { path = "std::net::UdpSocket", reason = "no I/O in cores" },
+    { path = "std::thread::JoinHandle", reason = "no threads in cores" },
+]
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "cores take the time as a value" },
+    { path = "std::time::SystemTime::now", reason = "cores take the time as a value" },
+    { path = "std::thread::spawn", reason = "no threads in cores" },
+    { path = "std::thread::sleep", reason = "no blocking in cores" },
+    { path = "std::env::var", reason = "configuration comes in as values" },
+    { path = "std::env::var_os", reason = "configuration comes in as values" },
+    { path = "std::fs::read", reason = "no I/O in cores" },
+    { path = "std::fs::read_to_string", reason = "no I/O in cores" },
+    { path = "std::fs::write", reason = "no I/O in cores" },
+    { path = "std::fs::create_dir_all", reason = "no I/O in cores" },
+    { path = "std::fs::remove_file", reason = "no I/O in cores" },
+]

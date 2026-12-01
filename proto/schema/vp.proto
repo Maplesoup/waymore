@@ -1,0 +1,148 @@
+// The viewer protocol (VP): what viewers speak to the host, locally or over
+// the network.
+//
+// Over QUIC, the viewer opens one bidirectional stream for everything except
+// frames; the host sends each window's frames on its own unidirectional
+// stream. Messages are length-delimited (a varint length, then the message).
+syntax = "proto3";
+
+package vp.v0;
+
+import "common.proto";
+
+// Viewer -> host. The first message is Hello; the host answers Welcome or closes.
+message ViewerMessage {
+  oneof msg {
+    Hello hello = 1;
+    Input input = 2;
+    FrameAck frame_ack = 3;
+    ResizeWindow resize_window = 4;
+    CloseWindow close_window = 5;
+  }
+}
+
+message Hello {
+  // The protocol draft the viewer speaks (see common.proto).
+  uint32 version = 1;
+  // A name for the viewer device, for display.
+  string name = 2;
+}
+
+// Numbered by the viewer from 1 in the order events happened. The host
+// applies each exactly once, in order, whatever order they arrive in.
+message Input {
+  uint64 seq = 1;
+  uint64 window = 2;
+  common.v0.InputEvent event = 3;
+}
+
+// Every frame of `window` up to and including `seq` has been decoded. The
+// host keeps only a few frames unacknowledged per window and skips frames at
+// the source instead of queueing them.
+message FrameAck {
+  uint64 window = 1;
+  uint64 seq = 2;
+}
+
+// The viewer's window for `window` is now this logical size.
+message ResizeWindow {
+  uint64 window = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+// The user asked to close the window (the app decides).
+message CloseWindow {
+  uint64 window = 1;
+}
+
+// Host -> viewer.
+message HostMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    WindowAdded window_added = 2;
+    WindowRemoved window_removed = 3;
+    WindowTitle window_title = 4;
+    Frame frame = 5;
+  }
+}
+
+message Welcome {
+  uint32 version = 1;
+}
+
+// Window ids are the host's, the same for every viewer. They increase and are
+// never reused, so a frame for an id at or below the highest announced that
+// isn't open belongs to a removed window, and one above it to a window whose
+// announcement hasn't arrived yet (frames travel on other streams).
+message WindowAdded {
+  uint64 window = 1;
+  string title = 2;
+  // Logical size.
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message WindowRemoved {
+  uint64 window = 1;
+}
+
+message WindowTitle {
+  uint64 window = 1;
+  string title = 2;
+}
+
+// A window's picture: `width` x `height` buffer pixels at `scale`. `seq`
+// counts each window's frames from 1 for each viewer connection; a viewer
+// must decode them in order.
+message Frame {
+  uint64 window = 1;
+  uint64 seq = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  double scale = 5;
+  common.v0.PixelFormat format = 6;
+  // The last of this viewer's Input the app had applied when it drew this
+  // (0: none yet).
+  uint64 input_seq = 7;
+  oneof update {
+    Keyframe keyframe = 8;
+    Delta delta = 9;
+  }
+}
+
+// The whole picture.
+message Keyframe {
+  Compression compression = 1;
+  bytes pixels = 2;
+}
+
+// The picture as a change to the previous frame. Zones tile the frame top to
+// bottom; rows of a zone take their reference from the previous frame `shift`
+// rows further down (up if negative), or zeros where that falls outside it.
+// Rows in `rows` are XORed with their reference; the payload holds them in
+// order, packed. Every other row equals its reference.
+message Delta {
+  repeated Zone zones = 1;
+  repeated RowRun rows = 2;
+  Compression compression = 3;
+  bytes data = 4;
+}
+
+message Zone {
+  uint32 first = 1;
+  uint32 last = 2;
+  sint32 shift = 3;
+}
+
+// Rows first..=last, ascending and not overlapping.
+message RowRun {
+  uint32 first = 1;
+  uint32 last = 2;
+}
+
+enum Compression {
+  COMPRESSION_UNSPECIFIED = 0;
+  COMPRESSION_NONE = 1;
+  COMPRESSION_ZSTD = 2;
+}

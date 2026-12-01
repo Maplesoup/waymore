@@ -1,0 +1,20 @@
+[package]
+name = "pw-windows"
+description = "Host module: the window model (every app's windows, titles, sizes and latest pictures). Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-frame.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+
+[lints]
+workspace = true

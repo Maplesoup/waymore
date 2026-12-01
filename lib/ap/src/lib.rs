@@ -1,0 +1,254 @@
+//! libap: how an app talks to the host.
+//!
+//! ```no_run
+//! let mut conn = pw_libap::Connection::connect("org.example.Hello")?;
+//! let window = conn.create_window("Hello", 320, 200)?;
+//! let pixels = vec![0xff; 320 * 200 * 4];
+//! conn.commit(window, 320, 200, 1.0, &pixels, &[], 0)?;
+//! loop {
+//!     match conn.next_event() {
+//!         pw_libap::Event::CloseRequested { .. } | pw_libap::Event::Disconnected => break,
+//!         _ => {}
+//!     }
+//! }
+//! # Ok::<(), pw_libap::Error>(())
+//! ```
+//!
+//! The connection is a Unix socket found through `$POST_WAYLAND_SOCKET`, else
+//! `$XDG_RUNTIME_DIR/post-wayland/host.sock`; the app never sees it in the
+//! protocol. A reader thread turns host messages into [`Event`]s.
+
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use pw_proto::{
+    Deframer, Message, VERSION,
+    ap::{self, AppMessage, Commit, HostMessage, Region},
+    common::PixelFormat,
+};
+pub use pw_proto::{
+    ap::LocalWindow as Window,
+    common::{InputEvent, Key, Modifiers},
+};
+
+/// How long [`Connection::connect`] waits for the host's Welcome.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no host socket: set POST_WAYLAND_SOCKET or XDG_RUNTIME_DIR")]
+    NoSocket,
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the host refused the connection or didn't answer")]
+    Refused,
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+
+/// Something the host told the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A viewer resized the window: draw at this logical size and scale.
+    Configure { window: Window, width: u32, height: u32, scale: f64 },
+    /// The window's latest commit was taken: a good time to draw the next.
+    FrameDone { window: Window },
+    /// Input for the window. Report the last serial applied in each commit.
+    Input { window: Window, serial: u64, event: InputEvent },
+    /// A viewer asked to close the window.
+    CloseRequested { window: Window },
+    /// The host went away.
+    Disconnected,
+}
+
+/// A rectangle of a window's buffer, in buffer pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    /// The smallest rectangle holding both.
+    pub fn union(self, other: Rect) -> Rect {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Rect { x, y, width: right - x, height: bottom - y }
+    }
+
+    /// The part inside a `width`×`height` buffer (None if nothing is).
+    pub fn clip(self, width: u32, height: u32) -> Option<Rect> {
+        let (right, bottom) = ((self.x + self.width).min(width), (self.y + self.height).min(height));
+        (self.x < right && self.y < bottom).then(|| Rect { x: self.x, y: self.y, width: right - self.x, height: bottom - self.y })
+    }
+}
+
+/// A connection to the host.
+pub struct Connection {
+    stream: UnixStream,
+    events: mpsc::Receiver<Event>,
+    last_window: Window,
+}
+
+impl Connection {
+    /// Connects to the host's default socket as `app_id`.
+    pub fn connect(app_id: &str) -> Result<Self, Error> {
+        Self::connect_to(&default_socket_path().ok_or(Error::NoSocket)?, app_id)
+    }
+
+    /// Connects to the host's socket at `path` as `app_id`.
+    pub fn connect_to(path: &Path, app_id: &str) -> Result<Self, Error> {
+        let mut stream = UnixStream::connect(path)?;
+        stream.write_all(&AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited())?;
+        let (welcome_tx, welcome_rx) = mpsc::channel();
+        let (events_tx, events) = mpsc::channel();
+        let reader = stream.try_clone()?;
+        thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, events_tx))?;
+        match welcome_rx.recv_timeout(CONNECT_TIMEOUT) {
+            Ok(VERSION) => Ok(Self { stream, events, last_window: 0 }),
+            _ => Err(Error::Refused),
+        }
+    }
+
+    /// Opens a window of the given logical size; draw it with [`Connection::commit`].
+    pub fn create_window(&mut self, title: &str, width: u32, height: u32) -> Result<Window, Error> {
+        self.last_window += 1;
+        let window = self.last_window;
+        self.send(&AppMessage::CreateWindow { window, title: title.to_string(), width, height })?;
+        Ok(window)
+    }
+
+    pub fn set_title(&mut self, window: Window, title: &str) -> Result<(), Error> {
+        self.send(&AppMessage::SetTitle { window, title: title.to_string() })
+    }
+
+    /// Shows `pixels` (packed BGRX, `width`×`height`) in the window, sending
+    /// only the `damage` rectangles (all of it if empty, or if the size
+    /// changed since the last commit, which the host requires).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit(
+        &mut self,
+        window: Window,
+        width: u32,
+        height: u32,
+        scale: f64,
+        pixels: &[u8],
+        damage: &[Rect],
+        input_serial: u64,
+    ) -> Result<(), Error> {
+        let stride = width as usize * 4;
+        if pixels.len() != stride * height as usize {
+            return Err(Error::Invalid("pixels aren't width x height x 4 bytes"));
+        }
+        let full = [Rect { x: 0, y: 0, width, height }];
+        let damage = if damage.is_empty() { &full[..] } else { damage };
+        let regions = damage
+            .iter()
+            .filter_map(|r| r.clip(width, height))
+            .map(|r| {
+                let mut out = Vec::with_capacity(r.width as usize * r.height as usize * 4);
+                for y in r.y..r.y + r.height {
+                    let row = &pixels[y as usize * stride..][..stride];
+                    out.extend_from_slice(&row[r.x as usize * 4..(r.x + r.width) as usize * 4]);
+                }
+                Region { x: r.x, y: r.y, width: r.width, height: r.height, pixels: Bytes::from(out) }
+            })
+            .collect();
+        self.send(&AppMessage::Commit(Commit { window, width, height, scale, format: PixelFormat::Bgrx8888, regions, input_serial }))
+    }
+
+    pub fn destroy_window(&mut self, window: Window) -> Result<(), Error> {
+        self.send(&AppMessage::DestroyWindow { window })
+    }
+
+    /// Waits for the next event.
+    pub fn next_event(&self) -> Event {
+        self.events.recv().unwrap_or(Event::Disconnected)
+    }
+
+    /// The next event if one is waiting.
+    pub fn poll_event(&self) -> Option<Event> {
+        match self.events.try_recv() {
+            Ok(e) => Some(e),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Event::Disconnected),
+        }
+    }
+
+    /// Waits up to `timeout` for the next event.
+    pub fn wait_event(&self, timeout: Duration) -> Option<Event> {
+        match self.events.recv_timeout(timeout) {
+            Ok(e) => Some(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Event::Disconnected),
+        }
+    }
+
+    fn send(&mut self, msg: &AppMessage) -> Result<(), Error> {
+        Ok(self.stream.write_all(&msg.encode_delimited())?)
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Where the host listens: `$POST_WAYLAND_SOCKET`, else
+/// `$XDG_RUNTIME_DIR/post-wayland/host.sock`.
+pub fn default_socket_path() -> Option<PathBuf> {
+    std::env::var_os("POST_WAYLAND_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(|d| Path::new(&d).join("post-wayland").join("host.sock")))
+}
+
+fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, events: mpsc::Sender<Event>) {
+    let mut deframer = Deframer::for_message::<HostMessage>();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        deframer.push(&buf[..n]);
+        loop {
+            let msg = match deframer.next_message() {
+                Ok(Some(bytes)) => match HostMessage::decode(bytes) {
+                    Ok(msg) => msg,
+                    Err(_) => return finish(&events),
+                },
+                Ok(None) => break,
+                Err(_) => return finish(&events),
+            };
+            let event = match msg {
+                HostMessage::Welcome { version } => {
+                    let _ = welcome.send(version);
+                    continue;
+                }
+                ap::HostMessage::Configure { window, width, height, scale } => Event::Configure { window, width, height, scale },
+                ap::HostMessage::FrameDone { window } => Event::FrameDone { window },
+                ap::HostMessage::Input { window, serial, event } => Event::Input { window, serial, event },
+                ap::HostMessage::CloseRequested { window } => Event::CloseRequested { window },
+            };
+            if events.send(event).is_err() {
+                return;
+            }
+        }
+    }
+    finish(&events);
+}
+
+fn finish(events: &mpsc::Sender<Event>) {
+    let _ = events.send(Event::Disconnected);
+}

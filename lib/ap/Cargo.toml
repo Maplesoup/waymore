@@ -1,0 +1,15 @@
+[package]
+name = "pw-libap"
+description = "libap: the library apps use to talk to the host (AP). Blocking, std only; the C ABI comes later in Stage 1."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

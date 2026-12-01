@@ -1,0 +1,26 @@
+[package]
+name = "pw-viewer-linux"
+description = "Reference windowed viewer for Linux: composition root wiring the viewer SDK to QUIC, zstd and winit. No logic."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pw-viewer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pw-codec-zstd.workspace = true
+pw-quic.workspace = true
+pw-viewer-sdk.workspace = true
+pw-viewer-shell.workspace = true
+pw-winit-window.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

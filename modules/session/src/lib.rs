@@ -1,0 +1,300 @@
+//! Sessions and attachment: the host's core state machine.
+//!
+//! Apps and viewers come and go; windows outlive viewers. Each event from an
+//! adapter goes in as an [`Event`]; what the host must send comes out as
+//! [`Effect`]s. Per viewer and window, a frame is encoded only when the
+//! window has a picture the viewer hasn't seen and fewer than
+//! [`MAX_UNACKED`] frames are waiting for the viewer's ack, so frames are
+//! skipped at the source rather than queued. An app hears `FrameDone` once a
+//! viewer takes its latest commit, so the slowest path paces drawing and a
+//! session with no viewer costs nothing.
+//!
+//! Pure: deterministic, no I/O, clocks or randomness. Compression is a port
+//! passed in at construction. The ports adapters implement are in [`ports`].
+
+pub mod ports;
+
+use std::collections::BTreeMap;
+
+use pw_encode::WindowEncoder;
+use pw_frame::Compressor;
+use pw_input::{InputLog, Reorder};
+use pw_proto::{
+    VERSION, ap,
+    vp::{self, WindowId},
+};
+pub use pw_windows::AppId;
+use pw_windows::{MAX_DIMENSION, Window, Windows};
+
+/// A viewer connection, numbered by its adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ViewerId(pub u64);
+
+/// Frames per window a viewer may have unacknowledged. Fixed for slice 1;
+/// the transport's delivery-rate estimate replaces it (spike finding 63).
+pub const MAX_UNACKED: u64 = 3;
+
+/// Something that happened at an adapter.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    AppConnected(AppId),
+    FromApp(AppId, ap::AppMessage),
+    AppGone(AppId),
+    ViewerConnected(ViewerId),
+    FromViewer(ViewerId, vp::ViewerMessage),
+    ViewerGone(ViewerId),
+}
+
+/// Something the host must do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    ToApp(AppId, ap::HostMessage),
+    /// Close the app's connection: it broke the protocol.
+    CloseApp(AppId, String),
+    ToViewer(ViewerId, vp::HostMessage),
+    CloseViewer(ViewerId, String),
+}
+
+#[derive(Debug, Default)]
+struct App {
+    greeted: bool,
+}
+
+#[derive(Debug)]
+struct Viewer {
+    greeted: bool,
+    input: Reorder<vp::Input>,
+    log: InputLog,
+    windows: BTreeMap<WindowId, ViewerWindow>,
+}
+
+/// One window as one viewer has it.
+#[derive(Debug, Default)]
+struct ViewerWindow {
+    encoder: WindowEncoder,
+    /// The last frame sent, and the last acknowledged.
+    sent: u64,
+    acked: u64,
+    /// The commit of the last frame sent.
+    commit: u64,
+}
+
+pub struct Session<C> {
+    windows: Windows,
+    apps: BTreeMap<AppId, App>,
+    viewers: BTreeMap<ViewerId, Viewer>,
+    /// Per window, the last commit an app was told was taken.
+    taken: BTreeMap<WindowId, u64>,
+    last_serial: u64,
+    compressor: C,
+}
+
+impl<C: Compressor> Session<C> {
+    pub fn new(compressor: C) -> Self {
+        Self {
+            windows: Windows::default(),
+            apps: BTreeMap::new(),
+            viewers: BTreeMap::new(),
+            taken: BTreeMap::new(),
+            last_serial: 0,
+            compressor,
+        }
+    }
+
+    /// The window model, for inspection.
+    pub fn windows(&self) -> &Windows {
+        &self.windows
+    }
+
+    pub fn handle(&mut self, event: Event) -> Vec<Effect> {
+        let mut out = Vec::new();
+        match event {
+            Event::AppConnected(app) => {
+                self.apps.insert(app, App::default());
+            }
+            Event::FromApp(app, msg) => self.on_app(app, msg, &mut out),
+            Event::AppGone(app) => self.drop_app(app, &mut out),
+            Event::ViewerConnected(viewer) => {
+                self.viewers
+                    .insert(viewer, Viewer { greeted: false, input: Reorder::new(1), log: InputLog::default(), windows: BTreeMap::new() });
+            }
+            Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, &mut out),
+            Event::ViewerGone(viewer) => {
+                self.viewers.remove(&viewer);
+            }
+        }
+        out
+    }
+
+    fn on_app(&mut self, app: AppId, msg: ap::AppMessage, out: &mut Vec<Effect>) {
+        let Some(state) = self.apps.get_mut(&app) else { return };
+        if !state.greeted {
+            match msg {
+                ap::AppMessage::Hello { version: VERSION, .. } => {
+                    state.greeted = true;
+                    out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version: VERSION }));
+                }
+                ap::AppMessage::Hello { version, .. } => self.close_app(app, format!("protocol draft {version} isn't {VERSION}"), out),
+                _ => self.close_app(app, "the first message must be Hello".into(), out),
+            }
+            return;
+        }
+        let result = match msg {
+            ap::AppMessage::Hello { .. } => Err("Hello sent twice".to_string()),
+            ap::AppMessage::CreateWindow { window, title, width, height } => {
+                self.windows.create(app, window, title, width, height).map(|id| self.announce(id, out)).map_err(|e| e.to_string())
+            }
+            ap::AppMessage::SetTitle { window, title } => self
+                .windows
+                .set_title(app, window, title.clone())
+                .map(|id| self.to_greeted_viewers(out, |_| vp::HostMessage::WindowTitle { window: id, title: title.clone() }))
+                .map_err(|e| e.to_string()),
+            ap::AppMessage::Commit(commit) => self.windows.commit(app, &commit).map(|_| self.pump(out)).map_err(|e| e.to_string()),
+            ap::AppMessage::DestroyWindow { window } => {
+                self.windows.destroy(app, window).map(|id| self.window_removed(id, out)).map_err(|e| e.to_string())
+            }
+        };
+        if let Err(reason) = result {
+            self.close_app(app, reason, out);
+        }
+    }
+
+    fn on_viewer(&mut self, viewer: ViewerId, msg: vp::ViewerMessage, out: &mut Vec<Effect>) {
+        let Some(state) = self.viewers.get_mut(&viewer) else { return };
+        if !state.greeted {
+            match msg {
+                vp::ViewerMessage::Hello { version: VERSION, .. } => {
+                    state.greeted = true;
+                    out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
+                    for w in self.windows.iter() {
+                        state.windows.insert(w.id, ViewerWindow::default());
+                        out.push(Effect::ToViewer(viewer, window_added(w)));
+                    }
+                    self.pump(out);
+                }
+                vp::ViewerMessage::Hello { version, .. } => {
+                    self.close_viewer(viewer, format!("protocol draft {version} isn't {VERSION}"), out)
+                }
+                _ => self.close_viewer(viewer, "the first message must be Hello".into(), out),
+            }
+            return;
+        }
+        match msg {
+            vp::ViewerMessage::Hello { .. } => self.close_viewer(viewer, "Hello sent twice".into(), out),
+            vp::ViewerMessage::Input(input) => {
+                for (_, input) in state.input.push(input.seq, input) {
+                    let Some(window) = self.windows.get(input.window) else { continue };
+                    self.last_serial += 1;
+                    state.log.record(self.last_serial, input.seq);
+                    let msg = ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event };
+                    out.push(Effect::ToApp(window.app, msg));
+                }
+            }
+            vp::ViewerMessage::FrameAck { window, seq } => {
+                let Some(vw) = state.windows.get_mut(&window) else { return };
+                if seq > vw.sent {
+                    return self.close_viewer(viewer, format!("ack for frame {seq} of window {window}, which wasn't sent"), out);
+                }
+                vw.acked = vw.acked.max(seq);
+                self.pump(out);
+            }
+            vp::ViewerMessage::ResizeWindow { window, width, height } => {
+                if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+                    return self.close_viewer(viewer, format!("window size {width}x{height} is out of range"), out);
+                }
+                if let Ok(w) = self.windows.configure(window, width, height) {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale: 1.0 }));
+                }
+            }
+            vp::ViewerMessage::CloseWindow { window } => {
+                if let Some(w) = self.windows.get(window) {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::CloseRequested { window: w.local }));
+                }
+            }
+        }
+    }
+
+    /// Sends each greeted viewer whatever frames it has room for.
+    fn pump(&mut self, out: &mut Vec<Effect>) {
+        let Self { windows, viewers, taken, compressor, .. } = self;
+        for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted) {
+            for (&id, vw) in state.windows.iter_mut() {
+                let Some(window) = windows.get(id) else { continue };
+                let Some(picture) = &window.picture else { continue };
+                if picture.commit <= vw.commit || vw.sent - vw.acked >= MAX_UNACKED {
+                    continue;
+                }
+                let update = vw.encoder.encode(&picture.pixels, compressor);
+                vw.sent += 1;
+                vw.commit = picture.commit;
+                out.push(Effect::ToViewer(
+                    viewer,
+                    vp::HostMessage::Frame(vp::Frame {
+                        window: id,
+                        seq: vw.sent,
+                        width: picture.pixels.width(),
+                        height: picture.pixels.height(),
+                        scale: picture.scale,
+                        format: picture.format,
+                        input_seq: state.log.seq_at(picture.input_serial),
+                        update,
+                    }),
+                ));
+                let last_taken = taken.entry(id).or_default();
+                if *last_taken < picture.commit {
+                    *last_taken = picture.commit;
+                    out.push(Effect::ToApp(window.app, ap::HostMessage::FrameDone { window: window.local }));
+                }
+            }
+        }
+    }
+
+    fn announce(&mut self, id: WindowId, out: &mut Vec<Effect>) {
+        let Some(window) = self.windows.get(id) else { return };
+        let added = window_added(window);
+        for (&viewer, state) in self.viewers.iter_mut().filter(|(_, v)| v.greeted) {
+            state.windows.insert(id, ViewerWindow::default());
+            out.push(Effect::ToViewer(viewer, added.clone()));
+        }
+    }
+
+    fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
+        self.taken.remove(&id);
+        for state in self.viewers.values_mut() {
+            state.windows.remove(&id);
+        }
+        self.to_greeted_viewers(out, |_| vp::HostMessage::WindowRemoved { window: id });
+    }
+
+    fn to_greeted_viewers(&self, out: &mut Vec<Effect>, msg: impl Fn(ViewerId) -> vp::HostMessage) {
+        for (&viewer, _) in self.viewers.iter().filter(|(_, v)| v.greeted) {
+            out.push(Effect::ToViewer(viewer, msg(viewer)));
+        }
+    }
+
+    fn drop_app(&mut self, app: AppId, out: &mut Vec<Effect>) {
+        if self.apps.remove(&app).is_none() {
+            return;
+        }
+        for id in self.windows.remove_app(app) {
+            self.window_removed(id, out);
+        }
+    }
+
+    fn close_app(&mut self, app: AppId, reason: String, out: &mut Vec<Effect>) {
+        out.push(Effect::CloseApp(app, reason));
+        self.drop_app(app, out);
+    }
+
+    fn close_viewer(&mut self, viewer: ViewerId, reason: String, out: &mut Vec<Effect>) {
+        out.push(Effect::CloseViewer(viewer, reason));
+        self.viewers.remove(&viewer);
+    }
+}
+
+fn window_added(w: &Window) -> vp::HostMessage {
+    vp::HostMessage::WindowAdded { window: w.id, title: w.title.clone(), width: w.width, height: w.height }
+}
+
+#[cfg(test)]
+mod tests;

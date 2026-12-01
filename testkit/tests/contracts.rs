@@ -1,0 +1,258 @@
+//! Contract tests: what every implementation of a session port must do, run
+//! against each adapter and against the testkit's fake.
+//!
+//! AppPort: messages reach the app in the order sent; `close` ends the
+//! connection, and the adapter reports the app gone.
+//! ViewerPort: control messages reach the viewer in order and frames arrive;
+//! `close` ends the connection, and the adapter reports the viewer gone.
+
+use std::{io::Read, os::unix::net::UnixStream, path::PathBuf, time::Duration};
+
+use bytes::Bytes;
+use pw_proto::{
+    Deframer, Message, VERSION, ap,
+    common::PixelFormat,
+    vp::{self, Compression, Update},
+};
+use pw_session::{
+    AppId, Event, ViewerId,
+    ports::{AppPort, ViewerPort},
+};
+use pw_testkit::fakes::{RecordingAppPort, RecordingViewerPort, VecSink};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// One app connection seen through an AppPort implementation.
+trait AppPortHarness {
+    fn port(&mut self) -> &mut dyn AppPort;
+    fn app(&self) -> AppId;
+    /// The next `n` messages the app receives.
+    fn received(&mut self, n: usize) -> Vec<ap::HostMessage>;
+    /// The connection ended and the adapter said so.
+    fn closed(&mut self) -> bool;
+}
+
+fn app_port_contract(h: &mut dyn AppPortHarness) {
+    let app = h.app();
+    let msgs = vec![
+        ap::HostMessage::Welcome { version: VERSION },
+        ap::HostMessage::Configure { window: 1, width: 640, height: 480, scale: 1.0 },
+        ap::HostMessage::FrameDone { window: 1 },
+    ];
+    for m in &msgs {
+        h.port().send(app, m.clone());
+    }
+    assert_eq!(h.received(msgs.len()), msgs);
+    h.port().close(app, "contract test");
+    assert!(h.closed());
+}
+
+fn viewer_port_contract(h: &mut dyn ViewerPortHarness) {
+    let viewer = h.viewer();
+    let control = vec![
+        vp::HostMessage::Welcome { version: VERSION },
+        vp::HostMessage::WindowAdded { window: 1, title: "T".into(), width: 2, height: 1 },
+        vp::HostMessage::WindowTitle { window: 1, title: "U".into() },
+    ];
+    let frame = vp::HostMessage::Frame(vp::Frame {
+        window: 1,
+        seq: 1,
+        width: 2,
+        height: 1,
+        scale: 1.0,
+        format: PixelFormat::Bgrx8888,
+        input_seq: 0,
+        update: Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1; 8]) },
+    });
+    for m in control.iter().chain([&frame]) {
+        h.port().send(viewer, m.clone());
+    }
+    let got = h.received(control.len() + 1);
+    let (frames, others): (Vec<_>, Vec<_>) = got.into_iter().partition(|m| matches!(m, vp::HostMessage::Frame(_)));
+    assert_eq!(others, control, "control messages in order");
+    assert_eq!(frames, [frame]);
+    h.port().close(viewer, "contract test");
+    assert!(h.closed());
+}
+
+trait ViewerPortHarness {
+    fn port(&mut self) -> &mut dyn ViewerPort;
+    fn viewer(&self) -> ViewerId;
+    fn received(&mut self, n: usize) -> Vec<vp::HostMessage>;
+    fn closed(&mut self) -> bool;
+}
+
+// --- The fakes -----------------------------------------------------------
+
+struct FakeApps(RecordingAppPort);
+
+impl AppPortHarness for FakeApps {
+    fn port(&mut self) -> &mut dyn AppPort {
+        &mut self.0
+    }
+    fn app(&self) -> AppId {
+        AppId(1)
+    }
+    fn received(&mut self, n: usize) -> Vec<ap::HostMessage> {
+        self.0.sent.drain(..n).map(|(_, m)| m).collect()
+    }
+    fn closed(&mut self) -> bool {
+        self.0.closed.iter().any(|(a, _)| *a == AppId(1))
+    }
+}
+
+struct FakeViewers(RecordingViewerPort);
+
+impl ViewerPortHarness for FakeViewers {
+    fn port(&mut self) -> &mut dyn ViewerPort {
+        &mut self.0
+    }
+    fn viewer(&self) -> ViewerId {
+        ViewerId(1)
+    }
+    fn received(&mut self, n: usize) -> Vec<vp::HostMessage> {
+        self.0.sent.drain(..n).map(|(_, m)| m).collect()
+    }
+    fn closed(&mut self) -> bool {
+        self.0.closed.iter().any(|(v, _)| *v == ViewerId(1))
+    }
+}
+
+#[test]
+fn the_fake_app_port_meets_the_contract() {
+    app_port_contract(&mut FakeApps(RecordingAppPort::default()));
+}
+
+#[test]
+fn the_fake_viewer_port_meets_the_contract() {
+    viewer_port_contract(&mut FakeViewers(RecordingViewerPort::default()));
+}
+
+// --- The adapters --------------------------------------------------------
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pw-testkit-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Waits for an event matching `f` from an adapter.
+fn wait_for<T>(sink: &VecSink, mut f: impl FnMut(&Event) -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < deadline {
+        for e in sink.take() {
+            if let Some(t) = f(&e) {
+                return t;
+            }
+            seen.push(e);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no matching event; saw {seen:?}");
+}
+
+struct SocketApps {
+    port: pw_ap_socket::ApServer,
+    app: AppId,
+    client: UnixStream,
+    sink: VecSink,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl AppPortHarness for SocketApps {
+    fn port(&mut self) -> &mut dyn AppPort {
+        &mut self.port
+    }
+    fn app(&self) -> AppId {
+        self.app
+    }
+    fn received(&mut self, n: usize) -> Vec<ap::HostMessage> {
+        let mut deframer = Deframer::for_message::<ap::HostMessage>();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while out.len() < n {
+            if let Some(m) = deframer.next_message().unwrap() {
+                out.push(ap::HostMessage::decode(m).unwrap());
+                continue;
+            }
+            let k = self.client.read(&mut buf).unwrap();
+            assert!(k > 0, "the connection ended early");
+            deframer.push(&buf[..k]);
+        }
+        out
+    }
+    fn closed(&mut self) -> bool {
+        let mut buf = [0u8; 16];
+        let eof = matches!(self.client.read(&mut buf), Ok(0));
+        let app = self.app;
+        eof && wait_for(&self.sink, |e| matches!(e, Event::AppGone(a) if *a == app).then_some(true))
+    }
+}
+
+#[test]
+fn the_socket_adapter_meets_the_app_port_contract() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let path = temp_dir("ap").join("host.sock");
+    let sink = VecSink::default();
+    let (port, accept) = {
+        let _guard = runtime.enter();
+        pw_ap_socket::bind(&path, sink.clone()).unwrap()
+    };
+    runtime.spawn(accept);
+    let client = UnixStream::connect(&path).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    let app = wait_for(&sink, |e| if let Event::AppConnected(a) = e { Some(*a) } else { None });
+    app_port_contract(&mut SocketApps { port, app, client, sink, _runtime: runtime });
+}
+
+struct QuicViewers {
+    port: pw_quic::server::VpServer,
+    viewer: ViewerId,
+    host: pw_quic::client::HostConnection,
+    sink: VecSink,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl ViewerPortHarness for QuicViewers {
+    fn port(&mut self) -> &mut dyn ViewerPort {
+        &mut self.port
+    }
+    fn viewer(&self) -> ViewerId {
+        self.viewer
+    }
+    fn received(&mut self, n: usize) -> Vec<vp::HostMessage> {
+        let incoming = &mut self.host.incoming;
+        self.runtime.block_on(async {
+            let mut out = Vec::new();
+            while out.len() < n {
+                out.push(tokio::time::timeout(WAIT, incoming.recv()).await.unwrap().expect("connection open"));
+            }
+            out
+        })
+    }
+    fn closed(&mut self) -> bool {
+        let incoming = &mut self.host.incoming;
+        let ended = self.runtime.block_on(async { tokio::time::timeout(WAIT, incoming.recv()).await.unwrap().is_none() });
+        let viewer = self.viewer;
+        ended && wait_for(&self.sink, |e| matches!(e, Event::ViewerGone(v) if *v == viewer).then_some(true))
+    }
+}
+
+#[test]
+fn the_quic_adapter_meets_the_viewer_port_contract() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let cert = temp_dir("vp").join("cert.der");
+    let sink = VecSink::default();
+    let listening = {
+        let _guard = runtime.enter();
+        pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink.clone()).unwrap()
+    };
+    runtime.spawn(listening.accept);
+    let host = runtime.block_on(pw_quic::client::connect(listening.local_addr, &std::fs::read(&cert).unwrap())).unwrap();
+    // The host sees a viewer once it speaks.
+    host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "contract".into() }).unwrap();
+    let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
+    viewer_port_contract(&mut QuicViewers { port: listening.server, viewer, host, sink, runtime });
+}

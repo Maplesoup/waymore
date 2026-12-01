@@ -1,0 +1,18 @@
+[package]
+name = "pw-viewer-sdk"
+description = "Viewer SDK core: the state mirror of a host session (windows, titles, decoded pictures) and the viewer's ports. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-frame.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+
+[lints]
+workspace = true

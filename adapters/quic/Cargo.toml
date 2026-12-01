@@ -1,0 +1,19 @@
+[package]
+name = "pw-quic"
+description = "Adapter: VP over QUIC (quinn). The server implements pw_session::ports::ViewerPort; the client connects a viewer."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-session.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

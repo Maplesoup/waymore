@@ -1,0 +1,16 @@
+[package]
+name = "pw-ap-socket"
+description = "Adapter: the AP server on a Unix socket (pw_session::ports::AppPort)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-session.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

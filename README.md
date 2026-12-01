@@ -2,6 +2,42 @@
 
 Working name for a persistent, reattachable GUI session system written in Rust: tmux/Rex for graphical apps, with a staged path to a Linux desktop that has no Wayland in its core.
 
-- Architecture and staged plan: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC
+- Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
+- Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: planning. Next up is Stage 0, a throwaway spike (Smithay headless + per-window encode + QUIC + winit viewer).
+Status: **Stage 1, slice 1 (walking skeleton) done.** A native app draws a window through libap; the host keeps it, encodes it losslessly per viewer and sends it over QUIC; the reference viewer shows it as a native window and sends input back. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next slices: the Wayland bridge, accessibility trees and audio, the spike's transport and lossy-mode work, then the session records (`docs/plan.md`, Stage 1).
+
+## Run it
+
+```sh
+cargo run --bin pw-host                      # the host: apps on a Unix socket, viewers on QUIC (127.0.0.1:4433)
+cargo run -p pw-libap --example paint        # an app: drag to paint, keys 1-5 pick a colour, C clears
+cargo run --bin pw-viewer                    # a viewer: each remote window as a native window
+```
+
+Quit the viewer and start it again: the app keeps running and the window comes back. Several viewers can attach at once.
+
+For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and copy its certificate (`$XDG_RUNTIME_DIR/post-wayland/host-cert.der`) to the viewer: `pw-viewer --connect HOST:4433 --cert host-cert.der`. There is no device authentication until Stage 2, so anyone who can reach the port can attach.
+
+## Check it
+
+```sh
+scripts/ci.sh            # format, clippy, tests, architecture rules, cargo-deny (and Kani if installed)
+cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-free gate alone
+```
+
+## Layout
+
+| Path | Layer | What |
+|---|---|---|
+| `proto/` | pure | AP and VP: the protobuf schema (`schema/*.proto`), generated wire types, idiomatic Rust types (`docs/design/schema-format.md`) |
+| `crates/frame` | pure | Pictures as shared bands of rows; the lossless delta (scroll zones, changed rows) both ends compute |
+| `modules/windows`, `input`, `encode`, `session` | pure | Host modules. `session` is the host's core state machine: apps, viewers, frame flow, input routing |
+| `modules/session/shell` | shell | Runs the session core on tokio |
+| `sdk/viewer` | pure | Viewer SDK core: the session mirror and decoding |
+| `sdk/viewer/shell` | shell | Runs the viewer core on tokio |
+| `adapters/ap-socket`, `quic`, `codec-zstd`, `winit-window` | adapter | Unix-socket AP server, VP over quinn, zstd, native windows with winit and softbuffer |
+| `lib/ap` | library | libap, the app library (C ABI later in Stage 1) |
+| `host/`, `viewers/reference-linux` | root | Composition roots: wiring only |
+| `testkit/` | testkit | Port fakes, fake app and viewer, deterministic simulation; contract and end-to-end tests |
+| `xtask/` | tool | `cargo xtask check-arch` |

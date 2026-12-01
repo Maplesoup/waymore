@@ -1,0 +1,15 @@
+[package]
+name = "pw-codec-zstd"
+description = "Adapter: zstd for frame payloads (pw_frame::Compressor and Decompressor)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-frame.workspace = true
+pw-proto.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

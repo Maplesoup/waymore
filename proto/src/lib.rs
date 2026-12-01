@@ -1,0 +1,170 @@
+//! The app protocol (AP) and viewer protocol (VP).
+//!
+//! The schema in `schema/*.proto` is the source of truth (decision 10,
+//! `docs/design/schema-format.md`). The generated wire types stay private to
+//! this crate: module cores and adapters use the idiomatic types in [`common`],
+//! [`ap`] and [`vp`], which are validated on decode. Byte streams carry
+//! messages length-delimited ([`Message::encode_delimited`], [`Deframer`]).
+//!
+//! Pure: no I/O. Bytes come in and go out as values.
+
+pub mod ap;
+pub mod common;
+pub mod vp;
+mod wire;
+
+use bytes::{Buf, Bytes, BytesMut};
+
+/// The protocol draft this crate speaks, carried in both Hellos. AP, VP and
+/// `common` are versioned together; drafts of v0 count from 1 (0 means unset).
+pub const VERSION: u32 = 1;
+
+/// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
+/// tools that enumerate every message, such as the conformance suite.
+pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.bin"));
+
+/// Why bytes didn't decode to a valid message.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("malformed message: {0}")]
+    Wire(#[from] prost::DecodeError),
+    #[error("required field missing: {0}")]
+    Missing(&'static str),
+    #[error("invalid value: {0}")]
+    Invalid(&'static str),
+    #[error("message of {len} bytes exceeds the limit of {max}")]
+    TooLarge { len: usize, max: usize },
+}
+
+/// A top-level message of one direction of a protocol.
+pub trait Message: Sized {
+    /// The largest encoding a peer may send (larger is a protocol error).
+    const MAX_LEN: usize;
+
+    /// Decodes one message (without its length prefix). `bytes` fields of the
+    /// result are slices of `buf`.
+    fn decode(buf: Bytes) -> Result<Self, DecodeError>;
+
+    /// Encodes the message without a length prefix.
+    fn encode(&self) -> Vec<u8>;
+
+    /// Encodes the message with its varint length prefix, for byte streams.
+    fn encode_delimited(&self) -> Vec<u8> {
+        let body = self.encode();
+        let mut out = Vec::with_capacity(body.len() + 10);
+        put_varint(&mut out, body.len() as u64);
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Splits a byte stream into length-delimited messages. Feed it bytes as they
+/// arrive; it hands out each complete message's bytes without copying them.
+#[derive(Debug)]
+pub struct Deframer {
+    buf: BytesMut,
+    max: usize,
+}
+
+impl Deframer {
+    /// A deframer refusing messages longer than `max` bytes (a peer sending
+    /// one is broken or hostile).
+    pub fn new(max: usize) -> Self {
+        Self { buf: BytesMut::new(), max }
+    }
+
+    /// For messages of type `M`.
+    pub fn for_message<M: Message>() -> Self {
+        Self::new(M::MAX_LEN)
+    }
+
+    /// Room to read into: `reserve` bytes at the end of the buffer.
+    pub fn buffer(&mut self, reserve: usize) -> &mut BytesMut {
+        self.buf.reserve(reserve);
+        &mut self.buf
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// The next complete message's bytes, if one has arrived.
+    pub fn next_message(&mut self) -> Result<Option<Bytes>, DecodeError> {
+        let mut len: u64 = 0;
+        let mut header = None;
+        for (i, &b) in self.buf.iter().enumerate().take(10) {
+            len |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                header = Some(i + 1);
+                break;
+            }
+        }
+        let Some(header) = header else {
+            return if self.buf.len() >= 10 { Err(DecodeError::Invalid("length prefix")) } else { Ok(None) };
+        };
+        let len = usize::try_from(len).map_err(|_| DecodeError::Invalid("length prefix"))?;
+        if len > self.max {
+            return Err(DecodeError::TooLarge { len, max: self.max });
+        }
+        if self.buf.len() < header + len {
+            return Ok(None);
+        }
+        self.buf.advance(header);
+        Ok(Some(self.buf.split_to(len).freeze()))
+    }
+
+    /// Bytes buffered that don't yet form a message.
+    pub fn pending(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+/// A required sub-message, or the error naming it.
+fn required<T>(v: Option<T>, field: &'static str) -> Result<T, DecodeError> {
+    v.ok_or(DecodeError::Missing(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn deframer_splits_any_chunking(lens in prop::collection::vec(0usize..300, 1..20), cuts in prop::collection::vec(1usize..50, 1..40)) {
+            let msgs: Vec<Vec<u8>> = lens.iter().enumerate().map(|(i, &n)| vec![i as u8; n]).collect();
+            let mut stream = Vec::new();
+            for m in &msgs {
+                put_varint(&mut stream, m.len() as u64);
+                stream.extend_from_slice(m);
+            }
+            let mut d = Deframer::new(1000);
+            let (mut out, mut at, mut cut) = (Vec::new(), 0, cuts.iter().cycle());
+            while at < stream.len() {
+                let n = (*cut.next().unwrap()).min(stream.len() - at);
+                d.push(&stream[at..at + n]);
+                at += n;
+                while let Some(m) = d.next_message().unwrap() {
+                    out.push(m.to_vec());
+                }
+            }
+            prop_assert_eq!(out, msgs);
+            prop_assert_eq!(d.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn deframer_refuses_oversized_messages() {
+        let mut d = Deframer::new(4);
+        d.push(&[5, 0, 0, 0, 0, 0]);
+        assert!(matches!(d.next_message(), Err(DecodeError::TooLarge { len: 5, max: 4 })));
+    }
+}

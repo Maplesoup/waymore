@@ -1,0 +1,2 @@
+# A shell runs its core on the async runtime: the purity rules in
+# ../../clippy.toml stop here.

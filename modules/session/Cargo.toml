@@ -1,0 +1,22 @@
+[package]
+name = "pw-session"
+description = "Host module: sessions and attachment. The host's core state machine: apps, viewers, frame flow and input routing. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-frame.workspace = true
+pw-windows.workspace = true
+pw-input.workspace = true
+pw-encode.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+
+[lints]
+workspace = true

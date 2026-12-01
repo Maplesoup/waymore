@@ -1,0 +1,50 @@
+//! The reference windowed viewer: each remote window as a native window on
+//! the local desktop. Composition root only: configuration and wiring.
+//!
+//!     pw-viewer                                    # the host on this machine
+//!     pw-viewer --connect 192.0.2.5:4433 --cert host-cert.der
+
+use std::{net::SocketAddr, path::PathBuf};
+
+use anyhow::Context;
+use clap::Parser;
+
+#[derive(Parser)]
+struct Args {
+    /// The host's VP address.
+    #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
+    connect: SocketAddr,
+    /// The host's certificate (DER) [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    /// This viewer's name, shown to the host.
+    #[arg(long, default_value = "reference-linux")]
+    name: String,
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let args = Args::parse();
+    let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
+    let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+    let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    pw_winit_window::run(ui_tx, move |presenter| {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
+            let quit = presenter.clone();
+            let result: anyhow::Result<()> = runtime.block_on(async {
+                let host = pw_quic::client::connect(args.connect, &cert).await?;
+                let viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1)?);
+                pw_viewer_shell::run(viewer, &args.name, host.incoming, host.outgoing, ui_rx, presenter).await?;
+                Ok(())
+            });
+            if let Err(e) = result {
+                tracing::error!(error = %e, "viewer stopped");
+            }
+            quit.quit();
+        });
+    })?;
+    Ok(())
+}

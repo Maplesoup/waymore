@@ -1,0 +1,19 @@
+[package]
+name = "pw-encode"
+description = "Host module: per-window, per-viewer frame encoding (keyframe or delta). Pure; compression is a port."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-frame.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+
+[lints]
+workspace = true

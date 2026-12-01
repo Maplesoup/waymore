@@ -1,0 +1,112 @@
+// The app protocol (AP): what apps speak to the host on the same machine.
+//
+// Messages are length-delimited (a varint length, then the message) on a
+// byte stream. libap hides the stream; apps never see a file descriptor,
+// path or platform type in the protocol (decision 7).
+syntax = "proto3";
+
+package ap.v0;
+
+import "common.proto";
+
+// App -> host. The first message is Hello; the host answers Welcome or closes.
+message AppMessage {
+  oneof msg {
+    Hello hello = 1;
+    CreateWindow create_window = 2;
+    SetTitle set_title = 3;
+    Commit commit = 4;
+    DestroyWindow destroy_window = 5;
+  }
+}
+
+message Hello {
+  // The protocol draft the app speaks (see common.proto).
+  uint32 version = 1;
+  // A stable name for the app, e.g. "org.example.Paint".
+  string app_id = 2;
+}
+
+// Opens a window. Windows are numbered by the app, from 1, and never reused
+// while the connection lasts.
+message CreateWindow {
+  uint32 window = 1;
+  string title = 2;
+  // The logical size the app would like; viewers may Configure another.
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message SetTitle {
+  uint32 window = 1;
+  string title = 2;
+}
+
+// A new picture for a window: `width` x `height` buffer pixels at `scale`
+// buffer pixels per logical pixel. Regions replace parts of the previous
+// picture; the rest is unchanged. The first commit, and any commit that
+// changes the size, must include a region covering the whole buffer.
+message Commit {
+  uint32 window = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  double scale = 4;
+  common.v0.PixelFormat format = 5;
+  repeated Region regions = 6;
+  // The serial of the last Input the app applied before drawing this.
+  uint64 input_serial = 7;
+}
+
+// A rectangle of the buffer and its new pixels, rows packed.
+message Region {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  bytes pixels = 5;
+}
+
+message DestroyWindow {
+  uint32 window = 1;
+}
+
+// Host -> app.
+message HostMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    Configure configure = 2;
+    FrameDone frame_done = 3;
+    Input input = 4;
+    CloseRequested close_requested = 5;
+  }
+}
+
+message Welcome {
+  uint32 version = 1;
+}
+
+// The window should be this logical size, at this scale (a viewer resized it).
+message Configure {
+  uint32 window = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  double scale = 4;
+}
+
+// The window's latest commit has been taken for display: a good time to draw
+// the next. Sent once per commit taken; a commit no viewer takes gets none.
+message FrameDone {
+  uint32 window = 1;
+}
+
+// Serials increase across all of the app's windows, in the order events happened.
+message Input {
+  uint32 window = 1;
+  uint64 serial = 2;
+  common.v0.InputEvent event = 3;
+}
+
+// A viewer asked to close the window; the app decides.
+message CloseRequested {
+  uint32 window = 1;
+}

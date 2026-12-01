@@ -1,0 +1,315 @@
+//! The viewer protocol: viewer <-> host (`schema/vp.proto`).
+
+use bytes::Bytes;
+use prost::Message as _;
+
+use crate::{
+    DecodeError, Message,
+    common::{self, InputEvent, PixelFormat},
+    required,
+    wire::vp::v0 as w,
+};
+
+/// The host's id for a window, the same for every viewer.
+pub type WindowId = u64;
+
+/// Viewer -> host.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewerMessage {
+    Hello { version: u32, name: String },
+    Input(Input),
+    FrameAck { window: WindowId, seq: u64 },
+    ResizeWindow { window: WindowId, width: u32, height: u32 },
+    CloseWindow { window: WindowId },
+}
+
+/// Numbered by the viewer from 1; the host applies each once, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Input {
+    pub seq: u64,
+    pub window: WindowId,
+    pub event: InputEvent,
+}
+
+/// Host -> viewer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostMessage {
+    Welcome { version: u32 },
+    WindowAdded { window: WindowId, title: String, width: u32, height: u32 },
+    WindowRemoved { window: WindowId },
+    WindowTitle { window: WindowId, title: String },
+    Frame(Frame),
+}
+
+/// A window's picture, whole or as a change to the previous frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub window: WindowId,
+    /// From 1 per window per viewer connection; decoded in order.
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub format: PixelFormat,
+    /// The last of this viewer's inputs the app had applied (0: none).
+    pub input_seq: u64,
+    pub update: Update,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Update {
+    Keyframe { compression: Compression, pixels: Bytes },
+    Delta(Delta),
+}
+
+/// Zones of rows moved from the previous frame, then changed rows XORed in
+/// (see `schema/vp.proto`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delta {
+    pub zones: Vec<Zone>,
+    pub rows: Vec<RowRun>,
+    pub compression: Compression,
+    pub data: Bytes,
+}
+
+/// Rows `first..=last` take their reference from the previous frame `shift`
+/// rows further down (up if negative), or zeros where that falls outside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zone {
+    pub first: u32,
+    pub last: u32,
+    pub shift: i32,
+}
+
+/// Rows `first..=last`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowRun {
+    pub first: u32,
+    pub last: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    Zstd,
+}
+
+impl Compression {
+    fn to_wire(self) -> i32 {
+        match self {
+            Compression::None => w::Compression::None as i32,
+            Compression::Zstd => w::Compression::Zstd as i32,
+        }
+    }
+
+    fn from_wire(v: i32) -> Result<Self, DecodeError> {
+        match w::Compression::try_from(v) {
+            Ok(w::Compression::None) => Ok(Compression::None),
+            Ok(w::Compression::Zstd) => Ok(Compression::Zstd),
+            _ => Err(DecodeError::Invalid("compression")),
+        }
+    }
+}
+
+impl Message for ViewerMessage {
+    const MAX_LEN: usize = 1 << 20;
+
+    fn decode(buf: Bytes) -> Result<Self, DecodeError> {
+        use w::viewer_message::Msg;
+        Ok(match required(w::ViewerMessage::decode(buf)?.msg, "viewer message")? {
+            Msg::Hello(h) => ViewerMessage::Hello { version: h.version, name: h.name },
+            Msg::Input(i) => {
+                if i.seq == 0 {
+                    return Err(DecodeError::Invalid("input seq 0"));
+                }
+                ViewerMessage::Input(Input { seq: i.seq, window: i.window, event: InputEvent::from_wire(i.event)? })
+            }
+            Msg::FrameAck(a) => ViewerMessage::FrameAck { window: a.window, seq: a.seq },
+            Msg::ResizeWindow(r) => ViewerMessage::ResizeWindow { window: r.window, width: r.width, height: r.height },
+            Msg::CloseWindow(c) => ViewerMessage::CloseWindow { window: c.window },
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        use w::viewer_message::Msg;
+        let msg = match self {
+            ViewerMessage::Hello { version, name } => Msg::Hello(w::Hello { version: *version, name: name.clone() }),
+            ViewerMessage::Input(i) => Msg::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
+            ViewerMessage::FrameAck { window, seq } => Msg::FrameAck(w::FrameAck { window: *window, seq: *seq }),
+            ViewerMessage::ResizeWindow { window, width, height } => {
+                Msg::ResizeWindow(w::ResizeWindow { window: *window, width: *width, height: *height })
+            }
+            ViewerMessage::CloseWindow { window } => Msg::CloseWindow(w::CloseWindow { window: *window }),
+        };
+        w::ViewerMessage { msg: Some(msg) }.encode_to_vec()
+    }
+}
+
+impl Message for HostMessage {
+    /// A full 8K keyframe, uncompressed, is 133 MB.
+    const MAX_LEN: usize = 256 << 20;
+
+    fn decode(buf: Bytes) -> Result<Self, DecodeError> {
+        use w::host_message::Msg;
+        Ok(match required(w::HostMessage::decode(buf)?.msg, "host message")? {
+            Msg::Welcome(m) => HostMessage::Welcome { version: m.version },
+            Msg::WindowAdded(a) => HostMessage::WindowAdded { window: a.window, title: a.title, width: a.width, height: a.height },
+            Msg::WindowRemoved(r) => HostMessage::WindowRemoved { window: r.window },
+            Msg::WindowTitle(t) => HostMessage::WindowTitle { window: t.window, title: t.title },
+            Msg::Frame(f) => HostMessage::Frame(Frame::from_wire(f)?),
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        use w::host_message::Msg;
+        let msg = match self {
+            HostMessage::Welcome { version } => Msg::Welcome(w::Welcome { version: *version }),
+            HostMessage::WindowAdded { window, title, width, height } => {
+                Msg::WindowAdded(w::WindowAdded { window: *window, title: title.clone(), width: *width, height: *height })
+            }
+            HostMessage::WindowRemoved { window } => Msg::WindowRemoved(w::WindowRemoved { window: *window }),
+            HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
+            HostMessage::Frame(f) => Msg::Frame(f.to_wire()),
+        };
+        w::HostMessage { msg: Some(msg) }.encode_to_vec()
+    }
+}
+
+impl Frame {
+    fn from_wire(f: w::Frame) -> Result<Self, DecodeError> {
+        use w::frame::Update as U;
+        if f.seq == 0 {
+            return Err(DecodeError::Invalid("frame seq 0"));
+        }
+        let update = match required(f.update, "frame update")? {
+            U::Keyframe(k) => Update::Keyframe { compression: Compression::from_wire(k.compression)?, pixels: k.pixels },
+            U::Delta(d) => Update::Delta(Delta {
+                zones: d.zones.into_iter().map(|z| Zone { first: z.first, last: z.last, shift: z.shift }).collect(),
+                rows: d.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect(),
+                compression: Compression::from_wire(d.compression)?,
+                data: d.data,
+            }),
+        };
+        Ok(Frame {
+            window: f.window,
+            seq: f.seq,
+            width: f.width,
+            height: f.height,
+            scale: common::scale(f.scale)?,
+            format: PixelFormat::from_wire(f.format)?,
+            input_seq: f.input_seq,
+            update,
+        })
+    }
+
+    fn to_wire(&self) -> w::Frame {
+        use w::frame::Update as U;
+        let update = match &self.update {
+            Update::Keyframe { compression, pixels } => {
+                U::Keyframe(w::Keyframe { compression: compression.to_wire(), pixels: pixels.clone() })
+            }
+            Update::Delta(d) => U::Delta(w::Delta {
+                zones: d.zones.iter().map(|z| w::Zone { first: z.first, last: z.last, shift: z.shift }).collect(),
+                rows: d.rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
+                compression: d.compression.to_wire(),
+                data: d.data.clone(),
+            }),
+        };
+        w::Frame {
+            window: self.window,
+            seq: self.seq,
+            width: self.width,
+            height: self.height,
+            scale: self.scale,
+            format: self.format.to_wire(),
+            input_seq: self.input_seq,
+            update: Some(update),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{Key, Modifiers};
+
+    fn round_trip<M: Message + PartialEq + std::fmt::Debug>(m: M) {
+        let bytes = Bytes::from(m.encode());
+        assert_eq!(M::decode(bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "laptop".into() });
+        round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
+        round_trip(ViewerMessage::Input(Input {
+            seq: 8,
+            window: 3,
+            event: InputEvent::Key(Key { code: "KeyA".into(), key: "a".into(), pressed: true, repeat: false, modifiers: Modifiers(1) }),
+        }));
+        round_trip(ViewerMessage::Input(Input { seq: 9, window: 3, event: InputEvent::Text("é".into()) }));
+        round_trip(ViewerMessage::Input(Input { seq: 10, window: 3, event: InputEvent::PointerLeave }));
+        round_trip(ViewerMessage::FrameAck { window: 3, seq: 9 });
+        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600 });
+        round_trip(ViewerMessage::CloseWindow { window: 3 });
+        round_trip(HostMessage::Welcome { version: crate::VERSION });
+        round_trip(HostMessage::WindowAdded { window: 3, title: "Paint".into(), width: 800, height: 600 });
+        round_trip(HostMessage::WindowRemoved { window: 3 });
+        round_trip(HostMessage::WindowTitle { window: 3, title: "x".into() });
+        round_trip(HostMessage::Frame(Frame {
+            window: 3,
+            seq: 1,
+            width: 2,
+            height: 1,
+            scale: 1.0,
+            format: PixelFormat::Bgrx8888,
+            input_seq: 0,
+            update: Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]) },
+        }));
+        round_trip(HostMessage::Frame(Frame {
+            window: 3,
+            seq: 2,
+            width: 2,
+            height: 4,
+            scale: 1.5,
+            format: PixelFormat::Bgrx8888,
+            input_seq: 8,
+            update: Update::Delta(Delta {
+                zones: vec![Zone { first: 0, last: 3, shift: -2 }],
+                rows: vec![RowRun { first: 0, last: 1 }],
+                compression: Compression::Zstd,
+                data: Bytes::from_static(b"xyz"),
+            }),
+        }));
+    }
+
+    #[test]
+    fn decoded_payloads_borrow_the_received_buffer() {
+        let frame = HostMessage::Frame(Frame {
+            window: 1,
+            seq: 1,
+            width: 1,
+            height: 1,
+            scale: 1.0,
+            format: PixelFormat::Bgrx8888,
+            input_seq: 0,
+            update: Update::Keyframe { compression: Compression::None, pixels: Bytes::from(vec![9; 4096]) },
+        });
+        let buf = Bytes::from(frame.encode());
+        let range = buf.as_ptr_range();
+        let HostMessage::Frame(Frame { update: Update::Keyframe { pixels, .. }, .. }) = HostMessage::decode(buf.clone()).unwrap() else {
+            panic!("not a keyframe")
+        };
+        assert!(range.contains(&pixels.as_ptr()), "pixels were copied");
+    }
+
+    #[test]
+    fn invalid_values_are_refused() {
+        let bad = w::ViewerMessage { msg: Some(w::viewer_message::Msg::Input(w::Input { seq: 0, window: 1, event: None })) };
+        assert!(ViewerMessage::decode(bad.encode_to_vec().into()).is_err());
+        let no_update =
+            w::HostMessage { msg: Some(w::host_message::Msg::Frame(w::Frame { seq: 1, scale: 1.0, format: 1, ..Default::default() })) };
+        assert!(matches!(HostMessage::decode(no_update.encode_to_vec().into()), Err(DecodeError::Missing("frame update"))));
+        assert!(ViewerMessage::decode(Bytes::new()).is_err(), "an empty message has no variant");
+    }
+}

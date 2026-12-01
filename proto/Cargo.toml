@@ -1,0 +1,23 @@
+[package]
+name = "pw-proto"
+description = "AP and VP: the schema (schema/*.proto), generated wire types, and the idiomatic Rust types module cores use"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+prost.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

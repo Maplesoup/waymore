@@ -1,0 +1,18 @@
+[package]
+name = "pw-frame"
+description = "Window pictures as shared bands of rows, and the lossless frame update (scroll zones, changed rows) both ends compute. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
