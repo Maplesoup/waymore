@@ -35,7 +35,7 @@ use atspi::{
     },
 };
 use futures_util::StreamExt;
-use pw_a11y::{diff, position_in_runs, text_runs, whole};
+use pw_a11y::{diff, position_in_runs, text_runs_at, whole};
 use pw_libap::{A11yAction, A11yNode, A11yNodeChange, A11yTextSelection, A11yUpdate, Window as ApWindow};
 use smithay::reexports::calloop::channel::Sender;
 use tokio::sync::mpsc;
@@ -76,7 +76,10 @@ pub enum Request {
         window: ApWindow,
         pid: u32,
         title: String,
+        /// Where the window geometry starts in the surface, and its size
+        /// (logical pixels): the picture viewers see.
         origin: (i32, i32),
+        size: (u32, u32),
     },
     Untrack {
         window: ApWindow,
@@ -89,12 +92,25 @@ pub enum Request {
     Resync {
         window: ApWindow,
     },
+    /// A viewer's screen reader wants these text runs' character geometry.
+    Geometry {
+        window: ApWindow,
+        nodes: Vec<u64>,
+    },
 }
 
-pub struct Output {
-    pub window: ApWindow,
-    pub update: A11yUpdate,
-    pub input_serial: u64,
+pub enum Output {
+    Update {
+        window: ApWindow,
+        update: A11yUpdate,
+        input_serial: u64,
+    },
+    /// The app announced something (AT-SPI's Object:Announcement).
+    Announce {
+        window: ApWindow,
+        text: String,
+        assertive: bool,
+    },
 }
 
 /// Starts the reader. Its updates arrive on `out`; `input_serial` is the
@@ -127,11 +143,22 @@ struct Tracked {
     sent: BTreeMap<u64, A11yNode>,
     /// Text runs' ids, by their field and index.
     run_ids: HashMap<(OwnedObjectPath, usize), u64>,
+    /// Text runs: their field and first character, for measuring them.
+    run_spans: HashMap<u64, (OwnedObjectPath, usize)>,
+    /// Runs a viewer wants character geometry for (the geometry tier).
+    geometry: BTreeSet<u64>,
+    /// Where each field's text starts a new screen line inside a line (the
+    /// toolkit wrapped it), learned by measuring: runs split there.
+    wraps: HashMap<OwnedObjectPath, Vec<usize>>,
     focus: u64,
     sent_focus: u64,
     dirty: Vec<OwnedObjectPath>,
     focused: Option<OwnedObjectPath>,
 }
+
+/// A window whose app hasn't shown up on the accessibility bus yet: its
+/// pid, title, origin and size (see [`Request::Track`]), and when to give up.
+type Pending = (u32, String, (i32, i32), (u32, u32), tokio::time::Instant);
 
 /// A node fetched during a walk: id, path, properties, children's paths, text.
 type Walked = (u64, OwnedObjectPath, A11yNode, Vec<OwnedObjectPath>, Option<FieldText>);
@@ -151,8 +178,8 @@ struct Reader {
     out: Sender<Output>,
     input_serial: Arc<AtomicU64>,
     tracked: BTreeMap<ApWindow, Tracked>,
-    /// Windows whose app hasn't shown up yet: (pid, title, origin, give up at).
-    pending: BTreeMap<ApWindow, (u32, String, (i32, i32), tokio::time::Instant)>,
+    /// Windows whose app hasn't shown up yet.
+    pending: BTreeMap<ApWindow, Pending>,
     last_id: u64,
 }
 
@@ -192,9 +219,9 @@ async fn run(
         tokio::select! {
             request = requests.recv() => match request {
                 None => return Ok(()),
-                Some(Request::Track { window, pid, title, origin }) => {
+                Some(Request::Track { window, pid, title, origin, size }) => {
                     debug!(window, pid, %title, "looking for the window's accessibility tree");
-                    reader.pending.insert(window, (pid, title, origin, tokio::time::Instant::now() + FIND_FOR));
+                    reader.pending.insert(window, (pid, title, origin, size, tokio::time::Instant::now() + FIND_FOR));
                     reader.find_pending().await;
                 }
                 Some(Request::Untrack { window }) => {
@@ -202,6 +229,13 @@ async fn run(
                     reader.pending.remove(&window);
                 }
                                 Some(Request::Action { window, action }) => reader.act(window, action).await,
+                Some(Request::Geometry { window, nodes }) => {
+                    reader.geometry(window, nodes).await;
+                    // Measuring may have found wrapped lines to split.
+                    if reader.dirty() && flush_at.is_none() {
+                        flush_at = Some(tokio::time::Instant::now() + SETTLE);
+                    }
+                }
                 Some(Request::Resync { window }) => {
                     if let Some(t) = reader.tracked.get_mut(&window) {
                         t.nodes.clear();
@@ -219,6 +253,9 @@ async fn run(
             _ = tokio::time::sleep_until(wake), if flush_at.is_some() => {
                 flush_at = None;
                 reader.flush().await;
+                if reader.dirty() {
+                    flush_at = Some(tokio::time::Instant::now() + SETTLE);
+                }
             }
             _ = retry.tick(), if !reader.pending.is_empty() => {
                 debug!(pending = reader.pending.len(), "looking again");
@@ -233,11 +270,12 @@ impl Reader {
     async fn find_pending(&mut self) {
         let now = tokio::time::Instant::now();
         let pending: Vec<_> =
-            self.pending.iter().map(|(w, (pid, title, origin, until))| (*w, *pid, title.clone(), *origin, *until)).collect();
-        for (window, pid, title, origin, until) in pending {
+            self.pending.iter().map(|(w, (pid, title, origin, size, until))| (*w, *pid, title.clone(), *origin, *size, *until)).collect();
+        for (window, pid, title, origin, size, until) in pending {
             match self.find(pid, &title).await {
                 Some((bus, root)) => {
                     self.pending.remove(&window);
+                    let origin = self.calibrate(&bus, &root, origin, size).await;
                     let tracked = Tracked {
                         bus,
                         root,
@@ -247,6 +285,9 @@ impl Reader {
                         nodes: BTreeMap::new(),
                         sent: BTreeMap::new(),
                         run_ids: HashMap::new(),
+                        run_spans: HashMap::new(),
+                        geometry: BTreeSet::new(),
+                        wraps: HashMap::new(),
                         focus: 0,
                         sent_focus: 0,
                         dirty: Vec::new(),
@@ -301,12 +342,37 @@ impl Reader {
         None
     }
 
+    /// Where the picture's top-left corner is in the app's "window"
+    /// coordinates. Toolkits differ: GTK 4's frame is the window geometry
+    /// (the picture), GTK 3's includes the client-side shadow. A frame the
+    /// picture's size is the picture; otherwise the geometry's offset in the
+    /// surface is the answer.
+    async fn calibrate(&self, bus: &OwnedUniqueName, root: &OwnedObjectPath, origin: (i32, i32), size: (u32, u32)) -> (i32, i32) {
+        let Ok(builder) = ComponentProxy::builder(&self.conn).destination(bus.as_str().to_string()) else { return origin };
+        let Ok(builder) = builder.path(root.as_str().to_string()) else { return origin };
+        let Ok(frame) = builder.cache_properties(zbus::proxy::CacheProperties::No).build().await else { return origin };
+        let Some((x, y, w, h)) = timed("frame extents", frame.get_extents(CoordType::Window)).await else { return origin };
+        let near = |a: i32, b: u32| (i64::from(a) - i64::from(b)).abs() <= 2;
+        let picture = near(w, size.0) && near(h, size.1);
+        debug!(frame = ?(x, y, w, h), ?size, ?origin, picture, "calibrated accessibility coordinates");
+        if picture { (x, y) } else { origin }
+    }
+
     /// Notes an event; true if it names a tracked node.
     fn note(&mut self, event: &Event) -> bool {
         let (sender, path) = (event.sender(), event.path());
-        let Some(tracked) = self.tracked.values_mut().find(|t| t.bus.as_str() == sender.as_str()) else { return false };
         let path = OwnedObjectPath::from(path.to_owned());
         tracing::trace!(event = ?std::mem::discriminant(event), path = %path, "event");
+        if let Event::Object(ObjectEvents::Announcement(e)) = event
+            && let Some(window) = self.tracked.iter().find(|(_, t)| t.bus.as_str() == sender.as_str()).map(|(&w, _)| w)
+            && !e.text.is_empty()
+        {
+            let assertive = e.live == atspi::Politeness::Assertive;
+            let text = e.text.chars().take(1024).collect();
+            let _ = self.out.send(Output::Announce { window, text, assertive });
+            return false;
+        }
+        let Some(tracked) = self.tracked.values_mut().find(|t| t.bus.as_str() == sender.as_str()) else { return false };
         let focused = match event {
             Event::Focus(_) => true,
             Event::Object(ObjectEvents::StateChanged(e)) => e.state == State::Focused && e.enabled,
@@ -345,7 +411,12 @@ impl Reader {
             for path in dirty {
                 self.refresh(window, &path, &mut changed, &mut removed).await;
             }
+            // Wanted runs whose text changed are measured now, so their new
+            // text and geometry go in one update.
+            let stale = self.stale_geometry(window);
+            let measured = self.measure_into(window, stale).await;
             let Some(t) = self.tracked.get_mut(&window) else { continue };
+            changed.extend(measured.iter().filter_map(|id| t.nodes.get(id).cloned()));
             repair(t, &mut changed);
             if let Some(id) = focused.and_then(|p| t.ids.get(&p).copied()) {
                 t.focus = id;
@@ -376,6 +447,113 @@ impl Reader {
             debug!(window, took = ?started.elapsed(), nodes = update.nodes.len(), removed = update.removed.len(), focus = update.focus, "accessibility update");
             self.send(window, update);
         }
+    }
+
+    /// Whether any window has nodes to read again.
+    fn dirty(&self) -> bool {
+        self.tracked.values().any(|t| !t.dirty.is_empty())
+    }
+
+    /// Runs whose geometry is wanted but went with a text change.
+    fn stale_geometry(&self, window: ApWindow) -> Vec<u64> {
+        let Some(t) = self.tracked.get(&window) else { return Vec::new() };
+        t.geometry.iter().copied().filter(|id| t.nodes.get(id).is_some_and(|n| n.character_widths.is_empty())).collect()
+    }
+
+    /// A viewer wants these runs' geometry: measure them now, and again
+    /// whenever their text changes, while they last.
+    async fn geometry(&mut self, window: ApWindow, nodes: Vec<u64>) {
+        let Some(t) = self.tracked.get_mut(&window) else { return };
+        let nodes: Vec<u64> = nodes.into_iter().filter(|id| t.run_spans.contains_key(id)).collect();
+        t.geometry.extend(&nodes);
+        self.measure(window, nodes).await;
+    }
+
+    /// Measures runs and sends the change.
+    async fn measure(&mut self, window: ApWindow, ids: Vec<u64>) {
+        let started = std::time::Instant::now();
+        let touched: BTreeSet<u64> = self.measure_into(window, ids).await.into_iter().collect();
+        let Some(t) = self.tracked.get_mut(&window) else { return };
+        let root = t.ids.get(&t.root).copied().unwrap_or(0);
+        let (nodes, removed) = outgoing(t, touched);
+        debug!(window, runs = nodes.len(), took = ?started.elapsed(), "character geometry");
+        if !nodes.is_empty() {
+            let focus = t.focus;
+            self.send(window, A11yUpdate { nodes, removed, root, focus, reset: false });
+        }
+    }
+
+    /// Reads each character's extents (AT-SPI has no bulk call, so the calls
+    /// go out together and are awaited together) and sets the runs' line
+    /// bounds and character geometry in the model; returns the runs measured.
+    async fn measure_into(&mut self, window: ApWindow, ids: Vec<u64>) -> Vec<u64> {
+        let Some(t) = self.tracked.get(&window) else { return Vec::new() };
+        let (bus, origin) = (t.bus.clone(), t.origin);
+        let jobs: Vec<(u64, OwnedObjectPath, usize, usize, bool)> = ids
+            .iter()
+            .filter_map(|id| {
+                let (path, start) = t.run_spans.get(id)?.clone();
+                let run = t.nodes.get(id)?;
+                Some((*id, path, start, run.character_lengths.len(), run.value.ends_with('\n')))
+            })
+            .collect();
+        let (mut measured, mut spans) = (Vec::new(), Vec::new());
+        for (id, path, start, count, ends_with_break) in jobs {
+            let Ok(builder) = TextProxy::builder(&self.conn).destination(bus.as_str().to_string()) else { continue };
+            let Ok(builder) = builder.path(path.as_str().to_string()) else { continue };
+            let Ok(text) = builder.cache_properties(zbus::proxy::CacheProperties::No).build().await else { continue };
+            let calls = (start..start + count).map(|i| text.get_character_extents(i as i32, CoordType::Window));
+            let extents: Vec<Option<(i32, i32, i32, i32)>> =
+                futures_util::future::join_all(calls).await.into_iter().map(Result::ok).collect();
+            spans.push((path.clone(), start, count, line_tops(&extents, ends_with_break)));
+            // A run the toolkit wrapped isn't one screen line: no geometry
+            // until it's split (below).
+            if spans.last().is_some_and(|s| s.3.len() <= 1)
+                && let Some(geometry) = run_geometry(&extents, ends_with_break, origin)
+            {
+                measured.push((id, geometry));
+            }
+        }
+        let Some(t) = self.tracked.get_mut(&window) else { return Vec::new() };
+        // Learn where screen lines start: inside runs (wrapped), and whether
+        // a run that starts at a remembered wrap still starts a screen line
+        // (the run before it ends on a line above).
+        let mut refresh: Vec<OwnedObjectPath> = Vec::new();
+        spans.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
+        for (i, (path, start, count, tops)) in spans.iter().enumerate() {
+            let wraps = t.wraps.entry(path.clone()).or_default();
+            let before = wraps.clone();
+            wraps.retain(|&w| w <= *start || w >= start + count);
+            wraps.extend(tops.iter().skip(1).map(|&(at, _)| start + at));
+            if let (Some(prev), Some(&(_, top))) = (i.checked_sub(1).map(|p| &spans[p]), tops.first())
+                && prev.0 == *path
+                && prev.1 + prev.2 == *start
+                && let Some(&(_, prev_top)) = prev.3.last()
+                && prev_top >= top
+            {
+                wraps.retain(|&w| w != *start);
+            }
+            wraps.sort_unstable();
+            wraps.dedup();
+            if *wraps != before && !refresh.contains(path) {
+                refresh.push(path.clone());
+            }
+        }
+        // Fields whose runs no longer match their screen lines are read again,
+        // split anew, at the next flush.
+        for path in refresh {
+            if !t.dirty.contains(&path) {
+                t.dirty.push(path);
+            }
+        }
+        let mut touched = Vec::new();
+        for (id, (bounds, positions, widths)) in measured {
+            if let Some(n) = t.nodes.get_mut(&id) {
+                (n.bounds, n.character_positions, n.character_widths) = (bounds, positions, widths);
+                touched.push(id);
+            }
+        }
+        touched
     }
 
     /// Fetches one node again; walks new children, drops departed ones.
@@ -424,6 +602,8 @@ impl Reader {
                 stack.extend(n.children);
                 removed.push(id);
             }
+            t.run_spans.remove(&id);
+            t.geometry.remove(&id);
             if let Some(path) = t.paths.remove(&id) {
                 t.ids.remove(&path);
                 t.run_ids.retain(|(field, _), _| *field != path);
@@ -487,7 +667,14 @@ impl Reader {
         text: FieldText,
         removed: &mut Vec<u64>,
     ) -> Vec<A11yNode> {
-        let runs = text_runs(&text.text);
+        // Screen-line starts move with the edit: those after it shift, those
+        // inside it go (measuring finds the rest).
+        let t = self.tracked.get_mut(&window).expect("tracked");
+        let old_text = t.nodes.get(&node.id).map(|n| n.value.clone()).unwrap_or_default();
+        if let Some(wraps) = t.wraps.get_mut(path) {
+            shift_wraps(wraps, &old_text, &text.text);
+        }
+        let runs = text_runs_at(&text.text, t.wraps.get(path).map_or(&[][..], |w| &w[..]));
         let mut ids = Vec::with_capacity(runs.len());
         for i in 0..runs.len() {
             let t = self.tracked.get_mut(&window).expect("tracked");
@@ -506,9 +693,16 @@ impl Reader {
         let stale: Vec<u64> = t.run_ids.iter().filter(|((field, i), _)| field == path && *i >= runs.len()).map(|(_, &id)| id).collect();
         t.run_ids.retain(|(field, i), _| !(field == path && *i >= runs.len()));
         for id in stale {
+            t.run_spans.remove(&id);
+            t.geometry.remove(&id);
             if t.nodes.remove(&id).is_some() {
                 removed.push(id);
             }
+        }
+        let mut start = 0;
+        for (run, &id) in runs.iter().zip(&ids) {
+            t.run_spans.insert(id, (path.clone(), start));
+            start += run.character_lengths.len();
         }
         let at = |offset: usize| {
             let (run, character) = position_in_runs(&runs, offset);
@@ -533,6 +727,25 @@ impl Reader {
                 character_lengths: run.character_lengths,
                 word_starts: run.word_starts,
                 ..Default::default()
+            })
+            .collect();
+        // A run whose text didn't change keeps its measured geometry and line
+        // bounds; one whose text did is measured again if it's wanted (after
+        // the flush, see `remeasure`).
+        let nodes: Vec<A11yNode> = nodes
+            .into_iter()
+            .map(|mut n| {
+                if let Some(old) = t.nodes.get(&n.id)
+                    && !old.character_widths.is_empty()
+                {
+                    // The line stays where it was measured until it's measured again.
+                    n.bounds = old.bounds;
+                    if old.value == n.value && old.character_lengths == n.character_lengths {
+                        n.character_positions.clone_from(&old.character_positions);
+                        n.character_widths.clone_from(&old.character_widths);
+                    }
+                }
+                n
             })
             .collect();
         for n in &nodes {
@@ -693,7 +906,7 @@ impl Reader {
 
     fn send(&self, window: ApWindow, update: A11yUpdate) {
         let input_serial = self.input_serial.load(Ordering::Relaxed);
-        let _ = self.out.send(Output { window, update, input_serial });
+        let _ = self.out.send(Output::Update { window, update, input_serial });
     }
 
     async fn act(&self, window: ApWindow, action: A11yAction) {
@@ -893,6 +1106,99 @@ fn outgoing(t: &mut Tracked, touched: BTreeSet<u64>) -> (Vec<A11yNodeChange>, Ve
     (changes, removed)
 }
 
+/// A run's line bounds (window-relative) and each character's start and
+/// advance from the line's left edge in 1/8 px, from AT-SPI character extents
+/// (window coordinates; `origin` is the window's). Characters with
+/// no extents (a failed call) and a line break ending the run (toolkits put
+/// it at the start of the next line) sit at the previous one's end with no
+/// width. None if no character has extents.
+fn run_geometry(
+    extents: &[Option<(i32, i32, i32, i32)>],
+    ends_with_break: bool,
+    origin: (i32, i32),
+) -> Option<([f64; 4], Vec<u16>, Vec<u16>)> {
+    let extents = if ends_with_break && !extents.is_empty() { &extents[..extents.len() - 1] } else { extents };
+    let real = || extents.iter().flatten().filter(|e| e.2 > 0 || e.3 > 0);
+    let left = real().map(|e| e.0).min()?;
+    let top = real().map(|e| e.1).min()?;
+    let right = real().map(|e| e.0 + e.2).max()?;
+    let bottom = real().map(|e| e.1 + e.3).max()?;
+    let eighths = |v: i32| (i64::from(v) * 8).clamp(0, i64::from(u16::MAX)) as u16;
+    let (mut positions, mut widths) = (Vec::with_capacity(extents.len()), Vec::with_capacity(extents.len()));
+    let mut end = 0;
+    for e in extents {
+        match e {
+            Some((x, _, w, h)) if *w > 0 || *h > 0 => {
+                positions.push(eighths(x - left));
+                widths.push(eighths(*w));
+                end = x - left + w;
+            }
+            _ => {
+                positions.push(eighths(end));
+                widths.push(0);
+            }
+        }
+    }
+    if ends_with_break {
+        positions.push(eighths(end));
+        widths.push(0);
+    }
+    // Left out when each character starts where the one before ends.
+    let mut at = 0u16;
+    if positions.iter().zip(&widths).all(|(&p, &w)| {
+        let ok = p == at;
+        at = at.saturating_add(w);
+        ok
+    }) {
+        positions.clear();
+    }
+    let bounds = [f64::from(left - origin.0), f64::from(top - origin.1), f64::from(right - left), f64::from(bottom - top)];
+    Some((bounds, positions, widths))
+}
+
+/// Where a run's screen lines start: (character index, top) of the first
+/// character of each, in order (one entry: it's on one line). A trailing
+/// line break doesn't count (toolkits put it on the next line).
+fn line_tops(extents: &[Option<(i32, i32, i32, i32)>], ends_with_break: bool) -> Vec<(usize, i32)> {
+    let extents = if ends_with_break && !extents.is_empty() { &extents[..extents.len() - 1] } else { extents };
+    let mut tops: Vec<(usize, i32)> = Vec::new();
+    let mut last: Option<(i32, i32)> = None;
+    for (i, e) in extents.iter().enumerate() {
+        let Some((_, y, w, h)) = *e else { continue };
+        if w <= 0 && h <= 0 {
+            continue;
+        }
+        // A new line: below the middle of the last character's.
+        if last.is_none_or(|(ly, lh)| y > ly + lh / 2) {
+            tops.push((i, y));
+        }
+        last = Some((y, h));
+    }
+    tops
+}
+
+/// Moves screen-line starts (character offsets) through an edit from `old`
+/// to `new`: those before it stay, those after shift, those inside go.
+fn shift_wraps(wraps: &mut Vec<usize>, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let prefix = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suffix = o[prefix..].iter().rev().zip(n[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old_end, new_end) = (o.len() - suffix, n.len() - suffix);
+    wraps.retain_mut(|w| {
+        if *w <= prefix {
+            true
+        } else if *w >= old_end {
+            *w = *w + new_end - old_end;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 /// AT-SPI roles as AccessKit role names (the AP vocabulary).
 fn role_name(role: Role, states: &atspi::StateSet) -> &'static str {
     match role {
@@ -971,6 +1277,9 @@ mod tests {
             nodes: nodes.iter().map(|n| (n.id, n.clone())).collect(),
             sent: BTreeMap::new(),
             run_ids: HashMap::new(),
+            run_spans: HashMap::new(),
+            geometry: BTreeSet::new(),
+            wraps: HashMap::new(),
             focus: 0,
             sent_focus: 0,
             dirty: Vec::new(),
@@ -1019,5 +1328,37 @@ mod tests {
         let all = vec![whole(&node(1, &[2])), whole(&node(2, &[3])), whole(&node(3, &[]))];
         mirror.apply(&A11yUpdate { nodes: all, removed: vec![], root: 1, focus: 0, reset: true }).unwrap();
         mirror.apply(&A11yUpdate { nodes: changed.iter().map(whole).collect(), removed: vec![], root: 1, focus: 0, reset: false }).unwrap();
+    }
+
+    #[test]
+    fn wrapped_runs_report_their_screen_lines_and_wraps_follow_edits() {
+        let e = |x, y| Some((x, y, 7, 14));
+        assert_eq!(line_tops(&[e(0, 10), e(7, 10), e(0, 24), e(7, 24)], false), [(0, 10), (2, 24)]);
+        assert_eq!(line_tops(&[e(0, 10), e(7, 10), e(0, 24)], true), [(0, 10)], "a trailing break isn't a line");
+        let mut wraps = vec![4, 10];
+        shift_wraps(&mut wraps, "abc defghi jkl", "abc dXXefghi jkl");
+        assert_eq!(wraps, [4, 12]);
+        shift_wraps(&mut wraps, "abc dXXefghi jkl", "abc jkl");
+        assert_eq!(wraps, [4], "one inside the deleted part goes");
+    }
+
+    #[test]
+    fn character_extents_become_line_bounds_and_eighths_from_its_left() {
+        // "ab\n" at x 100 and 107 (7 px wide), the line break without extents.
+        // "ab\n" at x 100 and 107 (7 px wide), the break where GTK puts it:
+        // at the start of the next line.
+        let extents = [Some((100, 50, 7, 14)), Some((107, 50, 7, 14)), Some((0, 64, 7, 14))];
+        let (bounds, positions, widths) = run_geometry(&extents, true, (90, 40)).unwrap();
+        assert_eq!(bounds, [10.0, 10.0, 14.0, 14.0]);
+        assert!(positions.is_empty(), "each starts where the one before ends");
+        assert_eq!(widths, [56, 56, 0]);
+        // Kerned: positions go too.
+        let kerned = [Some((100, 50, 7, 14)), Some((106, 50, 7, 14))];
+        let (_, positions, _) = run_geometry(&kerned, false, (90, 40)).unwrap();
+        assert_eq!(positions, [0, 48]);
+        // A character without extents sits at the end of the one before.
+        let (_, positions, widths) = run_geometry(&[Some((100, 50, 7, 14)), None], false, (0, 0)).unwrap();
+        assert_eq!((positions, widths), (vec![], vec![56, 0]));
+        assert!(run_geometry(&[None, Some((0, 0, 0, 0))], false, (0, 0)).is_none());
     }
 }

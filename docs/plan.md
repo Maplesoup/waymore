@@ -333,6 +333,14 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 
 The Wayland bridge doesn't map the new messages to Wayland yet (clipboard, text input, popups placed by the viewer, activation), and the reference viewer doesn't act on most of them: those are bridge and viewer slices.
 
+**Progress: the remaining accessibility tiers (2026-12-01, AP/VP draft 7).**
+- **Focus.** Focus moves also go as repeated datagrams numbered by tree update, so a lost packet doesn't hold a screen reader's response back. At 150 ms RTT with bursty 5% loss, the tail fell from 333 to 193 ms.
+- **Geometry.** Per-character geometry is sent for the text runs a viewer asks about (in view or within a screen), in 1/8 px. Positions are left out when they follow from widths, widths change by splices, and runs split at the toolkit's screen-line wraps. The viewer's extents match the app's to within 0.33 px; typing costs 126 bytes a keypress with geometry kept current, 211 in a long wrapped line.
+- **Announcements** reach screen readers on the viewer as each platform's announcement, polite or assertive.
+- **System windows.** Windows of host-run clients are marked `system`, which apps can't set, and viewers title them "System: …".
+
+Measuring also found that every bound the bridge sent for GTK 4 apps was 20 px off (it subtracted the shadow from coordinates that already exclude it); the bridge now calibrates per toolkit. Details in `docs/design/accessibility-over-network.md`. Still to come: text direction on the wire, read-only text, hit testing, the first host-made prompt, and a listening test with Orca.
+
 ## Stage 2 — Session semantics
 
 **Goal:** the product promise. Sessions survive anything short of a host reboot, several viewers can attach at once, and access is secure from anywhere.

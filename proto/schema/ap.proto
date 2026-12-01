@@ -37,6 +37,7 @@ message AppMessage {
     Activate activate = 23;
     RequestAttention request_attention = 24;
     RequestCapability request_capability = 25;
+    A11yAnnounce a11y_announce = 26;
   }
 }
 
@@ -307,6 +308,7 @@ message HostMessage {
     ClipboardContents clipboard_contents = 18;
     ActivationToken activation_token = 19;
     CapabilityResult capability_result = 20;
+    A11yGeometryRequest a11y_geometry = 21;
   }
 }
 
@@ -429,4 +431,22 @@ message CloseRequested {
 // named any; their memory may be reused. One per such commit, in order.
 message CommitCopied {
   uint32 window = 1;
+}
+
+// Something for screen readers to say now, not tied to a node's change (UIA
+// notifications, AT-SPI announcements, NSAccessibility announcements): a
+// download finished, a search found nothing. Assertive interrupts.
+message A11yAnnounce {
+  uint32 window = 1;
+  string text = 2;
+  bool assertive = 3;
+}
+
+// A viewer's screen reader wants per-character geometry (the geometry tier)
+// for these text runs: send it as a tree update setting their
+// character_positions and character_widths, and keep it current while they
+// last.
+message A11yGeometryRequest {
+  uint32 window = 1;
+  repeated uint64 nodes = 2;
 }

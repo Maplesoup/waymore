@@ -251,9 +251,14 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     let a11y = a11y::spawn(a11y_tx, shared_serial.clone());
     handle
         .insert_source(a11y_rx, |event, _, bridge| {
-            if let ChannelEvent::Msg(out) = event
-                && let Err(e) = bridge.conn.a11y_update(out.window, out.update, out.input_serial)
-            {
+            let sent = match event {
+                ChannelEvent::Msg(a11y::Output::Update { window, update, input_serial }) => {
+                    bridge.conn.a11y_update(window, update, input_serial)
+                }
+                ChannelEvent::Msg(a11y::Output::Announce { window, text, assertive }) => bridge.conn.announce(window, &text, assertive),
+                ChannelEvent::Closed => Ok(()),
+            };
+            if let Err(e) = sent {
                 bridge.host_failed(e);
             }
         })
@@ -359,6 +364,9 @@ impl Bridge {
             // the clipboard, xdg_popup configure for placed popups,
             // xdg-activation, the session theme as settings portals): it
             // offers nothing, so requests for its clipboard are answered empty.
+            ApEvent::A11yGeometryRequest { window, nodes } => {
+                let _ = self.a11y.send(a11y::Request::Geometry { window, nodes });
+            }
             ApEvent::ClipboardRequest { request, .. } => {
                 let _ = self.conn.clipboard_data(request, None);
             }
@@ -527,7 +535,8 @@ impl Bridge {
                             .map(|c| c.pid);
                         if let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) {
                             let origin = self.windows[index].origin;
-                            let _ = self.a11y.send(a11y::Request::Track { window: ap, pid, title: title.clone(), origin });
+                            let size = (lw.max(1), lh.max(1));
+                            let _ = self.a11y.send(a11y::Request::Track { window: ap, pid, title: title.clone(), origin, size });
                         }
                         ap
                     }

@@ -33,6 +33,7 @@ message ViewerMessage {
     LayoutRecord set_layout = 18;
     ClaimLayout claim_layout = 19;
     ControlRequest control = 20;
+    A11yGeometry a11y_geometry = 21;
   }
 }
 
@@ -299,6 +300,7 @@ message HostMessage {
     WindowAttention demands_attention = 23;
     LayoutChanged layout = 24;
     ControlReply control_reply = 25;
+    A11yAnnouncement a11y_announcement = 26;
   }
 }
 
@@ -421,7 +423,20 @@ message HostDatagram {
   oneof datagram {
     AudioPacket audio = 1;
     FrameSymbol symbol = 2;
+    A11yFocusChanged a11y_focus = 3;
   }
+}
+
+// Focus moved, as in tree update `seq` of the window (which carries it too,
+// on the reliable stream). Sent as datagrams, several times, so a lost
+// packet doesn't hold a screen reader's response to focus back by a round
+// trip: the viewer moves its mirror's focus at once if it holds the node and
+// hasn't applied update `seq` yet (the focus closure is usually there already;
+// if not, the stream update brings it).
+message A11yFocusChanged {
+  uint64 window = 1;
+  uint64 node = 2;
+  uint64 seq = 3;
 }
 
 // --- Frames as datagrams, with forward error correction ---
@@ -495,6 +510,9 @@ message A11yTreeUpdate {
   common.v0.A11yUpdate update = 2;
   // The last of this viewer's Input the app had applied when it changed.
   uint64 input_seq = 3;
+  // Counts the window's tree updates (from 1), so a focus datagram can say
+  // which update it belongs to.
+  uint64 seq = 4;
 }
 
 message Welcome {
@@ -521,6 +539,10 @@ message WindowAdded {
   // where it went (PopupPlaced).
   common.v0.Positioner positioner = 9;
   bool grab = 10;
+  // Made by the host itself (a permission prompt, the lock screen): apps
+  // can't set this. Viewers present it distinctly ("System: ...") so an app
+  // can't pass itself off as one.
+  bool system = 11;
 }
 
 message WindowRemoved {
@@ -624,4 +646,21 @@ enum Compression {
   COMPRESSION_UNSPECIFIED = 0;
   COMPRESSION_NONE = 1;
   COMPRESSION_ZSTD = 2;
+}
+
+// The screen reader wants per-character geometry for these text runs, which
+// are in view or about a screen from it (the geometry tier). The host asks
+// the app; the geometry arrives as an ordinary tree update.
+message A11yGeometry {
+  uint64 window = 1;
+  repeated uint64 nodes = 2;
+}
+
+// An app's announcement (see ap.proto's A11yAnnounce), for viewers whose
+// screen reader runs. `system`: from a host-made window.
+message A11yAnnouncement {
+  uint64 window = 1;
+  string text = 2;
+  bool assertive = 3;
+  bool system = 4;
 }

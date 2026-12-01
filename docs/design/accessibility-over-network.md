@@ -163,3 +163,39 @@ Typing text is well inside the 20 kbit/s budget, near the estimate above (~6 kbi
 - [RDAccess](https://github.com/nvdaaddons/rdAccess); [JAWS remote access setup (SAST)](https://sastltd.zohodesk.eu/portal/en/kb/articles/remote-access-information-for-jaws); [NVDA user guide](https://download.nvaccess.org/documentation/userGuide.html) (Remote Access introduction only)
 - [Apple: VoiceOver with Screen Sharing](https://support.apple.com/guide/voiceover/vodff6b84a32/mac)
 - Our measurement: headless Chromium (`--force-renderer-accessibility`, 1280x900), CDP `Accessibility.getFullAXTree`, 2026-11-27
+
+## The remaining tiers (2026-12-01, draft 7)
+
+What the rest of decision 18's tiers turned into, and what measuring them found.
+
+- **Focus closure.** Screen-reader viewers get whole trees, so the closure of a focus move (the node, its ancestors, siblings, the dialog) is already in the mirror, or arrives in the update that carries the move. The host numbers each window's tree updates (`seq`). It also sends each focus move as a datagram (`A11yFocusChanged`: window, node, seq), repeated at 0, 8 and 24 ms like input. A viewer moves its mirror's focus at once when it holds the node and hasn't applied that update yet. Until the update itself arrives, older updates don't move focus back.
+- **Geometry tier.** Per-character geometry goes only to text runs a viewer asks about (`A11yGeometry`): those in view or within a screen of it, once each. The host passes the request on to the app, checked against its tree (`A11yGeometryRequest`). The app answers with an ordinary tree update.
+  - **Encoding.** Each character's start and advance, in 1/8 logical pixels from the start of the run, as u16s. Positions are left out when each character starts where the one before ends, the usual case. Widths change by splices, like values.
+  - **Freshness.** Geometry belongs to the text it was measured on: a change to a run's text that doesn't also set geometry drops it.
+  - **Runs follow screen lines.** AccessKit lays a run's geometry along one screen line, so a line the toolkit wraps splits into a run per screen line (`text_runs_at`).
+- **Announcements** (`A11yAnnounce`, polite or assertive) go from the app to viewers whose screen reader runs. The reference viewer says them through a live region under its window node, which AccessKit turns into each platform's announcement. The bridge forwards AT-SPI's `Object:Announcement`.
+- **System windows.** A client the host runs itself (`Event::SystemAppConnected`) has its windows marked `system` in `WindowAdded`, and its announcements too; nothing in AP can set it. The reference viewer titles such windows "System: …", for the title bar and screen readers alike. No host-made prompt exists yet; the permissions module brings the first.
+
+Measured with zenity's text view (GTK 4) in the bridge, the scripted reader on the viewer (`scripts/a11y-reader.py <viewer pid> <app pid>` now compares geometry), the probe, and `lib/ap/examples/announce.rs`:
+
+| | Result |
+|---|---|
+| Character-extent queries on the viewer | 0.07–0.12 ms each, answered from the mirror |
+| Geometry against the app's own extents (logical px) | every character within 0.33 px (the viewer's physical pixels, rounded); still exact after typing |
+| Typing at the end of short lines (tree bytes a keypress, geometry kept current) | 126 B, about 6.8 kbit/s at 6.7 keys/s |
+| Typing at the end of a 200-character line the toolkit wraps | 211 B (713 B before runs followed screen lines) |
+| Keypress to tree update, loopback | p50 14–20 ms, p99 16–34 ms |
+| Focus moves at 150 ms RTT, 5% loss in bursts of 3 (80 Tab presses): mirror moved / stream update | p50 165.7 / 165.7 ms, p95 173 / 324 ms, p99 193 / 333 ms |
+| Same, no loss, or 5% independent loss (40 presses each) | identical, p99 168 ms (no stream packet carrying a move was lost) |
+| Announcements on the viewer's AT-SPI bus | each one, `object:announcement` with the app's text, politeness 1 for polite and 2 for assertive |
+
+Findings:
+
+1. **GTK 4's "window" coordinates start at the window geometry, not the surface.** The bridge subtracted the client-side shadow's offset from every bound, so all of them were 20 px up and left. Toolkits differ: GTK 3's frame includes the shadow. The bridge now checks the frame's extents against the picture's size when it finds a window's tree, and takes the frame's origin if they match.
+2. **Toolkits put a run's trailing line break at the start of the next line.** Measured naively, it stretched a run's bounds over two lines. The break now sits, zero-width, at the end of its line.
+3. **Wrapped lines broke geometry and cost.** A run spanning several screen lines had positions that restarted at each wrap. AccessKit read them wrongly (18 px off), and they couldn't be left out (713 bytes a keypress). The bridge now learns screen-line starts from the extents it measures and splits runs there. The starts move through edits, and are added or dropped as measuring finds them stale. A changed split costs one extra read of the field.
+4. **One update per edit.** Measuring wanted runs after sending the text change cost a second update per keypress (177 B). Measuring inside the same flush, and keeping a run's line bounds across edits, sends one (126 B).
+5. **AccessKit details.** It reads geometry only along a text direction, which AP doesn't carry yet, so runs are taken as left to right. Its AT-SPI adapter names a `Label` from its value, not its label, so a live region whose label changed announced nothing.
+6. **What the datagrams buy.** On loss in bursts, a focus move's stream packet may need a resend, a round trip. The datagram copies took the tail from 333 to 193 ms at 150 ms RTT. Without loss they change nothing, and cost about 100 bytes a move.
+
+Still to come: text direction on the wire; geometry for read-only text (only editable fields have runs); hit-testing requests; a host-made prompt through `SystemAppConnected`; and a listening test with Orca.

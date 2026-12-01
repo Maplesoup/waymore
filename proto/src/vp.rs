@@ -83,6 +83,11 @@ pub enum ViewerMessage {
     SetLayout(LayoutRecord),
     ClaimLayout,
     Control(ControlRequest),
+    /// Per-character geometry wanted for these text runs (the geometry tier).
+    A11yGeometry {
+        window: WindowId,
+        nodes: Vec<u64>,
+    },
 }
 
 /// Numbered by the viewer from 1; the host applies each once, in order.
@@ -113,6 +118,8 @@ pub enum HostMessage {
         window: WindowId,
         update: A11yUpdate,
         input_seq: u64,
+        /// Counts the window's updates from 1 (see [`A11yFocusChanged`]).
+        seq: u64,
     },
     /// An audio stream exists (every viewer hears of every stream).
     AudioStart(AudioStart),
@@ -183,6 +190,14 @@ pub enum HostMessage {
         authority: bool,
     },
     ControlReply(ControlReply),
+    /// An app's announcement, for viewers whose screen reader runs.
+    A11yAnnouncement {
+        window: WindowId,
+        text: String,
+        assertive: bool,
+        /// From a host-made window.
+        system: bool,
+    },
 }
 
 /// A window announced to a viewer (see `schema/vp.proto`).
@@ -198,6 +213,8 @@ pub struct AddedWindow {
     pub offset: Option<(f64, f64)>,
     pub positioner: Option<Positioner>,
     pub grab: bool,
+    /// Made by the host itself: present it distinctly ("System: ...").
+    pub system: bool,
 }
 
 // The layout record and the control channel are plain data: the generated
@@ -298,6 +315,24 @@ impl ViewerDatagram {
 pub enum HostDatagram {
     Audio(AudioPacket),
     Symbol(FrameSymbol),
+    /// Focus moved, as in the window's tree update `seq` (see `schema/vp.proto`).
+    A11yFocus(A11yFocusChanged),
+}
+
+/// Focus moved in a window's tree: sent as datagrams, several times, beside
+/// the stream update that carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A11yFocusChanged {
+    pub window: WindowId,
+    pub node: u64,
+    pub seq: u64,
+}
+
+impl HostDatagram {
+    /// Whether late copies help (the transport sends it more than once).
+    pub fn repeated(&self) -> bool {
+        matches!(self, HostDatagram::A11yFocus(_))
+    }
 }
 
 /// One symbol of a frame sent as datagrams (see `schema/vp.proto`).
@@ -508,6 +543,12 @@ impl Message for ViewerMessage {
                 records::control(&c)?;
                 ViewerMessage::Control(c)
             }
+            Msg::A11yGeometry(g) => {
+                if g.nodes.len() > crate::ap::MAX_GEOMETRY_NODES {
+                    return Err(DecodeError::Invalid("too many nodes for geometry"));
+                }
+                ViewerMessage::A11yGeometry { window: g.window, nodes: g.nodes }
+            }
         })
     }
 
@@ -564,6 +605,7 @@ impl ViewerMessage {
             ViewerMessage::SetLayout(l) => Msg::SetLayout(l.clone()),
             ViewerMessage::ClaimLayout => Msg::ClaimLayout(w::ClaimLayout {}),
             ViewerMessage::Control(c) => Msg::Control(c.clone()),
+            ViewerMessage::A11yGeometry { window, nodes } => Msg::A11yGeometry(w::A11yGeometry { window: *window, nodes: nodes.clone() }),
         };
         w::ViewerMessage { msg: Some(msg) }
     }
@@ -597,13 +639,14 @@ impl Message for HostMessage {
                     offset,
                     positioner: a.positioner,
                     grab: a.grab,
+                    system: a.system,
                 })
             }
             Msg::WindowRemoved(r) => HostMessage::WindowRemoved { window: r.window },
             Msg::WindowTitle(t) => HostMessage::WindowTitle { window: t.window, title: t.title },
             Msg::Frame(f) => HostMessage::Frame(Frame::from_wire(f)?),
             Msg::A11yUpdate(u) => {
-                HostMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_seq: u.input_seq }
+                HostMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_seq: u.input_seq, seq: u.seq }
             }
             Msg::AudioStart(s) => HostMessage::AudioStart(AudioStart {
                 stream: s.stream,
@@ -662,6 +705,12 @@ impl Message for HostMessage {
                 HostMessage::Layout { record, authority: l.authority }
             }
             Msg::ControlReply(r) => HostMessage::ControlReply(r),
+            Msg::A11yAnnouncement(a) => {
+                if a.text.is_empty() || a.text.len() > crate::ap::MAX_ANNOUNCEMENT {
+                    return Err(DecodeError::Invalid("announcement length"));
+                }
+                HostMessage::A11yAnnouncement { window: a.window, text: a.text, assertive: a.assertive, system: a.system }
+            }
         })
     }
 
@@ -694,12 +743,13 @@ impl HostMessage {
                 offset_y: a.offset.map(|o| o.1),
                 positioner: a.positioner,
                 grab: a.grab,
+                system: a.system,
             }),
             HostMessage::WindowRemoved { window } => Msg::WindowRemoved(w::WindowRemoved { window: *window }),
             HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
             HostMessage::Frame(f) => Msg::Frame(f.to_wire()),
-            HostMessage::A11yUpdate { window, update, input_seq } => {
-                Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_seq: *input_seq })
+            HostMessage::A11yUpdate { window, update, input_seq, seq } => {
+                Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_seq: *input_seq, seq: *seq })
             }
             HostMessage::AudioStart(s) => Msg::AudioStart(w::AudioStart {
                 stream: s.stream,
@@ -751,6 +801,9 @@ impl HostMessage {
                 Msg::Layout(w::LayoutChanged { record: Some(record.clone()), authority: *authority })
             }
             HostMessage::ControlReply(r) => Msg::ControlReply(r.clone()),
+            HostMessage::A11yAnnouncement { window, text, assertive, system } => {
+                Msg::A11yAnnouncement(w::A11yAnnouncement { window: *window, text: text.clone(), assertive: *assertive, system: *system })
+            }
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -882,6 +935,12 @@ impl Message for HostDatagram {
                 }
                 HostDatagram::Symbol(FrameSymbol { window: s.window, seq: s.seq, len: s.len, k, r, index, prev_r, data: s.data })
             }
+            Datagram::A11yFocus(f) => {
+                if f.seq == 0 || f.node == 0 {
+                    return Err(DecodeError::Invalid("focus datagram"));
+                }
+                HostDatagram::A11yFocus(A11yFocusChanged { window: f.window, node: f.node, seq: f.seq })
+            }
         })
     }
 
@@ -915,6 +974,7 @@ impl HostDatagram {
                 prev_r: s.prev_r.map(u32::from),
                 data: s.data.clone(),
             }),
+            HostDatagram::A11yFocus(f) => Datagram::A11yFocus(w::A11yFocusChanged { window: f.window, node: f.node, seq: f.seq }),
         };
         w::HostDatagram { datagram: Some(datagram) }
     }
@@ -1002,7 +1062,7 @@ mod tests {
             cleared: vec![A11yPropertyKind::Description],
         };
         let update = A11yUpdate { nodes: vec![node], removed: vec![9], root: 1, focus: 2, reset: false };
-        round_trip(HostMessage::A11yUpdate { window: 3, update, input_seq: 7 });
+        round_trip(HostMessage::A11yUpdate { window: 3, update, input_seq: 7, seq: 2 });
         round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::SetValue { node: 2, value: "hi".into() } });
         round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::Click { node: 2 } });
         round_trip(ViewerMessage::ScreenReader { active: true });

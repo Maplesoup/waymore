@@ -100,7 +100,8 @@ fn main() -> Result<(), pw_libap::Error> {
             | Event::ClipboardOffered { .. }
             | Event::ClipboardContents { .. }
             | Event::ActivationToken { .. }
-            | Event::CapabilityResult { .. } => {}
+            | Event::CapabilityResult { .. }
+            | Event::A11yGeometryRequest { .. } => {}
             // It offers nothing, so a request is answered empty.
             Event::ClipboardRequest { request, .. } => conn.clipboard_data(request, None)?,
             Event::Configure { width, height, .. } => {

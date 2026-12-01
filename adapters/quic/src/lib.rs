@@ -93,3 +93,26 @@ fn udp_socket(bind: std::net::SocketAddr) -> Result<std::net::UdpSocket, QuicErr
 fn endpoint(bind: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint, QuicError> {
     Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), server, udp_socket(bind)?, Arc::new(quinn::TokioRuntime))?)
 }
+
+/// When a repeated datagram's copies leave, after the first: spread so a
+/// burst of loss (a few packets, tens of milliseconds) rarely takes them all;
+/// the last still lands well before a stream resend would. What's repeated
+/// (input, focus moves) is tiny, so three copies cost little (~20 kbit/s
+/// while typing fast).
+pub const DUPLICATE_DELAYS_MS: [u64; 2] = [8, 24];
+
+/// Sends a datagram now and again at [`DUPLICATE_DELAYS_MS`] (from a tokio
+/// runtime). A copy fails only if the peer can't take datagrams or the path
+/// is too small: the stream still carries the message.
+pub(crate) fn send_repeated(conn: &quinn::Connection, bytes: bytes::Bytes) {
+    let _ = conn.send_datagram(bytes.clone());
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        let mut waited = 0;
+        for delay in DUPLICATE_DELAYS_MS {
+            tokio::time::sleep(Duration::from_millis(delay - waited)).await;
+            waited = delay;
+            let _ = conn.send_datagram(bytes.clone());
+        }
+    });
+}

@@ -19,7 +19,7 @@ pw-libap.workspace = true
 atspi.workspace = true
 tokio.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 smithay.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

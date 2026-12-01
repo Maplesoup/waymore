@@ -54,6 +54,7 @@ enum Command {
     Title(WindowId, String),
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),
+    Announce(WindowId, String, bool),
     AccessKit(accesskit_winit::Event),
     Quit,
 }
@@ -79,7 +80,7 @@ impl WinitPresenter {
 
 impl Presenter for WinitPresenter {
     fn window_added(&mut self, w: &RemoteWindow) {
-        let _ = self.proxy.send_event(Command::Add { id: w.id, title: w.title.clone(), width: w.width, height: w.height });
+        let _ = self.proxy.send_event(Command::Add { id: w.id, title: shown_title(w), width: w.width, height: w.height });
         self.present(w);
     }
 
@@ -88,7 +89,7 @@ impl Presenter for WinitPresenter {
     }
 
     fn title_changed(&mut self, w: &RemoteWindow) {
-        let _ = self.proxy.send_event(Command::Title(w.id, w.title.clone()));
+        let _ = self.proxy.send_event(Command::Title(w.id, shown_title(w)));
     }
 
     fn present(&mut self, w: &RemoteWindow) {
@@ -101,6 +102,16 @@ impl Presenter for WinitPresenter {
     fn accessibility_changed(&mut self, w: &RemoteWindow, update: &A11yUpdate) {
         let _ = self.proxy.send_event(Command::A11y(w.id, update.clone()));
     }
+
+    fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {
+        let _ = self.proxy.send_event(Command::Announce(w.id, text.to_string(), assertive));
+    }
+}
+
+/// A host-made window's title says so, in the title bar and to screen readers
+/// (decision 18: apps can't pass for a system prompt).
+fn shown_title(w: &RemoteWindow) -> String {
+    if w.system { format!("System: {}", w.title) } else { w.title.clone() }
 }
 
 /// Runs the event loop on this (the main) thread. `start` gets the presenter
@@ -133,6 +144,7 @@ struct Native {
     /// AccessKit's view of the window, and the tree it serves.
     accesskit: accesskit_winit::Adapter,
     tree: pw_a11y::Tree,
+    announcer: a11y::Announcer,
 }
 
 struct App {
@@ -176,7 +188,17 @@ impl App {
         self.by_remote.insert(id, window.id());
         self.windows.insert(
             window.id(),
-            Native { remote: id, window, surface, shown: None, drawn: false, title, accesskit, tree: pw_a11y::Tree::default() },
+            Native {
+                remote: id,
+                window,
+                surface,
+                shown: None,
+                drawn: false,
+                title,
+                accesskit,
+                tree: pw_a11y::Tree::default(),
+                announcer: Default::default(),
+            },
         );
     }
 
@@ -298,9 +320,16 @@ impl ApplicationHandler<Command> for App {
                     // The core checked it; apply to the copy AccessKit is served from.
                     if native.tree.apply(&update).is_ok() {
                         let scale = native.window.scale_factor();
-                        let (tree, title) = (&native.tree, &native.title);
-                        native.accesskit.update_if_active(|| a11y::incremental(tree, &update, title, scale));
+                        let (tree, title, announcer) = (&native.tree, &native.title, &native.announcer);
+                        native.accesskit.update_if_active(|| a11y::incremental(tree, &update, title, announcer, scale));
                     }
+                }
+            }
+            Command::Announce(id, text, assertive) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    native.announcer.say(&text, assertive);
+                    let (tree, announcer) = (&native.tree, &native.announcer);
+                    native.accesskit.update_if_active(|| a11y::announcement(tree, announcer));
                 }
             }
             Command::AccessKit(event) => {
@@ -308,8 +337,8 @@ impl ApplicationHandler<Command> for App {
                 match event.window_event {
                     accesskit_winit::WindowEvent::InitialTreeRequested => {
                         let scale = native.window.scale_factor();
-                        let (tree, title) = (&native.tree, &native.title);
-                        native.accesskit.update_if_active(|| a11y::full(tree, title, scale));
+                        let (tree, title, announcer) = (&native.tree, &native.title, &native.announcer);
+                        native.accesskit.update_if_active(|| a11y::full(tree, title, announcer, scale));
                         if !self.screen_reader {
                             self.screen_reader = true;
                             self.send(UiEvent::ScreenReader { active: true });

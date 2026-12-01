@@ -1,7 +1,9 @@
 //! Text as AccessKit text runs: what lets a screen reader move by
 //! character, word and line through a remote text field from the viewer's
 //! mirror. Each run is a line, or part of one: AccessKit's word starts are
-//! bytes, so a run holds at most 255 characters. A character here is a
+//! bytes, so a run holds at most 255 characters, and a line the toolkit
+//! wraps on screen splits where each screen line starts (AccessKit takes a
+//! run as one screen line: its geometry runs along it). A character here is a
 //! Unicode scalar value (a toolkit with grapheme-aware carets should send its
 //! own boundaries).
 
@@ -22,15 +24,41 @@ pub const MAX_RUN: usize = 255;
 
 /// Lays `text` out as runs: one per line, split every [`MAX_RUN`] characters.
 pub fn text_runs(text: &str) -> Vec<TextRun> {
+    text_runs_at(text, &[])
+}
+
+/// As [`text_runs`], also splitting where each of `wraps` (character
+/// offsets in `text`, where the toolkit starts a new screen line) falls.
+pub fn text_runs_at(text: &str, wraps: &[usize]) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let mut lines = text.split_inclusive('\n').peekable();
     if lines.peek().is_none() {
         return vec![TextRun { text: String::new(), character_lengths: Vec::new(), word_starts: Vec::new() }];
     }
+    let mut line_start = 0;
     for line in lines {
         let chars: Vec<char> = line.chars().collect();
-        for (chunk_index, chunk) in chars.chunks(MAX_RUN).enumerate() {
-            let start = chunk_index * MAX_RUN;
+        // Where runs start in this line: wraps inside it, and every MAX_RUN
+        // characters since the last start.
+        let mut starts = vec![0];
+        let mut inner: Vec<usize> =
+            wraps.iter().filter(|&&w| w > line_start && w < line_start + chars.len()).map(|&w| w - line_start).collect();
+        inner.sort_unstable();
+        inner.dedup();
+        inner.push(chars.len());
+        for next in inner {
+            while next - starts.last().copied().unwrap_or(0) > MAX_RUN {
+                starts.push(starts.last().copied().unwrap_or(0) + MAX_RUN);
+            }
+            if next < chars.len() {
+                starts.push(next);
+            }
+        }
+        line_start += chars.len();
+        let bounds: Vec<(usize, usize)> =
+            starts.iter().enumerate().map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(chars.len()))).collect();
+        for (start, end) in bounds {
+            let chunk = &chars[start..end];
             let word_starts = (0..chunk.len())
                 .filter(|&i| {
                     let at = start + i;
@@ -83,6 +111,17 @@ mod tests {
         assert_eq!(position_in_runs(&runs, 14), (1, 0));
         assert_eq!(position_in_runs(&runs, 99), (1, 2));
         assert_eq!(text_runs("").len(), 1, "an empty field still has a run for the caret");
+    }
+
+    #[test]
+    fn wrapped_lines_split_where_screen_lines_start() {
+        let runs = text_runs_at("one two three\nfour five", &[4, 8, 19, 99]);
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["one ", "two ", "three\n", "four ", "five"]);
+        assert_eq!(runs[1].word_starts, [0], "a screen line starts with a word");
+        let long: String = "y".repeat(600);
+        let lens: Vec<usize> = text_runs_at(&long, &[100]).iter().map(|r| r.character_lengths.len()).collect();
+        assert_eq!(lens, [100, 255, 245]);
     }
 
     #[test]

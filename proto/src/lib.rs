@@ -26,8 +26,11 @@ use bytes::{Buf, Bytes, BytesMut};
 /// of v0: child windows and popups, menus as data, the text field and caret,
 /// scroll areas, pointer constraints, keys with shortcut keys and input-method
 /// text, the theme and accessibility settings, the clipboard, activation
-/// tokens, capabilities, the layout record, the control channel, alpha.
-pub const VERSION: u32 = 6;
+/// tokens, capabilities, the layout record, the control channel, alpha;
+/// draft 7 the remaining accessibility tiers: per-character geometry on
+/// request (with widths splices), focus moves as datagrams, announcements and
+/// the system flag on host-made windows.
+pub const VERSION: u32 = 7;
 
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.

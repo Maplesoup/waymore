@@ -120,6 +120,12 @@ pub enum Event {
     A11yResync {
         window: Window,
     },
+    /// A viewer's screen reader wants per-character geometry for these text
+    /// runs: send it in a tree update, and keep it current while they last.
+    A11yGeometryRequest {
+        window: Window,
+        nodes: Vec<u64>,
+    },
     /// The session's theme: after connecting, and on every change.
     Theme(Box<Theme>),
     /// The session's accessibility settings: after connecting, and on change.
@@ -358,6 +364,12 @@ impl Connection {
 
     pub fn request_capability(&mut self, capability: Capability, reason: &str) -> Result<(), Error> {
         self.send(&AppMessage::RequestCapability { capability, reason: reason.to_string() })
+    }
+
+    /// Has screen readers say `text` now (UIA notifications and their
+    /// equivalents); `assertive` interrupts what they're saying.
+    pub fn announce(&mut self, window: Window, text: &str, assertive: bool) -> Result<(), Error> {
+        self.send(&AppMessage::A11yAnnounce { window, text: text.to_string(), assertive })
     }
 
     pub fn set_title(&mut self, window: Window, title: &str) -> Result<(), Error> {
@@ -615,6 +627,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: i
                 }
                 ap::HostMessage::ActivationToken { request, token } => Event::ActivationToken { request, token },
                 ap::HostMessage::CapabilityResult { capability, granted } => Event::CapabilityResult { capability, granted },
+                ap::HostMessage::A11yGeometryRequest { window, nodes } => Event::A11yGeometryRequest { window, nodes },
             };
             on_event(event);
         }

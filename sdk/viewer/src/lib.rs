@@ -64,6 +64,15 @@ pub struct RemoteWindow {
     pub scroll_areas: Vec<ScrollArea>,
     pub constraint: (ConstraintKind, Option<Rect>),
     pub inhibit_shortcuts: bool,
+    /// Made by the host itself (a permission prompt, the lock screen):
+    /// present it distinctly, "System: ...", so apps can't pass for one.
+    pub system: bool,
+    /// The last tree update applied (its `seq`), and a focus move that came
+    /// ahead of its update by datagram: (the update's seq, the node).
+    a11y_seq: u64,
+    focus_ahead: Option<(u64, u64)>,
+    /// Text runs whose geometry this viewer asked for.
+    geometry_asked: std::collections::BTreeSet<u64>,
 }
 
 impl RemoteWindow {
@@ -85,6 +94,10 @@ impl RemoteWindow {
             scroll_areas: Vec::new(),
             constraint: (ConstraintKind::None, None),
             inhibit_shortcuts: false,
+            system: a.system,
+            a11y_seq: 0,
+            focus_ahead: None,
+            geometry_asked: Default::default(),
         }
     }
 }
@@ -168,6 +181,14 @@ pub enum Effect {
         data: Option<bytes::Bytes>,
     },
     ControlReply(vp::ControlReply),
+    /// Say this through the platform's screen reader (`system`: from a
+    /// host-made window, so say so).
+    Announce {
+        window: WindowId,
+        text: String,
+        assertive: bool,
+        system: bool,
+    },
 }
 
 /// The host broke the protocol; the connection can't continue.
@@ -254,6 +275,9 @@ pub trait Presenter {
     fn warp_pointer(&mut self, _window: &RemoteWindow, _x: f64, _y: f64) {}
     fn focus(&mut self, _window: &RemoteWindow) {}
     fn demand_attention(&mut self, _window: &RemoteWindow) {}
+    /// Have the platform's screen reader say `text` now (interrupting if
+    /// assertive). A system window's announcements must be told apart.
+    fn announce(&mut self, _window: &RemoteWindow, _text: &str, _assertive: bool) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -326,6 +350,8 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     last_input: u64,
     streams: BTreeMap<AudioStreamId, vp::AudioStart>,
     listening: bool,
+    /// Whether the platform's screen reader runs (it gets geometry).
+    screen_reader: bool,
     theme: Theme,
     settings: AccessibilitySettings,
     layout: (vp::LayoutRecord, bool),
@@ -423,6 +449,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             last_input: 0,
             streams: BTreeMap::new(),
             listening: false,
+            screen_reader: false,
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
             layout: (vp::LayoutRecord::default(), false),
@@ -484,11 +511,32 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                     out.push(Effect::TitleChanged(window));
                 }
             }
-            HostMessage::A11yUpdate { window, update, input_seq } => {
+            HostMessage::A11yUpdate { window, mut update, input_seq, seq } => {
                 // Like frames, trees of removed windows may still be in flight.
                 if let Some(w) = self.windows.get_mut(&window) {
                     w.a11y.apply(&update).map_err(|error| ViewerError::A11y { window, error })?;
+                    w.a11y_seq = seq;
+                    // A focus move that came ahead by datagram stands until its
+                    // own update arrives (older ones mustn't move focus back).
+                    match w.focus_ahead {
+                        Some((ahead, node)) if ahead > seq => {
+                            w.a11y.set_focus(node);
+                            // Copies of the tree downstream follow the same focus.
+                            update.focus = w.a11y.focus();
+                        }
+                        _ => w.focus_ahead = None,
+                    }
                     out.push(Effect::A11yChanged { window, update, input_seq });
+                    if self.screen_reader
+                        && let Some(nodes) = geometry_wanted(w)
+                    {
+                        out.push(Effect::Send(ViewerMessage::A11yGeometry { window, nodes }));
+                    }
+                }
+            }
+            HostMessage::A11yAnnouncement { window, text, assertive, system } => {
+                if self.windows.contains_key(&window) {
+                    out.push(Effect::Announce { window, text, assertive, system });
                 }
             }
             HostMessage::AudioStart(start) => {
@@ -560,6 +608,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostDatagram::Audio(_) => None,
             // The transport rebuilds frames from symbols before the core sees them.
             HostDatagram::Symbol(_) => None,
+            // Focus moved: move the mirror's now if it holds the node and the
+            // update carrying it hasn't come (copies after that change nothing).
+            HostDatagram::A11yFocus(f) => {
+                let w = self.windows.get_mut(&f.window)?;
+                if f.seq <= w.a11y_seq || w.focus_ahead.is_some_and(|(seq, _)| seq >= f.seq) || !w.a11y.set_focus(f.node) {
+                    return None;
+                }
+                w.focus_ahead = Some((f.seq, f.node));
+                let update = A11yUpdate { root: w.a11y.root(), focus: f.node, ..Default::default() };
+                Some(Effect::A11yChanged { window: f.window, update, input_seq: 0 })
+            }
         }
     }
 
@@ -682,7 +741,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
 
     /// The platform's screen reader started or stopped: the host sends trees
     /// only while it runs (a viewer without one pays nothing for them).
-    pub fn screen_reader(&self, active: bool) -> ViewerMessage {
+    pub fn screen_reader(&mut self, active: bool) -> ViewerMessage {
+        self.screen_reader = active;
+        if !active {
+            for w in self.windows.values_mut() {
+                w.geometry_asked.clear();
+            }
+        }
         ViewerMessage::ScreenReader { active }
     }
 
@@ -803,6 +868,29 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 }
 
+/// How far beyond the window, above and below, text runs get geometry: about
+/// a screen, so reading on doesn't wait for it (the geometry tier).
+const GEOMETRY_MARGIN_SCREENS: f64 = 1.0;
+
+/// Text runs in view or within a screen of it that have no geometry and
+/// weren't asked about yet (marked asked); None if there are none. Runs the
+/// tree no longer holds are forgotten.
+fn geometry_wanted(w: &mut RemoteWindow) -> Option<Vec<u64>> {
+    let tree = &w.a11y;
+    w.geometry_asked.retain(|&id| tree.get(id).is_some());
+    let height = f64::from(w.height.max(1));
+    let (top, bottom) = (-height * GEOMETRY_MARGIN_SCREENS, height * (1.0 + GEOMETRY_MARGIN_SCREENS));
+    let wanted: Vec<u64> = tree
+        .nodes()
+        .filter(|n| n.role == "TextRun" && n.character_widths.is_empty() && !w.geometry_asked.contains(&n.id))
+        .filter(|n| n.bounds[1] < bottom && n.bounds[1] + n.bounds[3] > top)
+        .map(|n| n.id)
+        .take(pw_proto::ap::MAX_GEOMETRY_NODES)
+        .collect();
+    w.geometry_asked.extend(&wanted);
+    (!wanted.is_empty()).then_some(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,6 +919,84 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         v
+    }
+
+    /// A window with a field (2) of two text runs, one in view (3) and one
+    /// three screens down (4), and a button (5).
+    fn reading_viewer() -> Viewer<Uncompressed> {
+        use pw_proto::common::A11yNode;
+        let mut v = welcomed();
+        v.screen_reader(true);
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 100, height: 100, ..Default::default() })).unwrap();
+        let run = |id, y| A11yNode {
+            id,
+            role: "TextRun".into(),
+            value: "ab".into(),
+            bounds: [0.0, y, 20.0, 10.0],
+            character_lengths: vec![1, 1],
+            ..Default::default()
+        };
+        let plain = |id, role: &str, children: Vec<u64>| A11yNode { id, role: role.into(), children, ..Default::default() };
+        let nodes =
+            [plain(1, "Window", vec![2, 5]), plain(2, "TextInput", vec![3, 4]), run(3, 10.0), run(4, 350.0), plain(5, "Button", vec![])];
+        let update = A11yUpdate { nodes: nodes.iter().map(pw_a11y::whole).collect(), root: 1, focus: 2, reset: true, ..Default::default() };
+        let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 1 }).unwrap();
+        assert!(out.contains(&Effect::Send(ViewerMessage::A11yGeometry { window: 7, nodes: vec![3] })), "only the run near view: {out:?}");
+        v
+    }
+
+    #[test]
+    fn a_focus_datagram_moves_focus_ahead_of_its_update_and_older_updates_dont_move_it_back() {
+        let mut v = reading_viewer();
+        let focus = |node, seq| HostDatagram::A11yFocus(vp::A11yFocusChanged { window: 7, node, seq });
+        assert!(v.datagram(focus(5, 3)).is_some());
+        assert_eq!(v.window(7).unwrap().a11y.focus(), 5);
+        assert!(v.datagram(focus(5, 3)).is_none(), "a copy changes nothing");
+        assert!(v.datagram(focus(99, 4)).is_none(), "a node the mirror lacks waits for the stream");
+        // Update 2 (older, still focusing the field) arrives: focus stays.
+        let out = v
+            .handle(HostMessage::A11yUpdate {
+                window: 7,
+                update: A11yUpdate { root: 1, focus: 2, ..Default::default() },
+                input_seq: 0,
+                seq: 2,
+            })
+            .unwrap();
+        assert!(matches!(&out[..], [Effect::A11yChanged { update, .. }] if update.focus == 5));
+        assert_eq!(v.window(7).unwrap().a11y.focus(), 5);
+        // Update 3 itself: focus as it says, and the datagram is spent.
+        v.handle(HostMessage::A11yUpdate {
+            window: 7,
+            update: A11yUpdate { root: 1, focus: 5, ..Default::default() },
+            input_seq: 0,
+            seq: 3,
+        })
+        .unwrap();
+        assert!(v.datagram(focus(2, 3)).is_none());
+        v.handle(HostMessage::A11yUpdate {
+            window: 7,
+            update: A11yUpdate { root: 1, focus: 2, ..Default::default() },
+            input_seq: 0,
+            seq: 4,
+        })
+        .unwrap();
+        assert_eq!(v.window(7).unwrap().a11y.focus(), 2);
+    }
+
+    #[test]
+    fn geometry_is_asked_once_per_run_and_announcements_pass_through() {
+        let mut v = reading_viewer();
+        let out = v
+            .handle(HostMessage::A11yUpdate {
+                window: 7,
+                update: A11yUpdate { root: 1, focus: 2, ..Default::default() },
+                input_seq: 0,
+                seq: 2,
+            })
+            .unwrap();
+        assert!(!out.iter().any(|e| matches!(e, Effect::Send(_))), "already asked");
+        let out = v.handle(HostMessage::A11yAnnouncement { window: 7, text: "Saved".into(), assertive: false, system: false }).unwrap();
+        assert_eq!(out, [Effect::Announce { window: 7, text: "Saved".into(), assertive: false, system: false }]);
     }
 
     #[test]

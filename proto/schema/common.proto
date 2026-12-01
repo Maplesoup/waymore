@@ -428,7 +428,28 @@ message A11yProperty {
     // An edit to the value: `delete` characters (Unicode scalar values) at
     // character `start` become `insert`. Only in a change, never a whole node.
     A11yTextSplice value_splice = 12;
+    // Text runs, the geometry tier: each character's start and advance
+    // along the run, in 1/8 logical pixels from the start of its bounds, as
+    // little-endian u16s (one per character). Positions are left out (widths
+    // alone) when each character starts where the one before ends, the
+    // usual case, halving the bytes. Sent only for runs a viewer asked about
+    // (A11yGeometry). A change to a run's value or character
+    // lengths that doesn't set these too drops them: geometry belongs to the
+    // text it was measured on.
+    bytes character_positions = 13;
+    bytes character_widths = 14;
+    // An edit to character_widths: `delete` widths at `start` become
+    // `insert` (little-endian u16s). Counts as setting geometry, so it keeps
+    // the rest through the text change it comes with; an empty splice just
+    // keeps it. Only in a change.
+    A11yWidthsSplice character_widths_splice = 15;
   }
+}
+
+message A11yWidthsSplice {
+  uint32 start = 1;
+  uint32 delete = 2;
+  bytes insert = 3;
 }
 
 message A11yChildren {

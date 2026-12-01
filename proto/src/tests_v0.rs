@@ -228,3 +228,29 @@ fn malformed_records_are_refused() {
     // A capability that isn't one.
     assert!(app(w::app_message::Msg::RequestCapability(w::RequestCapability { capability: 0, reason: String::new() })).is_err());
 }
+
+#[test]
+fn the_accessibility_tiers_round_trip() {
+    use crate::common::{A11yNodeChange, A11yProperty, A11yPropertyKind, A11yUpdate};
+    let geometry = A11yNodeChange {
+        id: 5,
+        set: vec![A11yProperty::CharacterPositions(vec![0, 60, 120]), A11yProperty::CharacterWidths(vec![60, 60, 300])],
+        cleared: vec![A11yPropertyKind::CharacterPositions],
+    };
+    let update = A11yUpdate { nodes: vec![geometry], root: 1, ..Default::default() };
+    rt(ap::AppMessage::A11yUpdate { window: 1, update: update.clone(), input_serial: 3 });
+    rt(ap::AppMessage::A11yAnnounce { window: 1, text: "3 results".into(), assertive: false });
+    rt(ap::HostMessage::A11yGeometryRequest { window: 1, nodes: vec![5, 6] });
+    rt(vp::ViewerMessage::A11yGeometry { window: 2, nodes: vec![5] });
+    rt(vp::HostMessage::A11yUpdate { window: 2, update, input_seq: 1, seq: 9 });
+    rt(vp::HostMessage::A11yAnnouncement { window: 2, text: "Allow access?".into(), assertive: true, system: true });
+    rt(vp::HostMessage::WindowAdded(vp::AddedWindow { window: 2, system: true, ..Default::default() }));
+    let focus = vp::HostDatagram::A11yFocus(vp::A11yFocusChanged { window: 2, node: 7, seq: 9 });
+    assert!(focus.repeated());
+    let mut buf = Vec::new();
+    focus.encode_into(&mut buf);
+    assert_eq!(vp::HostDatagram::decode(Bytes::from(buf)).unwrap(), focus);
+    // An empty announcement is refused.
+    use crate::wire::ap::v0 as w;
+    assert!(app(w::app_message::Msg::A11yAnnounce(w::A11yAnnounce { window: 1, text: String::new(), assertive: false })).is_err());
+}

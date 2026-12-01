@@ -124,6 +124,12 @@ pub enum AppMessage {
         capability: Capability,
         reason: String,
     },
+    /// Something for screen readers to say now (see `schema/ap.proto`).
+    A11yAnnounce {
+        window: LocalWindow,
+        text: String,
+        assertive: bool,
+    },
 }
 
 /// A window to create (see `schema/ap.proto`).
@@ -276,7 +282,17 @@ pub enum HostMessage {
         capability: Capability,
         granted: bool,
     },
+    /// Send per-character geometry for these text runs, and keep it current.
+    A11yGeometryRequest {
+        window: LocalWindow,
+        nodes: Vec<u64>,
+    },
 }
+
+/// The longest announcement, in bytes.
+pub const MAX_ANNOUNCEMENT: usize = 4096;
+/// The most text runs one geometry request names.
+pub const MAX_GEOMETRY_NODES: usize = 1024;
 
 fn selection(v: i32) -> Result<Selection, DecodeError> {
     Selection::try_from(v).map_err(|_| DecodeError::Invalid("selection"))
@@ -404,6 +420,12 @@ impl Message for AppMessage {
                     .ok_or(DecodeError::Invalid("capability"))?,
                 reason: r.reason,
             },
+            Msg::A11yAnnounce(a) => {
+                if a.text.is_empty() || a.text.len() > MAX_ANNOUNCEMENT {
+                    return Err(DecodeError::Invalid("announcement length"));
+                }
+                AppMessage::A11yAnnounce { window: a.window, text: a.text, assertive: a.assertive }
+            }
         })
     }
 
@@ -503,6 +525,9 @@ impl AppMessage {
             AppMessage::RequestCapability { capability, reason } => {
                 Msg::RequestCapability(w::RequestCapability { capability: *capability as i32, reason: reason.clone() })
             }
+            AppMessage::A11yAnnounce { window, text, assertive } => {
+                Msg::A11yAnnounce(w::A11yAnnounce { window: *window, text: text.clone(), assertive: *assertive })
+            }
         };
         w::AppMessage { msg: Some(msg) }
     }
@@ -541,6 +566,12 @@ impl Message for HostMessage {
                 capability: Capability::try_from(c.capability).map_err(|_| DecodeError::Invalid("capability"))?,
                 granted: c.granted,
             },
+            Msg::A11yGeometry(g) => {
+                if g.nodes.len() > MAX_GEOMETRY_NODES {
+                    return Err(DecodeError::Invalid("too many nodes for geometry"));
+                }
+                HostMessage::A11yGeometryRequest { window: g.window, nodes: g.nodes }
+            }
         })
     }
 
@@ -602,6 +633,9 @@ impl HostMessage {
             }
             HostMessage::CapabilityResult { capability, granted } => {
                 Msg::CapabilityResult(w::CapabilityResult { capability: *capability as i32, granted: *granted })
+            }
+            HostMessage::A11yGeometryRequest { window, nodes } => {
+                Msg::A11yGeometry(w::A11yGeometryRequest { window: *window, nodes: nodes.clone() })
             }
         };
         w::HostMessage { msg: Some(msg) }

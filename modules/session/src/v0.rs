@@ -331,6 +331,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::RequestCapability { capability, .. } => {
                 out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: false }));
             }
+            ap::AppMessage::A11yAnnounce { window, text, assertive } => {
+                let id = id_of(self, window)?;
+                let system = self.apps.get(&app).is_some_and(|a| a.system);
+                for (&viewer, _) in self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader) {
+                    out.push(Effect::ToViewer(
+                        viewer,
+                        vp::HostMessage::A11yAnnouncement { window: id, text: text.clone(), assertive, system },
+                    ));
+                }
+            }
             other => unreachable!("handled in on_app: {other:?}"),
         }
         Ok(())
@@ -428,6 +438,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     viewer,
                     vp::HostMessage::ControlReply(vp::ControlReply { id: request.id, result: Some(result) }),
                 ));
+            }
+            // The geometry tier: only for a running screen reader, only text
+            // runs the tree has (the app needn't trust viewers' ids).
+            vp::ViewerMessage::A11yGeometry { window, nodes } => {
+                let reading = self.viewers.get(&viewer).is_some_and(|v| v.screen_reader);
+                let (Some(tree), Some(w), true) = (self.trees.get(&window), self.windows.get(window), reading) else { return };
+                let nodes: Vec<u64> = nodes.into_iter().filter(|&n| tree.get(n).is_some_and(|n| n.role == "TextRun")).collect();
+                if !nodes.is_empty() {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::A11yGeometryRequest { window: w.local, nodes }));
+                }
             }
             other => unreachable!("handled in on_viewer: {other:?}"),
         }

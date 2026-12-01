@@ -33,7 +33,9 @@ cargo run --release --bin pw-probe -- --audio --count 60 --interval-ms 300   # w
 cargo run --release --bin pw-probe -- --reattach 10 [--cold]  # attach repeatedly: time to the first picture, with 0-RTT unless --cold
 cargo run --release -p pw-testkit --example bridge_cost       # what a commit costs inline, by pread and mapped, with allocations
 cargo run --release -p pw-testkit --example lossy_scroll -- 96 # what lossy frames of a scrolling window cost, ring layout against plain
-scripts/a11y-reader.py <viewer pid>                         # a scripted screen reader: times queries on the viewer's mirror, then a click
+scripts/a11y-reader.py <viewer pid> [<app pid>]             # a scripted screen reader: times queries on the viewer's mirror, a click, text; with the app's pid, compares character geometry
+cargo run --release -p pw-libap --example announce          # an app that announces to screen readers (polite ticks, assertive keys)
+cargo run --release --bin pw-probe -- --focus               # presses Tab: times focus moves by datagram against the stream
 ```
 
 ## Layout

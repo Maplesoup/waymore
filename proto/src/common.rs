@@ -239,6 +239,12 @@ pub struct A11yNode {
     /// Text runs: the character index where each word starts.
     pub word_starts: Vec<u8>,
     pub text_selection: Option<A11yTextSelection>,
+    /// Text runs, the geometry tier: each character's start and advance along
+    /// the run, in 1/8 logical pixels from the start of its bounds (widths
+    /// empty: not sent; positions empty with widths: each character starts
+    /// where the one before ends).
+    pub character_positions: Vec<u16>,
+    pub character_widths: Vec<u16>,
 }
 
 impl A11yNode {
@@ -288,6 +294,15 @@ pub enum A11yProperty {
     CharacterLengths(Vec<u8>),
     WordStarts(Vec<u8>),
     TextSelection(A11yTextSelection),
+    CharacterPositions(Vec<u16>),
+    CharacterWidths(Vec<u16>),
+    /// `delete` widths at `start` become `insert` (keeps the rest of the
+    /// geometry through a text change; empty: keeps it all).
+    CharacterWidthsSplice {
+        start: u32,
+        delete: u32,
+        insert: Vec<u16>,
+    },
     /// `delete` characters at character `start` of the value become `insert`.
     ValueSplice {
         start: u32,
@@ -311,6 +326,8 @@ pub enum A11yPropertyKind {
     CharacterLengths = 9,
     WordStarts = 10,
     TextSelection = 11,
+    CharacterPositions = 13,
+    CharacterWidths = 14,
 }
 
 impl A11yPropertyKind {
@@ -328,6 +345,8 @@ impl A11yPropertyKind {
             9 => CharacterLengths,
             10 => WordStarts,
             11 => TextSelection,
+            13 => CharacterPositions,
+            14 => CharacterWidths,
             _ => return Err(DecodeError::Invalid("accessibility property to clear")),
         })
     }
@@ -381,6 +400,11 @@ fn property_to_wire(p: &A11yProperty) -> w::A11yProperty {
             focus_node: t.focus_node,
             focus_character: t.focus_character,
         }),
+        A11yProperty::CharacterPositions(v) => V::CharacterPositions(u16s_to_wire(v)),
+        A11yProperty::CharacterWidths(v) => V::CharacterWidths(u16s_to_wire(v)),
+        A11yProperty::CharacterWidthsSplice { start, delete, insert } => {
+            V::CharacterWidthsSplice(w::A11yWidthsSplice { start: *start, delete: *delete, insert: u16s_to_wire(insert) })
+        }
         A11yProperty::ValueSplice { start, delete, insert } => {
             V::ValueSplice(w::A11yTextSplice { start: *start, delete: *delete, insert: insert.clone() })
         }
@@ -408,7 +432,24 @@ fn property_from_wire(p: w::A11yProperty) -> Result<A11yProperty, DecodeError> {
             focus_character: t.focus_character,
         }),
         V::ValueSplice(s) => A11yProperty::ValueSplice { start: s.start, delete: s.delete, insert: s.insert },
+        V::CharacterPositions(v) => A11yProperty::CharacterPositions(u16s_from_wire(&v)?),
+        V::CharacterWidths(v) => A11yProperty::CharacterWidths(u16s_from_wire(&v)?),
+        V::CharacterWidthsSplice(s) => {
+            A11yProperty::CharacterWidthsSplice { start: s.start, delete: s.delete, insert: u16s_from_wire(&s.insert)? }
+        }
     })
+}
+
+fn u16s_to_wire(v: &[u16]) -> bytes::Bytes {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>().into()
+}
+
+fn u16s_from_wire(b: &[u8]) -> Result<Vec<u16>, DecodeError> {
+    let (pairs, rest) = b.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err(DecodeError::Invalid("an odd number of bytes for u16s"));
+    }
+    Ok(pairs.iter().map(|&c| u16::from_le_bytes(c)).collect())
 }
 
 /// A change to a window's accessibility tree; with `reset`, from empty.

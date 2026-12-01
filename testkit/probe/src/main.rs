@@ -62,6 +62,11 @@ struct Args {
     /// no 0-RTT).
     #[arg(long)]
     cold: bool,
+    /// Press Tab instead of typing, and time focus moves in the viewer's
+    /// mirror: by the first focus datagram or the stream update, whichever
+    /// comes first, against the stream update alone.
+    #[arg(long)]
+    focus: bool,
 }
 
 /// Attaches `n` times; reports connect-to-first-picture (from the second
@@ -205,6 +210,11 @@ async fn main() -> anyhow::Result<()> {
     let device_us = args.device_latency_ms * 1000;
     let (mut audio_bytes, mut audio_packets) = (0usize, 0usize);
     let mut packet_delays = Vec::new();
+    // --focus: the keypress waiting for focus to move (sent at, focus before),
+    // and per keypress the delay to the mirror moving and to the stream update.
+    let mut focus_wait: Option<(Instant, u64, Option<Duration>)> = None;
+    let (mut focus_first, mut focus_stream, mut by_datagram) = (Vec::new(), Vec::new(), 0usize);
+    let focus_of = |viewer: &Viewer<_, _>, window: Option<u64>| window.and_then(|w| viewer.window(w)).map_or(0, |w| w.a11y.focus());
     loop {
         let wake = next_key.or(done_at).unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         tokio::select! {
@@ -234,6 +244,17 @@ async fn main() -> anyhow::Result<()> {
                                 if let vp::HostMessage::Frame(f) = &msg && f.pts_us != 0 {
                     flashes.push((f.input_seq, f.pts_us, now_us()));
                 }
+                // The stream update that moves focus: the mirror moves now, if
+                // no datagram moved it first.
+                if let (vp::HostMessage::A11yUpdate { update, .. }, Some((sent, before, first))) = (&msg, focus_wait)
+                    && update.focus != before
+                    && update.focus != 0
+                {
+                    let now = sent.elapsed();
+                    focus_first.push(first.unwrap_or(now).as_micros() as i64);
+                    focus_stream.push(now.as_micros() as i64);
+                    focus_wait = None;
+                }
                 for effect in viewer.handle(msg)? {
                     match effect {
                         Effect::Send(m) => host.outgoing.send(m)?,
@@ -261,9 +282,21 @@ async fn main() -> anyhow::Result<()> {
                                     Some(datagram) = host.datagrams.recv() => {
                 audio_bytes += datagram.encode().len();
                 audio_packets += 1;
-                                if let Some(Effect::AudioPacket(p)) = viewer.datagram(datagram) {
-                    packet_delays.push(now_us() as i64 - p.pts_us as i64);
-                    playout.packet(p.stream, p.seq, p.pts_us, p.data, now_us());
+                match viewer.datagram(datagram) {
+                    Some(Effect::AudioPacket(p)) => {
+                        packet_delays.push(now_us() as i64 - p.pts_us as i64);
+                        playout.packet(p.stream, p.seq, p.pts_us, p.data, now_us());
+                    }
+                    // A focus datagram moved the mirror ahead of the stream.
+                    Some(Effect::A11yChanged { .. }) => {
+                        if let Some((sent, before, first @ None)) = &mut focus_wait
+                            && focus_of(&viewer, window) != *before
+                        {
+                            *first = Some(sent.elapsed());
+                            by_datagram += 1;
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ = tick.tick(), if args.audio => {
@@ -276,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
                 if next_key.is_some() {
                     let id = window.expect("typing starts after the first picture");
                                         let code = match &args.text {
+                        _ if args.focus => ("Tab".into(), "Tab".into()),
                         Some(text) => text.chars().filter_map(key_for).nth(typed as usize % text.chars().filter_map(key_for).count().max(1)).unwrap_or(("Space".into(), " ".into())),
                         None if typed.is_multiple_of(2) => ("KeyA".into(), "a".into()),
                         None => ("Backspace".into(), "Backspace".into()),
@@ -286,6 +320,9 @@ async fn main() -> anyhow::Result<()> {
                         latency.sent(i.seq, start.elapsed());
                         a11y_latency.sent(i.seq, start.elapsed());
                         presses.push((i.seq, now_us()));
+                    }
+                    if args.focus {
+                        focus_wait = Some((Instant::now(), focus_of(&viewer, window), None));
                     }
                     host.outgoing.send(press)?;
                     host.outgoing.send(viewer.input(id, key(false)))?;
@@ -315,6 +352,14 @@ async fn main() -> anyhow::Result<()> {
                             "audio {audio_packets} packets, {:.0} bytes each, {:.1} kbit/s of payload",
                             audio_bytes as f64 / audio_packets.max(1) as f64,
                             audio_bytes as f64 * 8.0 / (audio_packets.max(1) as f64 * 10.0)
+                        );
+                    }
+                    if args.focus {
+                        println!(
+                            "focus {} moves ({by_datagram} by datagram first) | mirror moved {} | stream update {}",
+                            focus_stream.len(),
+                            percentiles(&mut focus_first),
+                            percentiles(&mut focus_stream)
                         );
                     }
                     let tree = window.and_then(|id| viewer.window(id)).map_or(0, |w| w.a11y.len());

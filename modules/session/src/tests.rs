@@ -265,7 +265,7 @@ fn accessibility_trees_reach_screen_readers_and_actions_go_back() {
         reset: false,
     };
     let out = s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: change.clone(), input_serial: 0 }));
-    assert_eq!(out, [Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, update: change, input_seq: 0 })]);
+    assert_eq!(out, [Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, update: change, input_seq: 0, seq: 2 })]);
     // Actions on known nodes go to the app; on unknown ones, nowhere.
     let click = |node| Event::FromViewer(VIEWER, ViewerMessage::A11yAction { window: 1, action: A11yAction::Click { node } });
     assert_eq!(s.handle(click(2)), [Effect::ToApp(APP, ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 2 } })]);
@@ -583,5 +583,76 @@ mod v0 {
         let out =
             s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: String::new() }));
         assert_eq!(to_app(&out), [&ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: false }]);
+    }
+}
+
+mod a11y_tiers {
+    use super::*;
+    use pw_proto::common::{A11yNode, A11yUpdate};
+
+    const V1: ViewerId = ViewerId(1);
+
+    fn tree(focus: u64) -> AppMessage {
+        let a11y = |id, role: &str, children: Vec<u64>| pw_a11y::whole(&A11yNode { id, role: role.into(), children, ..Default::default() });
+        let mut run = A11yNode { id: 3, role: "TextRun".into(), value: "ab".into(), character_lengths: vec![1, 1], ..Default::default() };
+        run.word_starts = vec![0];
+        let nodes = vec![a11y(1, "Window", vec![2, 4]), a11y(2, "TextInput", vec![3]), pw_a11y::whole(&run), a11y(4, "Button", vec![])];
+        AppMessage::A11yUpdate { window: 1, update: A11yUpdate { nodes, root: 1, focus, ..Default::default() }, input_serial: 0 }
+    }
+
+    fn reading(s: &mut Session<Uncompressed>) {
+        attach(s, V1);
+        s.handle(Event::FromViewer(V1, ViewerMessage::ScreenReader { active: true }));
+    }
+
+    #[test]
+    fn focus_moves_go_as_datagrams_too_numbered_like_their_update() {
+        let mut s = session();
+        app_with_window(&mut s);
+        reading(&mut s);
+        let out = s.handle(Event::FromApp(APP, tree(2)));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToViewer(V1, V::A11yUpdate { seq: 1, .. }))));
+        let focus = vp::A11yFocusChanged { window: 1, node: 2, seq: 1 };
+        assert!(out.contains(&Effect::DatagramToViewer(V1, vp::HostDatagram::A11yFocus(focus))));
+        // Same focus again: no datagram.
+        let out = s.handle(Event::FromApp(APP, tree(2)));
+        assert!(!out.iter().any(|e| matches!(e, Effect::DatagramToViewer(..))));
+    }
+
+    #[test]
+    fn geometry_is_asked_of_the_app_only_for_text_runs_it_has() {
+        let mut s = session();
+        app_with_window(&mut s);
+        reading(&mut s);
+        s.handle(Event::FromApp(APP, tree(0)));
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::A11yGeometry { window: 1, nodes: vec![3, 4, 99] }));
+        assert_eq!(out, [Effect::ToApp(APP, ap::HostMessage::A11yGeometryRequest { window: 1, nodes: vec![3] })]);
+        assert!(s.handle(Event::FromViewer(V1, ViewerMessage::A11yGeometry { window: 1, nodes: vec![4] })).is_empty());
+    }
+
+    #[test]
+    fn system_windows_and_their_announcements_are_marked_and_apps_cant_claim_it() {
+        const PROMPT: AppId = AppId(9);
+        let mut s = session();
+        app_with_window(&mut s);
+        reading(&mut s);
+        s.handle(Event::SystemAppConnected(PROMPT));
+        s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.permissions".into() }));
+        let new = ap::NewWindow { window: 1, title: "Allow screen capture?".into(), width: 300, height: 100, ..Default::default() };
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CreateWindow(new)));
+        let Some(Effect::ToViewer(V1, V::WindowAdded(added))) = out.first() else { panic!("{out:?}") };
+        assert!(added.system);
+        let prompt = added.window;
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::A11yAnnounce { window: 1, text: "Allow?".into(), assertive: true }));
+        assert_eq!(
+            out,
+            [Effect::ToViewer(V1, V::A11yAnnouncement { window: prompt, text: "Allow?".into(), assertive: true, system: true })]
+        );
+        let out = s.handle(Event::FromApp(APP, AppMessage::A11yAnnounce { window: 1, text: "Allow?".into(), assertive: true }));
+        assert!(matches!(&out[..], [Effect::ToViewer(V1, V::A11yAnnouncement { system: false, .. })]));
+        // Viewers without a screen reader hear nothing.
+        attach(&mut s, ViewerId(2));
+        let out = s.handle(Event::FromApp(APP, AppMessage::A11yAnnounce { window: 1, text: "x".into(), assertive: false }));
+        assert!(out.iter().all(|e| !matches!(e, Effect::ToViewer(ViewerId(2), _))));
     }
 }

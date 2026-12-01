@@ -3,7 +3,10 @@
 screen reader makes (role, name, states, children, extents) on every node,
 then asks one focusable node to take focus and times until the tree says it has.
 
-    scripts/a11y-reader.py <pid of the viewer>
+    scripts/a11y-reader.py <pid of the viewer> [<pid of the app>]
+
+With the app's pid, also compares the viewer's per-character geometry (the
+geometry tier) with the app's own.
 """
 import sys, time
 import gi
@@ -102,3 +105,43 @@ else:
     took = (time.perf_counter() - t) * 1000
     print(f"text: {count} characters, caret at {caret}, text {whole[-40:]!r}")
     print(f"text: before the caret, character {char.content!r}, word {word.content!r} ({took:.2f} ms for both)")
+
+# Geometry: per-character extents (caret tracking, magnifiers, "where am I").
+# The viewer asks for them when the tree arrives and the app measures them,
+# so give it a moment.
+def app_by_pid(p):
+    for i in range(desktop.get_child_count()):
+        a = desktop.get_child_at_index(i)
+        if a is not None and a.get_process_id() == p:
+            return a
+    return None
+
+if field is not None and count:
+    n = min(count, 120)
+    deadline = time.time() + 5
+    while time.time() < deadline and Atspi.Text.get_character_extents(field, 0, Atspi.CoordType.WINDOW).width <= 0:
+        time.sleep(0.05)
+    t = time.perf_counter()
+    ext = [Atspi.Text.get_character_extents(field, i, Atspi.CoordType.WINDOW) for i in range(n)]
+    took = (time.perf_counter() - t) * 1000 / n
+    rel = [(e.x - ext[0].x, e.y - ext[0].y, e.width, e.height) for e in ext]
+    print(f"geometry: {n} characters on the viewer, {took:.3f} ms a query; first: {rel[:6]}")
+    if len(sys.argv) > 2:
+        source = app_by_pid(int(sys.argv[2]))
+        theirs = source and find_text(source)
+        if not theirs:
+            print("geometry: no text field in the app to compare with")
+        else:
+            src = [Atspi.Text.get_character_extents(theirs, i, Atspi.CoordType.WINDOW) for i in range(n)]
+            chars = Atspi.Text.get_text(theirs, 0, n)
+            # The viewer answers in its window's physical pixels, the app in
+            # logical ones: the scale is the ratio of the longest distance.
+            far = max(range(n), key=lambda i: src[i].x)
+            scale = ext[far].x / src[far].x if src[far].x > 0 else 1.0
+            # Line breaks differ on purpose (the bridge ends a line with its
+            # break; toolkits put it on the next line).
+            checked = [i for i in range(n) if chars[i] != "\n"]
+            off = [max(abs(ext[i].x / scale - src[i].x), abs(ext[i].y / scale - src[i].y),
+                       abs(ext[i].width / scale - src[i].width), abs(ext[i].height / scale - src[i].height)) for i in checked]
+            print(f"geometry: at scale {scale:.2f}, largest difference from the app's own extents: {max(off):.2f} logical px "
+                  f"({sum(1 for o in off if o <= 1)} of {len(checked)} characters within 1 px)")

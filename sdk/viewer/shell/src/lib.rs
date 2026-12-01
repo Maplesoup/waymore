@@ -73,6 +73,10 @@ where
                         Effect::ClipboardRequest { request, .. } => send(viewer.clipboard_data(request, None))?,
                         Effect::ClipboardOffered { .. } | Effect::ClipboardContents { .. } => {}
                         Effect::ControlReply(reply) => tracing::info!(?reply, "control reply"),
+                        Effect::Announce { window, text, assertive, system } => if let Some(w) = viewer.window(window) {
+                            tracing::debug!(window, %text, assertive, system, "announcement");
+                            if system { presenter.announce(w, &format!("System: {text}"), assertive) } else { presenter.announce(w, &text, assertive) }
+                        },
                     }
                 }
             }

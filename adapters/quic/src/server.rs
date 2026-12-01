@@ -89,9 +89,13 @@ impl ViewerPort for VpServer {
     fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram) {
         if let Some(peer) = self.connections.lock().unwrap().get(&viewer) {
             datagram.encode_into(&mut self.datagram);
+            let bytes = bytes::Bytes::copy_from_slice(&self.datagram);
+            // Focus moves are repeated, like input (the stream carries them too).
+            if datagram.repeated() {
+                crate::send_repeated(&peer.conn, bytes);
             // Fails only if the peer can't take datagrams or the path is too
             // small for this one: then it's lost, as datagrams may be.
-            if let Err(e) = peer.conn.send_datagram(bytes::Bytes::copy_from_slice(&self.datagram)) {
+            } else if let Err(e) = peer.conn.send_datagram(bytes) {
                 tracing::debug!(viewer = viewer.0, error = %e, "datagram not sent");
             }
         }

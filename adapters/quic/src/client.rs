@@ -211,28 +211,10 @@ async fn frames<E: ErasureCoder>(
     );
 }
 
-/// When an input's datagram copies leave, after the first: spread so a burst
-/// of loss (a few packets, tens of milliseconds) rarely takes them all; the
-/// last still lands well before a stream resend would. Input is tiny, so
-/// three copies cost little (~20 kbit/s while typing fast).
-pub const DUPLICATE_DELAYS_MS: [u64; 2] = [8, 24];
-
-/// Sends an input as a datagram now and at [`DUPLICATE_DELAYS_MS`] (the
-/// control stream carries it too; the host applies it once).
+/// Sends an input as datagrams, repeated (the control stream carries it
+/// too; the host applies it once).
 fn send_input_datagrams(conn: &quinn::Connection, input: &vp::Input) {
-    let bytes = bytes::Bytes::from(vp::ViewerDatagram::Input(input.clone()).encode());
-    // Fails only if the host can't take datagrams or the path is too small:
-    // the control stream still carries the input.
-    let _ = conn.send_datagram(bytes.clone());
-    let conn = conn.clone();
-    tokio::spawn(async move {
-        let mut waited = 0;
-        for delay in DUPLICATE_DELAYS_MS {
-            tokio::time::sleep(std::time::Duration::from_millis(delay - waited)).await;
-            waited = delay;
-            let _ = conn.send_datagram(bytes.clone());
-        }
-    });
+    crate::send_repeated(conn, bytes::Bytes::from(vp::ViewerDatagram::Input(input.clone()).encode()));
 }
 
 /// Reads a stream: frames go to the frames task, other messages straight on.

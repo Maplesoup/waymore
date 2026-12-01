@@ -20,7 +20,7 @@ mod text;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pw_proto::common::{A11yNode, A11yNodeChange, A11yProperty, A11yPropertyKind, A11yUpdate};
-pub use text::{TextRun, position_in_runs, text_runs};
+pub use text::{TextRun, position_in_runs, text_runs, text_runs_at};
 
 /// The most nodes a tree may hold (a 60 K-node browser page fits).
 pub const MAX_NODES: usize = 200_000;
@@ -70,6 +70,16 @@ impl Tree {
         next.collect();
         *self = next;
         Ok(())
+    }
+
+    /// Moves the focus to a node the tree holds (a focus datagram arriving
+    /// ahead of its update); false if it doesn't hold it.
+    pub fn set_focus(&mut self, node: u64) -> bool {
+        let held = self.nodes.contains_key(&node);
+        if held {
+            self.focus = node;
+        }
+        held
     }
 
     /// The whole tree as one update, for a viewer that attaches.
@@ -141,11 +151,19 @@ impl Tree {
                         return Err(TreeError::BadTextRun(node.id, "a character length splits a character"));
                     }
                 }
+                let n = node.character_lengths.len();
+                let (positions, widths) = (node.character_positions.len(), node.character_widths.len());
+                if (positions != 0 && positions != n) || (widths != 0 && widths != n) || (positions != 0 && widths == 0) {
+                    return Err(TreeError::BadTextRun(node.id, "geometry for a different number of characters"));
+                }
                 if !node.word_starts.windows(2).all(|w| w[0] < w[1])
                     || node.word_starts.last().is_some_and(|&w| usize::from(w) >= node.character_lengths.len())
                 {
                     return Err(TreeError::BadTextRun(node.id, "word starts out of order or past the end"));
                 }
+            }
+            if node.role != "TextRun" && !(node.character_positions.is_empty() && node.character_widths.is_empty()) {
+                return Err(TreeError::BadTextRun(node.id, "character geometry on a node that isn't a text run"));
             }
             if let Some(s) = node.text_selection {
                 for (run, index) in [(s.anchor_node, s.anchor_character), (s.focus_node, s.focus_character)] {
@@ -194,7 +212,23 @@ fn apply_change(node: &mut A11yNode, change: &A11yNodeChange) -> Result<(), Tree
             A11yPropertyKind::CharacterLengths => node.character_lengths.clear(),
             A11yPropertyKind::WordStarts => node.word_starts.clear(),
             A11yPropertyKind::TextSelection => node.text_selection = None,
+            A11yPropertyKind::CharacterPositions => node.character_positions.clear(),
+            A11yPropertyKind::CharacterWidths => node.character_widths.clear(),
         }
+    }
+    // Geometry belongs to the text it was measured on: new text without new
+    // geometry drops it (rather than leave it describing other characters).
+    let text_changed = change.cleared.iter().any(|k| matches!(k, A11yPropertyKind::Value | A11yPropertyKind::CharacterLengths))
+        || change
+            .set
+            .iter()
+            .any(|p| matches!(p, A11yProperty::Value(_) | A11yProperty::ValueSplice { .. } | A11yProperty::CharacterLengths(_)));
+    let geometry_set = change.set.iter().any(|p| {
+        matches!(p, A11yProperty::CharacterPositions(_) | A11yProperty::CharacterWidths(_) | A11yProperty::CharacterWidthsSplice { .. })
+    });
+    if text_changed && !geometry_set {
+        node.character_positions.clear();
+        node.character_widths.clear();
     }
     for p in &change.set {
         match p {
@@ -209,6 +243,15 @@ fn apply_change(node: &mut A11yNode, change: &A11yNodeChange) -> Result<(), Tree
             A11yProperty::CharacterLengths(v) => node.character_lengths.clone_from(v),
             A11yProperty::WordStarts(v) => node.word_starts.clone_from(v),
             A11yProperty::TextSelection(v) => node.text_selection = Some(*v),
+            A11yProperty::CharacterPositions(v) => node.character_positions.clone_from(v),
+            A11yProperty::CharacterWidths(v) => node.character_widths.clone_from(v),
+            A11yProperty::CharacterWidthsSplice { start, delete, insert } => {
+                let (start, delete) = (*start as usize, *delete as usize);
+                if start.checked_add(delete).is_none_or(|end| end > node.character_widths.len()) {
+                    return Err(TreeError::BadSplice(node.id));
+                }
+                node.character_widths.splice(start..start + delete, insert.iter().copied());
+            }
             A11yProperty::ValueSplice { start, delete, insert } => {
                 let (start, delete) = (*start as usize, *delete as usize);
                 let chars = node.value.chars().count();
@@ -227,6 +270,25 @@ fn apply_change(node: &mut A11yNode, change: &A11yNodeChange) -> Result<(), Tree
 /// A change that builds `node` from nothing: every property it sets.
 pub fn whole(node: &A11yNode) -> A11yNodeChange {
     diff(&A11yNode { id: node.id, ..Default::default() }, node).unwrap_or(A11yNodeChange { id: node.id, ..Default::default() })
+}
+
+/// A run's character start positions: as sent, or (left out) each where
+/// the one before ends.
+pub fn character_positions(node: &A11yNode) -> std::borrow::Cow<'_, [u16]> {
+    if !node.character_positions.is_empty() || node.character_widths.is_empty() {
+        return std::borrow::Cow::Borrowed(&node.character_positions);
+    }
+    let mut at = 0u16;
+    std::borrow::Cow::Owned(
+        node.character_widths
+            .iter()
+            .map(|w| {
+                let p = at;
+                at = at.saturating_add(*w);
+                p
+            })
+            .collect(),
+    )
 }
 
 /// Values shorter than this are sent whole rather than spliced.
@@ -270,7 +332,42 @@ pub fn diff(old: &A11yNode, new: &A11yNode) -> Option<A11yNodeChange> {
             None => cleared.push(A11yPropertyKind::TextSelection),
         }
     }
+    // Geometry. A text change drops it on the receiving side unless the
+    // change sets some (see `apply_change`), so geometry that survives a
+    // text change always sends its widths, as a splice (empty if they didn't
+    // change).
+    let text_changed = old.value != new.value || old.character_lengths != new.character_lengths;
+    let (o, n) = (&old.character_widths, &new.character_widths);
+    if n.is_empty() {
+        if !o.is_empty() {
+            cleared.push(A11yPropertyKind::CharacterWidths);
+        }
+    } else if o.is_empty() {
+        set.push(A11yProperty::CharacterWidths(n.clone()));
+    } else if o != n || text_changed {
+        set.push(widths_change(o, n));
+    }
+    let (o, n) = (&old.character_positions, &new.character_positions);
+    if n.is_empty() {
+        if !o.is_empty() {
+            cleared.push(A11yPropertyKind::CharacterPositions);
+        }
+    } else if o != n {
+        set.push(A11yProperty::CharacterPositions(n.clone()));
+    }
     (!set.is_empty() || !cleared.is_empty()).then_some(A11yNodeChange { id: new.id, set, cleared })
+}
+
+/// Widths whole, or a splice of the part that changed if that's shorter.
+fn widths_change(old: &[u16], new: &[u16]) -> A11yProperty {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let insert = &new[prefix..new.len() - suffix];
+    // A splice costs its two counts besides what it inserts.
+    if insert.len() + 4 >= new.len() {
+        return A11yProperty::CharacterWidths(new.to_vec());
+    }
+    A11yProperty::CharacterWidthsSplice { start: prefix as u32, delete: (old.len() - prefix - suffix) as u32, insert: insert.to_vec() }
 }
 
 /// The value whole, or a splice of the part that changed if that's shorter.
@@ -299,6 +396,71 @@ mod tests {
 
     fn update(nodes: Vec<A11yNode>, removed: &[u64], root: u64, focus: u64, reset: bool) -> A11yUpdate {
         A11yUpdate { nodes: nodes.iter().map(whole).collect(), removed: removed.to_vec(), root, focus, reset }
+    }
+
+    fn run(id: u64, text: &str) -> A11yNode {
+        let r = &text_runs(text)[0];
+        A11yNode {
+            id,
+            role: "TextRun".into(),
+            value: r.text.clone(),
+            character_lengths: r.character_lengths.clone(),
+            word_starts: r.word_starts.clone(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_edit_in_a_long_line_sends_a_widths_splice() {
+        let field = A11yNode { id: 1, role: "TextInput".into(), children: vec![2], ..Default::default() };
+        let text: String = "word ".repeat(40);
+        let mut old = run(2, &text);
+        old.character_widths = (0..old.character_lengths.len()).map(|i| 40 + (i % 7) as u16).collect();
+        let mut new = run(2, &format!("x{text}"));
+        new.character_widths = std::iter::once(56).chain(old.character_widths.iter().copied()).collect();
+        let change = diff(&old, &new).unwrap();
+        assert!(
+            change.set.iter().any(|p| matches!(p, A11yProperty::CharacterWidthsSplice { start: 0, delete: 0, insert } if insert == &[56]))
+        );
+        let mut t = Tree::default();
+        t.apply(&update(vec![field.clone(), old.clone()], &[], 1, 0, true)).unwrap();
+        t.apply(&A11yUpdate { nodes: vec![change], root: 1, ..Default::default() }).unwrap();
+        assert_eq!(t.get(2).unwrap(), &new);
+        // Same widths, new text (a letter replaced by one as wide): an empty
+        // splice keeps them.
+        let mut same = run(2, &format!("y{text}"));
+        same.character_widths.clone_from(&new.character_widths);
+        let change = diff(&new, &same).unwrap();
+        t.apply(&A11yUpdate { nodes: vec![change], root: 1, ..Default::default() }).unwrap();
+        assert_eq!(t.get(2).unwrap(), &same);
+    }
+
+    #[test]
+    fn geometry_follows_its_text_or_goes() {
+        let field = A11yNode { id: 1, role: "TextInput".into(), children: vec![2], ..Default::default() };
+        let mut measured = run(2, "abc");
+        measured.character_positions = vec![0, 56, 112];
+        measured.character_widths = vec![56, 56, 56];
+        let mut t = Tree::default();
+        t.apply(&update(vec![field.clone(), measured.clone()], &[], 1, 0, true)).unwrap();
+        assert_eq!(t.get(2).unwrap().character_positions, [0, 56, 112]);
+        // Text edited without new geometry: the geometry goes.
+        let edited = run(2, "abcd");
+        t.apply(&A11yUpdate { nodes: vec![diff(&measured, &edited).unwrap()], root: 1, ..Default::default() }).unwrap();
+        assert!(t.get(2).unwrap().character_positions.is_empty());
+        // Edited with it: kept, and checked against the characters.
+        let mut remeasured = edited.clone();
+        remeasured.character_positions = vec![0, 56, 112, 168];
+        remeasured.character_widths = vec![56; 4];
+        let change = diff(&measured, &remeasured).unwrap();
+        let mut t2 = Tree::default();
+        t2.apply(&update(vec![field.clone(), measured.clone()], &[], 1, 0, true)).unwrap();
+        t2.apply(&A11yUpdate { nodes: vec![change], root: 1, ..Default::default() }).unwrap();
+        assert_eq!(t2.get(2).unwrap(), &remeasured);
+        let mut wrong = edited;
+        wrong.character_positions = vec![0];
+        wrong.character_widths = vec![56];
+        assert!(matches!(Tree::default().apply(&update(vec![field, wrong], &[], 1, 0, true)), Err(TreeError::BadTextRun(2, _))));
     }
 
     #[test]
@@ -441,6 +603,35 @@ mod tests {
             let mut copy = Tree::default();
             copy.apply(&t.snapshot()).unwrap();
             prop_assert_eq!(copy, t);
+        }
+
+        /// Whatever two versions of a text run, with or without geometry,
+        /// applying their diff to the first gives the second exactly.
+        #[test]
+        fn run_diffs_carry_text_and_geometry(
+            a in "[ab ]{1,40}", b in "[ab ]{1,40}",
+            ga in prop::option::of((prop::collection::vec(0u16..200, 40), any::<bool>())),
+            gb in prop::option::of((prop::collection::vec(0u16..200, 40), any::<bool>())),
+        ) {
+            let with = |text: &str, g: &Option<(Vec<u16>, bool)>| {
+                let mut r = run(2, text);
+                if let Some((widths, positioned)) = g {
+                    let n = r.character_lengths.len();
+                    r.character_widths = widths[..n].to_vec();
+                    if *positioned {
+                        r.character_positions = (0..n as u16).map(|i| i * 3).collect();
+                    }
+                }
+                r
+            };
+            let (old, new) = (with(&a, &ga), with(&b, &gb));
+            let field = A11yNode { id: 1, role: "TextInput".into(), children: vec![2], ..Default::default() };
+            let mut t = Tree::default();
+            t.apply(&update(vec![field, old.clone()], &[], 1, 0, true)).unwrap();
+            if let Some(change) = diff(&old, &new) {
+                t.apply(&A11yUpdate { nodes: vec![change], root: 1, ..Default::default() }).unwrap();
+            }
+            prop_assert_eq!(t.get(2).unwrap(), &new);
         }
     }
 }

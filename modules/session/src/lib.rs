@@ -53,6 +53,9 @@ pub const MAX_UNACKED: u64 = 16;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     AppConnected(AppId),
+    /// A client the host itself runs (a permission prompt, the lock screen):
+    /// its windows are marked `system`, which no app can claim (decision 18).
+    SystemAppConnected(AppId),
     FromApp(AppId, ap::AppMessage),
     AppGone(AppId),
     ViewerConnected(ViewerId),
@@ -97,6 +100,8 @@ struct App {
     greeted: bool,
     /// From its Hello (for the control channel's window list).
     app_id: String,
+    /// Run by the host itself (see [`Event::SystemAppConnected`]).
+    system: bool,
 }
 
 #[derive(Debug)]
@@ -160,6 +165,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     taken: BTreeMap<WindowId, u64>,
     /// Per window, its accessibility tree, for viewers that attach later.
     trees: BTreeMap<WindowId, Tree>,
+    /// How many updates each window's tree has had (VP's `seq`).
+    tree_seq: BTreeMap<WindowId, u64>,
     last_serial: u64,
     streams: BTreeMap<vp::AudioStreamId, Stream<A::Encoder>>,
     last_stream: vp::AudioStreamId,
@@ -213,6 +220,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             viewers: BTreeMap::new(),
             taken: BTreeMap::new(),
             trees: BTreeMap::new(),
+            tree_seq: BTreeMap::new(),
             last_serial: 0,
             streams: BTreeMap::new(),
             last_stream: 0,
@@ -253,6 +261,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             viewers: BTreeMap::new(),
             taken: self.taken,
             trees: self.trees,
+            tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: self.streams,
             last_stream: self.last_stream,
@@ -291,6 +300,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             viewers: self.viewers,
             taken: self.taken,
             trees: self.trees,
+            tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: BTreeMap::new(),
             last_stream: self.last_stream,
@@ -370,6 +380,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         match event {
             Event::AppConnected(app) => {
                 self.apps.insert(app, App::default());
+            }
+            Event::SystemAppConnected(app) => {
+                self.apps.insert(app, App { system: true, ..App::default() });
             }
             Event::FromApp(app, msg) => self.on_app(app, msg, &mut out),
             Event::AppGone(app) => self.drop_app(app, &mut out),
@@ -489,7 +502,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
                     for w in self.windows.iter() {
                         state.windows.insert(w.id, ViewerWindow::default());
-                        out.push(Effect::ToViewer(viewer, window_added(w)));
+                        out.push(Effect::ToViewer(viewer, window_added(w, self.apps.get(&w.app).is_some_and(|a| a.system))));
                     }
                     for s in self.streams.values() {
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::AudioStart(s.start.clone())));
@@ -557,9 +570,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 // Trees flow only while the viewer's own screen reader runs; it starts from whole trees.
                 if active && !state.screen_reader {
                     for (&id, tree) in self.trees.iter().filter(|(_, t)| !t.is_empty()) {
+                        let seq = self.tree_seq.get(&id).copied().unwrap_or(0);
                         out.push(Effect::ToViewer(
                             viewer,
-                            vp::HostMessage::A11yUpdate { window: id, update: tree.snapshot(), input_seq: 0 },
+                            vp::HostMessage::A11yUpdate { window: id, update: tree.snapshot(), input_seq: 0, seq },
                         ));
                     }
                 }
@@ -716,7 +730,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     fn announce(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         let Some(window) = self.windows.get(id) else { return };
-        let added = window_added(window);
+        let added = window_added(window, self.apps.get(&window.app).is_some_and(|a| a.system));
         for (&viewer, state) in self.viewers.iter_mut().filter(|(_, v)| v.greeted) {
             state.windows.insert(id, ViewerWindow::default());
             out.push(Effect::ToViewer(viewer, added.clone()));
@@ -738,6 +752,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     ) {
         let Some(id) = self.windows.iter().find(|w| w.app == app && w.local == window).map(|w| w.id) else { return };
         let tree = self.trees.entry(id).or_default();
+        let focus_before = tree.focus();
         let update = match tree.apply(&update) {
             Ok(()) => update,
             Err(_) => {
@@ -746,15 +761,25 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 pw_proto::common::A11yUpdate { reset: true, ..Default::default() }
             }
         };
+        let focus = tree.focus();
+        let seq = self.tree_seq.entry(id).or_default();
+        *seq += 1;
+        let seq = *seq;
         for (&viewer, state) in self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader) {
             let input_seq = state.log.seq_at(input_serial);
-            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: update.clone(), input_seq }));
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: update.clone(), input_seq, seq }));
+            // Focus moves also go as datagrams (see `A11yFocusChanged`).
+            if focus != focus_before && focus != 0 {
+                let changed = vp::A11yFocusChanged { window: id, node: focus, seq };
+                out.push(Effect::DatagramToViewer(viewer, vp::HostDatagram::A11yFocus(changed)));
+            }
         }
     }
 
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         self.taken.remove(&id);
         self.trees.remove(&id);
+        self.tree_seq.remove(&id);
         self.menus.retain(|(w, _), _| *w != id);
         if v0::remove_from_layout(&mut self.layout, id) {
             self.broadcast_layout(out);
@@ -801,7 +826,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     }
 }
 
-fn window_added(w: &Window) -> vp::HostMessage {
+fn window_added(w: &Window, system: bool) -> vp::HostMessage {
     vp::HostMessage::WindowAdded(vp::AddedWindow {
         window: w.id,
         title: w.title.clone(),
@@ -812,6 +837,7 @@ fn window_added(w: &Window) -> vp::HostMessage {
         offset: w.offset,
         positioner: w.positioner,
         grab: w.grab,
+        system,
     })
 }
 
