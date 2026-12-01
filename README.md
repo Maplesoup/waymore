@@ -5,7 +5,7 @@ Working name for a persistent, reattachable GUI session system written in Rust: 
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees flow from apps, through the bridge's AT-SPI reader, as property-level changes with text runs, to viewers whose screen reader is running, which serve them to it through AccessKit. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: audio, the remaining accessibility tiers, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
+Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees flow from apps, through the bridge's AT-SPI reader, as property-level changes with text runs, to viewers whose screen reader is running, which serve them to it through AccessKit. Apps' audio reaches the viewer the user is driving as Opus over QUIC datagrams, played in step with its timestamps. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. Next: the remaining accessibility tiers, the spike's transport and lossy-mode work, and the session records (`docs/plan.md`, Stage 1).
 
 ## Run it
 
@@ -13,12 +13,13 @@ Status: **Stage 1, slices 1 and 2 done, with the shared-memory frame path.** A n
 cargo run --release --bin pw-host                      # the host: apps on a Unix socket, viewers on QUIC (127.0.0.1:4433)
 cargo run --release --bin pw-bridge-wayland -- foot    # Wayland apps, through the bridge (any command after --)
 cargo run --release -p pw-libap --example paint        # or a native app: drag to paint, keys 1-5 pick a colour, C clears
+cargo run --release -p pw-libap --example click        # a native app with sound: flashes and clicks on every key
 cargo run --release --bin pw-viewer                    # a viewer: each remote window as a native window
 ```
 
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. GPU buffers aren't offered yet, so GPU apps fall back to shared memory or fail (`chromium --disable-gpu` works).
 
-Quit the viewer and start it again: the app keeps running and the window comes back. Several viewers can attach at once.
+Quit the viewer and start it again: the app keeps running and the window comes back. Several viewers can attach at once. Audio plays on the viewer last attached or used; `pw-viewer --audio always` plays it regardless, `--audio off` never.
 
 For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and copy its certificate (`$XDG_RUNTIME_DIR/post-wayland/host-cert.der`) to the viewer: `pw-viewer --connect HOST:4433 --cert host-cert.der`. There is no device authentication until Stage 2, so anyone who can reach the port can attach.
 
@@ -28,6 +29,7 @@ For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and
 scripts/ci.sh            # format, clippy, tests, architecture rules, cargo-deny (and Kani if installed)
 cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-free gate alone
 cargo run --release --bin pw-probe                            # type into the first window, report input-to-picture latency
+cargo run --release --bin pw-probe -- --audio --count 60 --interval-ms 300   # with the click app: keypress to sound, and its sync with the picture
 cargo run --release -p pw-testkit --example bridge_cost       # what a commit costs inline, by pread and mapped, with allocations
 scripts/a11y-reader.py <viewer pid>                         # a scripted screen reader: times queries on the viewer's mirror, then a click
 ```
@@ -40,11 +42,13 @@ scripts/a11y-reader.py <viewer pid>                         # a scripted screen 
 | `crates/frame` | pure | Pictures as shared bands of rows; the lossless delta (scroll zones, changed rows) both ends compute |
 | `crates/keymap` | pure | W3C key codes to and from Linux evdev codes |
 | `crates/a11y` | pure | Accessibility tree mirror: applies and checks updates, snapshots for newcomers |
+| `crates/audio` | pure | Audio: 10 ms framing on the host; the viewer's jitter buffer, concealment, re-timing and mixing; the codec port |
 | `modules/windows`, `input`, `encode`, `session` | pure | Host modules. `session` is the host's core state machine: apps, viewers, frame flow, input routing |
 | `modules/session/shell` | shell | Runs the session core on tokio |
 | `sdk/viewer` | pure | Viewer SDK core: the session mirror and decoding |
 | `sdk/viewer/shell` | shell | Runs the viewer core on tokio |
 | `adapters/ap-socket`, `quic`, `codec-zstd`, `winit-window` | adapter | Unix-socket AP server, VP over quinn, zstd, native windows with winit and softbuffer |
+| `adapters/codec-opus`, `audio-cpal` | adapter | Opus through the system's libopus; audio output through cpal (ALSA, so PipeWire) |
 | `lib/ap` | library | libap, the app library (C ABI later in Stage 1) |
 | `bridges/wayland` | bridge | The Wayland bridge: a headless Smithay compositor in its own process, an AP client through libap |
 | `host/`, `viewers/reference-linux` | root | Composition roots: wiring only |

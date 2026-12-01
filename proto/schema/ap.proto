@@ -19,8 +19,40 @@ message AppMessage {
     DestroyWindow destroy_window = 5;
     AddBuffer add_buffer = 6;
     RemoveBuffer remove_buffer = 7;
-    A11yTreeUpdate a11y_update = 8;
+        A11yTreeUpdate a11y_update = 8;
+    AudioOpen audio_open = 9;
+    AudioData audio_data = 10;
+    AudioClose audio_close = 11;
   }
+}
+
+// --- Audio (decision 20) ---
+
+// Opens an audio stream: interleaved 32-bit float PCM, little-endian, at
+// `rate` Hz with `channels` channels (1 or 2). Streams are numbered by the
+// app. `window` ties the stream to one of the app's windows (routing, and
+// sync with its frames); 0 for none.
+message AudioOpen {
+  uint32 stream = 1;
+  uint32 window = 2;
+  uint32 rate = 3;
+  uint32 channels = 4;
+  // For display ("Music", "Notification").
+  string name = 5;
+}
+
+// The next samples of a stream, following the last without a gap.
+// `pts_us` is when the first should be heard, on the host's monotonic clock
+// in microseconds (apps share it: they're on the host's machine). A pts that
+// jumps starts the stream afresh from there.
+message AudioData {
+  uint32 stream = 1;
+  uint64 pts_us = 2;
+  bytes samples = 3;
+}
+
+message AudioClose {
+  uint32 stream = 1;
 }
 
 // A change to a window's accessibility tree (see common.proto).
@@ -64,8 +96,11 @@ message Commit {
   double scale = 4;
   common.v0.PixelFormat format = 5;
   repeated Region regions = 6;
-  // The serial of the last Input the app applied before drawing this.
+    // The serial of the last Input the app applied before drawing this.
   uint64 input_serial = 7;
+  // When the picture is meant to be seen, on the host's monotonic clock in
+  // microseconds, for sync with the window's audio; 0: as soon as it can.
+  uint64 pts_us = 8;
 }
 
 // A rectangle of the buffer and its new pixels: inline (rows packed), or in

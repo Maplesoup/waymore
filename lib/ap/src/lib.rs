@@ -27,6 +27,14 @@
 //! after which the app may change them again. Steady state allocates nothing:
 //! messages are encoded into one reused buffer and inline pixels are carved
 //! from a reused arena.
+//!
+//! Audio (decision 20): open a stream ([`Connection::open_audio`]) and write
+//! interleaved f32 samples stamped with when they should be heard on the
+//! host's monotonic clock ([`now_us`]; apps share it, being on the host's
+//! machine). Write a little ahead of time and keep the stamps continuous; the
+//! host cuts the samples into 10 ms packets for whichever viewer plays them.
+//! A picture can carry the same clock ([`Connection::present_at`]) so viewers
+//! keep sound and picture together.
 
 use std::{
     fs::File,
@@ -49,7 +57,7 @@ use pw_proto::{
     common::PixelFormat,
 };
 pub use pw_proto::{
-    ap::{BufferId, LocalWindow as Window, Region, Source},
+    ap::{AUDIO_RATES, AudioStream, BufferId, LocalWindow as Window, Region, Source},
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers},
 };
 
@@ -124,6 +132,11 @@ pub struct Connection {
     events: Option<mpsc::Receiver<Event>>,
     last_window: Window,
     last_buffer: BufferId,
+    last_stream: AudioStream,
+    /// Audio streams' channel counts, by stream.
+    streams: Vec<(AudioStream, u32)>,
+    /// The next commit's presentation time.
+    next_pts: u64,
     /// Every outgoing message is encoded here.
     out: Vec<u8>,
     /// Inline pixels are carved from here; its memory comes back once the
@@ -158,7 +171,17 @@ impl Connection {
         let reader = stream.try_clone()?;
         thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, on_event))?;
         match welcome_rx.recv_timeout(CONNECT_TIMEOUT) {
-            Ok(VERSION) => Ok(Self { stream, events: None, last_window: 0, last_buffer: 0, out: Vec::new(), arena: BytesMut::new() }),
+            Ok(VERSION) => Ok(Self {
+                stream,
+                events: None,
+                last_window: 0,
+                last_buffer: 0,
+                last_stream: 0,
+                streams: Vec::new(),
+                next_pts: 0,
+                out: Vec::new(),
+                arena: BytesMut::new(),
+            }),
             _ => Err(Error::Refused),
         }
     }
@@ -208,7 +231,63 @@ impl Connection {
                 Region { x: r.x, y: r.y, width: r.width, height: r.height, source: Source::Inline(arena.split().freeze()) }
             })
             .collect();
-        self.send(&AppMessage::Commit(Commit { window, width, height, scale, format: PixelFormat::Bgrx8888, regions, input_serial }))
+        let pts_us = std::mem::take(&mut self.next_pts);
+        self.send(&AppMessage::Commit(Commit {
+            window,
+            width,
+            height,
+            scale,
+            format: PixelFormat::Bgrx8888,
+            regions,
+            input_serial,
+            pts_us,
+        }))
+    }
+
+    /// The next commit is meant to be seen at `pts_us` ([`now_us`]'s clock),
+    /// as audio stamped the same; viewers then keep the two together.
+    pub fn present_at(&mut self, pts_us: u64) {
+        self.next_pts = pts_us;
+    }
+
+    /// Opens an audio stream of interleaved f32 samples at `rate` (one of
+    /// [`AUDIO_RATES`]) with 1 or 2 channels, tied to `window` if given.
+    pub fn open_audio(&mut self, window: Option<Window>, rate: u32, channels: u32, name: &str) -> Result<AudioStream, Error> {
+        if !AUDIO_RATES.contains(&rate) {
+            return Err(Error::Invalid("audio rates are 8, 12, 16, 24 or 48 kHz"));
+        }
+        if !(1..=2).contains(&channels) {
+            return Err(Error::Invalid("audio has 1 or 2 channels"));
+        }
+        self.last_stream += 1;
+        let stream = self.last_stream;
+        self.streams.push((stream, channels));
+        let open = ap::AudioOpen { stream, window: window.unwrap_or(0), rate, channels, name: name.to_string() };
+        self.send(&AppMessage::AudioOpen(open))?;
+        Ok(stream)
+    }
+
+    /// Sends a stream's next samples (whole sample frames), the first heard at
+    /// `pts_us` ([`now_us`]'s clock). Continuous stamps play gaplessly; a jump
+    /// starts the stream afresh from there.
+    pub fn write_audio(&mut self, stream: AudioStream, pts_us: u64, samples: &[f32]) -> Result<(), Error> {
+        let Some(&(_, channels)) = self.streams.iter().find(|(s, _)| *s == stream) else {
+            return Err(Error::Invalid("no such audio stream"));
+        };
+        if !samples.len().is_multiple_of(channels as usize) {
+            return Err(Error::Invalid("samples aren't whole frames"));
+        }
+        self.arena.reserve(samples.len() * 4);
+        for s in samples {
+            self.arena.extend_from_slice(&s.to_le_bytes());
+        }
+        let samples = self.arena.split().freeze();
+        self.send(&AppMessage::AudioData { stream, pts_us, samples })
+    }
+
+    pub fn close_audio(&mut self, stream: AudioStream) -> Result<(), Error> {
+        self.streams.retain(|(s, _)| *s != stream);
+        self.send(&AppMessage::AudioClose { stream })
     }
 
     /// Shows a new picture made of `regions` over the previous one (each
@@ -224,7 +303,17 @@ impl Connection {
         regions: Vec<Region>,
         input_serial: u64,
     ) -> Result<(), Error> {
-        self.send(&AppMessage::Commit(Commit { window, width, height, scale, format: PixelFormat::Bgrx8888, regions, input_serial }))
+        let pts_us = std::mem::take(&mut self.next_pts);
+        self.send(&AppMessage::Commit(Commit {
+            window,
+            width,
+            height,
+            scale,
+            format: PixelFormat::Bgrx8888,
+            regions,
+            input_serial,
+            pts_us,
+        }))
     }
 
     pub fn destroy_window(&mut self, window: Window) -> Result<(), Error> {
@@ -299,6 +388,13 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
+}
+
+/// Now on the host's monotonic clock, in microseconds: the clock audio and
+/// presentation times use.
+pub fn now_us() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000
 }
 
 /// Where the host listens: `$POST_WAYLAND_SOCKET`, else

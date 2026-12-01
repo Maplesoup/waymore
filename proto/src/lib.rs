@@ -19,8 +19,8 @@ use bytes::{Buf, Bytes, BytesMut};
 /// `common` are versioned together; drafts of v0 count from 1 (0 means unset).
 /// Draft 2 added shared buffers to AP, draft 3 a first cut of accessibility
 /// trees, and draft 4 property-level tree changes, text runs, resync and
-/// screen-reader subscription.
-pub const VERSION: u32 = 4;
+/// screen-reader subscription, and draft 5 audio streams.
+pub const VERSION: u32 = 5;
 
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.

@@ -143,7 +143,7 @@ impl Sim {
                 Effect::ToViewer(v, m @ vp::HostMessage::Frame(_)) => self.queue(Link::HostFrames(v), Msg::ToViewer(m)),
                 Effect::ToViewer(v, m) => self.queue(Link::HostControl(v), Msg::ToViewer(m)),
                 Effect::CloseApp(_, reason) => panic!("the session closed the app: {reason}"),
-                Effect::ForgetBuffer(..) => {}
+                Effect::ForgetBuffer(..) | Effect::DatagramToViewer(..) => {}
                 Effect::CloseViewer(v, reason) => panic!("the session closed viewer {v:?}: {reason}"),
             }
         }

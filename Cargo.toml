@@ -8,6 +8,7 @@ members = [
     "crates/frame",
     "crates/keymap",
     "crates/a11y",
+    "crates/audio",
     "bridges/wayland",
     "modules/windows",
     "modules/input",
@@ -17,6 +18,8 @@ members = [
     "adapters/ap-socket",
     "adapters/quic",
     "adapters/codec-zstd",
+    "adapters/codec-opus",
+    "adapters/audio-cpal",
     "adapters/winit-window",
     "lib/ap",
     "sdk/viewer",
@@ -50,7 +53,7 @@ prost-build = "0.14"
 protox = "0.10"
 quinn = "0.11"
 rcgen = "0.14"
-rustix = { version = "1.1", features = ["net", "fs", "mm", "std"] }
+rustix = { version = "1.1", features = ["net", "fs", "mm", "std", "time"] }
 serde_json = "1"
 softbuffer = "0.4"
 thiserror = "2"
@@ -66,6 +69,7 @@ pw-proto = { path = "proto" }
 pw-frame = { path = "crates/frame" }
 pw-keymap = { path = "crates/keymap" }
 pw-a11y = { path = "crates/a11y" }
+pw-audio = { path = "crates/audio" }
 pw-windows = { path = "modules/windows" }
 pw-input = { path = "modules/input" }
 pw-encode = { path = "modules/encode" }
@@ -74,6 +78,8 @@ pw-session-shell = { path = "modules/session/shell" }
 pw-ap-socket = { path = "adapters/ap-socket" }
 pw-quic = { path = "adapters/quic" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
+pw-codec-opus = { path = "adapters/codec-opus" }
+pw-audio-cpal = { path = "adapters/audio-cpal" }
 pw-winit-window = { path = "adapters/winit-window" }
 pw-libap = { path = "lib/ap" }
 pw-viewer-sdk = { path = "sdk/viewer" }

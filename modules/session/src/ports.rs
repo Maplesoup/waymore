@@ -27,6 +27,9 @@ pub trait AppPort {
 /// Sends to viewers (implemented by the VP server adapter). Never blocks.
 pub trait ViewerPort {
     fn send(&mut self, viewer: ViewerId, msg: vp::HostMessage);
+    /// Sends unreliably and unordered (audio): dropped rather than queued
+    /// behind anything, or when the path can't take it.
+    fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram);
     /// Closes the connection; the adapter then reports `ViewerGone`.
     fn close(&mut self, viewer: ViewerId, reason: &str);
 }

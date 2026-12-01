@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 pw-ap-socket.workspace = true
 pw-codec-zstd.workspace = true
+pw-codec-opus.workspace = true
 pw-quic.workspace = true
 pw-session.workspace = true
 pw-session-shell.workspace = true

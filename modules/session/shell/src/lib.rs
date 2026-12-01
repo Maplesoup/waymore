@@ -2,6 +2,7 @@
 //! the sink from [`channel`]; [`run`] feeds them to the core one at a time
 //! and carries out its effects through the ports. No decisions here.
 
+use pw_audio::AudioCodec;
 use pw_frame::Compressor;
 use pw_session::{
     Effect, Event, Session, SharedMemory,
@@ -27,10 +28,11 @@ pub fn channel() -> (Sink, mpsc::UnboundedReceiver<Event>) {
 
 /// Runs until every sink is dropped. Needs tokio's multi-threaded runtime:
 /// encoding runs in place on this task's thread.
-pub async fn run<C, S, A, V>(mut session: Session<C, S>, mut events: mpsc::UnboundedReceiver<Event>, mut apps: A, mut viewers: V)
+pub async fn run<C, S, Au, A, V>(mut session: Session<C, S, Au>, mut events: mpsc::UnboundedReceiver<Event>, mut apps: A, mut viewers: V)
 where
     C: Compressor,
     S: SharedMemory,
+    Au: AudioCodec,
     A: AppPort,
     V: ViewerPort,
 {
@@ -45,6 +47,7 @@ where
                 }
                 Effect::ForgetBuffer(app, buffer) => apps.forget_buffer(app, buffer),
                 Effect::ToViewer(viewer, msg) => viewers.send(viewer, msg),
+                Effect::DatagramToViewer(viewer, datagram) => viewers.send_datagram(viewer, datagram),
                 Effect::CloseViewer(viewer, reason) => {
                     tracing::warn!(viewer = viewer.0, %reason, "closing viewer");
                     viewers.close(viewer, &reason);

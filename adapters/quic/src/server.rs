@@ -25,24 +25,49 @@ enum Outgoing {
     Close(String),
 }
 
-type Connections = Arc<Mutex<BTreeMap<ViewerId, mpsc::UnboundedSender<Outgoing>>>>;
+/// A viewer's writer, and its connection for datagrams (sent at once, from
+/// the caller: they never wait behind messages).
+struct Peer {
+    tx: mpsc::UnboundedSender<Outgoing>,
+    conn: quinn::Connection,
+}
+
+type Connections = Arc<Mutex<BTreeMap<ViewerId, Peer>>>;
 
 /// Sends to connected viewers.
-#[derive(Clone)]
 pub struct VpServer {
     connections: Connections,
+    /// Each datagram is encoded here first.
+    datagram: Vec<u8>,
+}
+
+impl Clone for VpServer {
+    fn clone(&self) -> Self {
+        Self { connections: self.connections.clone(), datagram: Vec::new() }
+    }
 }
 
 impl ViewerPort for VpServer {
     fn send(&mut self, viewer: ViewerId, msg: vp::HostMessage) {
-        if let Some(tx) = self.connections.lock().unwrap().get(&viewer) {
-            let _ = tx.send(Outgoing::Msg(msg));
+        if let Some(peer) = self.connections.lock().unwrap().get(&viewer) {
+            let _ = peer.tx.send(Outgoing::Msg(msg));
+        }
+    }
+
+    fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram) {
+        if let Some(peer) = self.connections.lock().unwrap().get(&viewer) {
+            datagram.encode_into(&mut self.datagram);
+            // Fails only if the peer can't take datagrams or the path is too
+            // small for this one: then it's lost, as datagrams may be.
+            if let Err(e) = peer.conn.send_datagram(bytes::Bytes::copy_from_slice(&self.datagram)) {
+                tracing::debug!(viewer = viewer.0, error = %e, "datagram not sent");
+            }
         }
     }
 
     fn close(&mut self, viewer: ViewerId, reason: &str) {
-        if let Some(tx) = self.connections.lock().unwrap().get(&viewer) {
-            let _ = tx.send(Outgoing::Close(reason.to_string()));
+        if let Some(peer) = self.connections.lock().unwrap().get(&viewer) {
+            let _ = peer.tx.send(Outgoing::Close(reason.to_string()));
         }
     }
 }
@@ -74,7 +99,7 @@ pub fn listen<S: EventSink + Clone + 'static>(
     let endpoint = quinn::Endpoint::server(config, addr)?;
     let local_addr = endpoint.local_addr()?;
     let connections = Connections::default();
-    let server = VpServer { connections: connections.clone() };
+    let server = VpServer { connections: connections.clone(), datagram: Vec::new() };
     let next_id = AtomicU64::new(1);
     let accept = async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -95,7 +120,7 @@ async fn serve<S: EventSink>(incoming: quinn::Incoming, viewer: ViewerId, sink: 
     let (control, mut recv) = conn.accept_bi().await?;
     tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), "viewer connected");
     let (tx, rx) = mpsc::unbounded_channel();
-    connections.lock().unwrap().insert(viewer, tx);
+    connections.lock().unwrap().insert(viewer, Peer { tx, conn: conn.clone() });
     sink.push(Event::ViewerConnected(viewer));
     let writer = tokio::spawn(write_loop(conn.clone(), control, rx));
     let mut deframer = Deframer::for_message::<vp::ViewerMessage>();

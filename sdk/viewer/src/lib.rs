@@ -7,9 +7,13 @@
 //! picture and skips the rest. User input goes out through [`Viewer::input`],
 //! numbered in the order it happened.
 //!
+//! Audio: the core tracks the session's streams and whether this viewer plays
+//! them (the host decides: decision 20); packets arrive as datagrams
+//! ([`Viewer::datagram`]) and go to a [`Speaker`] while it listens.
+//!
 //! Pure: no I/O, clocks or threads. Decompression is a port
-//! ([`pw_frame::Decompressor`]); the presenter and UI events are the ports a
-//! platform adapter implements ([`Presenter`], [`UiEvent`]).
+//! ([`pw_frame::Decompressor`]); the presenter, speaker and UI events are the
+//! ports a platform adapter implements ([`Presenter`], [`Speaker`], [`UiEvent`]).
 //!
 //! Steady state allocates nothing: payloads decompress into reused buffers; a
 //! delta is applied in place when the presenter has let go of the picture,
@@ -23,7 +27,7 @@ use pw_frame::{Decompressor, FrameError, apply_delta, apply_delta_into};
 use pw_proto::{
     VERSION,
     common::{A11yAction, A11yUpdate, InputEvent},
-    vp::{self, HostMessage, Update, ViewerMessage, WindowId},
+    vp::{self, AudioStreamId, HostDatagram, HostMessage, Update, ViewerMessage, WindowId},
 };
 
 /// Frames held for a window not yet announced (its frames travel on another
@@ -76,6 +80,14 @@ pub enum Effect {
         update: A11yUpdate,
         input_seq: u64,
     },
+    AudioStarted(vp::AudioStart),
+    AudioEnded(AudioStreamId),
+    /// This viewer started or stopped playing audio.
+    AudioRouting {
+        listening: bool,
+    },
+    /// A packet to play.
+    AudioPacket(vp::AudioPacket),
 }
 
 /// The host broke the protocol; the connection can't continue.
@@ -119,6 +131,10 @@ pub enum UiEvent {
     ScreenReader {
         active: bool,
     },
+    /// Play audio even when not the viewer the user is driving.
+    AudioPreference {
+        always: bool,
+    },
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -133,6 +149,51 @@ pub trait Presenter {
     fn accessibility_changed(&mut self, window: &RemoteWindow, update: &A11yUpdate);
 }
 
+/// Plays audio (implemented by a platform adapter). Packets come only while
+/// this viewer listens.
+pub trait Speaker {
+    fn stream_started(&mut self, start: &vp::AudioStart);
+    fn stream_ended(&mut self, stream: AudioStreamId);
+    /// Whether this viewer plays audio now; on false, drop what's queued.
+    fn listening(&mut self, listening: bool);
+    /// A packet arrived (stamp its arrival on the clock the device plays by).
+    fn packet(&mut self, packet: vp::AudioPacket);
+}
+
+/// No speaker (None) plays nothing: for a viewer whose output didn't open.
+impl<S: Speaker> Speaker for Option<S> {
+    fn stream_started(&mut self, start: &vp::AudioStart) {
+        if let Some(s) = self {
+            s.stream_started(start);
+        }
+    }
+    fn stream_ended(&mut self, stream: AudioStreamId) {
+        if let Some(s) = self {
+            s.stream_ended(stream);
+        }
+    }
+    fn listening(&mut self, listening: bool) {
+        if let Some(s) = self {
+            s.listening(listening);
+        }
+    }
+    fn packet(&mut self, packet: vp::AudioPacket) {
+        if let Some(s) = self {
+            s.packet(packet);
+        }
+    }
+}
+
+/// For viewers that don't play audio.
+pub struct NoSpeaker;
+
+impl Speaker for NoSpeaker {
+    fn stream_started(&mut self, _: &vp::AudioStart) {}
+    fn stream_ended(&mut self, _: AudioStreamId) {}
+    fn listening(&mut self, _: bool) {}
+    fn packet(&mut self, _: vp::AudioPacket) {}
+}
+
 pub struct Viewer<D> {
     welcomed: bool,
     windows: BTreeMap<WindowId, RemoteWindow>,
@@ -140,6 +201,8 @@ pub struct Viewer<D> {
     /// The highest window id announced (ids increase and aren't reused).
     max_announced: WindowId,
     last_input: u64,
+    streams: BTreeMap<AudioStreamId, vp::AudioStart>,
+    listening: bool,
     decompressor: D,
     scratch: Vec<u8>,
     /// A delta's decompressed rows.
@@ -195,6 +258,8 @@ impl<D: Decompressor> Viewer<D> {
             early: BTreeMap::new(),
             max_announced: 0,
             last_input: 0,
+            streams: BTreeMap::new(),
+            listening: false,
             decompressor,
             scratch: Vec::new(),
             xor: Vec::new(),
@@ -258,6 +323,19 @@ impl<D: Decompressor> Viewer<D> {
                     out.push(Effect::A11yChanged { window, update, input_seq });
                 }
             }
+            HostMessage::AudioStart(start) => {
+                self.streams.insert(start.stream, start.clone());
+                out.push(Effect::AudioStarted(start));
+            }
+            HostMessage::AudioEnd { stream } => {
+                if self.streams.remove(&stream).is_some() {
+                    out.push(Effect::AudioEnded(stream));
+                }
+            }
+            HostMessage::AudioRouting { listening } => {
+                self.listening = listening;
+                out.push(Effect::AudioRouting { listening });
+            }
             HostMessage::Frame(frame) => {
                 if self.windows.contains_key(&frame.window) {
                     self.frame(frame, &mut out)?;
@@ -269,6 +347,33 @@ impl<D: Decompressor> Viewer<D> {
             }
         }
         Ok(out)
+    }
+
+    /// A datagram arrived: a packet to play if this viewer listens and knows
+    /// its stream (datagrams can overtake the stream's announcement, and
+    /// outlive it; those are dropped).
+    pub fn datagram(&mut self, datagram: HostDatagram) -> Option<Effect> {
+        match datagram {
+            HostDatagram::Audio(p) if self.welcomed && self.listening && self.streams.contains_key(&p.stream) => {
+                Some(Effect::AudioPacket(p))
+            }
+            HostDatagram::Audio(_) => None,
+        }
+    }
+
+    /// The session's audio streams.
+    pub fn audio_streams(&self) -> impl Iterator<Item = &vp::AudioStart> {
+        self.streams.values()
+    }
+
+    /// Whether this viewer plays audio now.
+    pub fn listening(&self) -> bool {
+        self.listening
+    }
+
+    /// Ask to play audio even when not driving (or stop asking).
+    pub fn audio_preference(&self, always: bool) -> ViewerMessage {
+        ViewerMessage::AudioPreference { always }
     }
 
     /// Numbers an input event for the host.
@@ -393,6 +498,7 @@ mod tests {
             scale: 1.0,
             format: PixelFormat::Bgrx8888,
             input_seq: 0,
+            pts_us: 0,
             update,
         })
     }
@@ -401,6 +507,21 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         v
+    }
+
+    #[test]
+    fn audio_packets_play_only_while_listening_to_a_known_stream() {
+        let mut v = welcomed();
+        let packet = |stream| HostDatagram::Audio(vp::AudioPacket { stream, seq: 1, pts_us: 0, data: Bytes::from_static(b"x") });
+        let start = vp::AudioStart { stream: 3, window: 0, rate: 48_000, channels: 2, codec: vp::AudioCodec::Opus, name: "M".into() };
+        assert_eq!(v.handle(HostMessage::AudioStart(start.clone())), Ok(vec![Effect::AudioStarted(start)]));
+        assert_eq!(v.datagram(packet(3)), None, "not listening yet");
+        v.handle(HostMessage::AudioRouting { listening: true }).unwrap();
+        assert!(matches!(v.datagram(packet(3)), Some(Effect::AudioPacket(_))));
+        assert_eq!(v.datagram(packet(4)), None, "unknown stream");
+        assert_eq!(v.handle(HostMessage::AudioEnd { stream: 3 }), Ok(vec![Effect::AudioEnded(3)]));
+        assert_eq!(v.datagram(packet(3)), None, "ended");
+        assert_eq!(v.audio_preference(true), ViewerMessage::AudioPreference { always: true });
     }
 
     #[test]

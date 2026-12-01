@@ -14,6 +14,8 @@ use crate::{QuicError, SERVER_NAME};
 pub struct HostConnection {
     pub outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
     pub incoming: mpsc::UnboundedReceiver<vp::HostMessage>,
+    /// Unreliable datagrams (audio), as they arrive.
+    pub datagrams: mpsc::UnboundedReceiver<vp::HostDatagram>,
 }
 
 /// Connects to the host at `addr`, trusting only the certificate `cert_der`
@@ -44,13 +46,27 @@ pub async fn connect(addr: SocketAddr, cert_der: &[u8]) -> Result<HostConnection
         let _ = control.finish();
     });
     tokio::spawn(read_stream(recv, in_tx.clone()));
+    let (dgram_tx, dgram_rx) = mpsc::unbounded_channel();
+    let datagrams = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(bytes) = datagrams.read_datagram().await {
+            match vp::HostDatagram::decode(bytes) {
+                Ok(d) => {
+                    if dgram_tx.send(d).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "host sent a bad datagram"),
+            }
+        }
+    });
     // Each window's frames arrive on a stream the host opens.
     tokio::spawn(async move {
         while let Ok(stream) = conn.accept_uni().await {
             tokio::spawn(read_stream(stream, in_tx.clone()));
         }
     });
-    Ok(HostConnection { outgoing: out_tx, incoming: in_rx })
+    Ok(HostConnection { outgoing: out_tx, incoming: in_rx, datagrams: dgram_rx })
 }
 
 async fn read_stream(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<vp::HostMessage>) {

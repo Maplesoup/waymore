@@ -4,11 +4,15 @@
 //! AppPort: messages reach the app in the order sent; `close` ends the
 //! connection, and the adapter reports the app gone.
 //! ViewerPort: control messages reach the viewer in order and frames arrive;
-//! `close` ends the connection, and the adapter reports the viewer gone.
+//! datagrams arrive (on a path that loses nothing); `close` ends the
+//! connection, and the adapter reports the viewer gone.
+//! AudioCodec: 10 ms frames at every allowed rate and channel count encode,
+//! decode to 48 kHz stereo carrying the signal, and losses conceal.
 
 use std::{io::Read, os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
+use pw_audio::{AudioCodec, AudioDecoder, AudioEncoder, FRAME_SAMPLES};
 use pw_proto::{
     Deframer, Message, VERSION, ap,
     common::PixelFormat,
@@ -62,6 +66,7 @@ fn viewer_port_contract(h: &mut dyn ViewerPortHarness) {
         scale: 1.0,
         format: PixelFormat::Bgrx8888,
         input_seq: 0,
+        pts_us: 0,
         update: Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1; 8]) },
     });
     for m in control.iter().chain([&frame]) {
@@ -71,6 +76,15 @@ fn viewer_port_contract(h: &mut dyn ViewerPortHarness) {
     let (frames, others): (Vec<_>, Vec<_>) = got.into_iter().partition(|m| matches!(m, vp::HostMessage::Frame(_)));
     assert_eq!(others, control, "control messages in order");
     assert_eq!(frames, [frame]);
+    let datagrams: Vec<_> = (1..=3)
+        .map(|seq| vp::HostDatagram::Audio(vp::AudioPacket { stream: 1, seq, pts_us: seq * 10_000, data: Bytes::from_static(b"opus") }))
+        .collect();
+    for d in &datagrams {
+        h.port().send_datagram(viewer, d.clone());
+    }
+    let mut got = h.received_datagrams(datagrams.len());
+    got.sort_by_key(|vp::HostDatagram::Audio(p)| p.seq);
+    assert_eq!(got, datagrams);
     h.port().close(viewer, "contract test");
     assert!(h.closed());
 }
@@ -79,7 +93,41 @@ trait ViewerPortHarness {
     fn port(&mut self) -> &mut dyn ViewerPort;
     fn viewer(&self) -> ViewerId;
     fn received(&mut self, n: usize) -> Vec<vp::HostMessage>;
+    fn received_datagrams(&mut self, n: usize) -> Vec<vp::HostDatagram>;
     fn closed(&mut self) -> bool;
+}
+
+/// `max_packet`: the largest packet allowed (a real codec's must fit a datagram).
+fn audio_codec_contract<C: AudioCodec>(codec: &C, max_packet: usize) {
+    for rate in ap::AUDIO_RATES {
+        for channels in [1, 2] {
+            let mut encoder = codec.encoder(rate, channels).unwrap();
+            let mut decoder = codec.decoder(rate, channels).unwrap();
+            let per_channel = rate as usize / 100;
+            let (mut packet, mut out) = (Vec::new(), [0.0; FRAME_SAMPLES]);
+            let (mut energy_in, mut energy_out) = (0.0, 0.0);
+            // 200 ms of a 440 Hz tone at half scale.
+            for n in 0..20 {
+                let frame: Vec<f32> = (0..per_channel * channels as usize)
+                    .map(|i| {
+                        let t = (n * per_channel + i / channels as usize) as f32 / rate as f32;
+                        0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    })
+                    .collect();
+                encoder.encode(&frame, &mut packet).unwrap();
+                assert!(!packet.is_empty() && packet.len() <= max_packet, "a packet of {} bytes", packet.len());
+                decoder.decode(Some(&packet), &mut out).unwrap();
+                if n >= 5 {
+                    energy_in += frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
+                    energy_out += out.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32;
+                }
+            }
+            let ratio = energy_out / energy_in;
+            assert!((0.7..1.4).contains(&ratio), "{rate} Hz x{channels}: the tone's energy came back x{ratio}");
+            decoder.decode(None, &mut out).unwrap();
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "concealment stays in range");
+        }
+    }
 }
 
 // --- The fakes -----------------------------------------------------------
@@ -113,6 +161,9 @@ impl ViewerPortHarness for FakeViewers {
     fn received(&mut self, n: usize) -> Vec<vp::HostMessage> {
         self.0.sent.drain(..n).map(|(_, m)| m).collect()
     }
+    fn received_datagrams(&mut self, n: usize) -> Vec<vp::HostDatagram> {
+        self.0.datagrams.drain(..n).map(|(_, d)| d).collect()
+    }
     fn closed(&mut self) -> bool {
         self.0.closed.iter().any(|(v, _)| *v == ViewerId(1))
     }
@@ -126,6 +177,17 @@ fn the_fake_app_port_meets_the_contract() {
 #[test]
 fn the_fake_viewer_port_meets_the_contract() {
     viewer_port_contract(&mut FakeViewers(RecordingViewerPort::default()));
+}
+
+#[test]
+fn the_raw_codec_meets_the_audio_codec_contract() {
+    audio_codec_contract(&pw_audio::Raw, 1920);
+}
+
+#[test]
+fn the_opus_adapter_meets_the_audio_codec_contract() {
+    // Well under a QUIC datagram on any path (1200 bytes).
+    audio_codec_contract(&pw_codec_opus::Opus, 1000);
 }
 
 // --- The adapters --------------------------------------------------------
@@ -228,6 +290,16 @@ impl ViewerPortHarness for QuicViewers {
             let mut out = Vec::new();
             while out.len() < n {
                 out.push(tokio::time::timeout(WAIT, incoming.recv()).await.unwrap().expect("connection open"));
+            }
+            out
+        })
+    }
+    fn received_datagrams(&mut self, n: usize) -> Vec<vp::HostDatagram> {
+        let datagrams = &mut self.host.datagrams;
+        self.runtime.block_on(async {
+            let mut out = Vec::new();
+            while out.len() < n {
+                out.push(tokio::time::timeout(WAIT, datagrams.recv()).await.unwrap().expect("connection open"));
             }
             out
         })

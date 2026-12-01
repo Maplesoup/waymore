@@ -42,6 +42,10 @@ pub enum ViewerMessage {
     ScreenReader {
         active: bool,
     },
+    /// Play audio even when not the driving viewer (decision 20).
+    AudioPreference {
+        always: bool,
+    },
 }
 
 /// Numbered by the viewer from 1; the host applies each once, in order.
@@ -78,6 +82,53 @@ pub enum HostMessage {
         update: A11yUpdate,
         input_seq: u64,
     },
+    /// An audio stream exists (every viewer hears of every stream).
+    AudioStart(AudioStart),
+    AudioEnd {
+        stream: AudioStreamId,
+    },
+    /// Whether this viewer now plays audio (it drives, or asked to always).
+    AudioRouting {
+        listening: bool,
+    },
+}
+
+/// The host's id for an audio stream.
+pub type AudioStreamId = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioStart {
+    pub stream: AudioStreamId,
+    /// The window it belongs to, or 0.
+    pub window: WindowId,
+    /// The app's rate and channels (Opus decodes at any rate; the viewer picks).
+    pub rate: u32,
+    pub channels: u32,
+    pub codec: AudioCodec,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCodec {
+    /// 10 ms packets.
+    Opus,
+}
+
+/// Host -> viewer as an unreliable datagram: a late audio packet is worse
+/// than a lost one, which the decoder conceals.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostDatagram {
+    Audio(AudioPacket),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioPacket {
+    pub stream: AudioStreamId,
+    /// From 1, consecutive (gaps are losses or packets no one listened to).
+    pub seq: u64,
+    /// When its first sample is heard, on the host's monotonic clock (µs).
+    pub pts_us: u64,
+    pub data: Bytes,
 }
 
 /// A window's picture, whole or as a change to the previous frame.
@@ -92,6 +143,8 @@ pub struct Frame {
     pub format: PixelFormat,
     /// The last of this viewer's inputs the app had applied (0: none).
     pub input_seq: u64,
+    /// When it's meant to be seen, on the clock audio packets use (0: on arrival).
+    pub pts_us: u64,
     pub update: Update,
 }
 
@@ -168,6 +221,7 @@ impl Message for ViewerMessage {
             Msg::CloseWindow(c) => ViewerMessage::CloseWindow { window: c.window },
             Msg::A11yAction(a) => ViewerMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::ScreenReader(s) => ViewerMessage::ScreenReader { active: s.active },
+            Msg::AudioPreference(p) => ViewerMessage::AudioPreference { always: p.always },
         })
     }
 
@@ -199,6 +253,7 @@ impl ViewerMessage {
                 Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
             }
             ViewerMessage::ScreenReader { active } => Msg::ScreenReader(w::ScreenReader { active: *active }),
+            ViewerMessage::AudioPreference { always } => Msg::AudioPreference(w::AudioPreference { always: *always }),
         };
         w::ViewerMessage { msg: Some(msg) }
     }
@@ -219,6 +274,16 @@ impl Message for HostMessage {
             Msg::A11yUpdate(u) => {
                 HostMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_seq: u.input_seq }
             }
+            Msg::AudioStart(s) => HostMessage::AudioStart(AudioStart {
+                stream: s.stream,
+                window: s.window,
+                rate: s.rate,
+                channels: s.channels,
+                codec: AudioCodec::from_wire(s.codec)?,
+                name: s.name,
+            }),
+            Msg::AudioEnd(e) => HostMessage::AudioEnd { stream: e.stream },
+            Msg::AudioRouting(r) => HostMessage::AudioRouting { listening: r.listening },
         })
     }
 
@@ -249,6 +314,16 @@ impl HostMessage {
             HostMessage::A11yUpdate { window, update, input_seq } => {
                 Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_seq: *input_seq })
             }
+            HostMessage::AudioStart(s) => Msg::AudioStart(w::AudioStart {
+                stream: s.stream,
+                window: s.window,
+                rate: s.rate,
+                channels: s.channels,
+                codec: s.codec.to_wire(),
+                name: s.name.clone(),
+            }),
+            HostMessage::AudioEnd { stream } => Msg::AudioEnd(w::AudioEnd { stream: *stream }),
+            HostMessage::AudioRouting { listening } => Msg::AudioRouting(w::AudioRouting { listening: *listening }),
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -277,6 +352,7 @@ impl Frame {
             scale: common::scale(f.scale)?,
             format: PixelFormat::from_wire(f.format)?,
             input_seq: f.input_seq,
+            pts_us: f.pts_us,
             update,
         })
     }
@@ -302,8 +378,71 @@ impl Frame {
             scale: self.scale,
             format: self.format.to_wire(),
             input_seq: self.input_seq,
+            pts_us: self.pts_us,
             update: Some(update),
         }
+    }
+}
+
+impl AudioCodec {
+    fn to_wire(self) -> i32 {
+        match self {
+            AudioCodec::Opus => w::AudioCodec::Opus as i32,
+        }
+    }
+
+    fn from_wire(v: i32) -> Result<Self, DecodeError> {
+        match w::AudioCodec::try_from(v) {
+            Ok(w::AudioCodec::Opus) => Ok(AudioCodec::Opus),
+            _ => Err(DecodeError::Invalid("audio codec")),
+        }
+    }
+}
+
+impl Message for HostDatagram {
+    /// A QUIC datagram is at most a path MTU.
+    const MAX_LEN: usize = 64 << 10;
+
+    fn decode(buf: Bytes) -> Result<Self, DecodeError> {
+        use w::host_datagram::Datagram;
+        Ok(match required(w::HostDatagram::decode(buf)?.datagram, "datagram")? {
+            Datagram::Audio(a) => {
+                if a.seq == 0 {
+                    return Err(DecodeError::Invalid("audio packet seq 0"));
+                }
+                HostDatagram::Audio(AudioPacket { stream: a.stream, seq: a.seq, pts_us: a.pts_us, data: a.data })
+            }
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
+    }
+}
+
+impl HostDatagram {
+    fn wire(&self) -> w::HostDatagram {
+        use w::host_datagram::Datagram;
+        let datagram = match self {
+            HostDatagram::Audio(a) => {
+                Datagram::Audio(w::AudioPacket { stream: a.stream, seq: a.seq, pts_us: a.pts_us, data: a.data.clone() })
+            }
+        };
+        w::HostDatagram { datagram: Some(datagram) }
+    }
+
+    /// Encodes into `out` (cleared first), undelimited: a datagram is one message.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        self.wire().encode(out).expect("a Vec grows to fit");
     }
 }
 
@@ -355,6 +494,18 @@ mod tests {
         round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::SetValue { node: 2, value: "hi".into() } });
         round_trip(ViewerMessage::A11yAction { window: 3, action: A11yAction::Click { node: 2 } });
         round_trip(ViewerMessage::ScreenReader { active: true });
+        round_trip(ViewerMessage::AudioPreference { always: true });
+        round_trip(HostMessage::AudioStart(AudioStart {
+            stream: 4,
+            window: 3,
+            rate: 48000,
+            channels: 2,
+            codec: AudioCodec::Opus,
+            name: "Music".into(),
+        }));
+        round_trip(HostMessage::AudioEnd { stream: 4 });
+        round_trip(HostMessage::AudioRouting { listening: true });
+        round_trip(HostDatagram::Audio(AudioPacket { stream: 4, seq: 1, pts_us: 99, data: Bytes::from_static(b"opus") }));
         round_trip(HostMessage::Frame(Frame {
             window: 3,
             seq: 1,
@@ -363,6 +514,7 @@ mod tests {
             scale: 1.0,
             format: PixelFormat::Bgrx8888,
             input_seq: 0,
+            pts_us: 0,
             update: Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]) },
         }));
         round_trip(HostMessage::Frame(Frame {
@@ -373,6 +525,7 @@ mod tests {
             scale: 1.5,
             format: PixelFormat::Bgrx8888,
             input_seq: 8,
+            pts_us: 0,
             update: Update::Delta(Delta {
                 zones: vec![Zone { first: 0, last: 3, shift: -2 }],
                 rows: vec![RowRun { first: 0, last: 1 }],
@@ -405,6 +558,7 @@ mod tests {
             scale: 1.0,
             format: PixelFormat::Bgrx8888,
             input_seq: 0,
+            pts_us: 0,
             update: Update::Keyframe { compression: Compression::None, pixels: Bytes::from(vec![9; 4096]) },
         });
         let buf = Bytes::from(frame.encode());

@@ -119,3 +119,96 @@ fn an_app_reaches_a_viewer_and_input_comes_back() {
     });
     app.join().unwrap();
 }
+
+/// Audio end to end (decision 20): an app's stream reaches the viewer as Opus
+/// datagrams, stamped on the clock its picture is stamped with, and decodes to
+/// the app's tone.
+#[test]
+fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
+    use pw_audio::{AudioCodec, AudioDecoder, FRAME_SAMPLES};
+
+    let dir = temp_dir().join("audio");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_audio(pw_codec_opus::Opus);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+
+    // The viewer attaches first, so it drives and plays the audio.
+    let mut host = runtime.block_on(pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap())).unwrap();
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    host.outgoing.send(viewer.hello("audio test")).unwrap();
+
+    // The app: a picture and 200 ms of 440 Hz stamped from the same instant.
+    let app = std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&socket, "org.post-wayland.AudioTest").unwrap();
+        // Let the viewer's Hello land first.
+        std::thread::sleep(Duration::from_millis(200));
+        let window = conn.create_window("Audio test", W, H).unwrap();
+        let stream = conn.open_audio(Some(window), 48_000, 2, "Tone").unwrap();
+        let pts = pw_libap::now_us() + 50_000;
+        conn.present_at(pts);
+        conn.commit(window, W, H, 1.0, &pattern(1), &[], 0).unwrap();
+        let tone: Vec<f32> = (0..9600).flat_map(|i| [0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin(); 2]).collect();
+        conn.write_audio(stream, pts, &tone).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        pts
+    });
+
+    let (mut window, mut stream, mut frame_pts, mut packets) = (None, None, None, Vec::new());
+    runtime.block_on(async {
+        while packets.len() < 20 || frame_pts.is_none() {
+            tokio::select! {
+                msg = host.incoming.recv() => {
+                    let msg = msg.expect("connected");
+                    if let vp::HostMessage::Frame(f) = &msg {
+                        frame_pts = Some(f.pts_us);
+                    }
+                    for effect in viewer.handle(msg).unwrap() {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                            Effect::WindowAdded(id) => window = Some(id),
+                            Effect::AudioStarted(s) => stream = Some(s),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(d) = host.datagrams.recv() => {
+                    if let Some(Effect::AudioPacket(p)) = viewer.datagram(d) {
+                        packets.push(p);
+                    }
+                }
+                _ = tokio::time::sleep(WAIT) => panic!("audio and picture didn't arrive in time: {} packets", packets.len()),
+            }
+        }
+    });
+    let pts = app.join().unwrap();
+    let stream = stream.expect("the stream was announced");
+    assert_eq!((stream.window, stream.rate, stream.channels, stream.codec), (window.unwrap(), 48_000, 2, vp::AudioCodec::Opus));
+    assert_eq!(frame_pts, Some(pts), "the picture carries its timestamp");
+    for (k, p) in packets.iter().enumerate() {
+        assert_eq!((p.seq, p.pts_us), (k as u64 + 1, pts + k as u64 * 10_000), "10 ms packets from the picture's instant");
+    }
+    // The tone comes back out of Opus.
+    let mut decoder = pw_codec_opus::Opus.decoder(48_000, 2).unwrap();
+    let mut out = [0.0; FRAME_SAMPLES];
+    let mut energy = 0.0;
+    // Decode them all; measure the middle (Opus ramps in and holds back its last few ms).
+    for (k, p) in packets.iter().enumerate() {
+        decoder.decode(Some(&p.data), &mut out).unwrap();
+        if (5..18).contains(&k) {
+            energy += out.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32;
+        }
+    }
+    let mean = energy / 13.0;
+    assert!((0.09..0.16).contains(&mean), "a 0.5 sine has mean power 0.125, got {mean}");
+}

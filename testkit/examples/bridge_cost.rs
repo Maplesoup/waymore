@@ -212,5 +212,6 @@ fn commit(case: &Case, picture: &Pixels, (x, y, w, h): (u32, u32, u32, u32), sha
         format: PixelFormat::Bgrx8888,
         regions: vec![Region { x, y, width: w, height: h, source }],
         input_serial: 0,
+        pts_us: 0,
     }
 }

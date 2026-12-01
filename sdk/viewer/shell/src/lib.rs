@@ -1,11 +1,11 @@
 //! The viewer SDK's shell: runs the core on tokio between a host connection
-//! (any adapter that delivers [`vp::HostMessage`]s and takes
-//! [`vp::ViewerMessage`]s) and a platform's [`Presenter`] and UI events.
-//! No decisions here.
+//! (any adapter that delivers [`vp::HostMessage`]s and datagrams and takes
+//! [`vp::ViewerMessage`]s) and a platform's [`Presenter`], [`Speaker`] and UI
+//! events. No decisions here.
 
 use pw_frame::Decompressor;
 use pw_proto::vp;
-use pw_viewer_sdk::{Effect, Presenter, UiEvent, Viewer, ViewerError};
+use pw_viewer_sdk::{Effect, Presenter, Speaker, UiEvent, Viewer, ViewerError};
 use tokio::sync::mpsc;
 
 #[derive(Debug, thiserror::Error)]
@@ -16,19 +16,28 @@ pub enum ShellError {
     Disconnected,
 }
 
+/// A host connection as channels (filled by a transport adapter).
+pub struct HostChannels {
+    pub incoming: mpsc::UnboundedReceiver<vp::HostMessage>,
+    pub datagrams: mpsc::UnboundedReceiver<vp::HostDatagram>,
+    pub outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
+}
+
 /// Runs until the host connection closes (an error) or the UI goes away (Ok).
-pub async fn run<D, P>(
+pub async fn run<D, P, S>(
     mut viewer: Viewer<D>,
     name: &str,
-    mut incoming: mpsc::UnboundedReceiver<vp::HostMessage>,
-    outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
+    host: HostChannels,
     mut ui: mpsc::UnboundedReceiver<UiEvent>,
     mut presenter: P,
+    mut speaker: S,
 ) -> Result<(), ShellError>
 where
     D: Decompressor,
     P: Presenter,
+    S: Speaker,
 {
+    let HostChannels { mut incoming, mut datagrams, outgoing } = host;
     let send = |msg| outgoing.send(msg).map_err(|_| ShellError::Disconnected);
     send(viewer.hello(name))?;
     loop {
@@ -44,8 +53,17 @@ where
                         Effect::WindowRemoved(id) => presenter.window_removed(id),
                         Effect::TitleChanged(id) => if let Some(w) = viewer.window(id) { presenter.title_changed(w) },
                         Effect::Present(id) => if let Some(w) = viewer.window(id) { presenter.present(w) },
-                        Effect::A11yChanged { window, update, .. } => if let Some(w) = viewer.window(window) { presenter.accessibility_changed(w, &update) },
+                                                Effect::A11yChanged { window, update, .. } => if let Some(w) = viewer.window(window) { presenter.accessibility_changed(w, &update) },
+                        Effect::AudioStarted(start) => speaker.stream_started(&start),
+                        Effect::AudioEnded(stream) => speaker.stream_ended(stream),
+                        Effect::AudioRouting { listening } => speaker.listening(listening),
+                        Effect::AudioPacket(packet) => speaker.packet(packet),
                     }
+                }
+            }
+            Some(datagram) = datagrams.recv() => {
+                if let Some(Effect::AudioPacket(packet)) = viewer.datagram(datagram) {
+                    speaker.packet(packet);
                 }
             }
             event = ui.recv() => {
@@ -55,7 +73,8 @@ where
                     UiEvent::Resize { window, width, height } => viewer.resize(window, width, height),
                     UiEvent::Close { window } => viewer.close(window),
                     UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
-                    UiEvent::ScreenReader { active } => viewer.screen_reader(active),
+                                        UiEvent::ScreenReader { active } => viewer.screen_reader(active),
+                    UiEvent::AudioPreference { always } => viewer.audio_preference(always),
                 })?;
             }
         }

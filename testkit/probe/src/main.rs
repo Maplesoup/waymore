@@ -3,12 +3,23 @@
 //! keypress took to show up in a decoded picture, and in the window's
 //! accessibility tree (when the app has one), with the bytes each cost.
 //!
+//! With `--audio` it also plays the session's audio through the real playout
+//! (jitter buffer, concealment, Opus) into a simulated device, finds each
+//! click's onset in the output, and reports keypress to sound, the sound's
+//! lateness against its own timestamp (the host, network and viewer's share,
+//! the plan's audio budget), and its sync with the picture stamped the same
+//! (the `click` example app). Timestamps compare only when the probe runs on
+//! the host's machine (one monotonic clock).
+//!
 //!     pw-probe --count 200 --interval-ms 150
+//!     pw-probe --audio --count 50   # with lib/ap/examples/click
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use clap::Parser;
+use pw_audio::{PLAY_RATE, Playout};
+use pw_libap::now_us;
 use pw_proto::{
     Message,
     common::{InputEvent, Key, Modifiers},
@@ -37,6 +48,45 @@ struct Args {
     /// of alternating a and Backspace.
     #[arg(long)]
     text: Option<String>,
+    /// Play the session's audio and time clicks (see above).
+    #[arg(long)]
+    audio: bool,
+    /// The simulated output device's latency.
+    #[arg(long, default_value_t = 10)]
+    device_latency_ms: u64,
+}
+
+/// The simulated device's buffer: 2 ms.
+const RENDER_SAMPLES: usize = (PLAY_RATE as usize / 500) * 2;
+
+/// Finds sounds starting after at least 30 ms of quiet.
+struct Onsets {
+    quiet_since: Option<u64>,
+    heard: Vec<u64>,
+}
+
+impl Onsets {
+    fn scan(&mut self, buf: &[f32], play_at: u64) {
+        for (i, pair) in buf.as_chunks::<2>().0.iter().enumerate() {
+            let t = play_at + i as u64 * 1_000_000 / u64::from(PLAY_RATE);
+            let level = pair[0].abs();
+            if level > 0.1 {
+                if self.quiet_since.is_some_and(|q| t - q >= 30_000) {
+                    self.heard.push(t);
+                }
+                self.quiet_since = None;
+            } else if level < 0.01 {
+                self.quiet_since.get_or_insert(t);
+            }
+        }
+    }
+}
+
+/// "p50 … | p95 … | p99 …" of microsecond samples, in ms.
+fn percentiles(samples: &mut [i64]) -> String {
+    samples.sort();
+    let pct = |p: f64| samples.get(((samples.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or_default() as f64 / 1000.0;
+    format!("p50 {:.1} ms | p95 {:.1} ms | p99 {:.1} ms", pct(0.5), pct(0.95), pct(0.99))
 }
 
 /// The W3C code and key for one typed character.
@@ -74,6 +124,17 @@ async fn main() -> anyhow::Result<()> {
     let mut typed = 0u32;
     let mut next_key: Option<Instant> = None;
     let mut done_at: Option<Instant> = None;
+    // Audio: keypresses (seq, when, host clock), flash pictures (input seq,
+    // pts, arrival), what played.
+    let mut playout = Playout::new(pw_codec_opus::Opus);
+    let mut onsets = Onsets { quiet_since: Some(0), heard: Vec::new() };
+    let (mut presses, mut flashes) = (Vec::new(), Vec::new());
+    let mut render = [0f32; RENDER_SAMPLES];
+    let mut tick = tokio::time::interval(Duration::from_micros((RENDER_SAMPLES / 2) as u64 * 1_000_000 / u64::from(PLAY_RATE)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+    let device_us = args.device_latency_ms * 1000;
+    let (mut audio_bytes, mut audio_packets) = (0usize, 0usize);
+    let mut packet_delays = Vec::new();
     loop {
         let wake = next_key.or(done_at).unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         tokio::select! {
@@ -88,9 +149,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                     _ => {}
                 }
+                                if let vp::HostMessage::Frame(f) = &msg && f.pts_us != 0 {
+                    flashes.push((f.input_seq, f.pts_us, now_us()));
+                }
                 for effect in viewer.handle(msg)? {
                     match effect {
                         Effect::Send(m) => host.outgoing.send(m)?,
+                        Effect::AudioStarted(s) => playout.start(s.stream, s.rate, s.channels)?,
+                        Effect::AudioEnded(s) => playout.end(s),
+                        Effect::AudioRouting { listening: false } => playout.clear(),
                         Effect::A11yChanged { input_seq, update, .. } => {
                             if !update.reset {
                                 a11y_latency.picture(input_seq, start.elapsed());
@@ -109,6 +176,20 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+                                    Some(datagram) = host.datagrams.recv() => {
+                audio_bytes += datagram.encode().len();
+                audio_packets += 1;
+                                if let Some(Effect::AudioPacket(p)) = viewer.datagram(datagram) {
+                    packet_delays.push(now_us() as i64 - p.pts_us as i64);
+                    playout.packet(p.stream, p.seq, p.pts_us, p.data, now_us());
+                }
+            }
+            _ = tick.tick(), if args.audio => {
+                // The device asks for the next buffer, heard `device_us` from now.
+                let now = now_us();
+                playout.render(now, now + device_us, &mut render);
+                onsets.scan(&render, now + device_us);
+            }
             _ = tokio::time::sleep_until(wake) => {
                 if next_key.is_some() {
                     let id = window.expect("typing starts after the first picture");
@@ -119,9 +200,10 @@ async fn main() -> anyhow::Result<()> {
                     };
                     let key = |pressed| InputEvent::Key(Key { code: code.0.clone(), key: code.1.clone(), pressed, repeat: false, modifiers: Modifiers::default() });
                     let press = viewer.input(id, key(true));
-                    if let pw_proto::vp::ViewerMessage::Input(i) = &press {
+                                        if let pw_proto::vp::ViewerMessage::Input(i) = &press {
                         latency.sent(i.seq, start.elapsed());
                         a11y_latency.sent(i.seq, start.elapsed());
+                        presses.push((i.seq, now_us()));
                     }
                     host.outgoing.send(press)?;
                     host.outgoing.send(viewer.input(id, key(false)))?;
@@ -133,7 +215,18 @@ async fn main() -> anyhow::Result<()> {
                         next_key = Some(Instant::now() + Duration::from_millis(args.interval_ms));
                     }
                 } else {
-                    println!("latency {}", latency.summary());
+                                        println!("latency {}", latency.summary());
+                    if args.audio {
+                                                                        report_audio(&presses, &flashes, &onsets.heard, playout.stats());
+                        let max = packet_delays.iter().max().copied().unwrap_or_default() as f64 / 1000.0;
+                        println!("audio packets arrive after their timestamp {} | max {max:.1} ms", percentiles(&mut packet_delays));
+                        // Datagram payloads; QUIC and UDP/IP add about 30 + 28 bytes each.
+                        println!(
+                            "audio {audio_packets} packets, {:.0} bytes each, {:.1} kbit/s of payload",
+                            audio_bytes as f64 / audio_packets.max(1) as f64,
+                            audio_bytes as f64 * 8.0 / (audio_packets.max(1) as f64 * 10.0)
+                        );
+                    }
                     let tree = window.and_then(|id| viewer.window(id)).map_or(0, |w| w.a11y.len());
                     if tree > 0 {
                         println!("a11y latency {}", a11y_latency.summary());
@@ -151,4 +244,33 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+/// Pairs each keypress with its flash picture, and through the picture's
+/// timestamp (the click's too) with the first click heard from then on, so
+/// pairing holds whatever the latency; prints the timings.
+fn report_audio(presses: &[(u64, u64)], flashes: &[(u64, u64, u64)], heard: &[u64], stats: pw_audio::PlayoutStats) {
+    let (mut key_to_heard, mut pts_to_heard, mut pts_to_picture, mut heard_after_picture) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut missed = 0;
+    for &(seq, sent) in presses {
+        // Opus may smear an onset a little early.
+        let found = flashes
+            .iter()
+            .find(|f| f.0 == seq)
+            .and_then(|&(_, pts, arrived)| heard.iter().find(|&&t| t + 5_000 >= pts).map(|&at| (pts, arrived, at)));
+        let Some((pts, arrived, at)) = found else {
+            missed += 1;
+            continue;
+        };
+        key_to_heard.push(at as i64 - sent as i64);
+        pts_to_heard.push(at as i64 - pts as i64);
+        pts_to_picture.push(arrived as i64 - pts as i64);
+        heard_after_picture.push(at as i64 - arrived as i64);
+    }
+    println!("audio {} clicks heard, {missed} missed | keypress to sound {}", key_to_heard.len(), percentiles(&mut key_to_heard));
+    println!("audio sound after its timestamp (host + network + viewer) {}", percentiles(&mut pts_to_heard));
+    println!("audio picture after the same timestamp {}", percentiles(&mut pts_to_picture));
+    println!("audio sync: sound after picture {}", percentiles(&mut heard_after_picture));
+    println!("audio playout {stats:?}");
 }

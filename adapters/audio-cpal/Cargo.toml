@@ -1,0 +1,18 @@
+[package]
+name = "pw-audio-cpal"
+description = "The viewer SDK's speaker port on cpal (ALSA, so PipeWire or PulseAudio through their ALSA plugins)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-audio.workspace = true
+pw-proto.workspace = true
+pw-viewer-sdk.workspace = true
+cpal = "0.18"
+tracing.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

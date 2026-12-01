@@ -163,6 +163,7 @@ impl FakeApp {
             format: PixelFormat::Bgrx8888,
             regions: vec![region],
             input_serial,
+            pts_us: 0,
         })
     }
 

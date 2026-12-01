@@ -47,6 +47,36 @@ pub enum AppMessage {
         update: A11yUpdate,
         input_serial: u64,
     },
+    /// Opens an audio stream of interleaved f32 PCM (decision 20).
+    AudioOpen(AudioOpen),
+    /// The stream's next samples; `pts_us` is when the first is heard, on the
+    /// host's monotonic clock.
+    AudioData {
+        stream: AudioStream,
+        pts_us: u64,
+        samples: Bytes,
+    },
+    AudioClose {
+        stream: AudioStream,
+    },
+}
+
+/// An app's own number for one of its audio streams.
+pub type AudioStream = u32;
+
+/// The sample rates audio streams may use (Opus's, so the host never resamples).
+pub const AUDIO_RATES: [u32; 5] = [8000, 12000, 16000, 24000, 48000];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioOpen {
+    pub stream: AudioStream,
+    /// The window the stream belongs to, or 0.
+    pub window: LocalWindow,
+    /// One of [`AUDIO_RATES`].
+    pub rate: u32,
+    /// 1 or 2.
+    pub channels: u32,
+    pub name: String,
 }
 
 /// An app's own number for a buffer it shared.
@@ -62,6 +92,8 @@ pub struct Commit {
     pub format: PixelFormat,
     pub regions: Vec<Region>,
     pub input_serial: u64,
+    /// When the picture is meant to be seen (host monotonic clock, µs); 0: now.
+    pub pts_us: u64,
 }
 
 /// A rectangle of the buffer and its new pixels.
@@ -139,6 +171,7 @@ impl Message for AppMessage {
                 format: PixelFormat::from_wire(c.format)?,
                 regions: c.regions.into_iter().map(Region::from_wire).collect::<Result<_, _>>()?,
                 input_serial: c.input_serial,
+                pts_us: c.pts_us,
             }),
             Msg::DestroyWindow(d) => AppMessage::DestroyWindow { window: d.window },
             Msg::AddBuffer(b) => AppMessage::AddBuffer { buffer: b.buffer },
@@ -146,6 +179,17 @@ impl Message for AppMessage {
             Msg::A11yUpdate(u) => {
                 AppMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_serial: u.input_serial }
             }
+            Msg::AudioOpen(o) => {
+                if !AUDIO_RATES.contains(&o.rate) {
+                    return Err(DecodeError::Invalid("audio rate"));
+                }
+                if !(1..=2).contains(&o.channels) {
+                    return Err(DecodeError::Invalid("audio channels"));
+                }
+                AppMessage::AudioOpen(AudioOpen { stream: o.stream, window: o.window, rate: o.rate, channels: o.channels, name: o.name })
+            }
+            Msg::AudioData(d) => AppMessage::AudioData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
+            Msg::AudioClose(c) => AppMessage::AudioClose { stream: c.stream },
         })
     }
 
@@ -179,6 +223,7 @@ impl AppMessage {
                 format: c.format.to_wire(),
                 regions: c.regions.iter().map(Region::to_wire).collect(),
                 input_serial: c.input_serial,
+                pts_us: c.pts_us,
             }),
             AppMessage::DestroyWindow { window } => Msg::DestroyWindow(w::DestroyWindow { window: *window }),
             AppMessage::AddBuffer { buffer } => Msg::AddBuffer(w::AddBuffer { buffer: *buffer }),
@@ -186,6 +231,17 @@ impl AppMessage {
             AppMessage::A11yUpdate { window, update, input_serial } => {
                 Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_serial: *input_serial })
             }
+            AppMessage::AudioOpen(o) => Msg::AudioOpen(w::AudioOpen {
+                stream: o.stream,
+                window: o.window,
+                rate: o.rate,
+                channels: o.channels,
+                name: o.name.clone(),
+            }),
+            AppMessage::AudioData { stream, pts_us, samples } => {
+                Msg::AudioData(w::AudioData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
+            }
+            AppMessage::AudioClose { stream } => Msg::AudioClose(w::AudioClose { stream: *stream }),
         };
         w::AppMessage { msg: Some(msg) }
     }
@@ -287,7 +343,11 @@ mod tests {
                     Region { x: 1, y: 0, width: 3, height: 2, source: Source::Shared { buffer: 3, offset: 4096, stride: 16 } },
                 ],
                 input_serial: 9,
+                pts_us: 1_000_000,
             }),
+            AppMessage::AudioOpen(AudioOpen { stream: 1, window: 1, rate: 48000, channels: 2, name: "Music".into() }),
+            AppMessage::AudioData { stream: 1, pts_us: 5, samples: Bytes::from_static(&[0; 8]) },
+            AppMessage::AudioClose { stream: 1 },
         ];
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
@@ -295,6 +355,19 @@ mod tests {
         for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn audio_streams_use_opus_rates_and_one_or_two_channels() {
+        let open = |rate, channels| {
+            let m = w::AppMessage {
+                msg: Some(w::app_message::Msg::AudioOpen(w::AudioOpen { stream: 1, rate, channels, ..Default::default() })),
+            };
+            AppMessage::decode(m.encode_to_vec().into())
+        };
+        assert!(open(48000, 2).is_ok());
+        assert!(matches!(open(44100, 2), Err(DecodeError::Invalid("audio rate"))));
+        assert!(matches!(open(48000, 6), Err(DecodeError::Invalid("audio channels"))));
     }
 
     #[test]

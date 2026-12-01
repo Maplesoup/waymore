@@ -50,12 +50,17 @@ impl AppPort for RecordingAppPort {
 #[derive(Debug, Default)]
 pub struct RecordingViewerPort {
     pub sent: Vec<(ViewerId, vp::HostMessage)>,
+    pub datagrams: Vec<(ViewerId, vp::HostDatagram)>,
     pub closed: Vec<(ViewerId, String)>,
 }
 
 impl ViewerPort for RecordingViewerPort {
     fn send(&mut self, viewer: ViewerId, msg: vp::HostMessage) {
         self.sent.push((viewer, msg));
+    }
+
+    fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram) {
+        self.datagrams.push((viewer, datagram));
     }
 
     fn close(&mut self, viewer: ViewerId, reason: &str) {

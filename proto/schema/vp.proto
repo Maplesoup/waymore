@@ -18,9 +18,16 @@ message ViewerMessage {
     FrameAck frame_ack = 3;
     ResizeWindow resize_window = 4;
     CloseWindow close_window = 5;
-    A11yActionRequest a11y_action = 6;
+        A11yActionRequest a11y_action = 6;
     ScreenReader screen_reader = 7;
+    AudioPreference audio_preference = 8;
   }
+}
+
+// By default only the viewer the user is driving (the last to send input)
+// plays audio (decision 20); with `always`, this viewer plays it too.
+message AudioPreference {
+  bool always = 1;
 }
 
 // The viewer's own screen reader started or stopped. While it runs, the host
@@ -79,9 +86,60 @@ message HostMessage {
     WindowAdded window_added = 2;
     WindowRemoved window_removed = 3;
     WindowTitle window_title = 4;
-    Frame frame = 5;
+        Frame frame = 5;
     A11yTreeUpdate a11y_update = 6;
+    AudioStart audio_start = 7;
+    AudioEnd audio_end = 8;
+    AudioRouting audio_routing = 9;
   }
+}
+
+// --- Audio (decision 20) ---
+
+// A stream exists (every viewer hears of every stream; packets go only to
+// those listening). Stream ids are the host's.
+message AudioStart {
+  uint64 stream = 1;
+  // The window it belongs to, or 0.
+  uint64 window = 2;
+  uint32 rate = 3;
+  uint32 channels = 4;
+  AudioCodec codec = 5;
+  string name = 6;
+}
+
+message AudioEnd {
+  uint64 stream = 1;
+}
+
+// Whether this viewer is now one that plays audio (the driving viewer, or
+// one that asked to always play it).
+message AudioRouting {
+  bool listening = 1;
+}
+
+enum AudioCodec {
+  AUDIO_CODEC_UNSPECIFIED = 0;
+  // Opus, 10 ms packets, decoded at 48 kHz.
+  AUDIO_CODEC_OPUS = 1;
+}
+
+// Host -> viewer, as an unreliable datagram (QUIC DATAGRAM frames): a late
+// audio packet is worse than a lost one, which the decoder conceals.
+message HostDatagram {
+  oneof datagram {
+    AudioPacket audio = 1;
+  }
+}
+
+// One encoded packet. `seq` counts the stream's packets from 1; `pts_us`
+// is when its first sample should be heard, on the host's monotonic clock in
+// microseconds (frames carry the same clock, for sync).
+message AudioPacket {
+  uint64 stream = 1;
+  uint64 seq = 2;
+  uint64 pts_us = 3;
+  bytes data = 4;
 }
 
 // A change to a window's accessibility tree (see common.proto), for viewers
@@ -130,9 +188,12 @@ message Frame {
   uint32 height = 4;
   double scale = 5;
   common.v0.PixelFormat format = 6;
-  // The last of this viewer's Input the app had applied when it drew this
+    // The last of this viewer's Input the app had applied when it drew this
   // (0: none yet).
   uint64 input_seq = 7;
+  // When the picture is meant to be seen, on the host's monotonic clock in
+  // microseconds (as audio packets); 0: as soon as it arrives.
+  uint64 pts_us = 10;
   oneof update {
     Keyframe keyframe = 8;
     Delta delta = 9;

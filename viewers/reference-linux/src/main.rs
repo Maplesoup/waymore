@@ -20,6 +20,17 @@ struct Args {
     /// This viewer's name, shown to the host.
     #[arg(long, default_value = "reference-linux")]
     name: String,
+    /// Audio: play it while this viewer is the one in use (driving), always,
+    /// or never (decision 20).
+    #[arg(long, value_enum, default_value_t = Audio::Driving)]
+    audio: Audio,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Audio {
+    Driving,
+    Always,
+    Off,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -30,14 +41,22 @@ fn main() -> anyhow::Result<()> {
     let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
     let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    if args.audio == Audio::Always {
+        ui_tx.send(pw_viewer_sdk::UiEvent::AudioPreference { always: true })?;
+    }
+    let speaker = match args.audio {
+        Audio::Off => None,
+        _ => pw_audio_cpal::CpalSpeaker::open(pw_codec_opus::Opus).inspect_err(|e| tracing::warn!(error = %e, "no audio")).ok(),
+    };
     pw_winit_window::run(ui_tx, move |presenter| {
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();
             let result: anyhow::Result<()> = runtime.block_on(async {
                 let host = pw_quic::client::connect(args.connect, &cert).await?;
+                let host = pw_viewer_shell::HostChannels { incoming: host.incoming, datagrams: host.datagrams, outgoing: host.outgoing };
                 let viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1)?);
-                pw_viewer_shell::run(viewer, &args.name, host.incoming, host.outgoing, ui_rx, presenter).await?;
+                pw_viewer_shell::run(viewer, &args.name, host, ui_rx, presenter, speaker).await?;
                 Ok(())
             });
             if let Err(e) = result {

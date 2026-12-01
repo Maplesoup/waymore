@@ -24,10 +24,11 @@ fn full_commit(value: u8, input_serial: u64) -> AppMessage {
         format: PixelFormat::Bgrx8888,
         regions: vec![Region { x: 0, y: 0, width: 4, height: 4, source: Source::Inline(Bytes::from(vec![value; 64])) }],
         input_serial,
+        pts_us: 0,
     })
 }
 
-fn app_with_window(s: &mut Session<Uncompressed>) {
+fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>) {
     s.handle(Event::AppConnected(APP));
     assert_eq!(
         s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() })),
@@ -36,7 +37,7 @@ fn app_with_window(s: &mut Session<Uncompressed>) {
     s.handle(Event::FromApp(APP, AppMessage::CreateWindow { window: 1, title: "T".into(), width: 4, height: 4 }));
 }
 
-fn attach(s: &mut Session<Uncompressed>, viewer: ViewerId) -> Vec<Effect> {
+fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewer: ViewerId) -> Vec<Effect> {
     s.handle(Event::ViewerConnected(viewer));
     s.handle(Event::FromViewer(viewer, ViewerMessage::Hello { version: VERSION, name: "v".into() }))
 }
@@ -172,6 +173,7 @@ fn protocol_errors_close_the_offender() {
         format: PixelFormat::Bgrx8888,
         regions: vec![],
         input_serial: 0,
+        pts_us: 0,
     });
     let out = s.handle(Event::FromApp(APP, bad));
     assert!(matches!(&out[..], [Effect::CloseApp(APP, _), Effect::ToViewer(VIEWER, V::WindowRemoved { window: 1 })]));
@@ -200,6 +202,7 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
         format: PixelFormat::Bgrx8888,
         regions: vec![region],
         input_serial: 0,
+        pts_us: 0,
     });
     assert_eq!(s.handle(Event::FromApp(APP, commit)), [Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 })]);
     assert_eq!(s.windows().get(1).unwrap().picture.as_ref().unwrap().pixels.row(0), &[1; 16]);
@@ -245,4 +248,108 @@ fn accessibility_trees_reach_screen_readers_and_actions_go_back() {
     // The screen reader stops: no more trees.
     s.handle(Event::FromViewer(VIEWER, ViewerMessage::ScreenReader { active: false }));
     assert!(s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update, input_serial: 0 })).is_empty());
+}
+
+fn audio_session() -> Session<Uncompressed, NoSharedMemory, pw_audio::Raw> {
+    Session::new(Uncompressed).with_audio(pw_audio::Raw)
+}
+
+/// 48 kHz mono f32 samples, as an app sends them.
+fn samples(ms: usize, value: f32) -> Bytes {
+    Bytes::from(std::iter::repeat_n(value.to_le_bytes(), 48 * ms).flatten().collect::<Vec<u8>>())
+}
+
+fn open_audio() -> AppMessage {
+    AppMessage::AudioOpen(ap::AudioOpen { stream: 7, window: 1, rate: 48_000, channels: 1, name: "Beep".into() })
+}
+
+fn packets(effects: &[Effect]) -> Vec<(ViewerId, u64, u64)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::DatagramToViewer(v, vp::HostDatagram::Audio(p)) => Some((*v, p.seq, p.pts_us)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn routing(effects: &[Effect]) -> Vec<(ViewerId, bool)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::ToViewer(v, V::AudioRouting { listening }) => Some((*v, *listening)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn audio_plays_on_the_viewer_in_use_and_on_those_that_ask() {
+    let (v1, v2) = (ViewerId(1), ViewerId(2));
+    let mut s = audio_session();
+    app_with_window(&mut s);
+    let out = s.handle(Event::FromApp(APP, open_audio()));
+    assert!(out.is_empty(), "no viewers yet: {out:?}");
+    assert_eq!(routing(&attach(&mut s, v1)), [(v1, true)]);
+    // The second viewer to attach drives, so it plays; the first stops.
+    let out = attach(&mut s, v2);
+    assert!(out.contains(&Effect::ToViewer(
+        v2,
+        V::AudioStart(vp::AudioStart { stream: 1, window: 1, rate: 48_000, channels: 1, codec: vp::AudioCodec::Opus, name: "Beep".into() })
+    )));
+    assert_eq!(routing(&out), [(v1, false), (v2, true)]);
+    // 25 ms: two packets, 10 ms apart, to the driving viewer only; 5 ms waits.
+    let data = |pts_us, ms| Event::FromApp(APP, AppMessage::AudioData { stream: 7, pts_us, samples: samples(ms, 0.25) });
+    assert_eq!(packets(&s.handle(data(1_000_000, 25))), [(v2, 1, 1_000_000), (v2, 2, 1_010_000)]);
+    // Using the first viewer moves the audio to it.
+    let input = vp::Input { seq: 1, window: 1, event: InputEvent::PointerMotion { x: 1.0, y: 1.0 } };
+    let out = s.handle(Event::FromViewer(v1, ViewerMessage::Input(input)));
+    assert_eq!(routing(&out), [(v1, true), (v2, false)]);
+    assert_eq!(packets(&s.handle(data(1_025_000, 5))), [(v1, 3, 1_020_000)]);
+    // A viewer that asks to always play gets the same packets too.
+    assert_eq!(routing(&s.handle(Event::FromViewer(v2, ViewerMessage::AudioPreference { always: true }))), [(v2, true)]);
+    assert_eq!(packets(&s.handle(data(1_030_000, 10))), [(v1, 4, 1_030_000), (v2, 4, 1_030_000)]);
+    // When the driving viewer goes, the other one used most recently drives.
+    s.handle(Event::FromViewer(v2, ViewerMessage::AudioPreference { always: false }));
+    assert_eq!(routing(&s.handle(Event::ViewerGone(v1))), [(v2, true)]);
+}
+
+#[test]
+fn with_no_one_listening_nothing_is_encoded_and_numbers_go_on() {
+    let mut s = audio_session();
+    app_with_window(&mut s);
+    s.handle(Event::FromApp(APP, open_audio()));
+    let data = |pts_us| Event::FromApp(APP, AppMessage::AudioData { stream: 7, pts_us, samples: samples(10, 0.1) });
+    assert!(packets(&s.handle(data(0))).is_empty());
+    attach(&mut s, VIEWER);
+    assert_eq!(packets(&s.handle(data(10_000))), [(VIEWER, 2, 10_000)], "the viewer sees packet 1 as lost");
+}
+
+#[test]
+fn streams_are_announced_ended_and_checked() {
+    let mut s = audio_session();
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    s.handle(Event::FromApp(APP, open_audio()));
+    assert_eq!(s.handle(Event::FromApp(APP, AppMessage::AudioClose { stream: 7 })), [Effect::ToViewer(VIEWER, V::AudioEnd { stream: 1 })]);
+    s.handle(Event::FromApp(APP, open_audio()));
+    let out = s.handle(Event::AppGone(APP));
+    assert!(out.contains(&Effect::ToViewer(VIEWER, V::AudioEnd { stream: 2 })), "{out:?}");
+    // Half a sample frame of stereo, and an unknown stream, close the app.
+    let mut s = audio_session();
+    app_with_window(&mut s);
+    s.handle(Event::FromApp(
+        APP,
+        AppMessage::AudioOpen(ap::AudioOpen { stream: 1, window: 0, rate: 48_000, channels: 2, name: String::new() }),
+    ));
+    let odd = AppMessage::AudioData { stream: 1, pts_us: 0, samples: Bytes::from_static(&[0; 4]) };
+    assert!(matches!(&s.handle(Event::FromApp(APP, odd))[..], [Effect::CloseApp(APP, _)]));
+    let mut s = audio_session();
+    app_with_window(&mut s);
+    let unknown = AppMessage::AudioData { stream: 9, pts_us: 0, samples: samples(10, 0.0) };
+    assert!(matches!(&s.handle(Event::FromApp(APP, unknown))[..], [Effect::CloseApp(APP, _)]));
+    // A host without a codec refuses streams.
+    let mut s = session();
+    app_with_window(&mut s);
+    assert!(matches!(&s.handle(Event::FromApp(APP, open_audio()))[..], [Effect::CloseApp(APP, _)]));
 }

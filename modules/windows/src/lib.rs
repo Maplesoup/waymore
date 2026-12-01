@@ -33,6 +33,8 @@ pub struct Picture {
     pub commit: u64,
     /// The last input the app had applied when it drew this.
     pub input_serial: u64,
+    /// When it's meant to be seen (host monotonic clock, µs); 0: now.
+    pub pts_us: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,8 +197,14 @@ impl Windows {
         };
         let pixels = Pixels::update_in(prev.map(|p| &p.pixels), w, h, &mut self.pool, change, fill)?;
         let commit_count = window.picture.as_ref().map_or(0, |p| p.commit) + 1;
-        window.picture =
-            Some(Picture { pixels, scale: commit.scale, format: commit.format, commit: commit_count, input_serial: commit.input_serial });
+        window.picture = Some(Picture {
+            pixels,
+            scale: commit.scale,
+            format: commit.format,
+            commit: commit_count,
+            input_serial: commit.input_serial,
+            pts_us: commit.pts_us,
+        });
         Ok(id)
     }
 
@@ -273,7 +281,7 @@ mod tests {
     }
 
     fn commit(width: u32, height: u32, regions: Vec<Region>) -> Commit {
-        Commit { window: 1, width, height, scale: 1.0, format: PixelFormat::Bgrx8888, regions, input_serial: 0 }
+        Commit { window: 1, width, height, scale: 1.0, format: PixelFormat::Bgrx8888, regions, input_serial: 0, pts_us: 0 }
     }
 
     #[test]
