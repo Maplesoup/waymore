@@ -72,7 +72,7 @@ fn frames_wait_for_acks_and_the_newest_picture_goes_next() {
     app_with_window(&mut s);
     attach(&mut s, VIEWER);
     let mut sent = 0;
-    for v in 1..=6 {
+    for v in 1..=MAX_UNACKED as u8 + 3 {
         let out = s.handle(Event::FromApp(APP, full_commit(v, 0)));
         sent += frames(&out).len();
         assert_eq!(frame_dones(&out), frames(&out).len(), "the app hears FrameDone only for commits taken");
@@ -84,7 +84,24 @@ fn frames_wait_for_acks_and_the_newest_picture_goes_next() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].seq, MAX_UNACKED + 1);
     let Update::Delta(d) = &f[0].update else { panic!("expected a delta") };
-    assert_eq!(d.rows.len(), 1, "every row changed from 3 to 6");
+    assert_eq!(d.rows.len(), 1, "every row changed from 16 to 19");
+}
+
+#[test]
+fn a_closed_flow_holds_frames_and_the_newest_goes_when_it_opens() {
+    let mut s = session();
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    s.handle(Event::FromApp(APP, full_commit(1, 0)));
+    assert!(s.handle(Event::ViewerFlow { viewer: VIEWER, open: false }).is_empty());
+    for v in 2..=4 {
+        let out = s.handle(Event::FromApp(APP, full_commit(v, 0)));
+        assert!(frames(&out).is_empty(), "held at the source");
+    }
+    let out = s.handle(Event::ViewerFlow { viewer: VIEWER, open: true });
+    let f = frames(&out);
+    assert_eq!(f.len(), 1, "only the newest picture");
+    assert_eq!(f[0].seq, 2);
 }
 
 #[test]

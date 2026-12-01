@@ -24,6 +24,16 @@ message ViewerMessage {
   }
 }
 
+// Viewer -> host as an unreliable datagram. Input goes on the control stream
+// and, twice a few milliseconds apart, as datagrams too, so a lost packet
+// doesn't hold it (or the input behind it) for a resend round trip; the host
+// applies each event once by its number.
+message ViewerDatagram {
+  oneof datagram {
+    Input input = 1;
+  }
+}
+
 // By default only the viewer the user is driving (the last to send input)
 // plays audio (decision 20); with `always`, this viewer plays it too.
 message AudioPreference {
@@ -129,7 +139,60 @@ enum AudioCodec {
 message HostDatagram {
   oneof datagram {
     AudioPacket audio = 1;
+    FrameSymbol symbol = 2;
   }
+}
+
+// --- Frames as datagrams, with forward error correction ---
+//
+// A frame (the encoded HostMessage carrying it, undelimited) may travel as
+// datagrams instead of on its window's stream: cut into k equal source
+// symbols (zero-padded to k x size bytes) plus r repair symbols, Reed-Solomon
+// over GF(2^16) as in Leopard-RS (the reed-solomon-simd crate's encoding);
+// any k of the k + r rebuild it. Repair symbols follow the source symbols a
+// few milliseconds later, so a short burst rarely takes both. A frame the
+// viewer can't rebuild it reports (FrameNack) and the host resends it on the
+// window's stream; frames are decoded in seq order whichever way they came.
+message FrameSymbol {
+  uint64 window = 1;
+  uint64 seq = 2;
+  // The frame object's length before padding.
+  uint32 len = 3;
+  uint32 k = 4;
+  uint32 r = 5;
+  // Below k: source symbol `index`; from k: repair symbol `index - k`.
+  uint32 index = 6;
+  // The repair count of frame seq - 1 if it went as datagrams; absent if it
+  // went on the stream. A frame sent without repairs is all source symbols,
+  // all sent before the next frame's, so a later symbol proves it lost.
+  optional uint32 prev_r = 7;
+  bytes data = 8;
+}
+
+// Viewer -> host on a unidirectional stream of its own: how frames arrived.
+message TransportFeedback {
+  oneof feedback {
+    // A frame arrived but waits behind an earlier one: no resend needed.
+    FrameRef received = 1;
+    // A frame's source symbols arrived over span_us, the first excluded from
+    // `bytes`: the path's delivery rate, measured from the train.
+    FrameDelivered delivered = 2;
+    // A frame couldn't be rebuilt: resend it on the stream.
+    FrameRef nack = 3;
+  }
+}
+
+message FrameRef {
+  uint64 window = 1;
+  uint64 seq = 2;
+}
+
+message FrameDelivered {
+  uint64 window = 1;
+  uint64 seq = 2;
+  uint32 datagrams = 3;
+  uint32 bytes = 4;
+  uint32 span_us = 5;
 }
 
 // One encoded packet. `seq` counts the stream's packets from 1; `pts_us`

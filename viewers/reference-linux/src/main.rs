@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();
             let result: anyhow::Result<()> = runtime.block_on(async {
-                let host = pw_quic::client::connect(args.connect, &cert).await?;
+                let host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
                 let host = pw_viewer_shell::HostChannels { incoming: host.incoming, datagrams: host.datagrams, outgoing: host.outgoing };
                 let viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1)?);
                 pw_viewer_shell::run(viewer, &args.name, host, ui_rx, presenter, speaker).await?;

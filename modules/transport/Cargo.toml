@@ -1,0 +1,18 @@
+[package]
+name = "pw-transport"
+description = "Frames over a lossy path: forward error correction for frames sent as datagrams, resends on NACK or timeout, in-order delivery, the loss estimate and the delivery rate from frame trains. Sans-IO; the erasure code is a port. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

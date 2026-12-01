@@ -15,7 +15,7 @@ The viewer never learns the host's clock. Per stream, it plays the sample stampe
 
 `offset = max(arrival - pts) over the last 2 s + device latency + the render buffer's length + 3 ms`
 
-The maximum folds the clock difference, network delay and jitter into one number. The result is the least delay that doesn't run dry. Playback is sample-continuous: packets are decoded in sequence, and a missing packet is concealed by Opus (up to 3 in a row, then the stream goes quiet until packets return). The stream is re-timed in two cases:
+The maximum folds the clock difference, network delay and jitter into one number. The result is the least delay that doesn't run dry. Playback is sample-continuous: packets are decoded in sequence, and a missing packet is concealed by Opus (up to 5 in a row, then the stream goes quiet until packets return). The stream is re-timed in two cases:
 
 - **Ahead.** It runs 2 ms ahead of where it should be, which happens when the delay rose. It pads silence at once, because every packet later than the margin is lost.
 - **Behind.** It runs 30 ms behind. It skips ahead, but rarely: the windowed maximum falls back after jitter, and a lower threshold would re-time the stream back and forth.
@@ -41,7 +41,7 @@ The probe (`pw-probe --audio`) plays the session's audio through the real playou
 
 ## Findings
 
-1. **Random loss starves audio under NewReno.** With 2% loss at 150 ms, packets arrived up to 168 ms after their timestamp against a 67 ms median, and the stream restarted 4 to 7 times. Quinn's default congestion control shrinks its window towards the minimum, about 2 packets per RTT. That barely carries 100 audio datagrams a second, so they queue. The same run under quinn's BBR: at most 69 ms, no restarts, and concealment equal to the losses. The spike's patched BBR comes with the transport slice; unpatched BBR hurts bursty frames (spike findings 53–61), so it isn't switched on here.
+1. **Random loss starves audio under NewReno.** With 2% loss at 150 ms, packets arrived up to 168 ms after their timestamp against a 67 ms median, and the stream restarted 4 to 7 times. Quinn's default congestion control shrinks its window towards the minimum, about 2 packets per RTT. That barely carries 100 audio datagrams a second, so they queue. The same run under quinn's BBR: at most 69 ms, no restarts, and concealment equal to the losses. The transport slice switched to the spike's patched BBR: packets then arrived at most 77 ms after their timestamp at 2% loss, with no restarts (docs/design/transport.md).
 2. **Re-time promptly upward.** With an 8 ms threshold for running ahead, 10 ms of jitter left 7% of packets late: rises in delay smaller than the threshold went uncorrected. With 2 ms, none were late, at the cost of one or two short pads.
 3. **opus 0.4 builds libopus with cmake** (opusic-sys's default `bundled` feature). audiopus finds the system's libopus through pkg-config, so the build needs no cmake.
 

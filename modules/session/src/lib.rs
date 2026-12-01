@@ -4,7 +4,8 @@
 //! adapter goes in as an [`Event`]; what the host must send comes out as
 //! [`Effect`]s. Per viewer and window, a frame is encoded only when the
 //! window has a picture the viewer hasn't seen and fewer than
-//! [`MAX_UNACKED`] frames are waiting for the viewer's ack, so frames are
+//! [`MAX_UNACKED`] frames are waiting for the viewer's ack, and while the
+//! transport's flow to that viewer is open ([`Event::ViewerFlow`]), so frames are
 //! skipped at the source rather than queued. An app hears `FrameDone` once a
 //! viewer takes its latest commit, so the slowest path paces drawing and a
 //! session with no viewer costs nothing.
@@ -39,9 +40,12 @@ use pw_windows::{MAX_DIMENSION, Window, Windows};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ViewerId(pub u64);
 
-/// Frames per window a viewer may have unacknowledged. Fixed for slice 1;
-/// the transport's delivery-rate estimate replaces it (spike finding 63).
-pub const MAX_UNACKED: u64 = 3;
+/// Frames per window a viewer may have unacknowledged: only a bound on what
+/// the host holds for a viewer that stops acknowledging. The pacing comes
+/// from the transport ([`Event::ViewerFlow`]: bytes in flight against the
+/// congestion window and the measured delivery rate). A count this low would
+/// cap frame rate at count / RTT (3 frames: 20 fps at 150 ms).
+pub const MAX_UNACKED: u64 = 16;
 
 /// Something that happened at an adapter.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +56,13 @@ pub enum Event {
     ViewerConnected(ViewerId),
     FromViewer(ViewerId, vp::ViewerMessage),
     ViewerGone(ViewerId),
+    /// The transport can take more of this viewer's frames (`open`), or has
+    /// as many bytes in flight as the path carries: frames wait at the
+    /// source rather than queue (spike finding 63).
+    ViewerFlow {
+        viewer: ViewerId,
+        open: bool,
+    },
 }
 
 /// Something the host must do.
@@ -84,6 +95,8 @@ struct Viewer {
     audio_always: bool,
     listening: bool,
     active: u64,
+    /// The transport has room for its frames.
+    flow_open: bool,
     input: Reorder<vp::Input>,
     log: InputLog,
     windows: BTreeMap<WindowId, ViewerWindow>,
@@ -210,6 +223,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
                         audio_always: false,
                         listening: false,
                         active: 0,
+                        flow_open: true,
                         input: Reorder::new(1),
                         log: InputLog::default(),
                         windows: BTreeMap::new(),
@@ -220,6 +234,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
             Event::ViewerGone(viewer) => {
                 self.viewers.remove(&viewer);
                 self.route_audio(&mut out);
+            }
+            Event::ViewerFlow { viewer, open } => {
+                if let Some(v) = self.viewers.get_mut(&viewer) {
+                    v.flow_open = open;
+                    if open {
+                        self.pump(&mut out);
+                    }
+                }
             }
         }
         out
@@ -454,7 +476,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A> {
     /// Sends each greeted viewer whatever frames it has room for.
     fn pump(&mut self, out: &mut Vec<Effect>) {
         let Self { windows, viewers, taken, compressor, .. } = self;
-        for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted) {
+        for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted && v.flow_open) {
             for (&id, vw) in state.windows.iter_mut() {
                 let Some(window) = windows.get(id) else { continue };
                 let Some(picture) = &window.picture else { continue };

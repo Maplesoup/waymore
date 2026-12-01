@@ -10,11 +10,13 @@ use std::{
     },
 };
 
+use bytes::Bytes;
 use pw_proto::{Deframer, Message, vp};
 use pw_session::{
     Event, ViewerId,
     ports::{EventSink, ViewerPort},
 };
+use pw_transport::{ErasureCoder, FrameSender, PathStats, SenderConfig, StreamWrite};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::{io::AsyncReadExt, sync::mpsc};
 
@@ -23,6 +25,13 @@ use crate::{QuicError, SERVER_NAME};
 enum Outgoing {
     Msg(vp::HostMessage),
     Close(String),
+    /// From the viewer's feedback stream.
+    Feedback(vp::TransportFeedback),
+    /// The viewer decoded a window's frames up to `seq`.
+    Ack {
+        window: vp::WindowId,
+        seq: u64,
+    },
 }
 
 /// A viewer's writer, and its connection for datagrams (sent at once, from
@@ -33,6 +42,29 @@ struct Peer {
 }
 
 type Connections = Arc<Mutex<BTreeMap<ViewerId, Peer>>>;
+
+/// What the last session from an address measured, so the next starts from
+/// it: quinn otherwise paces a 0-RTT connection's first frames as if the RTT
+/// were 333 ms, and BBR's fixed initial window can't hold a keyframe and the
+/// frames behind it (spike finding 16). The loss seeds the repair count.
+/// Keyed by address until Stage 2's device identity; careful resume would
+/// also confirm the RTT before trusting it.
+#[derive(Clone, Copy, Debug)]
+struct PathMemory {
+    rtt: std::time::Duration,
+    cwnd: u64,
+    loss: f64,
+}
+
+type Paths = Arc<Mutex<BTreeMap<std::net::IpAddr, PathMemory>>>;
+
+/// Resumed windows: half what the last session ended with (careful resume's
+/// rule), within these bounds (the lower is quinn's BBR default).
+const MIN_RESUMED_WINDOW: u64 = 200 * 1200;
+const MAX_RESUMED_WINDOW: u64 = 4 << 20;
+/// A remembered RTT below this isn't trusted as the initial RTT (a viewer
+/// that moved from a LAN to a slower network).
+const MIN_RESUMED_RTT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Sends to connected viewers.
 pub struct VpServer {
@@ -80,13 +112,26 @@ pub struct Listening<F> {
     pub accept: F,
 }
 
+/// How the server sends frames.
+#[derive(Clone, Copy)]
+pub struct ServerOptions<E> {
+    /// Makes each connection's erasure coder.
+    pub new_coder: fn() -> E,
+    pub sender: SenderConfig,
+}
+
 /// Listens on `addr` with a fresh self-signed certificate, written (DER) to
 /// `cert_path` for viewers to pin.
-pub fn listen<S: EventSink + Clone + 'static>(
+pub fn listen<S, E>(
     addr: SocketAddr,
     cert_path: &Path,
     sink: S,
-) -> Result<Listening<impl Future<Output = ()> + use<S>>, QuicError> {
+    options: ServerOptions<E>,
+) -> Result<Listening<impl Future<Output = ()> + use<S, E>>, QuicError>
+where
+    S: EventSink + Clone + 'static,
+    E: ErasureCoder + Send + 'static,
+{
     let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).map_err(|e| QuicError::Certificate(e.to_string()))?;
     let cert = CertificateDer::from(certified.cert.der().to_vec());
     let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
@@ -96,17 +141,43 @@ pub fn listen<S: EventSink + Clone + 'static>(
     std::fs::write(cert_path, &cert)?;
     let mut config = quinn::ServerConfig::with_single_cert(vec![cert], key.into())?;
     config.transport_config(crate::transport());
-    let endpoint = quinn::Endpoint::server(config, addr)?;
+    let endpoint = crate::endpoint(addr, Some(config.clone()))?;
     let local_addr = endpoint.local_addr()?;
     let connections = Connections::default();
+    let paths = Paths::default();
     let server = VpServer { connections: connections.clone(), datagram: Vec::new() };
     let next_id = AtomicU64::new(1);
     let accept = async move {
         while let Some(incoming) = endpoint.accept().await {
             let viewer = ViewerId(next_id.fetch_add(1, Ordering::Relaxed));
-            let (sink, connections) = (sink.clone(), connections.clone());
+            let (sink, connections, paths) = (sink.clone(), connections.clone(), paths.clone());
+            let ip = incoming.remote_address().ip();
+            let memory = paths.lock().unwrap().get(&ip).copied();
+            let connecting = match memory {
+                Some(m) => {
+                    let window = (m.cwnd / 2).clamp(MIN_RESUMED_WINDOW, MAX_RESUMED_WINDOW);
+                    let mut transport = crate::transport_config(Some(window));
+                    transport.initial_rtt(m.rtt.max(MIN_RESUMED_RTT));
+                    let mut resumed = config.clone();
+                    resumed.transport_config(Arc::new(transport));
+                    incoming.accept_with(Arc::new(resumed))
+                }
+                None => incoming.accept(),
+            };
+            let connecting = match connecting {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::info!(viewer = viewer.0, error = %e, "viewer refused");
+                    continue;
+                }
+            };
+            let mut sender_config = options.sender;
+            if let Some(m) = memory {
+                sender_config.initial_loss = m.loss;
+            }
+            let sender = FrameSender::new((options.new_coder)(), sender_config);
             tokio::spawn(async move {
-                if let Err(e) = serve(incoming, viewer, sink, connections).await {
+                if let Err(e) = serve(connecting, viewer, sink, connections, sender, paths, memory).await {
                     tracing::info!(viewer = viewer.0, error = %e, "viewer connection ended");
                 }
             });
@@ -115,14 +186,45 @@ pub fn listen<S: EventSink + Clone + 'static>(
     Ok(Listening { server, local_addr, accept })
 }
 
-async fn serve<S: EventSink>(incoming: quinn::Incoming, viewer: ViewerId, sink: S, connections: Connections) -> Result<(), QuicError> {
-    let conn = incoming.await?;
+fn io(e: impl std::error::Error + Send + Sync + 'static) -> QuicError {
+    QuicError::Io(std::io::Error::other(e))
+}
+
+async fn serve<S, E>(
+    connecting: quinn::Connecting,
+    viewer: ViewerId,
+    sink: S,
+    connections: Connections,
+    sender: FrameSender<E>,
+    paths: Paths,
+    memory: Option<PathMemory>,
+) -> Result<(), QuicError>
+where
+    S: EventSink + Clone + 'static,
+    E: ErasureCoder + Send + 'static,
+{
+    // Serve as soon as the Hello arrives, without waiting for the handshake: a
+    // viewer resuming a TLS session sends it as 0-RTT data, and its windows go
+    // back as 0.5-RTT data, a round trip sooner. Only the resumed session's
+    // holder can read them. (No device authentication until Stage 2; then the
+    // resumed session carries it, and replayed early data must stay harmless:
+    // a Hello is.)
+    let conn = match connecting.into_0rtt() {
+        Ok((conn, _accepted)) => conn,
+        Err(connecting) => connecting.await?,
+    };
     let (control, mut recv) = conn.accept_bi().await?;
-    tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), "viewer connected");
+    tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), resumed = ?memory, "viewer connected");
     let (tx, rx) = mpsc::unbounded_channel();
-    connections.lock().unwrap().insert(viewer, Peer { tx, conn: conn.clone() });
+    connections.lock().unwrap().insert(viewer, Peer { tx: tx.clone(), conn: conn.clone() });
     sink.push(Event::ViewerConnected(viewer));
-    let writer = tokio::spawn(write_loop(conn.clone(), control, rx));
+    let writer = tokio::spawn(write_loop(conn.clone(), control, rx, sender, viewer, sink.clone()));
+    let feedback = tokio::spawn(read_feedback(conn.clone(), tx.clone()));
+    // Input datagrams go to the session only after the Hello has (they can
+    // overtake it, and the session closes a viewer that speaks first).
+    let greeted = Arc::new(tokio::sync::Notify::new());
+    let datagrams = tokio::spawn(read_datagrams(conn.clone(), viewer, sink.clone(), greeted.clone()));
+    let mut hello_seen = false;
     let mut deframer = Deframer::for_message::<vp::ViewerMessage>();
     let result = async {
         loop {
@@ -131,56 +233,188 @@ async fn serve<S: EventSink>(incoming: quinn::Incoming, viewer: ViewerId, sink: 
                 Ok(_) => {}
                 Err(e) => return Err(QuicError::Io(e)),
             }
-            while let Some(bytes) = deframer.next_message().map_err(|e| QuicError::Io(std::io::Error::other(e)))? {
-                let msg = vp::ViewerMessage::decode(bytes).map_err(|e| QuicError::Io(std::io::Error::other(e)))?;
+            while let Some(bytes) = deframer.next_message().map_err(io)? {
+                let msg = vp::ViewerMessage::decode(bytes).map_err(io)?;
+                if let vp::ViewerMessage::FrameAck { window, seq } = msg {
+                    let _ = tx.send(Outgoing::Ack { window, seq });
+                }
+                let hello = matches!(msg, vp::ViewerMessage::Hello { .. });
                 sink.push(Event::FromViewer(viewer, msg));
+                if hello && !hello_seen {
+                    hello_seen = true;
+                    greeted.notify_one();
+                }
             }
         }
     }
     .await;
     connections.lock().unwrap().remove(&viewer);
-    writer.abort();
+    feedback.abort();
+    datagrams.abort();
+    // The writer ends once every sender is gone, logs what it sent and
+    // returns the loss it measured.
+    drop(tx);
+    let loss = tokio::time::timeout(std::time::Duration::from_secs(1), writer).await.ok().and_then(Result::ok).flatten();
+    let stats = conn.stats().path;
+    let loss = loss.or(memory.map(|m| m.loss)).unwrap_or(pw_transport::INITIAL_LOSS);
+    paths.lock().unwrap().insert(conn.remote_address().ip(), PathMemory { rtt: stats.rtt, cwnd: stats.cwnd, loss });
     conn.close(0u32.into(), b"bye");
     sink.push(Event::ViewerGone(viewer));
     result
 }
 
-async fn write_loop(conn: quinn::Connection, mut control: quinn::SendStream, mut rx: mpsc::UnboundedReceiver<Outgoing>) {
-    let mut frames: BTreeMap<vp::WindowId, quinn::SendStream> = BTreeMap::new();
-    // One buffer for every message: nothing allocated per message.
-    let mut out = Vec::new();
-    while let Some(next) = rx.recv().await {
-        let ok = match next {
-            Outgoing::Msg(vp::HostMessage::Frame(frame)) => {
-                let window = frame.window;
-                let stream = match frames.entry(window) {
-                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => match conn.open_uni().await {
-                        Ok(s) => e.insert(s),
-                        Err(_) => break,
-                    },
-                };
-                out.clear();
-                vp::HostMessage::Frame(frame).encode_delimited_into(&mut out);
-                stream.write_all(&out).await.is_ok()
-            }
-            Outgoing::Msg(msg) => {
-                if let vp::HostMessage::WindowRemoved { window } = &msg
-                    && let Some(mut stream) = frames.remove(window)
-                {
-                    let _ = stream.finish();
+/// Passes the viewer's input datagrams to the session, once it has the Hello.
+async fn read_datagrams<S: EventSink + 'static>(conn: quinn::Connection, viewer: ViewerId, sink: S, greeted: Arc<tokio::sync::Notify>) {
+    greeted.notified().await;
+    while let Ok(bytes) = conn.read_datagram().await {
+        match vp::ViewerDatagram::decode(bytes) {
+            Ok(vp::ViewerDatagram::Input(input)) => sink.push(Event::FromViewer(viewer, vp::ViewerMessage::Input(input))),
+            Err(e) => tracing::debug!(viewer = viewer.0, error = %e, "bad datagram"),
+        }
+    }
+}
+
+/// Reads the viewer's feedback stream (the first stream it opens).
+async fn read_feedback(conn: quinn::Connection, tx: mpsc::UnboundedSender<Outgoing>) {
+    let Ok(mut recv) = conn.accept_uni().await else { return };
+    let mut deframer = Deframer::for_message::<vp::TransportFeedback>();
+    loop {
+        match recv.read_buf(deframer.buffer(4 << 10)).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        while let Ok(Some(bytes)) = deframer.next_message() {
+            match vp::TransportFeedback::decode(bytes) {
+                Ok(f) => {
+                    let _ = tx.send(Outgoing::Feedback(f));
                 }
-                out.clear();
-                msg.encode_delimited_into(&mut out);
-                control.write_all(&out).await.is_ok()
+                Err(e) => tracing::debug!(error = %e, "bad feedback"),
             }
-            Outgoing::Close(reason) => {
-                conn.close(1u32.into(), reason.as_bytes());
-                break;
+        }
+    }
+}
+
+fn path_stats(conn: &quinn::Connection) -> PathStats {
+    let path = conn.stats().path;
+    PathStats {
+        rtt_us: path.rtt.as_micros() as u64,
+        cwnd: path.cwnd,
+        sent_packets: path.sent_packets,
+        lost_packets: path.lost_packets,
+        max_datagram: conn.max_datagram_size(),
+    }
+}
+
+/// Writes control messages, and runs the frame sender: frames go as
+/// datagrams (paced, at their send times) or on their window's stream, and
+/// the session hears when the transport's flow opens and closes. Returns the
+/// loss it measured, if the session was long enough to measure it.
+async fn write_loop<E: ErasureCoder, S: EventSink>(
+    conn: quinn::Connection,
+    mut control: quinn::SendStream,
+    mut rx: mpsc::UnboundedReceiver<Outgoing>,
+    mut sender: FrameSender<E>,
+    viewer: ViewerId,
+    sink: S,
+) -> Option<f64> {
+    let epoch = tokio::time::Instant::now();
+    let now = || epoch.elapsed().as_micros() as u64;
+    let mut frames: BTreeMap<vp::WindowId, quinn::SendStream> = BTreeMap::new();
+    // One buffer for every control message: nothing allocated per message.
+    let mut out = Vec::new();
+    let mut writes: Vec<StreamWrite> = Vec::new();
+    let mut flow_open = true;
+    loop {
+        let path = path_stats(&conn);
+        let wake = [sender.next_datagram_at(), sender.next_timer(&path)].into_iter().flatten().min();
+        let wake_at = epoch + std::time::Duration::from_micros(wake.unwrap_or(0));
+        let ok = tokio::select! {
+            next = rx.recv() => match next {
+                None => break,
+                Some(Outgoing::Msg(vp::HostMessage::Frame(frame))) => {
+                    let (window, seq) = (frame.window, frame.seq);
+                    let key = matches!(frame.update, vp::Update::Keyframe { .. });
+                    let object = Bytes::from(vp::HostMessage::Frame(frame).encode());
+                                        let bytes = object.len();
+                    if let Err(e) = sender.send_frame(window, seq, key, object, now(), &path, &mut writes) {
+                        tracing::warn!(viewer = viewer.0, window, seq, error = %e, "frame not sent");
+                    }
+                    tracing::debug!(
+                        window, seq, bytes, in_flight = sender.in_flight(), limit = sender.flow_limit(&path), rate = sender.delivery_rate(),
+                        cwnd = path.cwnd, rtt_us = path.rtt_us, fec = sender.using_fec(), "frame sent"
+                    );
+                    true
+                }
+                Some(Outgoing::Msg(msg)) => {
+                    if let vp::HostMessage::WindowRemoved { window } = &msg {
+                        sender.window_removed(*window);
+                        if let Some(mut stream) = frames.remove(window) {
+                            let _ = stream.finish();
+                        }
+                    }
+                    out.clear();
+                    msg.encode_delimited_into(&mut out);
+                    control.write_all(&out).await.is_ok()
+                }
+                Some(Outgoing::Feedback(f)) => {
+                    sender.on_feedback(f, &mut writes);
+                    true
+                }
+                                Some(Outgoing::Ack { window, seq }) => {
+                    sender.on_ack(window, seq);
+                    tracing::trace!(window, seq, in_flight = sender.in_flight(), "ack");
+                    true
+                }
+                Some(Outgoing::Close(reason)) => {
+                    conn.close(1u32.into(), reason.as_bytes());
+                    break;
+                }
+            },
+            _ = tokio::time::sleep_until(wake_at), if wake.is_some() => {
+                sender.on_timer(now(), &path, &mut writes);
+                true
             }
         };
         if !ok {
             break;
         }
+        while let Some(datagram) = sender.poll_datagram(now()) {
+            // Fails only when the path can't take datagrams: the frame is then
+            // resent on the stream after its timeout.
+            let _ = conn.send_datagram(datagram);
+        }
+        for w in writes.drain(..) {
+            let stream = match frames.entry(w.window) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => match conn.open_uni().await {
+                    Ok(s) => e.insert(s),
+                    Err(_) => return None,
+                },
+            };
+            if stream.write_all(&w.bytes).await.is_err() {
+                return None;
+            }
+        }
+        let in_flight = sender.in_flight();
+        let open = in_flight == 0 || in_flight <= sender.flow_limit(&path_stats(&conn));
+        if open != flow_open {
+            flow_open = open;
+            tracing::trace!(viewer = viewer.0, open, in_flight, "flow");
+            sink.push(Event::ViewerFlow { viewer, open });
+        }
     }
+    let s = sender.stats;
+    tracing::info!(
+        viewer = viewer.0,
+        datagram_frames = s.datagram_frames,
+        stream_frames = s.stream_frames,
+        repairs = s.repairs,
+        nack_resends = s.nack_resends,
+        timeout_resends = s.timeout_resends,
+        loss = sender.loss(),
+        rate = sender.delivery_rate(),
+        "frames sent"
+    );
+    let measured = conn.stats().path.sent_packets >= 300;
+    measured.then(|| sender.loss())
 }

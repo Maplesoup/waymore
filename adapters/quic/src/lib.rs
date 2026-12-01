@@ -39,19 +39,57 @@ pub enum QuicError {
     Connection(#[from] quinn::ConnectionError),
 }
 
-/// Transport settings for both ends. Slice 1 keeps quinn's default congestion
-/// control; the spike's BBR fix and frame-train pacing come in a later slice.
-fn transport_config() -> quinn::TransportConfig {
+/// UDP socket buffers asked for: the kernel default (208 KB) overflowed in the
+/// spike during a resumed connection's first burst (finding 19).
+pub const SOCKET_BUFFER: usize = 4 << 20;
+
+/// Transport settings for both ends. BBR (with the spike's patch, see the
+/// workspace manifest): quinn's default NewReno shrinks towards its minimum
+/// window under random loss, starving audio datagrams and frames
+/// (docs/design/audio.md, spike finding 1). `initial_window` resumes a path
+/// measured before.
+pub(crate) fn transport_config(initial_window: Option<u64>) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    if let Some(window) = initial_window {
+        bbr.initial_window(window);
+    }
+    t.congestion_controller_factory(Arc::new(bbr));
     t.max_concurrent_uni_streams(4096u32.into())
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().expect("a valid idle timeout")))
         .stream_receive_window((32u32 << 20).into())
         .receive_window((128u32 << 20).into())
-        .send_window(128 << 20);
+        .send_window(128 << 20)
+        // Frames go out as datagrams too; quinn drops the oldest when this fills.
+        .datagram_send_buffer_size(8 << 20)
+        .datagram_receive_buffer_size(Some(8 << 20));
     t
 }
 
 fn transport() -> Arc<quinn::TransportConfig> {
-    Arc::new(transport_config())
+    Arc::new(transport_config(None))
+}
+
+/// A UDP socket with [`SOCKET_BUFFER`]-sized buffers (or what the kernel allows).
+fn udp_socket(bind: std::net::SocketAddr) -> Result<std::net::UdpSocket, QuicError> {
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+    let family = if bind.is_ipv6() { AddressFamily::INET6 } else { AddressFamily::INET };
+    let fd = rustix::net::socket(family, SocketType::DGRAM, None).map_err(std::io::Error::from)?;
+    // Best effort: the kernel clamps to net.core.rmem_max / wmem_max.
+    let _ = sockopt::set_socket_recv_buffer_size(&fd, SOCKET_BUFFER);
+    let _ = sockopt::set_socket_send_buffer_size(&fd, SOCKET_BUFFER);
+    let got = sockopt::socket_recv_buffer_size(&fd).unwrap_or(0);
+    if got < SOCKET_BUFFER {
+        tracing::warn!(got, "UDP receive buffer capped by the kernel (raise net.core.rmem_max)");
+    }
+    rustix::net::bind(&fd, &bind).map_err(std::io::Error::from)?;
+    let socket = std::net::UdpSocket::from(fd);
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+/// A quinn endpoint on a [`udp_socket`].
+fn endpoint(bind: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint, QuicError> {
+    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), server, udp_socket(bind)?, Arc::new(quinn::TokioRuntime))?)
 }

@@ -16,6 +16,7 @@ clap.workspace = true
 pw-codec-zstd.workspace = true
 pw-codec-opus.workspace = true
 pw-quic.workspace = true
+pw-fec-rs.workspace = true
 pw-audio-cpal.workspace = true
 pw-viewer-sdk.workspace = true
 pw-viewer-shell.workspace = true

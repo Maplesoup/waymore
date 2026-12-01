@@ -12,6 +12,10 @@ use pw_proto::vp;
 use pw_viewer_sdk::{Effect, Viewer};
 
 const WAIT: Duration = Duration::from_secs(10);
+
+fn server_options() -> pw_quic::server::ServerOptions<pw_fec_rs::ReedSolomon> {
+    pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() }
+}
 const W: u32 = 64;
 const H: u32 = 48;
 
@@ -36,7 +40,7 @@ fn an_app_reaches_a_viewer_and_input_comes_back() {
     let addr = runtime.block_on(async {
         let (sink, events) = pw_session_shell::channel();
         let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
-        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, server_options()).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
         let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
@@ -82,7 +86,7 @@ fn an_app_reaches_a_viewer_and_input_comes_back() {
 
     // The viewer: the SDK core driven by hand, to watch each step.
     runtime.block_on(async {
-        let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap()).await.unwrap();
+        let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.unwrap();
         let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
         host.outgoing.send(viewer.hello("stack test")).unwrap();
         let mut window = None;
@@ -134,7 +138,7 @@ fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
     let addr = runtime.block_on(async {
         let (sink, events) = pw_session_shell::channel();
         let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
-        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, server_options()).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
         let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
@@ -144,7 +148,8 @@ fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
     });
 
     // The viewer attaches first, so it drives and plays the audio.
-    let mut host = runtime.block_on(pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap())).unwrap();
+    let mut host =
+        runtime.block_on(pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)).unwrap();
     let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
     host.outgoing.send(viewer.hello("audio test")).unwrap();
 

@@ -2654,6 +2654,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-fec-rs"
+version = "0.0.0"
+dependencies = [
+ "pw-transport",
+ "reed-solomon-simd",
+]
+
+[[package]]
 name = "pw-frame"
 version = "0.0.0"
 dependencies = [
@@ -2672,9 +2680,11 @@ dependencies = [
  "pw-ap-socket",
  "pw-codec-opus",
  "pw-codec-zstd",
+ "pw-fec-rs",
  "pw-quic",
  "pw-session",
  "pw-session-shell",
+ "pw-transport",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2710,6 +2720,7 @@ dependencies = [
  "pw-audio",
  "pw-codec-opus",
  "pw-codec-zstd",
+ "pw-fec-rs",
  "pw-libap",
  "pw-proto",
  "pw-quic",
@@ -2739,8 +2750,10 @@ dependencies = [
  "bytes",
  "pw-proto",
  "pw-session",
+ "pw-transport",
  "quinn",
  "rcgen",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2782,16 +2795,28 @@ dependencies = [
  "pw-audio",
  "pw-codec-opus",
  "pw-codec-zstd",
+ "pw-fec-rs",
  "pw-frame",
  "pw-libap",
  "pw-proto",
  "pw-quic",
  "pw-session",
  "pw-session-shell",
+ "pw-transport",
  "pw-viewer-sdk",
  "pw-windows",
  "rustix 1.1.6",
  "tokio",
+]
+
+[[package]]
+name = "pw-transport"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "pw-proto",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2803,6 +2828,7 @@ dependencies = [
  "pw-audio-cpal",
  "pw-codec-opus",
  "pw-codec-zstd",
+ "pw-fec-rs",
  "pw-quic",
  "pw-viewer-sdk",
  "pw-viewer-shell",
@@ -2906,8 +2932,6 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -3047,6 +3071,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "readme-rustdocifier"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08ad765b21a08b1a8e5cdce052719188a23772bcbefb3c439f0baaf62c56ceac"
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3071,6 +3101,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "reed-solomon-simd"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cffef0520d30fbd4151fb20e262947ae47fb0ab276a744a19b6398438105a072"
+dependencies = [
+ "cpufeatures 0.2.17",
+ "fixedbitset",
+ "once_cell",
+ "readme-rustdocifier",
 ]
 
 [[package]]

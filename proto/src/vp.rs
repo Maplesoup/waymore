@@ -114,11 +114,119 @@ pub enum AudioCodec {
     Opus,
 }
 
+/// Viewer -> host as an unreliable datagram: input, also sent on the control
+/// stream (the host applies each event once).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewerDatagram {
+    Input(Input),
+}
+
+impl Message for ViewerDatagram {
+    const MAX_LEN: usize = 64 << 10;
+
+    fn decode(buf: Bytes) -> Result<Self, DecodeError> {
+        use w::viewer_datagram::Datagram;
+        Ok(match required(w::ViewerDatagram::decode(buf)?.datagram, "datagram")? {
+            Datagram::Input(i) => {
+                if i.seq == 0 {
+                    return Err(DecodeError::Invalid("input seq 0"));
+                }
+                ViewerDatagram::Input(Input { seq: i.seq, window: i.window, event: InputEvent::from_wire(i.event)? })
+            }
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
+    }
+}
+
+impl ViewerDatagram {
+    fn wire(&self) -> w::ViewerDatagram {
+        use w::viewer_datagram::Datagram;
+        let datagram = match self {
+            ViewerDatagram::Input(i) => Datagram::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
+        };
+        w::ViewerDatagram { datagram: Some(datagram) }
+    }
+}
+
 /// Host -> viewer as an unreliable datagram: a late audio packet is worse
 /// than a lost one, which the decoder conceals.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostDatagram {
     Audio(AudioPacket),
+    Symbol(FrameSymbol),
+}
+
+/// One symbol of a frame sent as datagrams (see `schema/vp.proto`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameSymbol {
+    pub window: WindowId,
+    pub seq: u64,
+    pub len: u32,
+    pub k: u16,
+    pub r: u16,
+    pub index: u16,
+    pub prev_r: Option<u16>,
+    pub data: Bytes,
+}
+
+/// How frames arrived, viewer -> host on the feedback stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportFeedback {
+    Received { window: WindowId, seq: u64 },
+    Delivered { window: WindowId, seq: u64, datagrams: u32, bytes: u32, span_us: u32 },
+    Nack { window: WindowId, seq: u64 },
+}
+
+impl Message for TransportFeedback {
+    const MAX_LEN: usize = 1 << 10;
+
+    fn decode(buf: Bytes) -> Result<Self, DecodeError> {
+        use w::transport_feedback::Feedback;
+        Ok(match required(w::TransportFeedback::decode(buf)?.feedback, "feedback")? {
+            Feedback::Received(f) => TransportFeedback::Received { window: f.window, seq: f.seq },
+            Feedback::Delivered(d) => {
+                TransportFeedback::Delivered { window: d.window, seq: d.seq, datagrams: d.datagrams, bytes: d.bytes, span_us: d.span_us }
+            }
+            Feedback::Nack(f) => TransportFeedback::Nack { window: f.window, seq: f.seq },
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.wire().encode_to_vec()
+    }
+
+    fn encode_delimited(&self) -> Vec<u8> {
+        self.wire().encode_length_delimited_to_vec()
+    }
+
+    fn encode_delimited_into(&self, out: &mut Vec<u8>) {
+        self.wire().encode_length_delimited(out).expect("a Vec grows to fit");
+    }
+}
+
+impl TransportFeedback {
+    fn wire(&self) -> w::TransportFeedback {
+        use w::transport_feedback::Feedback;
+        let feedback = match *self {
+            TransportFeedback::Received { window, seq } => Feedback::Received(w::FrameRef { window, seq }),
+            TransportFeedback::Delivered { window, seq, datagrams, bytes, span_us } => {
+                Feedback::Delivered(w::FrameDelivered { window, seq, datagrams, bytes, span_us })
+            }
+            TransportFeedback::Nack { window, seq } => Feedback::Nack(w::FrameRef { window, seq }),
+        };
+        w::TransportFeedback { feedback: Some(feedback) }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,6 +520,18 @@ impl Message for HostDatagram {
                 }
                 HostDatagram::Audio(AudioPacket { stream: a.stream, seq: a.seq, pts_us: a.pts_us, data: a.data })
             }
+            Datagram::Symbol(s) => {
+                let small = |v: u32| u16::try_from(v).map_err(|_| DecodeError::Invalid("symbol count"));
+                let (k, r, index) = (small(s.k)?, small(s.r)?, small(s.index)?);
+                let prev_r = s.prev_r.map(small).transpose()?;
+                if s.seq == 0 || k == 0 || u32::from(index) >= u32::from(k) + u32::from(r) || u32::from(k) + u32::from(r) > 65_535 {
+                    return Err(DecodeError::Invalid("frame symbol"));
+                }
+                if s.data.is_empty() || s.data.len() % 2 != 0 || (s.len as usize) > usize::from(k) * s.data.len() {
+                    return Err(DecodeError::Invalid("frame symbol size"));
+                }
+                HostDatagram::Symbol(FrameSymbol { window: s.window, seq: s.seq, len: s.len, k, r, index, prev_r, data: s.data })
+            }
         })
     }
 
@@ -435,6 +555,16 @@ impl HostDatagram {
             HostDatagram::Audio(a) => {
                 Datagram::Audio(w::AudioPacket { stream: a.stream, seq: a.seq, pts_us: a.pts_us, data: a.data.clone() })
             }
+            HostDatagram::Symbol(s) => Datagram::Symbol(w::FrameSymbol {
+                window: s.window,
+                seq: s.seq,
+                len: s.len,
+                k: s.k.into(),
+                r: s.r.into(),
+                index: s.index.into(),
+                prev_r: s.prev_r.map(u32::from),
+                data: s.data.clone(),
+            }),
         };
         w::HostDatagram { datagram: Some(datagram) }
     }
@@ -443,6 +573,16 @@ impl HostDatagram {
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         out.clear();
         self.wire().encode(out).expect("a Vec grows to fit");
+    }
+
+    /// Appends the encoding to `out` (an arena a datagram is split from), undelimited.
+    pub fn encode_to(&self, out: &mut bytes::BytesMut) {
+        self.wire().encode(out).expect("a BytesMut grows to fit");
+    }
+
+    /// The encoded length.
+    pub fn encoded_len(&self) -> usize {
+        self.wire().encoded_len()
     }
 }
 
@@ -506,6 +646,20 @@ mod tests {
         round_trip(HostMessage::AudioEnd { stream: 4 });
         round_trip(HostMessage::AudioRouting { listening: true });
         round_trip(HostDatagram::Audio(AudioPacket { stream: 4, seq: 1, pts_us: 99, data: Bytes::from_static(b"opus") }));
+        round_trip(ViewerDatagram::Input(Input { seq: 3, window: 1, event: InputEvent::PointerLeave }));
+        round_trip(HostDatagram::Symbol(FrameSymbol {
+            window: 1,
+            seq: 2,
+            len: 2,
+            k: 1,
+            r: 1,
+            index: 1,
+            prev_r: Some(0),
+            data: Bytes::from_static(b"ab"),
+        }));
+        round_trip(TransportFeedback::Delivered { window: 1, seq: 2, datagrams: 20, bytes: 24_000, span_us: 900 });
+        round_trip(TransportFeedback::Nack { window: 1, seq: 3 });
+        round_trip(TransportFeedback::Received { window: 1, seq: 4 });
         round_trip(HostMessage::Frame(Frame {
             window: 3,
             seq: 1,

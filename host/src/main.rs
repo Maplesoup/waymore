@@ -23,6 +23,14 @@ struct Args {
     /// zstd level for frame payloads.
     #[arg(long, default_value_t = 1)]
     zstd_level: i32,
+    /// Frames as datagrams with forward error correction (off: every frame
+    /// on its window's stream, for comparison).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    fec: String,
+    /// Cap bytes in flight by the measured delivery rate, and pace frames by
+    /// it (off: the congestion window alone, for comparison).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    rate_control: String,
 }
 
 #[tokio::main]
@@ -36,7 +44,11 @@ async fn main() -> anyhow::Result<()> {
 
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).with_context(|| format!("listening on {}", socket.display()))?;
-    let viewers = pw_quic::server::listen(args.listen, &cert, sink).context("listening for viewers")?;
+    let options = pw_quic::server::ServerOptions {
+        new_coder: pw_fec_rs::ReedSolomon::default,
+        sender: pw_transport::SenderConfig { fec: args.fec == "on", rate_control: args.rate_control == "on", ..Default::default() },
+    };
+    let viewers = pw_quic::server::listen(args.listen, &cert, sink, options).context("listening for viewers")?;
     tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), "host ready");
     tokio::spawn(accept_apps);
     tokio::spawn(viewers.accept);

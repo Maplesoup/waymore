@@ -54,6 +54,71 @@ struct Args {
     /// The simulated output device's latency.
     #[arg(long, default_value_t = 10)]
     device_latency_ms: u64,
+    /// Instead of typing: attach this many times, each until the first
+    /// picture, staying a second, and report the time to it.
+    #[arg(long)]
+    reattach: Option<u32>,
+    /// With --reattach: a new client each time (no TLS session to resume, so
+    /// no 0-RTT).
+    #[arg(long)]
+    cold: bool,
+}
+
+/// Attaches `n` times; reports connect-to-first-picture (from the second
+/// attach on, so warm runs all resume a session).
+async fn reattach(args: &Args, cert: &[u8], n: u32) -> anyhow::Result<()> {
+    let mut client = pw_quic::client::Client::new(cert, pw_fec_rs::ReedSolomon::default)?;
+    let (mut samples, mut early) = (Vec::new(), 0);
+    for i in 0..n {
+        if args.cold {
+            client = pw_quic::client::Client::new(cert, pw_fec_rs::ReedSolomon::default)?;
+        }
+        let started = Instant::now();
+        let mut host = client.connect(args.connect).await?;
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1)?);
+        host.outgoing.send(viewer.hello("pw-probe"))?;
+        'attach: loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(10), host.incoming.recv()).await?.context("the host closed the connection")?;
+            for effect in viewer.handle(msg)? {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m)?,
+                    Effect::Present(_) => break 'attach,
+                    _ => {}
+                }
+            }
+        }
+        let took = started.elapsed();
+        if i > 0 {
+            samples.push(took.as_micros() as i64);
+            early += usize::from(host.early);
+        }
+        tracing::info!(attach = i, ?took, early = host.early, "first picture");
+        // Stay a second (the host's session tickets come after two round
+        // trips), answering frames, then detach: ending the control stream
+        // ends the host's side.
+        let until = Instant::now() + Duration::from_secs(1);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(until, host.incoming.recv()).await {
+            for effect in viewer.handle(msg)? {
+                if let Effect::Send(m) = effect {
+                    host.outgoing.send(m)?;
+                }
+            }
+        }
+        // Close, and let the close settle: spike-netsim serves one client and
+        // sends the host's packets to whoever sent last, so a straggler from
+        // this connection would steal the next one's handshake.
+        host.close();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let max = samples.iter().max().copied().unwrap_or_default() as f64 / 1000.0;
+    println!(
+        "reattach ({}) {} attaches, {early} with 0-RTT | first picture {} | max {max:.1} ms",
+        if args.cold { "cold" } else { "warm" },
+        samples.len(),
+        percentiles(&mut samples)
+    );
+    Ok(())
 }
 
 /// The simulated device's buffer: 2 ms.
@@ -108,9 +173,12 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
+    let cert_path = args.cert.clone().or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
     let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
-    let mut host = pw_quic::client::connect(args.connect, &cert).await?;
+    if let Some(n) = args.reattach {
+        return reattach(&args, &cert, n).await;
+    }
+    let mut host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
     let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1)?);
     host.outgoing.send(viewer.hello("pw-probe"))?;
     // Measure accessibility too: act as a viewer whose screen reader runs.
@@ -120,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
     let mut latency = Latency::default();
     let mut a11y_latency = Latency::default();
     let (mut frame_bytes, mut a11y_bytes, mut a11y_updates, mut a11y_reset_bytes) = (0usize, 0usize, 0usize, 0usize);
+    let (mut frame_count, mut last_frame, mut gaps) = (0usize, None::<Instant>, Vec::new());
     let mut window = None;
     let mut typed = 0u32;
     let mut next_key: Option<Instant> = None;
@@ -141,7 +210,14 @@ async fn main() -> anyhow::Result<()> {
             msg = host.incoming.recv() => {
                 let msg = msg.context("the host closed the connection")?;
                 match &msg {
-                    vp::HostMessage::Frame(_) => frame_bytes += msg.encode().len(),
+                                        vp::HostMessage::Frame(_) => {
+                        frame_bytes += msg.encode().len();
+                        frame_count += 1;
+                        if let Some(at) = last_frame {
+                            gaps.push(at.elapsed().as_micros() as i64);
+                        }
+                        last_frame = Some(Instant::now());
+                    }
                     vp::HostMessage::A11yUpdate { update, .. } if update.reset => a11y_reset_bytes += msg.encode().len(),
                     vp::HostMessage::A11yUpdate { .. } => {
                         a11y_bytes += msg.encode().len();
@@ -215,7 +291,15 @@ async fn main() -> anyhow::Result<()> {
                         next_key = Some(Instant::now() + Duration::from_millis(args.interval_ms));
                     }
                 } else {
-                                        println!("latency {}", latency.summary());
+                                                            println!("latency {}", latency.summary());
+                    let secs = start.elapsed().as_secs_f64();
+                    let max_gap = gaps.iter().max().copied().unwrap_or_default() as f64 / 1000.0;
+                    println!(
+                        "frames {frame_count}: {:.1} fps, {:.0} kbit/s (payload) | gap between frames {} | max {max_gap:.0} ms",
+                        frame_count as f64 / secs,
+                        frame_bytes as f64 * 8.0 / secs / 1000.0,
+                        percentiles(&mut gaps)
+                    );
                     if args.audio {
                                                                         report_audio(&presses, &flashes, &onsets.heard, playout.stats());
                         let max = packet_delays.iter().max().copied().unwrap_or_default() as f64 / 1000.0;

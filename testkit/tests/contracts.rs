@@ -8,6 +8,8 @@
 //! connection, and the adapter reports the viewer gone.
 //! AudioCodec: 10 ms frames at every allowed rate and channel count encode,
 //! decode to 48 kHz stereo carrying the signal, and losses conceal.
+//! ErasureCoder: any `recoverable` lost source symbols (r for a real code) are
+//! restored exactly from the rest and the repairs; more fail.
 
 use std::{io::Read, os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
@@ -23,8 +25,13 @@ use pw_session::{
     ports::{AppPort, ViewerPort},
 };
 use pw_testkit::fakes::{RecordingAppPort, RecordingViewerPort, VecSink};
+use pw_transport::ErasureCoder;
 
 const WAIT: Duration = Duration::from_secs(10);
+
+fn server_options() -> pw_quic::server::ServerOptions<pw_fec_rs::ReedSolomon> {
+    pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() }
+}
 
 /// One app connection seen through an AppPort implementation.
 trait AppPortHarness {
@@ -83,7 +90,7 @@ fn viewer_port_contract(h: &mut dyn ViewerPortHarness) {
         h.port().send_datagram(viewer, d.clone());
     }
     let mut got = h.received_datagrams(datagrams.len());
-    got.sort_by_key(|vp::HostDatagram::Audio(p)| p.seq);
+    got.sort_by_key(|d| if let vp::HostDatagram::Audio(p) = d { p.seq } else { 0 });
     assert_eq!(got, datagrams);
     h.port().close(viewer, "contract test");
     assert!(h.closed());
@@ -177,6 +184,43 @@ fn the_fake_app_port_meets_the_contract() {
 #[test]
 fn the_fake_viewer_port_meets_the_contract() {
     viewer_port_contract(&mut FakeViewers(RecordingViewerPort::default()));
+}
+
+fn erasure_coder_contract<E: ErasureCoder>(coder: &mut E, recoverable: impl Fn(usize) -> usize) {
+    for (k, r, size) in [(1, 1, 2), (3, 2, 100), (20, 4, 1144), (60, 6, 1144)] {
+        let sources: Vec<u8> = (0..k * size).map(|i| (i * 31 % 251) as u8).collect();
+        let mut repairs = vec![0; r * size];
+        coder.encode(k, r, size, &sources, &mut repairs).unwrap();
+        let lost = recoverable(r).min(k);
+        // Lose `lost` sources spread through the frame; keep every repair.
+        let mut damaged = sources.clone();
+        let mut present = vec![true; k];
+        for j in 0..lost {
+            let i = j * k / lost.max(1);
+            present[i] = false;
+            damaged[i * size..(i + 1) * size].fill(0xAA);
+        }
+        let given: Vec<(usize, &[u8])> = repairs.chunks_exact(size).enumerate().collect();
+        coder.decode(k, r, size, &mut damaged, &present, &given).unwrap();
+        assert_eq!(damaged, sources, "k={k} r={r}: {lost} lost symbols restored");
+        // One more loss than repairs given can't be restored.
+        if k > r {
+            let mut present = vec![true; k];
+            (0..=r).for_each(|i| present[i] = false);
+            let mut damaged = sources.clone();
+            assert!(coder.decode(k, r, size, &mut damaged, &present, &given[..r]).is_err(), "k={k} r={r}: too many lost");
+        }
+    }
+}
+
+#[test]
+fn the_xor_parity_coder_meets_the_erasure_coder_contract() {
+    erasure_coder_contract(&mut pw_transport::XorParity, |_| 1);
+}
+
+#[test]
+fn the_reed_solomon_adapter_meets_the_erasure_coder_contract() {
+    erasure_coder_contract(&mut pw_fec_rs::ReedSolomon::default(), |r| r);
 }
 
 #[test]
@@ -319,10 +363,12 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
     let sink = VecSink::default();
     let listening = {
         let _guard = runtime.enter();
-        pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink.clone()).unwrap()
+        pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink.clone(), server_options()).unwrap()
     };
     runtime.spawn(listening.accept);
-    let host = runtime.block_on(pw_quic::client::connect(listening.local_addr, &std::fs::read(&cert).unwrap())).unwrap();
+    let host = runtime
+        .block_on(pw_quic::client::connect(listening.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default))
+        .unwrap();
     // The host sees a viewer once it speaks.
     host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "contract".into() }).unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });

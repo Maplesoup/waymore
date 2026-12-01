@@ -358,6 +358,8 @@ impl<D: Decompressor> Viewer<D> {
                 Some(Effect::AudioPacket(p))
             }
             HostDatagram::Audio(_) => None,
+            // The transport rebuilds frames from symbols before the core sees them.
+            HostDatagram::Symbol(_) => None,
         }
     }
 

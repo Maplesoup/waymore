@@ -22,7 +22,7 @@ pub const MARGIN_US: i64 = 3_000;
 pub const SLIP_AHEAD_US: i64 = 2_000;
 pub const SLIP_BEHIND_US: i64 = 30_000;
 /// Lost packets in a row the decoder conceals before the stream goes quiet.
-const MAX_CONCEAL: u32 = 3;
+const MAX_CONCEAL: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlayoutStats {

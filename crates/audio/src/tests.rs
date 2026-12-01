@@ -103,8 +103,8 @@ fn a_lost_packet_is_concealed_and_play_continues() {
     let mut delays = vec![Some(30_000); 100];
     delays[40] = None;
     let (_, stats) = play(&delays, PTS0 + 1_200_000);
-    // The lost one, and three past the stream's end before it goes quiet.
-    assert_eq!(stats.concealed, 1 + 3);
+    // The lost one, and five past the stream's end before it goes quiet.
+    assert_eq!(stats.concealed, 1 + 5);
     assert_eq!(stats.played, 99);
 }
 

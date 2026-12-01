@@ -13,12 +13,14 @@ members = [
     "modules/windows",
     "modules/input",
     "modules/encode",
+    "modules/transport",
     "modules/session",
     "modules/session/shell",
     "adapters/ap-socket",
     "adapters/quic",
     "adapters/codec-zstd",
     "adapters/codec-opus",
+    "adapters/fec-rs",
     "adapters/audio-cpal",
     "adapters/winit-window",
     "lib/ap",
@@ -73,12 +75,14 @@ pw-audio = { path = "crates/audio" }
 pw-windows = { path = "modules/windows" }
 pw-input = { path = "modules/input" }
 pw-encode = { path = "modules/encode" }
+pw-transport = { path = "modules/transport" }
 pw-session = { path = "modules/session" }
 pw-session-shell = { path = "modules/session/shell" }
 pw-ap-socket = { path = "adapters/ap-socket" }
 pw-quic = { path = "adapters/quic" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
 pw-codec-opus = { path = "adapters/codec-opus" }
+pw-fec-rs = { path = "adapters/fec-rs" }
 pw-audio-cpal = { path = "adapters/audio-cpal" }
 pw-winit-window = { path = "adapters/winit-window" }
 pw-libap = { path = "lib/ap" }
@@ -99,6 +103,11 @@ debug = 1
 # Smithay 0.7.0 with an accessor for an SHM buffer's pool descriptor, so the
 # Wayland bridge passes clients' buffers to the host instead of copying them
 # (docs/upstream.md, 2026-12-01).
+# quinn-proto 0.11.19 with the spike's BBR fix (docs/upstream.md, 2026-11-30):
+# BBR skips ProbeRTT when restarting from idle and refreshes its min-RTT
+# stamp from samples, as Linux BBR does, so an interactive sender's bursts
+# aren't cut to four packets.
 [patch.crates-io]
 smithay = { path = "patches/smithay" }
+quinn-proto = { path = "patches/quinn-proto" }
 
