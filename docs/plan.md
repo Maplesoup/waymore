@@ -341,6 +341,14 @@ The Wayland bridge doesn't map the new messages to Wayland yet (clipboard, text 
 
 Measuring also found that every bound the bridge sent for GTK 4 apps was 20 px off (it subtracted the shadow from coordinates that already exclude it); the bridge now calibrates per toolkit. Details in `docs/design/accessibility-over-network.md`. Still to come: text direction on the wire, read-only text, hit testing, the first host-made prompt, and a listening test with Orca.
 
+**Progress: predictive echo, remembered scrolling and reconnecting (2026-12-01).**
+- **Prediction core.** The spike's predictive echo and remember scrolling are a pure core in the viewer SDK, with property tests: an app that echoes exactly is always confirmed, and remembered rows always equal the real ones. Proportional text is measured through a port. Scrolling is learned from the codec's scrolls. A row cache, read from each delta's zones, refills uncovered rows.
+- **Bridge and reference viewer.** The bridge learns apps' carets through text-input-v3. The reference viewer draws predicted characters with fontdue in the frame's colours, and shifts scrolled regions at once.
+- **Measured** with foot at 150 ms RTT: 57 of 60 keystrokes shown at once with no mispredictions, at up to 2% loss too. Every wheel notch back over seen rows was predicted, and all 900 remembered rows that came back matched exactly.
+- **Reconnecting.** The viewer reconnects by itself (0.11 s after a 14 s outage ended, with 0-RTT and path memory), keeping its windows on screen meanwhile.
+
+Details in `docs/design/prediction.md`. Still to come: fonts and surrounding text from the bridge, so GUI apps' proportional text can be predicted; font files sent to viewers; beyond scrolling.
+
 ## Stage 2 — Session semantics
 
 **Goal:** the product promise. Sessions survive anything short of a host reboot, several viewers can attach at once, and access is secure from anywhere.

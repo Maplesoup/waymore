@@ -14,6 +14,7 @@
 //! place instead of copying it.
 
 mod a11y;
+pub mod echo;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -40,12 +41,24 @@ use winit::{
 /// Logical pixels per wheel line.
 const LINE_PIXELS: f64 = 40.0;
 
-/// A picture to show: packed BGRX at `scale` buffer pixels per logical pixel.
+/// A picture to show: packed BGRX at `scale` buffer pixels per logical
+/// pixel, with what's predicted over it.
 struct Shown {
     width: u32,
     height: u32,
     scale: f64,
     pixels: Arc<Vec<u8>>,
+    text: Option<pw_viewer_sdk::predict::TextOverlay>,
+    scroll: Option<Scroll>,
+}
+
+/// A predicted scroll: the region's rows shifted up `offset` picture rows
+/// (negative: down), the rows it uncovers from those remembered (by row
+/// relative to the region's top).
+struct Scroll {
+    offset: i64,
+    region: (u32, u32),
+    rows: HashMap<i64, Vec<u8>>,
 }
 
 enum Command {
@@ -69,9 +82,16 @@ impl From<accesskit_winit::Event> for Command {
 #[derive(Clone)]
 pub struct WinitPresenter {
     proxy: EventLoopProxy<Command>,
+    fonts: echo::Fonts,
 }
 
 impl WinitPresenter {
+    /// The fonts predictive echo measures and draws with: give them to the
+    /// viewer core (`Viewer::set_text_measure`).
+    pub fn fonts(&self) -> echo::Fonts {
+        self.fonts.clone()
+    }
+
     /// Ends the event loop (the connection ended).
     pub fn quit(&self) {
         let _ = self.proxy.send_event(Command::Quit);
@@ -94,7 +114,21 @@ impl Presenter for WinitPresenter {
 
     fn present(&mut self, w: &RemoteWindow) {
         if let Some(p) = &w.picture {
-            let shown = Shown { width: p.width, height: p.height, scale: p.scale, pixels: p.pixels.clone() };
+            // A predicted scroll takes the rows it uncovers along (a few).
+            let scroll = w.scroll_prediction.zip(w.scroll_region()).map(|(offset, region)| {
+                let len = i64::from(region.1 - region.0);
+                let uncovered = if offset > 0 { len..len + offset } else { offset..0 };
+                let rows = uncovered.filter_map(|r| w.remembered_row(r).map(|row| (r, row.to_vec()))).collect();
+                Scroll { offset, region, rows }
+            });
+            let shown = Shown {
+                width: p.width,
+                height: p.height,
+                scale: p.scale,
+                pixels: p.pixels.clone(),
+                text: w.text_prediction.clone(),
+                scroll,
+            };
             let _ = self.proxy.send_event(Command::Present(w.id, shown));
         }
     }
@@ -119,8 +153,10 @@ fn shown_title(w: &RemoteWindow) -> String {
 pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(WinitPresenter)) -> Result<(), winit::error::EventLoopError> {
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    start(WinitPresenter { proxy: proxy.clone() });
+    let fonts = echo::Fonts::default();
+    start(WinitPresenter { proxy: proxy.clone(), fonts: fonts.clone() });
     let mut app = App {
+        fonts,
         ui,
         proxy,
         screen_reader: false,
@@ -148,6 +184,8 @@ struct Native {
 }
 
 struct App {
+    /// Predictive echo's fonts.
+    fonts: echo::Fonts,
     ui: mpsc::UnboundedSender<UiEvent>,
     proxy: EventLoopProxy<Command>,
     /// The platform's screen reader is on (AccessKit asked for a tree): the
@@ -165,6 +203,14 @@ impl App {
     }
 
     fn add(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: String, width: u32, height: u32) {
+        // Announced again after a reconnect: the window it was stays.
+        if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+            native.window.set_title(&title);
+            native.title = title;
+            native.tree = pw_a11y::Tree::default();
+            let _ = native.window.request_inner_size(LogicalSize::new(width, height));
+            return;
+        }
         // Invisible until AccessKit's adapter is attached (it must come first).
         let attrs =
             Window::default_attributes().with_title(title.clone()).with_inner_size(LogicalSize::new(width, height)).with_visible(false);
@@ -202,7 +248,7 @@ impl App {
         );
     }
 
-    fn redraw(native: &mut Native) {
+    fn redraw(native: &mut Native, fonts: &echo::Fonts) {
         // Nothing new: the compositor still shows the last buffer.
         if native.drawn && native.shown.is_none() {
             return;
@@ -222,20 +268,34 @@ impl App {
                 let xs: Vec<Option<usize>> =
                     (0..bw).map(|x| Some((x as f64 * ratio) as usize).filter(|&sx| sx < shown.width as usize)).collect();
                 let stride = shown.width as usize * 4;
+                // A picture row, or (a predicted scroll) the row shifted into its place.
+                let source = |sy: usize| -> Option<&[u8]> {
+                    let picture = |r: usize| shown.pixels.get(r * stride..(r + 1) * stride);
+                    match &shown.scroll {
+                        Some(s) if (s.region.0 as usize..s.region.1 as usize).contains(&sy) => {
+                            let (r0, r1) = (i64::from(s.region.0), i64::from(s.region.1));
+                            let from = sy as i64 + s.offset;
+                            if (r0..r1).contains(&from) { picture(from as usize) } else { s.rows.get(&(from - r0)).map(Vec::as_slice) }
+                        }
+                        _ => picture(sy),
+                    }
+                };
                 for y in 0..bh {
                     let row = &mut buffer[y * bw..][..bw];
                     let sy = (y as f64 * ratio) as usize;
-                    if sy >= shown.height as usize {
+                    let Some(src) = source(sy).filter(|_| sy < shown.height as usize) else {
                         row.fill(0x00_30_30_30);
                         continue;
-                    }
-                    let src = &shown.pixels[sy * stride..][..stride];
+                    };
                     for (dst, sx) in row.iter_mut().zip(&xs) {
                         *dst = match sx {
                             Some(sx) => u32::from_le_bytes(src[sx * 4..sx * 4 + 4].try_into().expect("4 bytes")) & 0x00ff_ffff,
                             None => 0x00_30_30_30,
                         };
                     }
+                }
+                if let Some(text) = &shown.text {
+                    fonts.draw(&mut buffer, bw, bh, native.window.scale_factor(), text);
                 }
             }
         }
@@ -374,7 +434,7 @@ impl ApplicationHandler<Command> for App {
         let (remote, scale) = (native.remote, native.window.scale_factor());
         let logical = |p: PhysicalPosition<f64>| (p.x / scale, p.y / scale);
         match event {
-            WindowEvent::RedrawRequested => Self::redraw(native),
+            WindowEvent::RedrawRequested => Self::redraw(native, &self.fonts),
             WindowEvent::CloseRequested => self.send(UiEvent::Close { window: remote }),
             WindowEvent::Resized(size) => {
                 let (w, h) = ((f64::from(size.width) / scale).round() as u32, (f64::from(size.height) / scale).round() as u32);

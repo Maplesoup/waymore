@@ -53,10 +53,23 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();
             let result: anyhow::Result<()> = runtime.block_on(async {
-                let host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
-                let host = pw_viewer_shell::HostChannels { incoming: host.incoming, datagrams: host.datagrams, outgoing: host.outgoing };
-                let viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
-                pw_viewer_shell::run(viewer, &args.name, host, ui_rx, presenter, speaker).await?;
+                // One client for every connection: reconnects resume with 0-RTT.
+                let client = std::sync::Arc::new(pw_quic::client::Client::new(&cert, pw_fec_rs::ReedSolomon::default)?);
+                let addr = args.connect;
+                let connect = move || {
+                    let client = client.clone();
+                    async move {
+                        let host = client.connect(addr).await?;
+                        Ok::<_, pw_quic::QuicError>(pw_viewer_shell::HostChannels {
+                            incoming: host.incoming,
+                            datagrams: host.datagrams,
+                            outgoing: host.outgoing,
+                        })
+                    }
+                };
+                let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
+                viewer.set_text_measure(Box::new(presenter.fonts()));
+                pw_viewer_shell::run_reconnecting(viewer, &args.name, connect, ui_rx, presenter, speaker).await?;
                 Ok(())
             });
             if let Err(e) = result {

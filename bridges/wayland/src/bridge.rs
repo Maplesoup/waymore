@@ -24,7 +24,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use pw_libap::{BufferId, Connection, Event as ApEvent, InputEvent, Region, Source, Window as ApWindow};
+use pw_libap::{BufferId, Connection, Event as ApEvent, InputEvent, LogicalRect, Region, Source, TextCaret, TextField, Window as ApWindow};
+
+use crate::text_input::{CaretChange, TextInputs};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
     delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm,
@@ -43,11 +45,15 @@ use smithay::{
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
+        wayland_protocols::wp::text_input::zv3::server::{
+            zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+            zwp_text_input_v3::{self, ZwpTextInputV3},
+        },
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode, shell::server::xdg_toplevel,
         },
         wayland_server::{
-            Client, Display, DisplayHandle, Resource,
+            Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
             backend::{ClientData, ObjectId},
             protocol::{wl_buffer::WlBuffer, wl_seat, wl_shm, wl_surface::WlSurface},
         },
@@ -160,6 +166,8 @@ pub struct Bridge {
     /// The last host input applied, reported with each commit (and shared
     /// with the accessibility reader, which stamps its updates with it).
     input_serial: u64,
+    /// Apps' text-input objects, for their carets (predictive echo).
+    text_inputs: TextInputs,
     shared_serial: Arc<AtomicU64>,
     a11y: tokio::sync::mpsc::UnboundedSender<a11y::Request>,
     /// Surfaces that committed without a new buffer, waiting for frame callbacks.
@@ -214,6 +222,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "post-wayland".into(), model: "bridge".into() },
     );
     let _output_global = output.create_global::<Bridge>(&dh);
+    // Our own text-input-v3 (see text_input.rs): apps report their caret.
+    dh.create_global::<Bridge, ZwpTextInputManagerV3, _>(1, ());
     let mode = OutputMode { size: (1920, 1080).into(), refresh: 60_000 };
     let scale = if options.scale == 1.0 { Scale::Integer(1) } else { Scale::Fractional(options.scale) };
     output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
@@ -280,6 +290,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         output,
         scale: options.scale,
         input_serial: 0,
+        text_inputs: TextInputs::default(),
         shared_serial,
         a11y,
         idle_frames: Vec::new(),
@@ -312,6 +323,34 @@ fn launch(command: &[String], socket_name: &OsString) {
 impl Bridge {
     fn now_ms(&self) -> u32 {
         self.start.elapsed().as_millis() as u32
+    }
+
+    /// An app's text caret moved (or went): its window's text field, for
+    /// viewers' predictive echo. The rectangle is surface-local; the
+    /// picture starts at the window geometry.
+    fn caret_changed(&mut self, surface: &WlSurface, change: CaretChange) {
+        let Some((ap, origin)) = self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (ap, self.windows[i].origin))) else {
+            return;
+        };
+        let field = match change {
+            CaretChange::Moved(r) => TextField {
+                enabled: true,
+                caret: Some(TextCaret {
+                    rect: Some(LogicalRect {
+                        x: f64::from(r.loc.x - origin.0),
+                        y: f64::from(r.loc.y - origin.1),
+                        width: f64::from(r.size.w),
+                        height: f64::from(r.size.h),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            CaretChange::Gone => TextField::default(),
+        };
+        if let Err(e) = self.conn.set_text_field(ap, field, self.input_serial) {
+            self.host_failed(e);
+        }
     }
 
     fn window_index(&self, surface: &WlSurface) -> Option<usize> {
@@ -932,6 +971,14 @@ impl SeatHandler for Bridge {
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client);
+        // Text input follows the keyboard (not its own focus getter: the
+        // keyboard is locked while it calls us).
+        if let Some(old) = self.text_inputs.focus().cloned()
+            && Some(&old) != focused
+        {
+            self.caret_changed(&old, CaretChange::Gone);
+        }
+        self.text_inputs.set_focus(focused);
     }
 }
 
@@ -965,3 +1012,46 @@ delegate_data_device!(Bridge);
 delegate_output!(Bridge);
 delegate_viewporter!(Bridge);
 delegate_fractional_scale!(Bridge);
+
+impl GlobalDispatch<ZwpTextInputManagerV3, ()> for Bridge {
+    fn bind(_: &mut Bridge, _: &DisplayHandle, _: &Client, resource: New<ZwpTextInputManagerV3>, _: &(), init: &mut DataInit<'_, Bridge>) {
+        init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for Bridge {
+    fn request(
+        bridge: &mut Bridge,
+        _: &Client,
+        _: &ZwpTextInputManagerV3,
+        request: zwp_text_input_manager_v3::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Bridge>,
+    ) {
+        if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
+            let object = init.init(id, ());
+            bridge.text_inputs.add(object);
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for Bridge {
+    fn request(
+        bridge: &mut Bridge,
+        _: &Client,
+        object: &ZwpTextInputV3,
+        request: zwp_text_input_v3::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Bridge>,
+    ) {
+        if let Some((surface, change)) = bridge.text_inputs.request(object, request) {
+            bridge.caret_changed(&surface, change);
+        }
+    }
+
+    fn destroyed(bridge: &mut Bridge, _: smithay::reexports::wayland_server::backend::ClientId, object: &ZwpTextInputV3, _: &()) {
+        bridge.text_inputs.remove(object);
+    }
+}

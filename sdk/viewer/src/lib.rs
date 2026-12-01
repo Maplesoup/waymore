@@ -22,13 +22,15 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub mod predict;
+
 pub use pw_a11y::{Tree as A11yTree, TreeError};
 use pw_frame::{Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, video};
 use pw_proto::{
     VERSION,
     common::{
         A11yAction, A11yUpdate, AccessibilitySettings, ConstraintKind, InputEvent, KeyboardLayout, Menu, Positioner, Rect, ScrollArea,
-        Selection, TextField, Theme, WindowRole,
+        ScrollMode, Selection, TextField, Theme, WindowRole,
     },
     vp::{self, AudioStreamId, HostDatagram, HostMessage, Update, ViewerMessage, WindowId},
 };
@@ -38,7 +40,7 @@ use pw_proto::{
 pub const MAX_EARLY_FRAMES: usize = 64;
 
 /// A window of the session, as this viewer has it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct RemoteWindow {
     pub id: WindowId,
     pub title: String,
@@ -73,6 +75,23 @@ pub struct RemoteWindow {
     focus_ahead: Option<(u64, u64)>,
     /// Text runs whose geometry this viewer asked for.
     geometry_asked: std::collections::BTreeSet<u64>,
+    /// Predictive echo and scrolling (decisions 21 and 22): what to draw
+    /// over the picture now, if anything. The text overlay is in logical
+    /// pixels; the scroll is picture rows to shift the scrolling region up
+    /// (negative: down), its uncovered rows from [`RemoteWindow::remembered_row`].
+    pub text_prediction: Option<predict::TextOverlay>,
+    pub scroll_prediction: Option<i64>,
+    predict: Predictions,
+}
+
+/// A window's predictors.
+#[derive(Debug, Default)]
+struct Predictions {
+    text: predict::TextPredictor,
+    scroll: predict::ScrollPredictor,
+    rows: predict::RowCache,
+    /// A caret not yet shown: applied once a picture reflects its input.
+    caret: Option<predict::Caret>,
 }
 
 impl RemoteWindow {
@@ -98,6 +117,71 @@ impl RemoteWindow {
             a11y_seq: 0,
             focus_ahead: None,
             geometry_asked: Default::default(),
+            text_prediction: None,
+            scroll_prediction: None,
+            predict: Predictions::default(),
+        }
+    }
+
+    /// The scrolling region (picture rows) a scroll prediction shifts.
+    pub fn scroll_region(&self) -> Option<(u32, u32)> {
+        self.predict.rows.region()
+    }
+
+    /// A row the scrolling region showed before, by its position relative to
+    /// the region's top (negative: above it), as packed picture pixels.
+    pub fn remembered_row(&self, region_row: i64) -> Option<&[u8]> {
+        self.predict.rows.row(region_row)
+    }
+
+    /// Remembered rows that came back into view and matched the app's rows,
+    /// and those that didn't.
+    pub fn remembered_rows(&self) -> (u64, u64) {
+        (self.predict.rows.matched, self.predict.rows.mismatched)
+    }
+
+    /// The last text misprediction: predicted caret (x, y), actual (x, y).
+    pub fn last_text_miss(&self) -> Option<((f64, f64), (f64, f64))> {
+        self.predict.text.last_miss
+    }
+
+    /// Predictions confirmed and missed so far: (text, scroll), each (confirmed, missed).
+    pub fn prediction_stats(&self) -> ((u64, u64), (u64, u64)) {
+        let (t, s) = (&self.predict.text, &self.predict.scroll);
+        ((t.confirmed, t.mispredicted), (s.confirmed, s.mispredicted))
+    }
+
+    /// How scrolling may be predicted (decision 22): as the app's areas
+    /// declare, else remember (confirmation switches it off where wrong).
+    fn scroll_mode(&self) -> ScrollMode {
+        if self.scroll_areas.is_empty() {
+            return ScrollMode::Remember;
+        }
+        let modes = || self.scroll_areas.iter().map(|a| a.mode());
+        if modes().any(|m| m == ScrollMode::Beyond) {
+            ScrollMode::Beyond
+        } else if modes().any(|m| m == ScrollMode::Remember) {
+            ScrollMode::Remember
+        } else {
+            ScrollMode::None
+        }
+    }
+
+    /// Recomputes what's predicted over the picture.
+    fn predict(&mut self, measure: &dyn predict::TextMeasure) {
+        self.text_prediction = self.predict.text.overlay(f64::from(self.width), measure);
+        self.scroll_prediction = match self.scroll_mode() {
+            ScrollMode::None => None,
+            _ => self.predict.scroll.offset().map(|o| self.predict.rows.clamp(o)).filter(|&o| o != 0),
+        };
+    }
+
+    /// Applies the caret waiting for the picture that shows it.
+    fn show_caret(&mut self, measure: &dyn predict::TextMeasure) {
+        let shown = self.picture.as_ref().map_or(0, |p| p.input_seq);
+        if self.predict.caret.as_ref().is_some_and(|c| c.input_seq <= shown) {
+            let caret = self.predict.caret.take();
+            self.predict.text.caret(caret, measure);
         }
     }
 }
@@ -352,10 +436,16 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     listening: bool,
     /// Whether the platform's screen reader runs (it gets geometry).
     screen_reader: bool,
+    /// Whether this viewer asked to play audio even when not driving.
+    audio_always: bool,
+    /// Windows shown before a reattach, not yet announced again.
+    stale: std::collections::BTreeSet<WindowId>,
     theme: Theme,
     settings: AccessibilitySettings,
     layout: (vp::LayoutRecord, bool),
     decompressor: D,
+    /// Measures text for predictive echo (the platform's fonts).
+    measure: Box<dyn predict::TextMeasure>,
     scratch: Vec<u8>,
     /// A delta's decompressed rows.
     xor: Vec<u8>,
@@ -450,10 +540,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             streams: BTreeMap::new(),
             listening: false,
             screen_reader: false,
+            audio_always: false,
+            stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
             layout: (vp::LayoutRecord::default(), false),
             decompressor,
+            measure: Box::new(predict::CaretCells),
             scratch: Vec::new(),
             xor: Vec::new(),
             pictures: Pictures::default(),
@@ -463,6 +556,32 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// The first message to send.
     pub fn hello(&self, name: &str) -> ViewerMessage {
         ViewerMessage::Hello { version: VERSION, name: name.to_string() }
+    }
+
+    /// What to send on (re)connecting: the Hello, and what the host keeps per
+    /// connection (a running screen reader, the audio preference).
+    pub fn greeting(&self, name: &str) -> Vec<ViewerMessage> {
+        let mut out = vec![self.hello(name)];
+        if self.screen_reader {
+            out.push(ViewerMessage::ScreenReader { active: true });
+        }
+        if self.audio_always {
+            out.push(ViewerMessage::AudioPreference { always: true });
+        }
+        out
+    }
+
+    /// The connection dropped and a new one is starting: forget the old
+    /// connection's state, but keep the windows on screen until the host
+    /// announces them again. Any it doesn't announce are removed once it
+    /// has announced the rest (it sends every window, then the theme).
+    pub fn reattaching(&mut self) {
+        self.stale.extend(self.windows.keys().copied());
+        self.windows.clear();
+        self.video.clear();
+        self.early.clear();
+        self.streams.clear();
+        (self.max_announced, self.listening, self.welcomed) = (0, false, false);
     }
 
     pub fn window(&self, id: WindowId) -> Option<&RemoteWindow> {
@@ -491,6 +610,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::Welcome { .. } => {}
             HostMessage::WindowAdded(added) => {
                 let window = added.window;
+                self.stale.remove(&window);
                 self.max_announced = self.max_announced.max(window);
                 self.windows.insert(window, RemoteWindow::new(added));
                 out.push(Effect::WindowAdded(window));
@@ -554,6 +674,31 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             }
             HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, &mut out),
             HostMessage::TextField { window, field, input_seq } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    // The caret for predictive echo, shown with its picture.
+                    match field.caret.as_ref().and_then(|c| c.rect.map(|r| (c, r))).filter(|_| field.enabled) {
+                        Some((c, r)) => {
+                            let known = !field.before.is_empty() || !field.after.is_empty();
+                            w.predict.caret = Some(predict::Caret {
+                                x: r.x,
+                                y: r.y,
+                                w: r.width,
+                                h: r.height,
+                                font: c.font.clone(),
+                                size: c.font_size,
+                                color: c.color,
+                                before: known.then(|| field.before.clone()),
+                                input_seq,
+                            });
+                            w.show_caret(self.measure.as_ref());
+                        }
+                        None => {
+                            w.predict.caret = None;
+                            w.predict.text.caret(None, self.measure.as_ref());
+                        }
+                    }
+                    w.predict(self.measure.as_ref());
+                }
                 let field = field.enabled.then_some((field, input_seq));
                 self.change(window, |w| w.text_field = field, &mut out);
             }
@@ -571,6 +716,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::Theme(theme) => {
                 self.theme = *theme;
                 out.push(Effect::ThemeChanged);
+                // After a reattach the window list is complete by now.
+                for window in std::mem::take(&mut self.stale) {
+                    out.push(Effect::WindowRemoved(window));
+                }
             }
             HostMessage::AccessibilitySettings(settings) => {
                 self.settings = settings;
@@ -633,7 +782,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     /// Ask to play audio even when not driving (or stop asking).
-    pub fn audio_preference(&self, always: bool) -> ViewerMessage {
+    pub fn audio_preference(&mut self, always: bool) -> ViewerMessage {
+        self.audio_always = always;
         ViewerMessage::AudioPreference { always }
     }
 
@@ -719,7 +869,21 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// Numbers an input event for the host.
     pub fn input(&mut self, window: WindowId, event: InputEvent) -> ViewerMessage {
         self.last_input += 1;
-        ViewerMessage::Input(vp::Input { seq: self.last_input, window, event })
+        let seq = self.last_input;
+        if let Some(w) = self.windows.get_mut(&window) {
+            w.predict.text.input(seq, predict::text_effect(&event));
+            if let InputEvent::Scroll { dy, .. } = event {
+                w.predict.scroll.wheel(seq, dy);
+            }
+            w.predict(self.measure.as_ref());
+        }
+        ViewerMessage::Input(vp::Input { seq, window, event })
+    }
+
+    /// Measures text in the apps' fonts for predictive echo (a platform
+    /// adapter); without one, characters advance by the caret's width.
+    pub fn set_text_measure(&mut self, measure: Box<dyn predict::TextMeasure>) {
+        self.measure = measure;
     }
 
     /// The user resized the window (logical size).
@@ -762,7 +926,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
-        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, .. } = self;
+        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, .. } = self;
         let window = windows.get_mut(&frame.window).expect("caller checked");
         let expected = window.picture.as_ref().map_or(1, |p| p.seq + 1);
         if frame.seq != expected {
@@ -776,6 +940,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         let same_size = |p: &Picture| (p.width, p.height) == (width, height);
         let state = video.entry(frame.window).or_default();
         let prev = window.picture.take();
+        // How far the content scrolled (a delta's), for scroll prediction.
+        let mut scrolled = None;
+        if !matches!(frame.update, Update::Delta(_) | Update::Refresh { .. }) {
+            window.predict.rows.forget();
+        }
         let pixels = match frame.update {
             Update::Keyframe { compression, pixels: data } => {
                 state.lossless = None;
@@ -789,6 +958,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 let changed: usize = d.rows.iter().map(|r| (r.last.saturating_sub(r.first) + 1) as usize).sum();
                 xor.resize(changed * stride, 0);
                 decompressor.decompress_into(d.compression, &d.data, xor).map_err(err)?;
+                // Rows this delta scrolls out are remembered first: it's applied in place.
+                match prev.as_ref().filter(|p| same_size(p) && state.lossless.is_none()) {
+                    Some(p) => window.predict.rows.before_delta(&p.pixels, stride, height, &d.zones, &d.rows),
+                    None => window.predict.rows.forget(),
+                }
+                scrolled = Some(predict::delta_scroll(&d.zones).map_or(0, |z| z.shift));
                 if let Some(mut lossless) = state.lossless.take().filter(|l| l.len() == len) {
                     // Lossless again: the delta is against the picture kept through lossy mode.
                     apply_delta(&mut lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
@@ -861,10 +1036,26 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 target
             }
         };
+        if scrolled.is_some() {
+            window.predict.rows.after_delta(&pixels);
+        }
         window.picture = Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels });
+        window.predict.scroll.frame(frame.input_seq, scrolled);
+        window.show_caret(measure.as_ref());
+        window.predict(measure.as_ref());
         out.push(Effect::Send(ViewerMessage::FrameAck { window: frame.window, seq: frame.seq }));
         out.push(Effect::Present(frame.window));
         Ok(())
+    }
+}
+
+/// How long to wait before connecting again after `attempt` failed tries:
+/// at once, then doubling from 100 ms to at most 2 s (a host restarting, a
+/// network coming back: soon, without hammering it).
+pub fn reconnect_delay(attempt: u32) -> std::time::Duration {
+    match attempt {
+        0 => std::time::Duration::ZERO,
+        n => std::time::Duration::from_millis((100u64 << (n - 1).min(5)).min(2000)),
     }
 }
 
@@ -943,6 +1134,61 @@ mod tests {
         let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 1 }).unwrap();
         assert!(out.contains(&Effect::Send(ViewerMessage::A11yGeometry { window: 7, nodes: vec![3] })), "only the run near view: {out:?}");
         v
+    }
+
+    #[test]
+    fn after_a_reattach_windows_stay_until_the_host_has_announced_the_rest() {
+        let mut v = welcomed();
+        v.screen_reader(true);
+        for id in [7, 8] {
+            v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: id, width: 1, height: 2, ..Default::default() })).unwrap();
+        }
+        v.reattaching();
+        assert_eq!(v.greeting("v")[1], ViewerMessage::ScreenReader { active: true }, "the new connection hears of the screen reader");
+        assert!(matches!(v.handle(HostMessage::WindowAdded(vp::AddedWindow::default())), Err(ViewerError::NotWelcomed)));
+        assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
+        let out = v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
+        assert_eq!(out, [Effect::WindowAdded(7)]);
+        // Window 8 is gone: the theme follows the window list.
+        let out = v.handle(HostMessage::Theme(Box::default())).unwrap();
+        assert_eq!(out, [Effect::ThemeChanged, Effect::WindowRemoved(8)]);
+        assert_eq!(reconnect_delay(0), std::time::Duration::ZERO);
+        assert_eq!(reconnect_delay(1), std::time::Duration::from_millis(100));
+        assert_eq!(reconnect_delay(9), std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn typing_is_predicted_at_the_caret_once_a_frame_confirms_it() {
+        use pw_proto::common::{Rect, TextCaret, TextEdit, TextField};
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 100, height: 40, ..Default::default() })).unwrap();
+        v.handle(frame(1, Update::Keyframe { compression: Compression::None, pixels: Bytes::from(vec![0u8; 8]) })).unwrap();
+        let caret = |x, seq| HostMessage::TextField {
+            window: 7,
+            field: TextField {
+                enabled: true,
+                caret: Some(TextCaret { rect: Some(Rect { x, y: 0.0, width: 8.0, height: 16.0 }), ..Default::default() }),
+                ..Default::default()
+            },
+            input_seq: seq,
+        };
+        v.handle(caret(0.0, 0)).unwrap();
+        let typed = |c: &str, v: &mut Viewer<Uncompressed>| v.input(7, InputEvent::Text(TextEdit::commit(0, c)));
+        let ViewerMessage::Input(first) = typed("a", &mut v) else { panic!() };
+        assert!(v.window(7).unwrap().text_prediction.is_none(), "nothing confirmed yet");
+        // The app's caret moved a cell, but its frame isn't shown yet: no judgement.
+        v.handle(caret(8.0, first.seq)).unwrap();
+        typed("b", &mut v);
+        assert!(v.window(7).unwrap().text_prediction.is_none());
+        // The frame reflecting "a" is shown: confirmed, so "b" is predicted at 8.
+        let mut shown = frame(2, Update::Keyframe { compression: Compression::None, pixels: Bytes::from(vec![0u8; 8]) });
+        if let HostMessage::Frame(f) = &mut shown {
+            f.input_seq = first.seq;
+        }
+        v.handle(shown).unwrap();
+        let p = v.window(7).unwrap().text_prediction.clone().expect("predicted");
+        assert_eq!((p.from_x, p.cursor_x), (8.0, 16.0));
+        assert_eq!(v.window(7).unwrap().prediction_stats().0, (1, 0));
     }
 
     #[test]

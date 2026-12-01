@@ -13,6 +13,7 @@ pw-a11y.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true
 softbuffer.workspace = true
+fontdue.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 winit.workspace = true

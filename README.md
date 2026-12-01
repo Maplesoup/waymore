@@ -19,7 +19,7 @@ cargo run --release --bin pw-viewer                    # a viewer: each remote w
 
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. GPU buffers aren't offered yet, so GPU apps fall back to shared memory or fail (`chromium --disable-gpu` works).
 
-Quit the viewer and start it again: the app keeps running and the window comes back. Several viewers can attach at once. Audio plays on the viewer last attached or used; `pw-viewer --audio always` plays it regardless, `--audio off` never. For comparisons, `pw-host --fec off` sends every frame on its stream, `--rate-control off` leaves bytes in flight to the congestion window alone, and `--codec zstd` or `--codec h264` forces lossless or lossy (the default, `auto`, switches by the path; lossy needs a VA-API device on the host).
+Quit the viewer and start it again: the app keeps running and the window comes back. If the connection drops, the viewer keeps its windows and reconnects by itself. Typing and wheel scrolling show at once where the app's caret and scrolling allow (predictive echo, decisions 21 and 22). Several viewers can attach at once. Audio plays on the viewer last attached or used; `pw-viewer --audio always` plays it regardless, `--audio off` never. For comparisons, `pw-host --fec off` sends every frame on its stream, `--rate-control off` leaves bytes in flight to the congestion window alone, and `--codec zstd` or `--codec h264` forces lossless or lossy (the default, `auto`, switches by the path; lossy needs a VA-API device on the host).
 
 For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and copy its certificate (`$XDG_RUNTIME_DIR/post-wayland/host-cert.der`) to the viewer: `pw-viewer --connect HOST:4433 --cert host-cert.der`. There is no device authentication until Stage 2, so anyone who can reach the port can attach.
 
@@ -36,6 +36,8 @@ cargo run --release -p pw-testkit --example lossy_scroll -- 96 # what lossy fram
 scripts/a11y-reader.py <viewer pid> [<app pid>]             # a scripted screen reader: times queries on the viewer's mirror, a click, text; with the app's pid, compares character geometry
 cargo run --release -p pw-libap --example announce          # an app that announces to screen readers (polite ticks, assertive keys)
 cargo run --release --bin pw-probe -- --focus               # presses Tab: times focus moves by datagram against the stream
+cargo run --release --bin pw-probe -- --text "hello world" # types; also reports predictive echo (shown at once, confirmed, mispredicted)
+cargo run --release --bin pw-probe -- --wheel               # scrolls; reports scroll predictions and remembered rows
 ```
 
 ## Layout

@@ -23,11 +23,14 @@ pub struct HostChannels {
     pub outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
 }
 
-/// Runs until the host connection closes (an error) or the UI goes away (Ok).
-pub async fn run<D, V, P, S>(
+/// Stays attached: runs on each connection `connect` makes, and when one
+/// drops, keeps the windows on screen and connects again (after
+/// [`pw_viewer_sdk::reconnect_delay`]), until the UI goes away (Ok) or the
+/// host breaks the protocol (an error). Input while disconnected is dropped.
+pub async fn run_reconnecting<D, V, P, S, C, F, E>(
     mut viewer: Viewer<D, V>,
     name: &str,
-    host: HostChannels,
+    mut connect: C,
     mut ui: mpsc::UnboundedReceiver<UiEvent>,
     mut presenter: P,
     mut speaker: S,
@@ -37,10 +40,65 @@ where
     V: VideoCodec,
     P: Presenter,
     S: Speaker,
+    C: FnMut() -> F,
+    F: std::future::Future<Output = Result<HostChannels, E>>,
+    E: std::fmt::Display,
+{
+    let mut attempt = 0;
+    loop {
+        match connect().await {
+            Ok(host) => {
+                if attempt > 0 {
+                    tracing::info!(attempt, "reconnected");
+                }
+                attempt = 0;
+                match run(&mut viewer, name, host, &mut ui, &mut presenter, &mut speaker).await {
+                    Err(ShellError::Disconnected) => {
+                        tracing::warn!("the connection to the host dropped; reconnecting");
+                        viewer.reattaching();
+                        continue;
+                    }
+                    other => return other,
+                }
+            }
+            Err(e) => {
+                let delay = pw_viewer_sdk::reconnect_delay(attempt);
+                tracing::warn!(error = %e, ?delay, "can't reach the host; trying again");
+                attempt += 1;
+                // Meanwhile the UI goes on: input is dropped, a closed UI ends it.
+                let wait = tokio::time::sleep(delay);
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        () = &mut wait => break,
+                        event = ui.recv() => if event.is_none() { return Ok(()) },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs one connection until it closes (an error) or the UI goes away (Ok).
+pub async fn run<D, V, P, S>(
+    viewer: &mut Viewer<D, V>,
+    name: &str,
+    host: HostChannels,
+    ui: &mut mpsc::UnboundedReceiver<UiEvent>,
+    presenter: &mut P,
+    speaker: &mut S,
+) -> Result<(), ShellError>
+where
+    D: Decompressor,
+    V: VideoCodec,
+    P: Presenter,
+    S: Speaker,
 {
     let HostChannels { mut incoming, mut datagrams, outgoing } = host;
     let send = |msg| outgoing.send(msg).map_err(|_| ShellError::Disconnected);
-    send(viewer.hello(name))?;
+    for msg in viewer.greeting(name) {
+        send(msg)?;
+    }
     loop {
         tokio::select! {
             msg = incoming.recv() => {
@@ -88,7 +146,16 @@ where
             event = ui.recv() => {
                 let Some(event) = event else { return Ok(()) };
                 send(match event {
-                    UiEvent::Input { window, event } => viewer.input(window, event),
+                    UiEvent::Input { window, event } => {
+                        // Predictive echo shows at once: redraw if it changed.
+                        let predicted = |v: &Viewer<D, V>| v.window(window).map(|w| (w.text_prediction.clone(), w.scroll_prediction));
+                        let before = predicted(viewer);
+                        let msg = viewer.input(window, event);
+                        if predicted(viewer) != before && let Some(w) = viewer.window(window) {
+                            presenter.present(w);
+                        }
+                        msg
+                    }
                     UiEvent::Resize { window, width, height } => viewer.resize(window, width, height),
                     UiEvent::Close { window } => viewer.close(window),
                     UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),

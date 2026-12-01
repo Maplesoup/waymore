@@ -67,6 +67,10 @@ struct Args {
     /// comes first, against the stream update alone.
     #[arg(long)]
     focus: bool,
+    /// Scroll the wheel instead of typing: `count` notches, the first half
+    /// up and the rest down, and report scroll predictions.
+    #[arg(long)]
+    wheel: bool,
 }
 
 /// Attaches `n` times; reports connect-to-first-picture (from the second
@@ -214,6 +218,8 @@ async fn main() -> anyhow::Result<()> {
     // and per keypress the delay to the mirror moving and to the stream update.
     let mut focus_wait: Option<(Instant, u64, Option<Duration>)> = None;
     let (mut focus_first, mut focus_stream, mut by_datagram) = (Vec::new(), Vec::new(), 0usize);
+    // Keystrokes whose prediction showed at once (predictive echo).
+    let mut shown_at_once = 0u32;
     let focus_of = |viewer: &Viewer<_, _>, window: Option<u64>| window.and_then(|w| viewer.window(w)).map_or(0, |w| w.a11y.focus());
     loop {
         let wake = next_key.or(done_at).unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -222,6 +228,9 @@ async fn main() -> anyhow::Result<()> {
                 let msg = msg.context("the host closed the connection")?;
                 match &msg {
                                                             vp::HostMessage::Frame(f) => {
+                        if let vp::Update::Delta(d) = &f.update && std::env::var_os("PROBE_ZONES").is_some() {
+                            eprintln!("zones {:?} (input {})", d.zones, f.input_seq);
+                        }
                         match f.update {
                             vp::Update::Lossy { .. } => lossy_frames += 1,
                             vp::Update::Refresh { .. } => refresh_bands += 1,
@@ -314,6 +323,29 @@ async fn main() -> anyhow::Result<()> {
                         None if typed.is_multiple_of(2) => ("KeyA".into(), "a".into()),
                         None => ("Backspace".into(), "Backspace".into()),
                     };
+                    if args.wheel {
+                        // A wheel notch (40 logical px, as the reference viewer sends).
+                        if typed == 0 {
+                            host.outgoing.send(viewer.input(id, InputEvent::PointerMotion { x: 100.0, y: 100.0 }))?;
+                        }
+                        let dy = if typed < args.count / 2 { -40.0 } else { 40.0 };
+                        let notch = viewer.input(id, InputEvent::Scroll { dx: 0.0, dy });
+                        if let pw_proto::vp::ViewerMessage::Input(i) = &notch {
+                            latency.sent(i.seq, start.elapsed());
+                        }
+                        host.outgoing.send(notch)?;
+                        if viewer.window(id).is_some_and(|w| w.scroll_prediction.is_some()) {
+                            shown_at_once += 1;
+                        }
+                        typed += 1;
+                        if typed == args.count {
+                            next_key = None;
+                            done_at = Some(Instant::now() + DRAIN);
+                        } else {
+                            next_key = Some(Instant::now() + Duration::from_millis(args.interval_ms));
+                        }
+                        continue;
+                    }
                     let key = |pressed| InputEvent::Key(Key { code: code.0.clone(), key: code.1.clone(), pressed, modifiers: Modifiers::default(), ..Default::default() });
                     let press = viewer.input(id, key(true));
                                         if let pw_proto::vp::ViewerMessage::Input(i) = &press {
@@ -326,6 +358,13 @@ async fn main() -> anyhow::Result<()> {
                     }
                     host.outgoing.send(press)?;
                     host.outgoing.send(viewer.input(id, key(false)))?;
+                    // The text the key types, as the viewer's input method commits it.
+                    if code.1.chars().count() == 1 {
+                        host.outgoing.send(viewer.input(id, InputEvent::Text(pw_proto::common::TextEdit::commit(0, code.1.clone()))))?;
+                    }
+                    if viewer.window(id).is_some_and(|w| w.text_prediction.is_some()) {
+                        shown_at_once += 1;
+                    }
                     typed += 1;
                     if typed == args.count {
                         next_key = None;
@@ -360,6 +399,21 @@ async fn main() -> anyhow::Result<()> {
                             focus_stream.len(),
                             percentiles(&mut focus_first),
                             percentiles(&mut focus_stream)
+                        );
+                    }
+                    if let (true, Some(w)) = (args.wheel, window.and_then(|id| viewer.window(id))) {
+                        let (_, (confirmed, missed)) = w.prediction_stats();
+                        let (matched, mismatched) = w.remembered_rows();
+                        println!(
+                            "scroll {shown_at_once} of {} notches shown at once | confirmed {confirmed}, mispredicted {missed} | remembered rows back in view: {matched} matched, {mismatched} didn't",
+                            args.count
+                        );
+                    } else if let Some(w) = window.and_then(|id| viewer.window(id)) {
+                        let ((confirmed, missed), _) = w.prediction_stats();
+                        println!(
+                            "predict {shown_at_once} of {} keystrokes shown at once | confirmed {confirmed}, mispredicted {missed} (last: {:?})",
+                            args.count,
+                            w.last_text_miss()
                         );
                     }
                     let tree = window.and_then(|id| viewer.window(id)).map_or(0, |w| w.a11y.len());

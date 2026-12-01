@@ -8,6 +8,7 @@
 mod a11y;
 mod bridge;
 mod capture;
+mod text_input;
 
 use std::path::PathBuf;
 
