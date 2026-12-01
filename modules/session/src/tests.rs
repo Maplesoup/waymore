@@ -30,11 +30,13 @@ fn full_commit(value: u8, input_serial: u64) -> AppMessage {
 
 fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>) {
     s.handle(Event::AppConnected(APP));
-    assert_eq!(
-        s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() })),
-        [Effect::ToApp(APP, ap::HostMessage::Welcome { version: VERSION })]
-    );
-    s.handle(Event::FromApp(APP, AppMessage::CreateWindow { window: 1, title: "T".into(), width: 4, height: 4 }));
+    let out = s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
+    assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::Welcome { version: VERSION }));
+    assert!(matches!(out[1], Effect::ToApp(APP, ap::HostMessage::Theme(_))), "the session's records follow");
+    s.handle(Event::FromApp(
+        APP,
+        AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "T".into(), width: 4, height: 4, ..Default::default() }),
+    ));
 }
 
 fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewer: ViewerId) -> Vec<Effect> {
@@ -58,7 +60,13 @@ fn a_viewer_attaching_gets_the_windows_then_a_keyframe() {
     assert!(s.handle(Event::FromApp(APP, full_commit(5, 0))).is_empty());
     let out = attach(&mut s, VIEWER);
     assert_eq!(out[0], Effect::ToViewer(VIEWER, V::Welcome { version: VERSION }));
-    assert_eq!(out[1], Effect::ToViewer(VIEWER, V::WindowAdded { window: 1, title: "T".into(), width: 4, height: 4 }));
+    assert_eq!(
+        out[1],
+        Effect::ToViewer(
+            VIEWER,
+            V::WindowAdded(pw_proto::vp::AddedWindow { window: 1, title: "T".into(), width: 4, height: 4, ..Default::default() })
+        )
+    );
     let f = frames(&out);
     assert_eq!(f.len(), 1);
     assert_eq!((f[0].seq, f[0].width, f[0].height), (1, 4, 4));
@@ -165,7 +173,10 @@ fn an_app_leaving_removes_its_windows() {
 fn protocol_errors_close_the_offender() {
     let mut s = session();
     s.handle(Event::AppConnected(APP));
-    let out = s.handle(Event::FromApp(APP, AppMessage::CreateWindow { window: 1, title: String::new(), width: 4, height: 4 }));
+    let out = s.handle(Event::FromApp(
+        APP,
+        AppMessage::CreateWindow(ap::NewWindow { window: 1, title: String::new(), width: 4, height: 4, ..Default::default() }),
+    ));
     assert!(matches!(&out[..], [Effect::CloseApp(APP, _)]));
 
     let mut s = session();
@@ -208,7 +219,10 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
     let mut s = Session::with_shared_memory(Uncompressed, Ones);
     s.handle(Event::AppConnected(APP));
     s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
-    s.handle(Event::FromApp(APP, AppMessage::CreateWindow { window: 1, title: "T".into(), width: 4, height: 4 }));
+    s.handle(Event::FromApp(
+        APP,
+        AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "T".into(), width: 4, height: 4, ..Default::default() }),
+    ));
     assert!(s.handle(Event::FromApp(APP, AppMessage::AddBuffer { buffer: 5 })).is_empty());
     let region = Region { x: 0, y: 0, width: 4, height: 4, source: Source::Shared { buffer: 5, offset: 0, stride: 16 } };
     let commit = AppMessage::Commit(Commit {
@@ -369,4 +383,205 @@ fn streams_are_announced_ended_and_checked() {
     let mut s = session();
     app_with_window(&mut s);
     assert!(matches!(&s.handle(Event::FromApp(APP, open_audio()))[..], [Effect::CloseApp(APP, _)]));
+}
+
+mod v0 {
+    use super::*;
+    use pw_proto::common::{Capability, Menu, MenuItem, Rect, Selection, TextField, Theme, WindowRole};
+
+    const V1: ViewerId = ViewerId(1);
+    const V2: ViewerId = ViewerId(2);
+
+    fn to_viewer(out: &[Effect], viewer: ViewerId) -> Vec<&V> {
+        out.iter()
+            .filter_map(|e| {
+                if let Effect::ToViewer(v, m) = e
+                    && *v == viewer
+                {
+                    Some(m)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn to_app(out: &[Effect]) -> Vec<&ap::HostMessage> {
+        out.iter().filter_map(|e| if let Effect::ToApp(_, m) = e { Some(m) } else { None }).collect()
+    }
+
+    fn input(s: &mut Session<Uncompressed>, viewer: ViewerId, seq: u64, now: u64) -> Vec<Effect> {
+        let i = vp::Input { seq, window: 1, event: InputEvent::PointerMotion { x: 1.0, y: 1.0 } };
+        s.handle_at(Event::FromViewer(viewer, ViewerMessage::Input(i)), now)
+    }
+
+    #[test]
+    fn dialogs_announce_their_parent_and_go_with_it() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        let dialog = ap::NewWindow {
+            window: 2,
+            width: 4,
+            height: 4,
+            role: WindowRole::Dialog,
+            parent: 1,
+            offset: Some((8.0, 9.0)),
+            ..Default::default()
+        };
+        let out = s.handle(Event::FromApp(APP, AppMessage::CreateWindow(dialog)));
+        assert!(
+            matches!(&out[..], [Effect::ToViewer(V1, V::WindowAdded(a))] if a.parent == 1 && a.offset == Some((8.0, 9.0)) && a.role == WindowRole::Dialog)
+        );
+        let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+        let removed: Vec<_> = to_viewer(&out, V1)
+            .into_iter()
+            .filter_map(|m| if let V::WindowRemoved { window } = m { Some(*window) } else { None })
+            .collect();
+        assert_eq!(removed, [2, 1], "the dialog first, then its parent");
+    }
+
+    #[test]
+    fn menus_go_to_the_driving_viewer_and_only_it_answers() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2); // V2 drives
+        let menu = Menu { items: vec![MenuItem { id: 4, label: "Copy".into(), ..Default::default() }] };
+        let anchor = Rect { x: 1.0, y: 1.0, width: 1.0, height: 1.0 };
+        let out = s.handle(Event::FromApp(APP, AppMessage::ShowMenu { window: 1, menu: 7, items: menu, anchor, input_serial: 0 }));
+        assert!(to_viewer(&out, V1).is_empty());
+        assert!(matches!(to_viewer(&out, V2)[..], [V::ShowMenu { menu: 7, .. }]));
+        assert!(s.handle(Event::FromViewer(V1, ViewerMessage::MenuChoice { window: 1, menu: 7, item: 4 })).is_empty(), "not shown there");
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::MenuChoice { window: 1, menu: 7, item: 4 }));
+        assert_eq!(to_app(&out), [&ap::HostMessage::MenuChosen { window: 1, menu: 7, item: 4 }]);
+        // A menu open on a viewer that leaves is closed.
+        let menu = Menu { items: vec![MenuItem { id: 1, ..Default::default() }] };
+        s.handle(Event::FromApp(APP, AppMessage::ShowMenu { window: 1, menu: 8, items: menu, anchor, input_serial: 0 }));
+        let out = s.handle(Event::ViewerGone(V2));
+        assert!(to_app(&out).contains(&&ap::HostMessage::MenuClosed { window: 1, menu: 8 }));
+    }
+
+    #[test]
+    fn the_text_field_follows_the_driving_viewer() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2); // V2 drives
+        let field = TextField { enabled: true, before: "abc".into(), revision: 3, ..Default::default() };
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetTextField { window: 1, field: field.clone(), input_serial: 0 }));
+        assert!(to_viewer(&out, V1).is_empty());
+        assert!(matches!(to_viewer(&out, V2)[..], [V::TextField { .. }]));
+        // V1 is used: it drives now, and gets the field.
+        let out = input(&mut s, V1, 1, 10);
+        assert!(to_viewer(&out, V1).iter().any(|m| matches!(m, V::TextField { field: f, .. } if *f == field)));
+    }
+
+    #[test]
+    fn records_reach_apps_and_viewers_and_the_layout_has_one_authority() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2);
+        let theme = Theme { dark: true, ..Default::default() };
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetTheme(Box::new(theme.clone()))));
+        assert!(to_app(&out).contains(&&ap::HostMessage::Theme(Box::new(theme.clone()))));
+        assert!(to_viewer(&out, V2).contains(&&V::Theme(Box::new(theme))));
+        // V1 claims the layout; V2's write is ignored, V1's goes to both.
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::ClaimLayout));
+        assert!(matches!(to_viewer(&out, V1)[..], [V::Layout { authority: true, .. }]));
+        let record = vp::LayoutRecord {
+            workspaces: vec![vp::Workspace {
+                id: 1,
+                tiles: Some(vp::LayoutNode { node: Some(vp::layout_node::Node::Window(1)) }),
+                ..Default::default()
+            }],
+            active_workspace: 1,
+            focus: 1,
+        };
+        assert!(s.handle(Event::FromViewer(V2, ViewerMessage::SetLayout(record.clone()))).is_empty());
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetLayout(record.clone())));
+        assert!(to_viewer(&out, V2).contains(&&V::Layout { record, authority: false }));
+        // The window goes: so does it from the layout.
+        let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+        assert!(
+            to_viewer(&out, V2)
+                .iter()
+                .any(|m| matches!(m, V::Layout { record, .. } if record.focus == 0 && record.workspaces[0].tiles.is_none()))
+        );
+    }
+
+    #[test]
+    fn activation_tokens_come_from_recent_input_on_the_driving_viewer_and_work_once() {
+        let mut s = session().with_token_seed(42);
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        input(&mut s, V1, 1, 1_000_000);
+        let out = s.handle_at(Event::FromApp(APP, AppMessage::RequestActivationToken { request: 1, input_serial: 1 }), 1_100_000);
+        let [ap::HostMessage::ActivationToken { request: 1, token: Some(token) }] = to_app(&out)[..] else { panic!("{out:?}") };
+        let token = token.clone();
+        let out = s.handle(Event::FromApp(APP, AppMessage::Activate { window: 1, token: token.clone() }));
+        assert_eq!(to_viewer(&out, V1), [&V::FocusWindow { window: 1 }]);
+        let out = s.handle(Event::FromApp(APP, AppMessage::Activate { window: 1, token }));
+        assert_eq!(to_viewer(&out, V1), [&V::DemandsAttention { window: 1 }], "spent");
+        // Input too old for a token.
+        let out = s.handle_at(Event::FromApp(APP, AppMessage::RequestActivationToken { request: 2, input_serial: 1 }), 20_000_000);
+        assert_eq!(to_app(&out), [&ap::HostMessage::ActivationToken { request: 2, token: None }]);
+    }
+
+    #[test]
+    fn the_clipboard_is_copied_from_the_app_and_served_to_others() {
+        const APP2: AppId = AppId(2);
+        let mut s = session();
+        app_with_window(&mut s);
+        s.handle(Event::AppConnected(APP2));
+        s.handle(Event::FromApp(APP2, AppMessage::Hello { version: VERSION, app_id: "other".into() }));
+        attach(&mut s, V1);
+        let out = s.handle(Event::FromApp(
+            APP,
+            AppMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into()], sensitive: false },
+        ));
+        let request = out
+            .iter()
+            .find_map(|e| if let Effect::ToApp(APP, ap::HostMessage::ClipboardRequest { request, .. }) = e { Some(*request) } else { None })
+            .expect("fetched from the app at once");
+        assert!(out.contains(&Effect::ToApp(
+            APP2,
+            ap::HostMessage::ClipboardOffered { selection: Selection::Clipboard, types: vec!["text/plain".into()] }
+        )));
+        assert!(to_viewer(&out, V1).iter().any(|m| matches!(m, V::ClipboardOffered { .. })), "synced to the driving viewer's device");
+        s.handle(Event::FromApp(APP, AppMessage::ClipboardData { request, data: Some(Bytes::from_static(b"copied")) }));
+        s.handle(Event::AppGone(APP));
+        let out = s.handle(Event::FromApp(
+            APP2,
+            AppMessage::ClipboardRead { request: 9, selection: Selection::Clipboard, mime: "text/plain".into() },
+        ));
+        assert_eq!(
+            to_app(&out),
+            [&ap::HostMessage::ClipboardContents { request: 9, data: Some(Bytes::from_static(b"copied")) }],
+            "it outlived its app"
+        );
+    }
+
+    #[test]
+    fn the_control_channel_lists_windows_and_reads_pixels_and_capabilities_are_refused() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        s.handle(Event::FromApp(APP, full_commit(0x40, 0)));
+        let list = vp::ControlRequest { id: 1, command: Some(vp::control_request::Command::ListWindows(vp::ListWindows {})) };
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::Control(list)));
+        let [V::ControlReply(reply)] = to_viewer(&out, V1)[..] else { panic!("{out:?}") };
+        assert!(
+            matches!(&reply.result, Some(vp::control_reply::Result::Windows(l)) if l.windows.len() == 1 && l.windows[0].app_id == "test")
+        );
+        let pick =
+            vp::ControlRequest { id: 2, command: Some(vp::control_request::Command::PickColor(vp::PickColor { window: 1, x: 0, y: 0 })) };
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::Control(pick)));
+        let [V::ControlReply(reply)] = to_viewer(&out, V1)[..] else { panic!("{out:?}") };
+        assert_eq!(reply.result, Some(vp::control_reply::Result::Color(0x404040ff)));
+        let out =
+            s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: String::new() }));
+        assert_eq!(to_app(&out), [&ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: false }]);
+    }
 }

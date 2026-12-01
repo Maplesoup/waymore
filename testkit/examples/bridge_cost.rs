@@ -139,7 +139,9 @@ fn main() {
             let mut pread = Reader(pw_ap_socket::SharedFile::new(memfd.into()));
             let shared = path != Path::Inline;
             let mut windows = Windows::default();
-            windows.create(AppId(1), 1, String::new(), case.width, case.height).unwrap();
+            windows
+                .create(AppId(1), pw_proto::ap::NewWindow { window: 1, width: case.width, height: case.height, ..Default::default() })
+                .unwrap();
             let full = commit(case, &picture, (0, 0, case.width, case.height), shared);
             windows.commit(AppId(1), &mut pread, &full).unwrap();
             let mut out = Vec::new();

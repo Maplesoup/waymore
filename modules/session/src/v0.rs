@@ -1,0 +1,553 @@
+//! The v0 additions: windows' extras (menus, the text field, scroll areas,
+//! pointer constraints), session records (theme, accessibility settings,
+//! keyboard layout, the layout record), the clipboard, activation tokens,
+//! capabilities and the control channel (decisions 8, 11, 12, 15, 16, 18,
+//! 21-23, 26-28).
+
+use pw_clipboard::{Effect as Clip, Party};
+use pw_proto::common::{ConstraintKind, PixelFormat, Selection};
+
+use super::*;
+
+/// Activation tokens are valid this long, minted from input this recent.
+pub const TOKEN_LIFETIME_US: u64 = 30_000_000;
+pub const TOKEN_INPUT_AGE_US: u64 = 10_000_000;
+/// Inputs remembered for minting tokens.
+pub(crate) const RECENT_INPUTS: usize = 256;
+
+fn to_clip(s: Selection) -> pw_clipboard::Selection {
+    match s {
+        Selection::Clipboard => pw_clipboard::Selection::Clipboard,
+        Selection::Primary => pw_clipboard::Selection::Primary,
+    }
+}
+
+fn from_clip(s: pw_clipboard::Selection) -> Selection {
+    match s {
+        pw_clipboard::Selection::Clipboard => Selection::Clipboard,
+        pw_clipboard::Selection::Primary => Selection::Primary,
+    }
+}
+
+/// Takes a window out of the layout record; whether it was in it.
+pub(crate) fn remove_from_layout(layout: &mut vp::LayoutRecord, id: WindowId) -> bool {
+    use vp::layout_node::Node;
+    fn prune(node: &mut Option<vp::LayoutNode>, id: WindowId) -> bool {
+        let Some(n) = node else { return false };
+        match &mut n.node {
+            Some(Node::Window(w)) if *w == id => {
+                *node = None;
+                true
+            }
+            Some(Node::Split(split)) => {
+                let mut changed = false;
+                let mut i = 0;
+                while i < split.children.len() {
+                    let mut child = Some(split.children[i].clone());
+                    if prune(&mut child, id) {
+                        changed = true;
+                        match child {
+                            Some(c) => split.children[i] = c,
+                            None => {
+                                split.children.remove(i);
+                                split.sizes.remove(i);
+                                continue;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if split.children.is_empty() {
+                    *node = None;
+                } else if split.children.len() == 1 {
+                    *node = Some(split.children.remove(0));
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+    let mut changed = layout.focus == id;
+    if changed {
+        layout.focus = 0;
+    }
+    for ws in &mut layout.workspaces {
+        let before = ws.floating.len();
+        ws.floating.retain(|f| f.window != id);
+        changed |= ws.floating.len() != before;
+        changed |= prune(&mut ws.tiles, id);
+    }
+    changed
+}
+
+/// The windows a layout record names.
+fn layout_windows(layout: &vp::LayoutRecord) -> Vec<WindowId> {
+    use vp::layout_node::Node;
+    let mut out = Vec::new();
+    for ws in &layout.workspaces {
+        out.extend(ws.floating.iter().map(|f| f.window));
+        let mut stack: Vec<&vp::LayoutNode> = ws.tiles.iter().collect();
+        while let Some(n) = stack.pop() {
+            match &n.node {
+                Some(Node::Window(w)) => out.push(*w),
+                Some(Node::Split(s)) => stack.extend(&s.children),
+                None => {}
+            }
+        }
+    }
+    if layout.focus != 0 {
+        out.push(layout.focus);
+    }
+    out
+}
+
+impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
+    fn greeted_apps(&self) -> Vec<AppId> {
+        self.apps.iter().filter(|(_, a)| a.greeted).map(|(&id, _)| id).collect()
+    }
+
+    fn to_greeted_apps(&self, out: &mut Vec<Effect>, msg: ap::HostMessage) {
+        for app in self.greeted_apps() {
+            out.push(Effect::ToApp(app, msg.clone()));
+        }
+    }
+
+    /// After an app's Welcome: the session's records.
+    pub(crate) fn app_greeted(&mut self, app: AppId, out: &mut Vec<Effect>) {
+        out.push(Effect::ToApp(app, ap::HostMessage::Theme(Box::new(self.theme.clone()))));
+        out.push(Effect::ToApp(app, ap::HostMessage::AccessibilitySettings(self.settings)));
+        if let Some(layout) = self.driver().and_then(|v| self.viewers.get(&v)).and_then(|v| v.keyboard.clone()) {
+            out.push(Effect::ToApp(app, ap::HostMessage::KeyboardLayout(layout)));
+        }
+        for (selection, types) in [Selection::Clipboard, Selection::Primary].map(|s| (s, self.clipboard.types(to_clip(s)).to_vec())) {
+            if !types.is_empty() {
+                out.push(Effect::ToApp(app, ap::HostMessage::ClipboardOffered { selection, types }));
+            }
+        }
+    }
+
+    /// After a viewer's Welcome and window list: the session's records and
+    /// what each window shows besides pixels.
+    pub(crate) fn viewer_greeted(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        out.push(Effect::ToViewer(viewer, vp::HostMessage::Theme(Box::new(self.theme.clone()))));
+        out.push(Effect::ToViewer(viewer, vp::HostMessage::AccessibilitySettings(self.settings)));
+        let authority = self.layout_authority == Some(viewer);
+        out.push(Effect::ToViewer(viewer, vp::HostMessage::Layout { record: self.layout.clone(), authority }));
+        for w in self.windows.iter() {
+            if !w.menu_bar.items.is_empty() {
+                out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowMenuBar { window: w.id, menu: w.menu_bar.clone() }));
+            }
+            if !w.scroll_areas.is_empty() {
+                out.push(Effect::ToViewer(viewer, vp::HostMessage::ScrollAreas { window: w.id, areas: w.scroll_areas.clone() }));
+            }
+            if w.constraint.0 != ConstraintKind::None {
+                out.push(Effect::ToViewer(
+                    viewer,
+                    vp::HostMessage::PointerConstraint { window: w.id, kind: w.constraint.0, region: w.constraint.1 },
+                ));
+            }
+            if w.inhibit_shortcuts {
+                out.push(Effect::ToViewer(viewer, vp::HostMessage::ShortcutsInhibited { window: w.id, inhibit: true }));
+            }
+        }
+    }
+
+    /// A new viewer drives: it gets the text fields, apps get its keyboard
+    /// layout, its device gets the session's selections.
+    pub(crate) fn driver_changed(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let Some(state) = self.viewers.get(&viewer) else { return };
+        for w in self.windows.iter() {
+            if let Some((field, serial)) = &w.text_field {
+                let input_seq = state.log.seq_at(*serial);
+                out.push(Effect::ToViewer(viewer, vp::HostMessage::TextField { window: w.id, field: field.clone(), input_seq }));
+            }
+        }
+        if let Some(layout) = state.keyboard.clone() {
+            self.to_greeted_apps(out, ap::HostMessage::KeyboardLayout(layout));
+        }
+        let mut clip = Vec::new();
+        self.clipboard.new_device(viewer, &mut clip);
+        self.deliver_clipboard(clip, out);
+    }
+
+    /// A viewer left: its menus close, its device's selections stay as copied,
+    /// it's no longer the layout's authority.
+    pub(crate) fn viewer_left(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let closed: Vec<(WindowId, u32)> = self.menus.iter().filter(|(_, v)| **v == viewer).map(|(&k, _)| k).collect();
+        for (window, menu) in closed {
+            self.menus.remove(&(window, menu));
+            if let Some(w) = self.windows.get(window) {
+                out.push(Effect::ToApp(w.app, ap::HostMessage::MenuClosed { window: w.local, menu }));
+            }
+        }
+        let mut clip = Vec::new();
+        self.clipboard.gone(Party::Viewer(viewer), &mut clip);
+        self.deliver_clipboard(clip, out);
+        if self.layout_authority == Some(viewer) {
+            self.layout_authority = None;
+        }
+    }
+
+    pub(crate) fn deliver_clipboard(&self, effects: Vec<Clip<AppId, ViewerId>>, out: &mut Vec<Effect>) {
+        for e in effects {
+            out.push(match e {
+                Clip::Fetch { from: Party::App(a), request, selection, mime } => {
+                    Effect::ToApp(a, ap::HostMessage::ClipboardRequest { request, selection: from_clip(selection), mime })
+                }
+                Clip::Fetch { from: Party::Viewer(v), request, selection, mime } => {
+                    Effect::ToViewer(v, vp::HostMessage::ClipboardRequest { request, selection: from_clip(selection), mime })
+                }
+                Clip::Offered { to: Party::App(a), selection, types } => {
+                    Effect::ToApp(a, ap::HostMessage::ClipboardOffered { selection: from_clip(selection), types })
+                }
+                Clip::Offered { to: Party::Viewer(v), selection, types } => {
+                    Effect::ToViewer(v, vp::HostMessage::ClipboardOffered { selection: from_clip(selection), types })
+                }
+                Clip::Contents { to: Party::App(a), request, data } => {
+                    Effect::ToApp(a, ap::HostMessage::ClipboardContents { request, data })
+                }
+                Clip::Contents { to: Party::Viewer(v), request, data } => {
+                    Effect::ToViewer(v, vp::HostMessage::ClipboardContents { request, data })
+                }
+            });
+        }
+    }
+
+    pub(crate) fn broadcast_layout(&self, out: &mut Vec<Effect>) {
+        let authority = self.layout_authority;
+        self.to_greeted_viewers(out, |v| vp::HostMessage::Layout { record: self.layout.clone(), authority: authority == Some(v) });
+    }
+
+    fn mint_token(&mut self, input_serial: u64) -> Option<String> {
+        let driver = self.driver()?;
+        let recent = self
+            .recent_input
+            .iter()
+            .any(|&(serial, v, at)| serial == input_serial && v == driver && self.now.saturating_sub(at) <= TOKEN_INPUT_AGE_US);
+        if !recent {
+            return None;
+        }
+        self.tokens_minted += 1;
+        let n = self.tokens_minted;
+        let token = format!(
+            "{:016x}{:016x}",
+            xxhash_rust::xxh3::xxh3_64_with_seed(&n.to_le_bytes(), self.token_seed),
+            xxhash_rust::xxh3::xxh3_64_with_seed(&n.to_le_bytes(), self.token_seed.rotate_left(32) ^ 0x9e37_79b9_7f4a_7c15)
+        );
+        self.tokens.retain(|_, (_, at)| self.now.saturating_sub(*at) <= TOKEN_LIFETIME_US);
+        self.tokens.insert(token.clone(), (driver, self.now));
+        Some(token)
+    }
+
+    /// Spends a token: the viewer it was minted for, if it's still valid and
+    /// that viewer still drives.
+    fn spend_token(&mut self, token: &str) -> Option<ViewerId> {
+        let (viewer, at) = self.tokens.remove(token)?;
+        (self.now.saturating_sub(at) <= TOKEN_LIFETIME_US && self.driver() == Some(viewer)).then_some(viewer)
+    }
+
+    /// The v0 app messages (the rest are in `on_app`).
+    pub(crate) fn app_v0(&mut self, app: AppId, msg: ap::AppMessage, out: &mut Vec<Effect>) -> Result<(), String> {
+        let id_of = |s: &Self, window: ap::LocalWindow| s.windows.id_of(app, window).ok_or_else(|| format!("no window {window}"));
+        match msg {
+            ap::AppMessage::SetMenuBar { window, menu } => {
+                let id = self.windows.update(app, window, |w| w.menu_bar = menu.clone()).map_err(|e| e.to_string())?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::WindowMenuBar { window: id, menu: menu.clone() });
+            }
+            ap::AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => {
+                let id = id_of(self, window)?;
+                match self.driver().and_then(|v| self.viewers.get(&v).map(|s| (v, s.log.seq_at(input_serial)))) {
+                    Some((viewer, input_seq)) => {
+                        self.menus.insert((id, menu), viewer);
+                        out.push(Effect::ToViewer(viewer, vp::HostMessage::ShowMenu { window: id, menu, items, anchor, input_seq }));
+                    }
+                    None => out.push(Effect::ToApp(app, ap::HostMessage::MenuClosed { window, menu })),
+                }
+            }
+            ap::AppMessage::SetTextField { window, field, input_serial } => {
+                let stored = field.enabled.then(|| (field.clone(), input_serial));
+                let id = self.windows.update(app, window, |w| w.text_field = stored).map_err(|e| e.to_string())?;
+                if let Some((viewer, input_seq)) = self.driver().and_then(|v| self.viewers.get(&v).map(|s| (v, s.log.seq_at(input_serial))))
+                {
+                    out.push(Effect::ToViewer(viewer, vp::HostMessage::TextField { window: id, field, input_seq }));
+                }
+            }
+            ap::AppMessage::SetScrollAreas { window, areas } => {
+                let id = self.windows.update(app, window, |w| w.scroll_areas = areas.clone()).map_err(|e| e.to_string())?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::ScrollAreas { window: id, areas: areas.clone() });
+            }
+            ap::AppMessage::PointerConstraint { window, kind, region } => {
+                let id = self.windows.update(app, window, |w| w.constraint = (kind, region)).map_err(|e| e.to_string())?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::PointerConstraint { window: id, kind, region });
+            }
+            ap::AppMessage::WarpPointer { window, x, y } => {
+                let id = id_of(self, window)?;
+                if let Some(viewer) = self.driver() {
+                    out.push(Effect::ToViewer(viewer, vp::HostMessage::WarpPointer { window: id, x, y }));
+                }
+            }
+            ap::AppMessage::InhibitShortcuts { window, inhibit } => {
+                let id = self.windows.update(app, window, |w| w.inhibit_shortcuts = inhibit).map_err(|e| e.to_string())?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::ShortcutsInhibited { window: id, inhibit });
+            }
+            ap::AppMessage::ClipboardOffer { selection, types, sensitive } => {
+                let (apps, device, mut clip) = (self.greeted_apps(), self.driver(), Vec::new());
+                self.clipboard.offer(
+                    Party::App(app),
+                    pw_clipboard::Offer { selection: to_clip(selection), types, sensitive },
+                    &apps,
+                    device,
+                    &mut clip,
+                );
+                self.deliver_clipboard(clip, out);
+            }
+            ap::AppMessage::ClipboardData { request, data } => {
+                let mut clip = Vec::new();
+                self.clipboard.data(Party::App(app), request, data, &mut clip);
+                self.deliver_clipboard(clip, out);
+            }
+            ap::AppMessage::ClipboardRead { request, selection, mime } => {
+                let mut clip = Vec::new();
+                self.clipboard.read(Party::App(app), request, to_clip(selection), mime, &mut clip);
+                self.deliver_clipboard(clip, out);
+            }
+            ap::AppMessage::RequestActivationToken { request, input_serial } => {
+                let token = self.mint_token(input_serial);
+                out.push(Effect::ToApp(app, ap::HostMessage::ActivationToken { request, token }));
+            }
+            ap::AppMessage::Activate { window, token } => {
+                let id = id_of(self, window)?;
+                match self.spend_token(&token) {
+                    Some(viewer) => out.push(Effect::ToViewer(viewer, vp::HostMessage::FocusWindow { window: id })),
+                    None => self.to_greeted_viewers(out, |_| vp::HostMessage::DemandsAttention { window: id }),
+                }
+            }
+            ap::AppMessage::RequestAttention { window } => {
+                let id = id_of(self, window)?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::DemandsAttention { window: id });
+            }
+            // No permission prompt yet (the permissions module comes with
+            // Stage 2's identity): every request is refused, and says so.
+            ap::AppMessage::RequestCapability { capability, .. } => {
+                out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: false }));
+            }
+            other => unreachable!("handled in on_app: {other:?}"),
+        }
+        Ok(())
+    }
+
+    /// The v0 viewer messages (the rest are in `on_viewer`).
+    pub(crate) fn viewer_v0(&mut self, viewer: ViewerId, msg: vp::ViewerMessage, out: &mut Vec<Effect>) {
+        let driving = self.driver() == Some(viewer);
+        match msg {
+            vp::ViewerMessage::MenuChoice { window, menu, item } => {
+                if self.menus.get(&(window, menu)) != Some(&viewer) {
+                    return;
+                }
+                self.menus.remove(&(window, menu));
+                if let Some(w) = self.windows.get(window) {
+                    let msg = match item {
+                        0 => ap::HostMessage::MenuClosed { window: w.local, menu },
+                        item => ap::HostMessage::MenuChosen { window: w.local, menu, item },
+                    };
+                    out.push(Effect::ToApp(w.app, msg));
+                }
+            }
+            vp::ViewerMessage::PopupPlaced { window, geometry } => {
+                if let Some(w) = self.windows.get(window).filter(|w| driving && w.positioner.is_some()) {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::PopupConfigured { window: w.local, geometry }));
+                }
+            }
+            vp::ViewerMessage::ConstraintChanged { window, active } => {
+                if let Some(w) = self.windows.get(window) {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::PointerConstraintChanged { window: w.local, active }));
+                }
+            }
+            vp::ViewerMessage::KeyboardLayout(layout) => {
+                if let Some(state) = self.viewers.get_mut(&viewer) {
+                    state.keyboard = Some(layout.clone());
+                }
+                if driving {
+                    self.to_greeted_apps(out, ap::HostMessage::KeyboardLayout(layout));
+                }
+            }
+            vp::ViewerMessage::ClipboardOffer { selection, types } if driving => {
+                let (apps, mut clip) = (self.greeted_apps(), Vec::new());
+                self.clipboard.offer(
+                    Party::Viewer(viewer),
+                    pw_clipboard::Offer { selection: to_clip(selection), types, sensitive: false },
+                    &apps,
+                    None,
+                    &mut clip,
+                );
+                self.deliver_clipboard(clip, out);
+            }
+            vp::ViewerMessage::ClipboardData { request, data } => {
+                let mut clip = Vec::new();
+                self.clipboard.data(Party::Viewer(viewer), request, data, &mut clip);
+                self.deliver_clipboard(clip, out);
+            }
+            vp::ViewerMessage::ClipboardRead { request, selection, mime } => {
+                let mut clip = Vec::new();
+                if driving {
+                    self.clipboard.read(Party::Viewer(viewer), request, to_clip(selection), mime, &mut clip);
+                } else {
+                    clip.push(Clip::Contents { to: Party::Viewer(viewer), request, data: None });
+                }
+                self.deliver_clipboard(clip, out);
+            }
+            // A device that isn't driving keeps its clipboard to itself.
+            vp::ViewerMessage::ClipboardOffer { .. } => {}
+            vp::ViewerMessage::SetTheme(theme) => {
+                self.theme = *theme;
+                self.to_greeted_apps(out, ap::HostMessage::Theme(Box::new(self.theme.clone())));
+                self.to_greeted_viewers(out, |_| vp::HostMessage::Theme(Box::new(self.theme.clone())));
+            }
+            vp::ViewerMessage::SetAccessibilitySettings(settings) => {
+                self.settings = settings;
+                self.to_greeted_apps(out, ap::HostMessage::AccessibilitySettings(self.settings));
+                self.to_greeted_viewers(out, |_| vp::HostMessage::AccessibilitySettings(self.settings));
+            }
+            vp::ViewerMessage::SetLayout(record) => {
+                // Only the authority writes it, naming windows that exist (one
+                // removed meanwhile makes it stale: the next update fixes it).
+                if self.layout_authority == Some(viewer) && layout_windows(&record).iter().all(|&w| self.windows.get(w).is_some()) {
+                    self.layout = record;
+                    self.broadcast_layout(out);
+                }
+            }
+            vp::ViewerMessage::ClaimLayout => {
+                if self.layout_authority.is_none_or(|a| !self.viewers.contains_key(&a)) {
+                    self.layout_authority = Some(viewer);
+                }
+                self.broadcast_layout(out);
+            }
+            vp::ViewerMessage::Control(request) => {
+                let result = self.control(viewer, request.command, out);
+                out.push(Effect::ToViewer(
+                    viewer,
+                    vp::HostMessage::ControlReply(vp::ControlReply { id: request.id, result: Some(result) }),
+                ));
+            }
+            other => unreachable!("handled in on_viewer: {other:?}"),
+        }
+    }
+
+    /// Runs a control-channel command (decision 15).
+    fn control(
+        &mut self,
+        viewer: ViewerId,
+        command: Option<vp::control_request::Command>,
+        out: &mut Vec<Effect>,
+    ) -> vp::control_reply::Result {
+        use vp::{control_reply::Result as R, control_request::Command};
+        let err = |m: &str| R::Error(m.to_string());
+        let Some(command) = command else { return err("no command") };
+        let window = |s: &Self, id: WindowId| s.windows.get(id).cloned();
+        match command {
+            Command::ListWindows(_) => R::Windows(vp::WindowList {
+                windows: self
+                    .windows
+                    .iter()
+                    .map(|w| vp::WindowInfo {
+                        window: w.id,
+                        title: w.title.clone(),
+                        app_id: self.apps.get(&w.app).map(|a| a.app_id.clone()).unwrap_or_default(),
+                        width: w.width,
+                        height: w.height,
+                        role: w.role as i32,
+                        parent: w.parent,
+                    })
+                    .collect(),
+            }),
+            Command::Focus(c) => match (window(self, c.window), self.driver()) {
+                (Some(_), Some(driver)) => {
+                    out.push(Effect::ToViewer(driver, vp::HostMessage::FocusWindow { window: c.window }));
+                    R::Ok(true)
+                }
+                (None, _) => err("no such window"),
+                (_, None) => err("no viewer to focus it on"),
+            },
+            Command::Close(c) => match window(self, c.window) {
+                Some(w) => {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::CloseRequested { window: w.local }));
+                    R::Ok(true)
+                }
+                None => err("no such window"),
+            },
+            Command::ForceQuit(c) => match window(self, c.window) {
+                Some(w) => {
+                    self.close_app(w.app, "force-quit through the control channel".into(), out);
+                    R::Ok(true)
+                }
+                None => err("no such window"),
+            },
+            Command::Move(m) => {
+                if window(self, m.window).is_none() {
+                    return err("no such window");
+                }
+                let Some(ws) = self.layout.workspaces.iter_mut().find(|ws| ws.id == self.layout.active_workspace) else {
+                    return err("no active workspace in the layout");
+                };
+                let (w, h) = self.windows.get(m.window).map_or((0, 0), |w| (w.width, w.height));
+                let rect = pw_proto::common::Rect { x: m.x, y: m.y, width: f64::from(w), height: f64::from(h) };
+                match ws.floating.iter_mut().find(|f| f.window == m.window) {
+                    Some(f) => f.rect = Some(rect),
+                    None => ws.floating.push(vp::FloatingWindow { window: m.window, rect: Some(rect) }),
+                }
+                self.broadcast_layout(out);
+                R::Ok(true)
+            }
+            Command::Resize(r) => {
+                if !(1..=MAX_DIMENSION).contains(&r.width) || !(1..=MAX_DIMENSION).contains(&r.height) {
+                    return err("size out of range");
+                }
+                match self.windows.configure(r.window, r.width, r.height) {
+                    Ok(w) => {
+                        out.push(Effect::ToApp(
+                            w.app,
+                            ap::HostMessage::Configure { window: w.local, width: r.width, height: r.height, scale: 1.0 },
+                        ));
+                        R::Ok(true)
+                    }
+                    Err(_) => err("no such window"),
+                }
+            }
+            Command::SwitchWorkspace(id) => {
+                if !self.layout.workspaces.iter().any(|ws| ws.id == id) {
+                    return err("no such workspace");
+                }
+                self.layout.active_workspace = id;
+                self.broadcast_layout(out);
+                R::Ok(true)
+            }
+            Command::Screenshot(c) => match window(self, c.window).and_then(|w| w.picture) {
+                Some(p) => R::Screenshot(vp::Screenshot {
+                    width: p.pixels.width(),
+                    height: p.pixels.height(),
+                    format: p.format.to_wire_value(),
+                    pixels: p.pixels.to_packed().into(),
+                }),
+                None => err("no such window, or nothing drawn yet"),
+            },
+            Command::PickColor(c) => match window(self, c.window).and_then(|w| w.picture) {
+                Some(p) if c.x < p.pixels.width() && c.y < p.pixels.height() => {
+                    let px = &p.pixels.row(c.y as usize)[c.x as usize * 4..][..4];
+                    let alpha = if p.format == PixelFormat::Bgra8888Premultiplied { px[3] } else { 0xff };
+                    R::Color(u32::from_be_bytes([px[2], px[1], px[0], alpha]))
+                }
+                _ => err("no such pixel"),
+            },
+            Command::Input(i) => match (window(self, i.window), pw_proto::common::InputEvent::from_wire(i.event)) {
+                (Some(w), Ok(event)) => {
+                    self.last_serial += 1;
+                    let _ = viewer;
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event }));
+                    R::Ok(true)
+                }
+                (None, _) => err("no such window"),
+                (_, Err(_)) => err("not an input event"),
+            },
+        }
+    }
+}

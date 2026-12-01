@@ -132,7 +132,7 @@ impl FakeApp {
         let (w, h) = (self.canvas.width, self.canvas.height());
         vec![
             AppMessage::Hello { version: VERSION, app_id: "org.post-wayland.FakeApp".into() },
-            AppMessage::CreateWindow { window: 1, title: "Fake".into(), width: w, height: h },
+            AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "Fake".into(), width: w, height: h, ..Default::default() }),
             self.commit(0, h as usize - 1),
         ]
     }

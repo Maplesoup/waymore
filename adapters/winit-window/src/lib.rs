@@ -252,12 +252,28 @@ impl App {
             "SuperRight" => "MetaRight".to_string(),
             other => other.to_string(),
         };
-        let event = KeyEvent { code, key: logical, pressed, repeat: key.repeat, modifiers: self.modifiers() };
+        let event = KeyEvent {
+            shortcut_key: shortcut_key(&code).unwrap_or_else(|| logical.clone()),
+            code,
+            key: logical,
+            pressed,
+            repeat: key.repeat,
+            modifiers: self.modifiers(),
+            composing: false,
+        };
         self.send(UiEvent::Input { window, event: InputEvent::Key(event) });
         if let Some(text) = key.text.filter(|t| pressed && !t.chars().any(char::is_control)) {
-            self.send(UiEvent::Input { window, event: InputEvent::Text(text.to_string()) });
+            // Revision 0: at the app's current caret (this viewer doesn't mirror the field yet).
+            self.send(UiEvent::Input { window, event: InputEvent::Text(pw_proto::common::TextEdit::commit(0, text.to_string())) });
         }
     }
+}
+
+/// The key's character in a US (Latin) layout, for shortcuts: "KeyZ" is "z"
+/// whatever the user's layout puts there.
+fn shortcut_key(code: &str) -> Option<String> {
+    let rest = code.strip_prefix("Key").or_else(|| code.strip_prefix("Digit"))?;
+    (rest.len() == 1).then(|| rest.to_ascii_lowercase())
 }
 
 impl ApplicationHandler<Command> for App {

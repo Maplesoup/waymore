@@ -320,6 +320,19 @@ Sources: [Hackaday: Wayland will never be ready for every X11 user](https://hack
 
 **Progress: lossy video (2026-12-01).** The spike's lossy mode is in the Stage 1 structure. Windows stay lossless until frames arrive late on a path too slow for them; then frames go out as VA-API H.264 (the system's FFmpeg behind a video codec port), a scrolling region laid out as a ring so a scroll replaces rows in place, each frame's quantiser picked to cross the path in ~16 ms. Once the window is still, its last picture goes again losslessly in 16 ms bands that the viewer patches into the lossless picture it kept, ending with the exact picture; a lossy window whose frames are on time again returns to lossless as soon as lossless fits. Viewers decode through VA-API, falling back to libavcodec. Small frames make no frame trains, so the transport now also measures stream frames' trains and, while frames are late, the acknowledgement rate (the bottleneck's service rate). Typing while a terminal scrolls 60 lines a second: at 3 Mbit/s 117 / 172 ms (p50 / p95) at 37 fps against 323 / 402 ms at 9.5 fps lossless; at 2 Mbit/s 340 / 426 ms against 442–604 ms p50; at 5 Mbit/s, and at 150 ms with or without loss, it stays lossless at lossless latency. Still to come: GPU colour conversion and GPU frames, an initial rate for the first burst, lossy for video-like content on fast paths, and a blind check of lossy text. See `docs/design/lossy.md`.
 
+**Progress: the rest of the v0 schema (2026-12-01, draft 6).** AP and VP now carry everything the key decisions fix for v0, each with session behaviour and tests:
+- **Windows** (decisions 16 and 26): child windows with a role, a parent and an offset; popups placed by the viewer from positioner rules.
+- **Menus as data:** menu bars per window, and menus shown on the driving viewer and answered only by it.
+- **Text and keys** (decisions 21 and 23): the focused text field and its caret, mirrored to the driving viewer; keys with a Latin shortcut key and a composing flag; input-method commits and preedit made against a field revision.
+- **Scrolling and pointer** (decision 22): scroll areas with their mode, position and range; pointer lock, confinement, relative motion, warps and shortcut inhibit.
+- **Session records** (decisions 12 and 18): the theme and accessibility settings, sent on connect and on change, and the driving viewer's keyboard layout passed to apps.
+- **Clipboard** (decision 27): a broker module (`modules/clipboard`) that copies selections eagerly so they outlive their app, syncs with the driving viewer's device, and keeps sensitive types in.
+- **Focus and capabilities** (decisions 28 and 8): activation tokens that are unguessable, single-use and expiring, minted only from recent input on the driving viewer; the fixed capability list, refused until the permissions module exists.
+- **Layout and control** (decisions 11 and 15): the layout record with one authority, kept consistent as windows go; the control channel (list, focus, close, force-quit, move, resize, workspaces, screenshot, colour pick, scripted input).
+- **Alpha** in the frame format.
+
+The Wayland bridge doesn't map the new messages to Wayland yet (clipboard, text input, popups placed by the viewer, activation), and the reference viewer doesn't act on most of them: those are bridge and viewer slices.
+
 ## Stage 2 — Session semantics
 
 **Goal:** the product promise. Sessions survive anything short of a host reboot, several viewers can attach at once, and access is secure from anywhere.

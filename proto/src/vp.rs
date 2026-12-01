@@ -5,8 +5,11 @@ use prost::Message as _;
 
 use crate::{
     DecodeError, Message,
-    common::{self, A11yAction, A11yUpdate, InputEvent, PixelFormat},
-    required,
+    common::{
+        self, A11yAction, A11yUpdate, AccessibilitySettings, ConstraintKind, InputEvent, KeyboardLayout, Menu, PixelFormat, Positioner,
+        Rect, ScrollArea, Selection, TextField, Theme, WindowRole,
+    },
+    records, required,
     wire::vp::v0 as w,
 };
 
@@ -46,6 +49,40 @@ pub enum ViewerMessage {
     AudioPreference {
         always: bool,
     },
+    /// The user chose an item of a menu the host showed (0: dismissed).
+    MenuChoice {
+        window: WindowId,
+        menu: u32,
+        item: u32,
+    },
+    PopupPlaced {
+        window: WindowId,
+        geometry: Rect,
+    },
+    ConstraintChanged {
+        window: WindowId,
+        active: bool,
+    },
+    KeyboardLayout(KeyboardLayout),
+    ClipboardOffer {
+        selection: Selection,
+        types: Vec<String>,
+    },
+    ClipboardData {
+        request: u32,
+        data: Option<Bytes>,
+    },
+    ClipboardRead {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
+    SetTheme(Box<Theme>),
+    SetAccessibilitySettings(AccessibilitySettings),
+    /// The layout authority's new layout.
+    SetLayout(LayoutRecord),
+    ClaimLayout,
+    Control(ControlRequest),
 }
 
 /// Numbered by the viewer from 1; the host applies each once, in order.
@@ -62,12 +99,7 @@ pub enum HostMessage {
     Welcome {
         version: u32,
     },
-    WindowAdded {
-        window: WindowId,
-        title: String,
-        width: u32,
-        height: u32,
-    },
+    WindowAdded(AddedWindow),
     WindowRemoved {
         window: WindowId,
     },
@@ -91,6 +123,107 @@ pub enum HostMessage {
     AudioRouting {
         listening: bool,
     },
+    WindowMenuBar {
+        window: WindowId,
+        menu: Menu,
+    },
+    ShowMenu {
+        window: WindowId,
+        menu: u32,
+        items: Menu,
+        anchor: Rect,
+        input_seq: u64,
+    },
+    TextField {
+        window: WindowId,
+        field: TextField,
+        input_seq: u64,
+    },
+    ScrollAreas {
+        window: WindowId,
+        areas: Vec<ScrollArea>,
+    },
+    PointerConstraint {
+        window: WindowId,
+        kind: ConstraintKind,
+        region: Option<Rect>,
+    },
+    WarpPointer {
+        window: WindowId,
+        x: f64,
+        y: f64,
+    },
+    ShortcutsInhibited {
+        window: WindowId,
+        inhibit: bool,
+    },
+    Theme(Box<Theme>),
+    AccessibilitySettings(AccessibilitySettings),
+    ClipboardOffered {
+        selection: Selection,
+        types: Vec<String>,
+    },
+    ClipboardRequest {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
+    ClipboardContents {
+        request: u32,
+        data: Option<Bytes>,
+    },
+    FocusWindow {
+        window: WindowId,
+    },
+    DemandsAttention {
+        window: WindowId,
+    },
+    Layout {
+        record: LayoutRecord,
+        authority: bool,
+    },
+    ControlReply(ControlReply),
+}
+
+/// A window announced to a viewer (see `schema/vp.proto`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AddedWindow {
+    pub window: WindowId,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub role: WindowRole,
+    /// The window it belongs to (0: none).
+    pub parent: WindowId,
+    pub offset: Option<(f64, f64)>,
+    pub positioner: Option<Positioner>,
+    pub grab: bool,
+}
+
+// The layout record and the control channel are plain data: the generated
+// types (checked on decode).
+pub use w::LayoutRecord;
+pub use w::{
+    ControlReply, ControlRequest, FloatingWindow, LayoutNode, ListWindows, MoveWindow, PickColor, ResizeWindowCommand, Screenshot,
+    ScriptedInput, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply, control_request, layout_node,
+};
+
+fn selection(v: i32) -> Result<Selection, DecodeError> {
+    Selection::try_from(v).map_err(|_| DecodeError::Invalid("selection"))
+}
+
+fn rect(r: Option<Rect>, what: &'static str) -> Result<Rect, DecodeError> {
+    let r = required(r, what)?;
+    records::rect(&r)?;
+    Ok(r)
+}
+
+fn finite(v: f64) -> Result<f64, DecodeError> {
+    if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
+}
+
+fn present(data: Bytes, missing: bool) -> Option<Bytes> {
+    (!missing).then_some(data)
 }
 
 /// The host's id for an audio stream.
@@ -355,6 +488,26 @@ impl Message for ViewerMessage {
             Msg::A11yAction(a) => ViewerMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::ScreenReader(s) => ViewerMessage::ScreenReader { active: s.active },
             Msg::AudioPreference(p) => ViewerMessage::AudioPreference { always: p.always },
+            Msg::MenuChoice(m) => ViewerMessage::MenuChoice { window: m.window, menu: m.menu, item: m.item },
+            Msg::PopupPlaced(p) => ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")? },
+            Msg::ConstraintChanged(c) => ViewerMessage::ConstraintChanged { window: c.window, active: c.active },
+            Msg::KeyboardLayout(k) => ViewerMessage::KeyboardLayout(k),
+            Msg::ClipboardOffer(o) => ViewerMessage::ClipboardOffer { selection: selection(o.selection)?, types: o.types },
+            Msg::ClipboardData(d) => ViewerMessage::ClipboardData { request: d.request, data: present(d.data, d.missing) },
+            Msg::ClipboardRead(r) => {
+                ViewerMessage::ClipboardRead { request: r.request, selection: selection(r.selection)?, mime: r.r#type }
+            }
+            Msg::SetTheme(t) => ViewerMessage::SetTheme(Box::new(t)),
+            Msg::SetAccessibilitySettings(a) => ViewerMessage::SetAccessibilitySettings(a),
+            Msg::SetLayout(l) => {
+                records::layout(&l)?;
+                ViewerMessage::SetLayout(l)
+            }
+            Msg::ClaimLayout(_) => ViewerMessage::ClaimLayout,
+            Msg::Control(c) => {
+                records::control(&c)?;
+                ViewerMessage::Control(c)
+            }
         })
     }
 
@@ -387,6 +540,30 @@ impl ViewerMessage {
             }
             ViewerMessage::ScreenReader { active } => Msg::ScreenReader(w::ScreenReader { active: *active }),
             ViewerMessage::AudioPreference { always } => Msg::AudioPreference(w::AudioPreference { always: *always }),
+            ViewerMessage::MenuChoice { window, menu, item } => {
+                Msg::MenuChoice(w::MenuChoice { window: *window, menu: *menu, item: *item })
+            }
+            ViewerMessage::PopupPlaced { window, geometry } => {
+                Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry) })
+            }
+            ViewerMessage::ConstraintChanged { window, active } => {
+                Msg::ConstraintChanged(w::ConstraintChanged { window: *window, active: *active })
+            }
+            ViewerMessage::KeyboardLayout(k) => Msg::KeyboardLayout(k.clone()),
+            ViewerMessage::ClipboardOffer { selection, types } => {
+                Msg::ClipboardOffer(w::ClipboardOffer { selection: *selection as i32, types: types.clone() })
+            }
+            ViewerMessage::ClipboardData { request, data } => {
+                Msg::ClipboardData(w::ClipboardData { request: *request, data: data.clone().unwrap_or_default(), missing: data.is_none() })
+            }
+            ViewerMessage::ClipboardRead { request, selection, mime } => {
+                Msg::ClipboardRead(w::ClipboardRead { request: *request, selection: *selection as i32, r#type: mime.clone() })
+            }
+            ViewerMessage::SetTheme(t) => Msg::SetTheme((**t).clone()),
+            ViewerMessage::SetAccessibilitySettings(a) => Msg::SetAccessibilitySettings(*a),
+            ViewerMessage::SetLayout(l) => Msg::SetLayout(l.clone()),
+            ViewerMessage::ClaimLayout => Msg::ClaimLayout(w::ClaimLayout {}),
+            ViewerMessage::Control(c) => Msg::Control(c.clone()),
         };
         w::ViewerMessage { msg: Some(msg) }
     }
@@ -400,7 +577,28 @@ impl Message for HostMessage {
         use w::host_message::Msg;
         Ok(match required(w::HostMessage::decode(buf)?.msg, "host message")? {
             Msg::Welcome(m) => HostMessage::Welcome { version: m.version },
-            Msg::WindowAdded(a) => HostMessage::WindowAdded { window: a.window, title: a.title, width: a.width, height: a.height },
+            Msg::WindowAdded(a) => {
+                let role = WindowRole::try_from(a.role).map_err(|_| DecodeError::Invalid("window role"))?;
+                let offset = match (a.offset_x, a.offset_y) {
+                    (Some(x), Some(y)) => Some((finite(x)?, finite(y)?)),
+                    (None, None) => None,
+                    _ => return Err(DecodeError::Invalid("half an offset")),
+                };
+                if let Some(p) = &a.positioner {
+                    records::positioner(p)?;
+                }
+                HostMessage::WindowAdded(AddedWindow {
+                    window: a.window,
+                    title: a.title,
+                    width: a.width,
+                    height: a.height,
+                    role,
+                    parent: a.parent,
+                    offset,
+                    positioner: a.positioner,
+                    grab: a.grab,
+                })
+            }
             Msg::WindowRemoved(r) => HostMessage::WindowRemoved { window: r.window },
             Msg::WindowTitle(t) => HostMessage::WindowTitle { window: t.window, title: t.title },
             Msg::Frame(f) => HostMessage::Frame(Frame::from_wire(f)?),
@@ -417,6 +615,53 @@ impl Message for HostMessage {
             }),
             Msg::AudioEnd(e) => HostMessage::AudioEnd { stream: e.stream },
             Msg::AudioRouting(r) => HostMessage::AudioRouting { listening: r.listening },
+            Msg::WindowMenuBar(m) => {
+                let menu = m.menu.unwrap_or_default();
+                records::menu(&menu)?;
+                HostMessage::WindowMenuBar { window: m.window, menu }
+            }
+            Msg::ShowMenu(m) => {
+                let items = required(m.items, "menu items")?;
+                records::menu(&items)?;
+                HostMessage::ShowMenu {
+                    window: m.window,
+                    menu: m.menu,
+                    items,
+                    anchor: rect(m.anchor, "menu anchor")?,
+                    input_seq: m.input_seq,
+                }
+            }
+            Msg::TextField(t) => {
+                let field = t.field.unwrap_or_default();
+                records::text_field(&field)?;
+                HostMessage::TextField { window: t.window, field, input_seq: t.input_seq }
+            }
+            Msg::ScrollAreas(a) => {
+                records::scroll_areas(&a.areas)?;
+                HostMessage::ScrollAreas { window: a.window, areas: a.areas }
+            }
+            Msg::PointerConstraint(c) => HostMessage::PointerConstraint {
+                window: c.window,
+                kind: ConstraintKind::try_from(c.kind).map_err(|_| DecodeError::Invalid("constraint kind"))?,
+                region: c.region.map(|r| records::rect(&r).map(|()| r)).transpose()?,
+            },
+            Msg::WarpPointer(p) => HostMessage::WarpPointer { window: p.window, x: finite(p.x)?, y: finite(p.y)? },
+            Msg::ShortcutsInhibited(i) => HostMessage::ShortcutsInhibited { window: i.window, inhibit: i.inhibit },
+            Msg::Theme(t) => HostMessage::Theme(Box::new(t)),
+            Msg::AccessibilitySettings(a) => HostMessage::AccessibilitySettings(a),
+            Msg::ClipboardOffered(o) => HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: o.types },
+            Msg::ClipboardRequest(r) => {
+                HostMessage::ClipboardRequest { request: r.request, selection: selection(r.selection)?, mime: r.r#type }
+            }
+            Msg::ClipboardContents(c) => HostMessage::ClipboardContents { request: c.request, data: present(c.data, c.missing) },
+            Msg::FocusWindow(f) => HostMessage::FocusWindow { window: f.window },
+            Msg::DemandsAttention(a) => HostMessage::DemandsAttention { window: a.window },
+            Msg::Layout(l) => {
+                let record = l.record.unwrap_or_default();
+                records::layout(&record)?;
+                HostMessage::Layout { record, authority: l.authority }
+            }
+            Msg::ControlReply(r) => HostMessage::ControlReply(r),
         })
     }
 
@@ -438,9 +683,18 @@ impl HostMessage {
         use w::host_message::Msg;
         let msg = match self {
             HostMessage::Welcome { version } => Msg::Welcome(w::Welcome { version: *version }),
-            HostMessage::WindowAdded { window, title, width, height } => {
-                Msg::WindowAdded(w::WindowAdded { window: *window, title: title.clone(), width: *width, height: *height })
-            }
+            HostMessage::WindowAdded(a) => Msg::WindowAdded(w::WindowAdded {
+                window: a.window,
+                title: a.title.clone(),
+                width: a.width,
+                height: a.height,
+                role: a.role as i32,
+                parent: a.parent,
+                offset_x: a.offset.map(|o| o.0),
+                offset_y: a.offset.map(|o| o.1),
+                positioner: a.positioner,
+                grab: a.grab,
+            }),
             HostMessage::WindowRemoved { window } => Msg::WindowRemoved(w::WindowRemoved { window: *window }),
             HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
             HostMessage::Frame(f) => Msg::Frame(f.to_wire()),
@@ -457,6 +711,46 @@ impl HostMessage {
             }),
             HostMessage::AudioEnd { stream } => Msg::AudioEnd(w::AudioEnd { stream: *stream }),
             HostMessage::AudioRouting { listening } => Msg::AudioRouting(w::AudioRouting { listening: *listening }),
+            HostMessage::WindowMenuBar { window, menu } => {
+                Msg::WindowMenuBar(w::WindowMenuBar { window: *window, menu: Some(menu.clone()) })
+            }
+            HostMessage::ShowMenu { window, menu, items, anchor, input_seq } => Msg::ShowMenu(w::ShowMenu {
+                window: *window,
+                menu: *menu,
+                items: Some(items.clone()),
+                anchor: Some(*anchor),
+                input_seq: *input_seq,
+            }),
+            HostMessage::TextField { window, field, input_seq } => {
+                Msg::TextField(w::TextFieldChanged { window: *window, field: Some(field.clone()), input_seq: *input_seq })
+            }
+            HostMessage::ScrollAreas { window, areas } => Msg::ScrollAreas(w::WindowScrollAreas { window: *window, areas: areas.clone() }),
+            HostMessage::PointerConstraint { window, kind, region } => {
+                Msg::PointerConstraint(w::WindowConstraint { window: *window, kind: *kind as i32, region: *region })
+            }
+            HostMessage::WarpPointer { window, x, y } => Msg::WarpPointer(w::WarpPointer { window: *window, x: *x, y: *y }),
+            HostMessage::ShortcutsInhibited { window, inhibit } => {
+                Msg::ShortcutsInhibited(w::WindowShortcutsInhibited { window: *window, inhibit: *inhibit })
+            }
+            HostMessage::Theme(t) => Msg::Theme((**t).clone()),
+            HostMessage::AccessibilitySettings(a) => Msg::AccessibilitySettings(*a),
+            HostMessage::ClipboardOffered { selection, types } => {
+                Msg::ClipboardOffered(w::ClipboardOffered { selection: *selection as i32, types: types.clone() })
+            }
+            HostMessage::ClipboardRequest { request, selection, mime } => {
+                Msg::ClipboardRequest(w::ClipboardRequest { request: *request, selection: *selection as i32, r#type: mime.clone() })
+            }
+            HostMessage::ClipboardContents { request, data } => Msg::ClipboardContents(w::ClipboardContents {
+                request: *request,
+                data: data.clone().unwrap_or_default(),
+                missing: data.is_none(),
+            }),
+            HostMessage::FocusWindow { window } => Msg::FocusWindow(w::WindowFocus { window: *window }),
+            HostMessage::DemandsAttention { window } => Msg::DemandsAttention(w::WindowAttention { window: *window }),
+            HostMessage::Layout { record, authority } => {
+                Msg::Layout(w::LayoutChanged { record: Some(record.clone()), authority: *authority })
+            }
+            HostMessage::ControlReply(r) => Msg::ControlReply(r.clone()),
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -659,15 +953,37 @@ mod tests {
         round_trip(ViewerMessage::Input(Input {
             seq: 8,
             window: 3,
-            event: InputEvent::Key(Key { code: "KeyA".into(), key: "a".into(), pressed: true, repeat: false, modifiers: Modifiers(1) }),
+            event: InputEvent::Key(Key {
+                code: "KeyQ".into(),
+                key: "я".into(),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers(2),
+                shortcut_key: "q".into(),
+                composing: false,
+            }),
         }));
-        round_trip(ViewerMessage::Input(Input { seq: 9, window: 3, event: InputEvent::Text("é".into()) }));
+        round_trip(ViewerMessage::Input(Input { seq: 9, window: 3, event: InputEvent::Text(crate::common::TextEdit::commit(4, "é")) }));
+        let preedit = crate::common::TextEdit::Preedit {
+            revision: 5,
+            text: "にほん".into(),
+            cursor: 3,
+            segments: vec![crate::common::PreeditSegment { start: 0, end: 3, style: crate::common::PreeditStyle::Underline as i32 }],
+        };
+        round_trip(ViewerMessage::Input(Input { seq: 11, window: 3, event: InputEvent::Text(preedit) }));
+        round_trip(ViewerMessage::Input(Input { seq: 12, window: 3, event: InputEvent::PointerRelative { dx: -1.5, dy: 2.0 } }));
         round_trip(ViewerMessage::Input(Input { seq: 10, window: 3, event: InputEvent::PointerLeave }));
         round_trip(ViewerMessage::FrameAck { window: 3, seq: 9 });
         round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600 });
         round_trip(ViewerMessage::CloseWindow { window: 3 });
         round_trip(HostMessage::Welcome { version: crate::VERSION });
-        round_trip(HostMessage::WindowAdded { window: 3, title: "Paint".into(), width: 800, height: 600 });
+        round_trip(HostMessage::WindowAdded(AddedWindow {
+            window: 3,
+            title: "Paint".into(),
+            width: 800,
+            height: 600,
+            ..Default::default()
+        }));
         round_trip(HostMessage::WindowRemoved { window: 3 });
         round_trip(HostMessage::WindowTitle { window: 3, title: "x".into() });
         use crate::common::{A11yNodeChange, A11yProperty as P, A11yPropertyKind, A11yTextSelection};

@@ -355,6 +355,24 @@ impl Bridge {
                 warn!(window, "the host dropped this window's accessibility tree; sending it whole");
                 let _ = self.a11y.send(a11y::Request::Resync { window });
             }
+            // The bridge doesn't map these to Wayland yet (wl_data_device for
+            // the clipboard, xdg_popup configure for placed popups,
+            // xdg-activation, the session theme as settings portals): it
+            // offers nothing, so requests for its clipboard are answered empty.
+            ApEvent::ClipboardRequest { request, .. } => {
+                let _ = self.conn.clipboard_data(request, None);
+            }
+            ApEvent::Theme(_)
+            | ApEvent::AccessibilitySettings(_)
+            | ApEvent::KeyboardLayout(_)
+            | ApEvent::PopupConfigured { .. }
+            | ApEvent::MenuChosen { .. }
+            | ApEvent::MenuClosed { .. }
+            | ApEvent::PointerConstraintChanged { .. }
+            | ApEvent::ClipboardOffered { .. }
+            | ApEvent::ClipboardContents { .. }
+            | ApEvent::ActivationToken { .. }
+            | ApEvent::CapabilityResult { .. } => {}
             ApEvent::CloseRequested { window } => {
                 if let Some(w) = self.by_ap(window) {
                     w.toplevel.send_close();
@@ -401,8 +419,10 @@ impl Bridge {
         let pointer = self.seat.get_pointer().expect("the seat has a pointer");
         match event {
             InputEvent::Key(key) => {
-                // Apps repeat held keys themselves (the repeat info the seat sends).
-                if key.repeat {
+                // Apps repeat held keys themselves (the repeat info the seat
+                // sends); keys the viewer's input method used aren't forwarded
+                // (docs/design/keyboard-and-ime.md).
+                if key.repeat || key.composing {
                     return;
                 }
                 let Some(evdev) = pw_keymap::evdev_from_code(&key.code) else {
@@ -414,8 +434,9 @@ impl Bridge {
                 // XKB keycodes are evdev + 8.
                 keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, serial, time, |_, _, _| FilterResult::Forward);
             }
-            // Text input (zwp_text_input_v3) comes in a later slice; keys carry typing meanwhile.
-            InputEvent::Text(_) => {}
+            // Text input (zwp_text_input_v3) comes in a later slice; keys carry
+            // typing meanwhile. Relative motion needs pointer constraints.
+            InputEvent::Text(_) | InputEvent::PointerRelative { .. } => {}
             InputEvent::PointerMotion { x, y } => {
                 let location = (x + f64::from(origin.0), y + f64::from(origin.1));
                 // The topmost popup under the pointer, else the toplevel.

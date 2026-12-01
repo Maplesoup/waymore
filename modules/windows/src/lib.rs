@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use pw_frame::{BufferPool, Change, Pixels};
 use pw_proto::{
-    ap::{BufferId, Commit, LocalWindow, Source},
-    common::PixelFormat,
+    ap::{BufferId, Commit, LocalWindow, NewWindow, Source},
+    common::{ConstraintKind, Menu, PixelFormat, Positioner, Rect, ScrollArea, TextField, WindowRole},
     vp::WindowId,
 };
 
@@ -48,6 +48,22 @@ pub struct Window {
     pub width: u32,
     pub height: u32,
     pub picture: Option<Picture>,
+    pub role: WindowRole,
+    /// The window it belongs to (0: none).
+    pub parent: WindowId,
+    /// Where the app would like it relative to its parent (decision 16).
+    pub offset: Option<(f64, f64)>,
+    /// A popup's placement rules.
+    pub positioner: Option<Positioner>,
+    pub grab: bool,
+    /// What viewers show besides pixels: the menu bar, the focused text field
+    /// (with the input serial it reflects), scroll areas, a pointer
+    /// constraint, whether shortcuts go to it.
+    pub menu_bar: Menu,
+    pub text_field: Option<(TextField, u64)>,
+    pub scroll_areas: Vec<ScrollArea>,
+    pub constraint: (ConstraintKind, Option<Rect>),
+    pub inhibit_shortcuts: bool,
 }
 
 /// Why an app's request was refused (a protocol error by the app).
@@ -67,6 +83,8 @@ pub enum WindowError {
     NeedsFullRegion,
     #[error("shared pixels: {0}")]
     Shared(String),
+    #[error("window {0}'s parent {1} doesn't exist")]
+    UnknownParent(LocalWindow, LocalWindow),
 }
 
 /// Reads pixels apps left in shared buffers (outbound port on the frame path,
@@ -97,18 +115,56 @@ pub struct Windows {
 }
 
 impl Windows {
-    pub fn create(&mut self, app: AppId, local: LocalWindow, title: String, width: u32, height: u32) -> Result<WindowId, WindowError> {
+    pub fn create(&mut self, app: AppId, new: NewWindow) -> Result<WindowId, WindowError> {
+        let NewWindow { window: local, title, width, height, role, parent, offset, positioner, grab } = new;
         if self.index.contains_key(&(app, local)) {
             return Err(WindowError::DuplicateWindow(local));
         }
         if !valid_size(width, height) {
             return Err(WindowError::BadSize(width, height));
         }
+        let parent = match parent {
+            0 => 0,
+            p => *self.index.get(&(app, p)).ok_or(WindowError::UnknownParent(local, p))?,
+        };
         self.last_id += 1;
         let id = self.last_id;
         self.index.insert((app, local), id);
-        self.windows.insert(id, Window { id, app, local, title, width, height, picture: None });
+        self.windows.insert(
+            id,
+            Window {
+                id,
+                app,
+                local,
+                title,
+                width,
+                height,
+                picture: None,
+                role,
+                parent,
+                offset,
+                positioner,
+                grab,
+                menu_bar: Menu::default(),
+                text_field: None,
+                scroll_areas: Vec::new(),
+                constraint: (ConstraintKind::None, None),
+                inhibit_shortcuts: false,
+            },
+        );
         Ok(id)
+    }
+
+    /// Changes what viewers show besides the window's pixels.
+    pub fn update(&mut self, app: AppId, local: LocalWindow, change: impl FnOnce(&mut Window)) -> Result<WindowId, WindowError> {
+        let window = self.find_mut(app, local)?;
+        change(window);
+        Ok(window.id)
+    }
+
+    /// The host's id for an app's window.
+    pub fn id_of(&self, app: AppId, local: LocalWindow) -> Option<WindowId> {
+        self.index.get(&(app, local)).copied()
     }
 
     pub fn set_title(&mut self, app: AppId, local: LocalWindow, title: String) -> Result<WindowId, WindowError> {
@@ -218,10 +274,23 @@ impl Windows {
         Ok(window)
     }
 
-    pub fn destroy(&mut self, app: AppId, local: LocalWindow) -> Result<WindowId, WindowError> {
-        let id = self.index.remove(&(app, local)).ok_or(WindowError::UnknownWindow(local))?;
-        self.windows.remove(&id);
-        Ok(id)
+    /// Destroys a window and the windows belonging to it (its dialogs and
+    /// popups go with it); returns their ids, children first.
+    pub fn destroy(&mut self, app: AppId, local: LocalWindow) -> Result<Vec<WindowId>, WindowError> {
+        let id = *self.index.get(&(app, local)).ok_or(WindowError::UnknownWindow(local))?;
+        let mut gone = Vec::new();
+        let mut stack = vec![id];
+        while let Some(w) = stack.pop() {
+            gone.push(w);
+            stack.extend(self.windows.values().filter(|c| c.parent == w).map(|c| c.id));
+        }
+        gone.reverse();
+        for w in &gone {
+            if let Some(window) = self.windows.remove(w) {
+                self.index.remove(&(window.app, window.local));
+            }
+        }
+        Ok(gone)
     }
 
     /// Removes every window of an app that went away.
@@ -257,6 +326,10 @@ fn valid_size(width: u32, height: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn new(window: LocalWindow, title: impl Into<String>, width: u32, height: u32) -> NewWindow {
+        NewWindow { window, title: title.into(), width, height, ..Default::default() }
+    }
     use bytes::Bytes;
     use proptest::prelude::*;
     use pw_proto::ap::Region;
@@ -287,7 +360,7 @@ mod tests {
     #[test]
     fn commits_replace_only_their_regions() {
         let mut windows = Windows::default();
-        let id = windows.create(APP, 1, "Paint".into(), 4, 40).unwrap();
+        let id = windows.create(APP, new(1, "Paint", 4, 40)).unwrap();
         assert_eq!(
             windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(1, 1, 1, 1, 9)])),
             Err(WindowError::NeedsFullRegion)
@@ -305,9 +378,9 @@ mod tests {
     #[test]
     fn bad_requests_are_refused() {
         let mut windows = Windows::default();
-        windows.create(APP, 1, String::new(), 4, 4).unwrap();
-        assert_eq!(windows.create(APP, 1, String::new(), 4, 4), Err(WindowError::DuplicateWindow(1)));
-        assert_eq!(windows.create(APP, 2, String::new(), 0, 4), Err(WindowError::BadSize(0, 4)));
+        windows.create(APP, new(1, String::new(), 4, 4)).unwrap();
+        assert_eq!(windows.create(APP, new(1, String::new(), 4, 4)), Err(WindowError::DuplicateWindow(1)));
+        assert_eq!(windows.create(APP, new(2, String::new(), 0, 4)), Err(WindowError::BadSize(0, 4)));
         assert_eq!(
             windows.commit(APP, &mut NoSharedMemory, &commit(4, 4, vec![region(3, 0, 2, 1, 0)])),
             Err(WindowError::RegionOutOfBounds(4, 4))
@@ -329,7 +402,7 @@ mod tests {
     #[test]
     fn shared_pixels_are_read_in_place() {
         let mut windows = Windows::default();
-        let id = windows.create(APP, 1, String::new(), 4, 40).unwrap();
+        let id = windows.create(APP, new(1, String::new(), 4, 40)).unwrap();
         // The app's buffer: 4x40 pixels with a 32-byte stride (padding after each row).
         let buffer: Vec<u8> = (0..40 * 32).map(|i| (i / 32) as u8).collect();
         let mut shared = Buffers(BTreeMap::from([(7, buffer)]));
@@ -356,7 +429,7 @@ mod tests {
     #[test]
     fn steady_commits_reuse_band_buffers() {
         let mut windows = Windows::default();
-        windows.create(APP, 1, String::new(), 64, 64).unwrap();
+        windows.create(APP, new(1, String::new(), 64, 64)).unwrap();
         windows.commit(APP, &mut NoSharedMemory, &commit(64, 64, vec![region(0, 0, 64, 64, 0)])).unwrap();
         for v in 1..50 {
             windows.commit(APP, &mut NoSharedMemory, &commit(64, 64, vec![region(0, 0, 64, 64, v)])).unwrap();
@@ -374,7 +447,7 @@ mod tests {
         ) {
             let (w, h) = (20u32, 50u32);
             let mut windows = Windows::default();
-            let id = windows.create(APP, 1, String::new(), w, h).unwrap();
+            let id = windows.create(APP, new(1, String::new(), w, h)).unwrap();
             let mut reference = vec![0u8; (w * h * 4) as usize];
             windows.commit(APP, &mut NoSharedMemory, &commit(w, h, vec![region(0, 0, w, h, 0)])).unwrap();
             for (x, y, rw, rh, v, from_shared) in ops {
@@ -397,5 +470,28 @@ mod tests {
             }
             prop_assert_eq!(windows.get(id).unwrap().picture.as_ref().unwrap().pixels.to_packed(), reference);
         }
+    }
+
+    #[test]
+    fn children_need_a_parent_and_go_with_it() {
+        let mut windows = Windows::default();
+        let main = windows.create(APP, new(1, "main", 4, 4)).unwrap();
+        let dialog = NewWindow {
+            window: 2,
+            width: 4,
+            height: 4,
+            role: WindowRole::Dialog,
+            parent: 1,
+            offset: Some((5.0, 6.0)),
+            ..Default::default()
+        };
+        let d = windows.create(APP, dialog).unwrap();
+        assert_eq!(windows.get(d).unwrap().parent, main);
+        let orphan = NewWindow { window: 3, width: 4, height: 4, parent: 9, ..Default::default() };
+        assert_eq!(windows.create(APP, orphan), Err(WindowError::UnknownParent(3, 9)));
+        let popup = NewWindow { window: 4, width: 4, height: 4, role: WindowRole::Popup, parent: 2, ..Default::default() };
+        let p = windows.create(APP, popup).unwrap();
+        assert_eq!(windows.destroy(APP, 1).unwrap(), vec![p, d, main], "children first");
+        assert_eq!(windows.iter().count(), 0);
     }
 }

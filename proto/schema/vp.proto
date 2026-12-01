@@ -21,7 +21,189 @@ message ViewerMessage {
         A11yActionRequest a11y_action = 6;
     ScreenReader screen_reader = 7;
     AudioPreference audio_preference = 8;
+    MenuChoice menu_choice = 9;
+    PopupPlaced popup_placed = 10;
+    ConstraintChanged constraint_changed = 11;
+    common.v0.KeyboardLayout keyboard_layout = 12;
+    ClipboardOffer clipboard_offer = 13;
+    ClipboardData clipboard_data = 14;
+    ClipboardRead clipboard_read = 15;
+    common.v0.Theme set_theme = 16;
+    common.v0.AccessibilitySettings set_accessibility_settings = 17;
+    LayoutRecord set_layout = 18;
+    ClaimLayout claim_layout = 19;
+    ControlRequest control = 20;
   }
+}
+
+// --- Menus, popups and pointer constraints (decisions 16, 26) ---
+
+// The user chose an item of a menu the host showed (0: dismissed).
+message MenuChoice {
+  uint64 window = 1;
+  uint32 menu = 2;
+  uint32 item = 3;
+}
+
+// Where this viewer put a popup, in its parent's logical pixels.
+message PopupPlaced {
+  uint64 window = 1;
+  common.v0.Rect geometry = 2;
+}
+
+// This viewer engaged or released a window's pointer constraint (the
+// escape combination always releases it).
+message ConstraintChanged {
+  uint64 window = 1;
+  bool active = 2;
+}
+
+// --- The clipboard (decision 27): the session's selection synced to the
+// driving viewer's device, both ways ---
+
+// The device's clipboard changed: these types can be read from this viewer.
+message ClipboardOffer {
+  common.v0.Selection selection = 1;
+  repeated string types = 2;
+}
+
+// The answer to a ClipboardRequest.
+message ClipboardData {
+  uint32 request = 1;
+  bytes data = 2;
+  bool missing = 3;
+}
+
+// The device wants to paste the session's selection in this type.
+message ClipboardRead {
+  uint32 request = 1;
+  common.v0.Selection selection = 2;
+  string type = 3;
+}
+
+// --- The session layout record (decision 11) ---
+
+// Workspaces, window membership, a tile tree with relative splits, floating
+// geometry and focus. The host stores it and doesn't composite; one viewer
+// at a time is its authority and writes it (SetLayout); the others mirror it.
+message LayoutRecord {
+  repeated Workspace workspaces = 1;
+  uint32 active_workspace = 2;
+  uint64 focus = 3;
+}
+
+message Workspace {
+  uint32 id = 1;
+  string name = 2;
+  LayoutNode tiles = 3;
+  repeated FloatingWindow floating = 4;
+}
+
+// A tile: a window, or a split of tiles.
+message LayoutNode {
+  oneof node {
+    uint64 window = 1;
+    Split split = 2;
+  }
+}
+
+// Children side by side (or stacked when `vertical`), with relative sizes.
+message Split {
+  bool vertical = 1;
+  repeated double sizes = 2;
+  repeated LayoutNode children = 3;
+}
+
+message FloatingWindow {
+  uint64 window = 1;
+  common.v0.Rect rect = 2;
+}
+
+// Asks to become the layout authority (the host grants it if no other
+// viewer holds it, or the holder left).
+message ClaimLayout {}
+
+// --- The control channel (decision 15): the same commands on every host,
+// with hostctl on top ---
+
+message ControlRequest {
+  uint64 id = 1;
+  oneof command {
+    ListWindows list_windows = 2;
+    WindowCommand focus = 3;
+    WindowCommand close = 4;
+    WindowCommand force_quit = 5;
+    MoveWindow move = 6;
+    ResizeWindowCommand resize = 7;
+    uint32 switch_workspace = 8;
+    WindowCommand screenshot = 9;
+    PickColor pick_color = 10;
+    ScriptedInput input = 11;
+  }
+}
+
+message ListWindows {}
+
+message WindowCommand {
+  uint64 window = 1;
+}
+
+message MoveWindow {
+  uint64 window = 1;
+  double x = 2;
+  double y = 3;
+}
+
+message ResizeWindowCommand {
+  uint64 window = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+message PickColor {
+  uint64 window = 1;
+  uint32 x = 2;
+  uint32 y = 3;
+}
+
+// Input injected into a window (needs the input-injection capability).
+message ScriptedInput {
+  uint64 window = 1;
+  common.v0.InputEvent event = 2;
+}
+
+message ControlReply {
+  uint64 id = 1;
+  oneof result {
+    // Done.
+    bool ok = 2;
+    string error = 3;
+    WindowList windows = 4;
+    Screenshot screenshot = 5;
+    // 0xRRGGBBAA.
+    uint32 color = 6;
+  }
+}
+
+message WindowList {
+  repeated WindowInfo windows = 1;
+}
+
+message WindowInfo {
+  uint64 window = 1;
+  string title = 2;
+  string app_id = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  common.v0.WindowRole role = 6;
+  uint64 parent = 7;
+}
+
+message Screenshot {
+  uint32 width = 1;
+  uint32 height = 2;
+  common.v0.PixelFormat format = 3;
+  bytes pixels = 4;
 }
 
 // Viewer -> host as an unreliable datagram. Input goes on the control stream
@@ -101,7 +283,106 @@ message HostMessage {
     AudioStart audio_start = 7;
     AudioEnd audio_end = 8;
     AudioRouting audio_routing = 9;
+    WindowMenuBar window_menu_bar = 10;
+    ShowMenu show_menu = 11;
+    TextFieldChanged text_field = 12;
+    WindowScrollAreas scroll_areas = 13;
+    WindowConstraint pointer_constraint = 14;
+    WarpPointer warp_pointer = 15;
+    WindowShortcutsInhibited shortcuts_inhibited = 16;
+    common.v0.Theme theme = 17;
+    common.v0.AccessibilitySettings accessibility_settings = 18;
+    ClipboardOffered clipboard_offered = 19;
+    ClipboardRequest clipboard_request = 20;
+    ClipboardContents clipboard_contents = 21;
+    WindowFocus focus_window = 22;
+    WindowAttention demands_attention = 23;
+    LayoutChanged layout = 24;
+    ControlReply control_reply = 25;
   }
+}
+
+// A window's menu bar as data (empty: none).
+message WindowMenuBar {
+  uint64 window = 1;
+  common.v0.Menu menu = 2;
+}
+
+// Show this menu natively at `anchor`; answer with MenuChoice. Goes to the
+// driving viewer (the one whose input `input_seq` names).
+message ShowMenu {
+  uint64 window = 1;
+  uint32 menu = 2;
+  common.v0.Menu items = 3;
+  common.v0.Rect anchor = 4;
+  uint64 input_seq = 5;
+}
+
+// The focused text field of a window and its caret, for the driving
+// viewer's input method and predictive echo (decisions 21 and 23).
+message TextFieldChanged {
+  uint64 window = 1;
+  common.v0.TextField field = 2;
+  uint64 input_seq = 3;
+}
+
+message WindowScrollAreas {
+  uint64 window = 1;
+  repeated common.v0.ScrollArea areas = 2;
+}
+
+// Engage this constraint while the window has focus (NONE: release).
+message WindowConstraint {
+  uint64 window = 1;
+  common.v0.ConstraintKind kind = 2;
+  common.v0.Rect region = 3;
+}
+
+message WarpPointer {
+  uint64 window = 1;
+  double x = 2;
+  double y = 3;
+}
+
+message WindowShortcutsInhibited {
+  uint64 window = 1;
+  bool inhibit = 2;
+}
+
+// The session's selection changed (sensitive types are never offered).
+message ClipboardOffered {
+  common.v0.Selection selection = 1;
+  repeated string types = 2;
+}
+
+// The host wants a type this viewer's device offered.
+message ClipboardRequest {
+  uint32 request = 1;
+  common.v0.Selection selection = 2;
+  string type = 3;
+}
+
+// The answer to this viewer's ClipboardRead.
+message ClipboardContents {
+  uint32 request = 1;
+  bytes data = 2;
+  bool missing = 3;
+}
+
+// Focus this window (an app activated it with a valid token).
+message WindowFocus {
+  uint64 window = 1;
+}
+
+// This window wants attention (flash or badge it; don't focus it).
+message WindowAttention {
+  uint64 window = 1;
+}
+
+// The session layout, and whether this viewer is its authority.
+message LayoutChanged {
+  LayoutRecord record = 1;
+  bool authority = 2;
 }
 
 // --- Audio (decision 20) ---
@@ -230,6 +511,16 @@ message WindowAdded {
   // Logical size.
   uint32 width = 3;
   uint32 height = 4;
+  common.v0.WindowRole role = 5;
+  // The window it belongs to (0: none).
+  uint64 parent = 6;
+  // Where the app would like it relative to its parent (decision 16).
+  optional double offset_x = 7;
+  optional double offset_y = 8;
+  // A popup's placement rules: resolve them against this screen and say
+  // where it went (PopupPlaced).
+  common.v0.Positioner positioner = 9;
+  bool grab = 10;
 }
 
 message WindowRemoved {

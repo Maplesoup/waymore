@@ -1,0 +1,16 @@
+[package]
+name = "pw-clipboard"
+description = "The session's clipboard broker (decision 27): selections copied eagerly so they outlive their app, read by apps and the driving viewer's device, sensitive types kept in. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

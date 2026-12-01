@@ -47,3 +47,16 @@ Measured with the slice 1 frame and input messages (`Frame` with a 3-zone, 5-run
 | Unknown fields are skipped silently, which could hide a peer speaking a newer minor version | The version check in `Hello`; the conformance suite checks that hosts send no unknown fields |
 | Generated Rust types are awkward for cores | Cores use the hand-written idiomatic types; conversions live in one crate with round-trip tests |
 | Varint decoding costs more than fixed layouts | Measured at 231 ns a frame; revisit only if a profile shows it |
+
+## Records are the generated types (2026-12-01, draft 6)
+
+Message envelopes (`AppMessage`, `HostMessage`, `ViewerMessage`) stay hand-written idiomatic enums, decoded with their checks. The larger plain-data records the v0 additions carry are the prost-generated types themselves, re-exported from `pw_proto::common` and `pw_proto::vp`: the theme and accessibility settings, menus and positioners, scroll areas, the text field and caret, the keyboard layout table, the layout record and the control channel's requests and replies. Each is checked on decode where a module core relies on it (`pw_proto::records`):
+- rectangles finite and non-negative;
+- menu item ids unique and non-zero;
+- surrounding text within 1,024 scalar values a side, none for sensitive fields;
+- positioners with a size;
+- splits with a positive size per child;
+- unique workspace ids;
+- scripted input that is a valid input event.
+
+Writing an idiomatic twin of each would double the code for no extra safety. Enum fields stay `i32` in these records, read through prost's accessors.

@@ -65,7 +65,7 @@ fn viewer_port_contract(h: &mut dyn ViewerPortHarness) {
     let viewer = h.viewer();
     let control = vec![
         vp::HostMessage::Welcome { version: VERSION },
-        vp::HostMessage::WindowAdded { window: 1, title: "T".into(), width: 2, height: 1 },
+        vp::HostMessage::WindowAdded(pw_proto::vp::AddedWindow { window: 1, title: "T".into(), width: 2, height: 1, ..Default::default() }),
         vp::HostMessage::WindowTitle { window: 1, title: "U".into() },
     ];
     let frame = vp::HostMessage::Frame(vp::Frame {

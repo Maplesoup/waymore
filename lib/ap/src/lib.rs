@@ -57,8 +57,12 @@ use pw_proto::{
     common::PixelFormat,
 };
 pub use pw_proto::{
-    ap::{AUDIO_RATES, AudioStream, BufferId, LocalWindow as Window, Region, Source},
-    common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers},
+    ap::{AUDIO_RATES, AudioStream, BufferId, LocalWindow as Window, NewWindow, Region, Source},
+    common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
+    common::{
+        AccessibilitySettings, Capability, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, Rect as LogicalRect,
+        ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
+    },
 };
 
 /// How long [`Connection::connect`] waits for the host's Welcome.
@@ -80,22 +84,92 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// A viewer resized the window: draw at this logical size and scale.
-    Configure { window: Window, width: u32, height: u32, scale: f64 },
+    Configure {
+        window: Window,
+        width: u32,
+        height: u32,
+        scale: f64,
+    },
     /// The window's latest commit was taken: a good time to draw the next.
-    FrameDone { window: Window },
+    FrameDone {
+        window: Window,
+    },
     /// Input for the window. Report the last serial applied in each commit.
-    Input { window: Window, serial: u64, event: InputEvent },
+    Input {
+        window: Window,
+        serial: u64,
+        event: InputEvent,
+    },
     /// A viewer asked to close the window.
-    CloseRequested { window: Window },
+    CloseRequested {
+        window: Window,
+    },
     /// The host copied the shared pixels of the window's oldest commit that
     /// named any; that memory may change again.
-    CommitCopied { window: Window },
+    CommitCopied {
+        window: Window,
+    },
     /// A viewer's assistive technology asked a node of the window's
     /// accessibility tree to act.
-    A11yAction { window: Window, action: A11yAction },
+    A11yAction {
+        window: Window,
+        action: A11yAction,
+    },
     /// The window's accessibility tree didn't hang together and the host
     /// dropped it: send it whole (an update with reset).
-    A11yResync { window: Window },
+    A11yResync {
+        window: Window,
+    },
+    /// The session's theme: after connecting, and on every change.
+    Theme(Box<Theme>),
+    /// The session's accessibility settings: after connecting, and on change.
+    AccessibilitySettings(AccessibilitySettings),
+    /// The driving viewer's keyboard layout (empty: unknown).
+    KeyboardLayout(KeyboardLayout),
+    /// Where the viewer put a popup, in its parent's logical pixels.
+    PopupConfigured {
+        window: Window,
+        geometry: LogicalRect,
+    },
+    MenuChosen {
+        window: Window,
+        menu: u32,
+        item: u32,
+    },
+    MenuClosed {
+        window: Window,
+        menu: u32,
+    },
+    PointerConstraintChanged {
+        window: Window,
+        active: bool,
+    },
+    /// The session's selection changed: these types can be read.
+    ClipboardOffered {
+        selection: Selection,
+        types: Vec<String>,
+    },
+    /// The host's clipboard broker wants a type this app offered: answer
+    /// with [`Connection::clipboard_data`].
+    ClipboardRequest {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
+    /// The answer to [`Connection::clipboard_read`] (None: no such type).
+    ClipboardContents {
+        request: u32,
+        data: Option<Vec<u8>>,
+    },
+    /// The answer to [`Connection::request_activation_token`].
+    ActivationToken {
+        request: u32,
+        token: Option<String>,
+    },
+    CapabilityResult {
+        capability: Capability,
+        granted: bool,
+    },
     /// The host went away.
     Disconnected,
 }
@@ -188,10 +262,102 @@ impl Connection {
 
     /// Opens a window of the given logical size; draw it with [`Connection::commit`].
     pub fn create_window(&mut self, title: &str, width: u32, height: u32) -> Result<Window, Error> {
+        self.create(NewWindow { title: title.to_string(), width, height, ..Default::default() })
+    }
+
+    /// Opens a window as described (a dialog or utility with a parent and an
+    /// offset from it, a popup with a positioner); `window` is filled in.
+    pub fn create(&mut self, mut new: NewWindow) -> Result<Window, Error> {
         self.last_window += 1;
-        let window = self.last_window;
-        self.send(&AppMessage::CreateWindow { window, title: title.to_string(), width, height })?;
+        new.window = self.last_window;
+        let window = new.window;
+        self.send(&AppMessage::CreateWindow(new))?;
         Ok(window)
+    }
+
+    /// Opens a dialog belonging to `parent`, `offset` from it if given.
+    pub fn create_dialog(
+        &mut self,
+        parent: Window,
+        title: &str,
+        width: u32,
+        height: u32,
+        offset: Option<(f64, f64)>,
+    ) -> Result<Window, Error> {
+        self.create(NewWindow { title: title.to_string(), width, height, role: WindowRole::Dialog, parent, offset, ..Default::default() })
+    }
+
+    /// Opens a popup the viewer places by `positioner` (it says where with
+    /// [`Event::PopupConfigured`]); `grab` takes input until dismissed.
+    pub fn create_popup(&mut self, parent: Window, positioner: Positioner, grab: bool) -> Result<Window, Error> {
+        let (width, height) = (positioner.width.ceil() as u32, positioner.height.ceil() as u32);
+        self.create(NewWindow { width, height, role: WindowRole::Popup, parent, positioner: Some(positioner), grab, ..Default::default() })
+    }
+
+    /// The window's menu bar, as data (empty: none).
+    pub fn set_menu_bar(&mut self, window: Window, menu: Menu) -> Result<(), Error> {
+        self.send(&AppMessage::SetMenuBar { window, menu })
+    }
+
+    /// Shows `items` natively at `anchor`; the answer comes as
+    /// [`Event::MenuChosen`] or [`Event::MenuClosed`] with `menu`.
+    pub fn show_menu(&mut self, window: Window, menu: u32, items: Menu, anchor: LogicalRect, input_serial: u64) -> Result<(), Error> {
+        self.send(&AppMessage::ShowMenu { window, menu, items, anchor, input_serial })
+    }
+
+    /// The window's focused text field and caret (`enabled` false: none).
+    pub fn set_text_field(&mut self, window: Window, field: TextField, input_serial: u64) -> Result<(), Error> {
+        self.send(&AppMessage::SetTextField { window, field, input_serial })
+    }
+
+    pub fn set_scroll_areas(&mut self, window: Window, areas: Vec<ScrollArea>) -> Result<(), Error> {
+        self.send(&AppMessage::SetScrollAreas { window, areas })
+    }
+
+    pub fn constrain_pointer(&mut self, window: Window, kind: ConstraintKind, region: Option<LogicalRect>) -> Result<(), Error> {
+        self.send(&AppMessage::PointerConstraint { window, kind, region })
+    }
+
+    pub fn warp_pointer(&mut self, window: Window, x: f64, y: f64) -> Result<(), Error> {
+        self.send(&AppMessage::WarpPointer { window, x, y })
+    }
+
+    pub fn inhibit_shortcuts(&mut self, window: Window, inhibit: bool) -> Result<(), Error> {
+        self.send(&AppMessage::InhibitShortcuts { window, inhibit })
+    }
+
+    /// Copies: offers these types for the selection (the host takes a copy).
+    pub fn clipboard_offer(&mut self, selection: Selection, types: Vec<String>, sensitive: bool) -> Result<(), Error> {
+        self.send(&AppMessage::ClipboardOffer { selection, types, sensitive })
+    }
+
+    /// Answers [`Event::ClipboardRequest`] (None: can't give that type).
+    pub fn clipboard_data(&mut self, request: u32, data: Option<Vec<u8>>) -> Result<(), Error> {
+        self.send(&AppMessage::ClipboardData { request, data: data.map(bytes::Bytes::from) })
+    }
+
+    /// Pastes: asks for the session's selection in `mime`
+    /// ([`Event::ClipboardContents`] answers with `request`).
+    pub fn clipboard_read(&mut self, request: u32, selection: Selection, mime: &str) -> Result<(), Error> {
+        self.send(&AppMessage::ClipboardRead { request, selection, mime: mime.to_string() })
+    }
+
+    pub fn request_activation_token(&mut self, request: u32, input_serial: u64) -> Result<(), Error> {
+        self.send(&AppMessage::RequestActivationToken { request, input_serial })
+    }
+
+    /// Asks for focus with a token (without a valid one the window is only
+    /// marked as wanting attention).
+    pub fn activate(&mut self, window: Window, token: &str) -> Result<(), Error> {
+        self.send(&AppMessage::Activate { window, token: token.to_string() })
+    }
+
+    pub fn request_attention(&mut self, window: Window) -> Result<(), Error> {
+        self.send(&AppMessage::RequestAttention { window })
+    }
+
+    pub fn request_capability(&mut self, capability: Capability, reason: &str) -> Result<(), Error> {
+        self.send(&AppMessage::RequestCapability { capability, reason: reason.to_string() })
     }
 
     pub fn set_title(&mut self, window: Window, title: &str) -> Result<(), Error> {
@@ -435,6 +601,20 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: i
                 ap::HostMessage::CommitCopied { window } => Event::CommitCopied { window },
                 ap::HostMessage::A11yAction { window, action } => Event::A11yAction { window, action },
                 ap::HostMessage::A11yResync { window } => Event::A11yResync { window },
+                ap::HostMessage::Theme(t) => Event::Theme(t),
+                ap::HostMessage::AccessibilitySettings(s) => Event::AccessibilitySettings(s),
+                ap::HostMessage::KeyboardLayout(k) => Event::KeyboardLayout(k),
+                ap::HostMessage::PopupConfigured { window, geometry } => Event::PopupConfigured { window, geometry },
+                ap::HostMessage::MenuChosen { window, menu, item } => Event::MenuChosen { window, menu, item },
+                ap::HostMessage::MenuClosed { window, menu } => Event::MenuClosed { window, menu },
+                ap::HostMessage::PointerConstraintChanged { window, active } => Event::PointerConstraintChanged { window, active },
+                ap::HostMessage::ClipboardOffered { selection, types } => Event::ClipboardOffered { selection, types },
+                ap::HostMessage::ClipboardRequest { request, selection, mime } => Event::ClipboardRequest { request, selection, mime },
+                ap::HostMessage::ClipboardContents { request, data } => {
+                    Event::ClipboardContents { request, data: data.map(|d| d.to_vec()) }
+                }
+                ap::HostMessage::ActivationToken { request, token } => Event::ActivationToken { request, token },
+                ap::HostMessage::CapabilityResult { capability, granted } => Event::CapabilityResult { capability, granted },
             };
             on_event(event);
         }

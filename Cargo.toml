@@ -14,6 +14,7 @@ members = [
     "modules/input",
     "modules/encode",
     "modules/transport",
+    "modules/clipboard",
     "modules/session",
     "modules/session/shell",
     "adapters/ap-socket",
@@ -77,6 +78,7 @@ pw-windows = { path = "modules/windows" }
 pw-input = { path = "modules/input" }
 pw-encode = { path = "modules/encode" }
 pw-transport = { path = "modules/transport" }
+pw-clipboard = { path = "modules/clipboard" }
 pw-session = { path = "modules/session" }
 pw-session-shell = { path = "modules/session/shell" }
 pw-ap-socket = { path = "adapters/ap-socket" }

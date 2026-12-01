@@ -10,6 +10,9 @@
 
 pub mod ap;
 pub mod common;
+pub mod records;
+#[cfg(test)]
+mod tests_v0;
 pub mod vp;
 mod wire;
 
@@ -19,8 +22,12 @@ use bytes::{Buf, Bytes, BytesMut};
 /// `common` are versioned together; drafts of v0 count from 1 (0 means unset).
 /// Draft 2 added shared buffers to AP, draft 3 a first cut of accessibility
 /// trees, and draft 4 property-level tree changes, text runs, resync and
-/// screen-reader subscription, and draft 5 audio streams.
-pub const VERSION: u32 = 5;
+/// screen-reader subscription, draft 5 audio streams, and draft 6 the rest
+/// of v0: child windows and popups, menus as data, the text field and caret,
+/// scroll areas, pointer constraints, keys with shortcut keys and input-method
+/// text, the theme and accessibility settings, the clipboard, activation
+/// tokens, capabilities, the layout record, the control channel, alpha.
+pub const VERSION: u32 = 6;
 
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.

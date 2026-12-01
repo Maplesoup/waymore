@@ -2,29 +2,46 @@
 
 use crate::{DecodeError, required, wire::common::v0 as w};
 
+// Records that are plain data are the generated types themselves (checked
+// on decode where it matters; docs/design/schema-format.md).
+pub use w::{
+    AccessibilitySettings, ColorFilter, Font, KeyLevels, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, PreeditSegment,
+    PreeditStyle, Rect, ScrollArea, ScrollMode, TextCaret, TextField, TextPurpose, Theme, ThemeColors, ThemeShape, WindowRole,
+};
+pub use w::{Capability, ConstraintKind, Selection};
+
 /// How a picture's bytes are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
     /// Blue, green, red, unused: 4 bytes a pixel, rows packed top to bottom.
     Bgrx8888,
+    /// As BGRX with the fourth byte alpha, colours premultiplied by it.
+    Bgra8888Premultiplied,
 }
 
 impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
-            PixelFormat::Bgrx8888 => 4,
+            PixelFormat::Bgrx8888 | PixelFormat::Bgra8888Premultiplied => 4,
         }
+    }
+
+    /// The wire value (for records that carry the generated type).
+    pub fn to_wire_value(self) -> i32 {
+        self.to_wire()
     }
 
     pub(crate) fn to_wire(self) -> i32 {
         match self {
             PixelFormat::Bgrx8888 => w::PixelFormat::Bgrx8888 as i32,
+            PixelFormat::Bgra8888Premultiplied => w::PixelFormat::Bgra8888Premultiplied as i32,
         }
     }
 
     pub(crate) fn from_wire(v: i32) -> Result<Self, DecodeError> {
         match w::PixelFormat::try_from(v) {
             Ok(w::PixelFormat::Bgrx8888) => Ok(PixelFormat::Bgrx8888),
+            Ok(w::PixelFormat::Bgra8888Premultiplied) => Ok(PixelFormat::Bgra8888Premultiplied),
             _ => Err(DecodeError::Invalid("pixel format")),
         }
     }
@@ -46,7 +63,7 @@ impl Modifiers {
 }
 
 /// A physical key; text comes separately as [`InputEvent::Text`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Key {
     /// W3C `KeyboardEvent.code`, e.g. "KeyA".
     pub code: String,
@@ -55,6 +72,31 @@ pub struct Key {
     pub pressed: bool,
     pub repeat: bool,
     pub modifiers: Modifiers,
+    /// The same key in the user's Latin layout, for shortcuts.
+    pub shortcut_key: String,
+    /// The viewer's input method used it: take no text from it.
+    pub composing: bool,
+}
+
+/// Text from the viewer's input method, made against the focused field's
+/// revision; offsets count Unicode scalar values (decision 23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextEdit {
+    Commit { revision: u64, text: String, delete_before: u32, delete_after: u32 },
+    Preedit { revision: u64, text: String, cursor: u32, segments: Vec<PreeditSegment> },
+}
+
+impl TextEdit {
+    /// A plain commit of `text` at the caret.
+    pub fn commit(revision: u64, text: impl Into<String>) -> Self {
+        TextEdit::Commit { revision, text: text.into(), delete_before: 0, delete_after: 0 }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            TextEdit::Commit { revision, .. } | TextEdit::Preedit { revision, .. } => *revision,
+        }
+    }
 }
 
 /// One input event aimed at a window; coordinates in logical pixels.
@@ -76,12 +118,18 @@ pub enum InputEvent {
         dy: f64,
     },
     Key(Key),
-    /// Text the viewer's input method committed.
-    Text(String),
+    /// Text from the viewer's input method.
+    Text(TextEdit),
+    /// Unaccelerated movement (while the pointer is locked, or when asked for).
+    PointerRelative {
+        dx: f64,
+        dy: f64,
+    },
 }
 
 impl InputEvent {
-    pub(crate) fn to_wire(&self) -> w::InputEvent {
+    /// As the generated type.
+    pub fn to_wire(&self) -> w::InputEvent {
         use w::input_event::Event;
         let event = match self {
             InputEvent::PointerMotion { x, y } => Event::PointerMotion(w::PointerMotion { x: *x, y: *y }),
@@ -94,13 +142,34 @@ impl InputEvent {
                 pressed: k.pressed,
                 repeat: k.repeat,
                 modifiers: k.modifiers.0,
+                shortcut_key: k.shortcut_key.clone(),
+                composing: k.composing,
             }),
-            InputEvent::Text(text) => Event::Text(w::Text { text: text.clone() }),
+            InputEvent::Text(edit) => Event::Text(match edit {
+                TextEdit::Commit { revision, text, delete_before, delete_after } => w::TextEdit {
+                    revision: *revision,
+                    edit: Some(w::text_edit::Edit::Commit(w::TextCommit {
+                        text: text.clone(),
+                        delete_before: *delete_before,
+                        delete_after: *delete_after,
+                    })),
+                },
+                TextEdit::Preedit { revision, text, cursor, segments } => w::TextEdit {
+                    revision: *revision,
+                    edit: Some(w::text_edit::Edit::Preedit(w::TextPreedit {
+                        text: text.clone(),
+                        cursor: *cursor,
+                        segments: segments.clone(),
+                    })),
+                },
+            }),
+            InputEvent::PointerRelative { dx, dy } => Event::PointerRelative(w::PointerRelative { dx: *dx, dy: *dy }),
         };
         w::InputEvent { event: Some(event) }
     }
 
-    pub(crate) fn from_wire(e: Option<w::InputEvent>) -> Result<Self, DecodeError> {
+    /// From the generated type, checked (scripted input carries that type).
+    pub fn from_wire(e: Option<w::InputEvent>) -> Result<Self, DecodeError> {
         use w::input_event::Event;
         Ok(match required(required(e, "input event")?.event, "input event")? {
             Event::PointerMotion(m) => InputEvent::PointerMotion { x: finite(m.x)?, y: finite(m.y)? },
@@ -111,9 +180,29 @@ impl InputEvent {
                 if k.code.is_empty() {
                     return Err(DecodeError::Missing("key code"));
                 }
-                InputEvent::Key(Key { code: k.code, key: k.key, pressed: k.pressed, repeat: k.repeat, modifiers: Modifiers(k.modifiers) })
+                InputEvent::Key(Key {
+                    code: k.code,
+                    key: k.key,
+                    pressed: k.pressed,
+                    repeat: k.repeat,
+                    modifiers: Modifiers(k.modifiers),
+                    shortcut_key: k.shortcut_key,
+                    composing: k.composing,
+                })
             }
-            Event::Text(t) => InputEvent::Text(t.text),
+            Event::Text(t) => InputEvent::Text(match required(t.edit, "text edit")? {
+                w::text_edit::Edit::Commit(c) => {
+                    TextEdit::Commit { revision: t.revision, text: c.text, delete_before: c.delete_before, delete_after: c.delete_after }
+                }
+                w::text_edit::Edit::Preedit(p) => {
+                    let len = p.text.chars().count() as u32;
+                    if p.cursor > len || p.segments.iter().any(|s| s.start > s.end || s.end > len) {
+                        return Err(DecodeError::Invalid("preedit offsets"));
+                    }
+                    TextEdit::Preedit { revision: t.revision, text: p.text, cursor: p.cursor, segments: p.segments }
+                }
+            }),
+            Event::PointerRelative(r) => InputEvent::PointerRelative { dx: finite(r.dx)?, dy: finite(r.dy)? },
         })
     }
 }

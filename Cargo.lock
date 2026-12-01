@@ -2694,6 +2694,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-clipboard"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "proptest",
+]
+
+[[package]]
 name = "pw-codec-ffmpeg"
 version = "0.0.0"
 dependencies = [
@@ -2845,11 +2853,13 @@ dependencies = [
  "proptest",
  "pw-a11y",
  "pw-audio",
+ "pw-clipboard",
  "pw-encode",
  "pw-frame",
  "pw-input",
  "pw-proto",
  "pw-windows",
+ "xxhash-rust",
 ]
 
 [[package]]

@@ -47,6 +47,7 @@ where
                 let msg = msg.ok_or(ShellError::Disconnected)?;
                 let effects = tokio::task::block_in_place(|| viewer.handle(msg))?;
                 for effect in effects {
+                    let effect_name = std::mem::discriminant(&effect);
                     match effect {
                         Effect::Send(msg) => send(msg)?,
                         Effect::Welcomed => tracing::info!("attached"),
@@ -59,6 +60,19 @@ where
                         Effect::AudioEnded(stream) => speaker.stream_ended(stream),
                         Effect::AudioRouting { listening } => speaker.listening(listening),
                         Effect::AudioPacket(packet) => speaker.packet(packet),
+                        Effect::WindowChanged(id) => if let Some(w) = viewer.window(id) { presenter.window_changed(w) },
+                        Effect::ShowMenu { window, menu, items, anchor } => match viewer.window(window) {
+                            Some(w) => presenter.show_menu(w, menu, &items, anchor),
+                            None => send(viewer.menu_choice(window, menu, 0))?,
+                        },
+                        Effect::WarpPointer { window, x, y } => if let Some(w) = viewer.window(window) { presenter.warp_pointer(w, x, y) },
+                        Effect::FocusWindow(id) => if let Some(w) = viewer.window(id) { presenter.focus(w) },
+                        Effect::DemandsAttention(id) => if let Some(w) = viewer.window(id) { presenter.demand_attention(w) },
+                        Effect::ThemeChanged | Effect::SettingsChanged | Effect::LayoutChanged => tracing::debug!(?effect_name, "session record changed"),
+                        // No device clipboard adapter yet: nothing offered, requests answered empty.
+                        Effect::ClipboardRequest { request, .. } => send(viewer.clipboard_data(request, None))?,
+                        Effect::ClipboardOffered { .. } | Effect::ClipboardContents { .. } => {}
+                        Effect::ControlReply(reply) => tracing::info!(?reply, "control reply"),
                     }
                 }
             }
@@ -76,6 +90,9 @@ where
                     UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
                                         UiEvent::ScreenReader { active } => viewer.screen_reader(active),
                     UiEvent::AudioPreference { always } => viewer.audio_preference(always),
+                    UiEvent::MenuChoice { window, menu, item } => viewer.menu_choice(window, menu, item),
+                    UiEvent::PopupPlaced { window, geometry } => viewer.popup_placed(window, geometry),
+                    UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
                 })?;
             }
         }

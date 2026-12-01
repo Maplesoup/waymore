@@ -1,0 +1,230 @@
+//! Round trips and refusals for the v0 additions (decisions 8, 11, 12, 15,
+//! 16, 18, 21-23, 26-28).
+
+use bytes::Bytes;
+
+use crate::{
+    DecodeError, Message, ap,
+    common::{
+        AccessibilitySettings, Capability, ConstraintKind, InputEvent, KeyLevels, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner,
+        Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, Theme, ThemeColors, WindowRole,
+    },
+    vp,
+};
+
+fn rt<M: Message + PartialEq + std::fmt::Debug>(m: M) {
+    assert_eq!(M::decode(Bytes::from(m.encode())).unwrap(), m);
+}
+
+fn rect() -> Rect {
+    Rect { x: 1.0, y: 2.0, width: 30.0, height: 20.0 }
+}
+
+fn menu() -> Menu {
+    let sub = Menu { items: vec![MenuItem { id: 3, label: "Recent".into(), ..Default::default() }] };
+    Menu {
+        items: vec![
+            MenuItem { id: 1, label: "Open".into(), accelerator: "Ctrl+O".into(), ..Default::default() },
+            MenuItem { id: 0, kind: MenuItemKind::Separator as i32, ..Default::default() },
+            MenuItem { id: 2, label: "Recent".into(), kind: MenuItemKind::Submenu as i32, submenu: Some(sub), ..Default::default() },
+        ],
+    }
+}
+
+fn field() -> TextField {
+    TextField {
+        enabled: true,
+        caret: Some(TextCaret { rect: Some(rect()), font: "Inter".into(), font_size: 13.0, color: 0x202020ff, ..Default::default() }),
+        before: "hello ".into(),
+        after: "world".into(),
+        selection_anchor: -6,
+        revision: 4,
+        ..Default::default()
+    }
+}
+
+fn positioner() -> Positioner {
+    Positioner { anchor: Some(rect()), anchor_edge: 2, gravity: 2, width: 200.0, height: 300.0, adjust: 0b1111, ..Default::default() }
+}
+
+#[test]
+fn every_app_message_round_trips() {
+    let new = ap::NewWindow {
+        window: 2,
+        title: "Find".into(),
+        width: 300,
+        height: 120,
+        role: WindowRole::Dialog,
+        parent: 1,
+        offset: Some((40.0, 30.0)),
+        ..Default::default()
+    };
+    let popup =
+        ap::NewWindow { window: 3, role: WindowRole::Popup, parent: 1, positioner: Some(positioner()), grab: true, ..Default::default() };
+    for m in [
+        ap::AppMessage::CreateWindow(new),
+        ap::AppMessage::CreateWindow(popup),
+        ap::AppMessage::SetMenuBar { window: 1, menu: menu() },
+        ap::AppMessage::ShowMenu { window: 1, menu: 7, items: menu(), anchor: rect(), input_serial: 9 },
+        ap::AppMessage::SetTextField { window: 1, field: field(), input_serial: 9 },
+        ap::AppMessage::SetScrollAreas {
+            window: 1,
+            areas: vec![ScrollArea {
+                id: 1,
+                rect: Some(rect()),
+                mode: ScrollMode::Beyond as i32,
+                position: 10.0,
+                range: 900.0,
+                page: 20.0,
+            }],
+        },
+        ap::AppMessage::PointerConstraint { window: 1, kind: ConstraintKind::Lock, region: None },
+        ap::AppMessage::WarpPointer { window: 1, x: 3.0, y: 4.0 },
+        ap::AppMessage::InhibitShortcuts { window: 1, inhibit: true },
+        ap::AppMessage::ClipboardOffer { selection: Selection::Primary, types: vec!["text/plain".into()], sensitive: true },
+        ap::AppMessage::ClipboardData { request: 3, data: Some(Bytes::from_static(b"hi")) },
+        ap::AppMessage::ClipboardData { request: 4, data: None },
+        ap::AppMessage::ClipboardRead { request: 5, selection: Selection::Clipboard, mime: "image/png".into() },
+        ap::AppMessage::RequestActivationToken { request: 1, input_serial: 9 },
+        ap::AppMessage::Activate { window: 1, token: "t".into() },
+        ap::AppMessage::RequestAttention { window: 1 },
+        ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "share".into() },
+    ] {
+        rt(m);
+    }
+    for m in [
+        ap::HostMessage::Theme(Box::new(Theme {
+            dark: true,
+            colors: Some(ThemeColors { accent: 0x3388ffff, ..Default::default() }),
+            ..Default::default()
+        })),
+        ap::HostMessage::AccessibilitySettings(AccessibilitySettings { sticky_keys: true, magnifier: 2.0, ..Default::default() }),
+        ap::HostMessage::KeyboardLayout(KeyboardLayout {
+            keys: vec![KeyLevels { code: "KeyQ".into(), levels: vec!["a".into(), "A".into()], dead: vec![false, false] }],
+        }),
+        ap::HostMessage::PopupConfigured { window: 3, geometry: rect() },
+        ap::HostMessage::MenuChosen { window: 1, menu: 7, item: 2 },
+        ap::HostMessage::MenuClosed { window: 1, menu: 7 },
+        ap::HostMessage::PointerConstraintChanged { window: 1, active: false },
+        ap::HostMessage::ClipboardOffered { selection: Selection::Clipboard, types: vec!["text/plain".into()] },
+        ap::HostMessage::ClipboardRequest { request: 3, selection: Selection::Clipboard, mime: "text/plain".into() },
+        ap::HostMessage::ClipboardContents { request: 5, data: None },
+        ap::HostMessage::ActivationToken { request: 1, token: Some("t".into()) },
+        ap::HostMessage::ActivationToken { request: 2, token: None },
+        ap::HostMessage::CapabilityResult { capability: Capability::Notify, granted: false },
+    ] {
+        rt(m);
+    }
+}
+
+#[test]
+fn every_viewer_protocol_addition_round_trips() {
+    let layout = vp::LayoutRecord {
+        workspaces: vec![vp::Workspace {
+            id: 1,
+            name: "1".into(),
+            tiles: Some(vp::LayoutNode {
+                node: Some(vp::layout_node::Node::Split(vp::Split {
+                    vertical: false,
+                    sizes: vec![0.6, 0.4],
+                    children: vec![
+                        vp::LayoutNode { node: Some(vp::layout_node::Node::Window(1)) },
+                        vp::LayoutNode { node: Some(vp::layout_node::Node::Window(2)) },
+                    ],
+                })),
+            }),
+            floating: vec![vp::FloatingWindow { window: 3, rect: Some(rect()) }],
+        }],
+        active_workspace: 1,
+        focus: 2,
+    };
+    let control = vp::ControlRequest {
+        id: 1,
+        command: Some(vp::control_request::Command::Input(vp::ScriptedInput {
+            window: 1,
+            event: Some(InputEvent::PointerMotion { x: 1.0, y: 2.0 }.to_wire()),
+        })),
+    };
+    for m in [
+        vp::ViewerMessage::MenuChoice { window: 1, menu: 7, item: 0 },
+        vp::ViewerMessage::PopupPlaced { window: 3, geometry: rect() },
+        vp::ViewerMessage::ConstraintChanged { window: 1, active: true },
+        vp::ViewerMessage::KeyboardLayout(KeyboardLayout::default()),
+        vp::ViewerMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into()] },
+        vp::ViewerMessage::ClipboardData { request: 1, data: Some(Bytes::from_static(b"x")) },
+        vp::ViewerMessage::ClipboardRead { request: 2, selection: Selection::Primary, mime: "text/plain".into() },
+        vp::ViewerMessage::SetTheme(Box::new(Theme { dark: true, ..Default::default() })),
+        vp::ViewerMessage::SetAccessibilitySettings(AccessibilitySettings::default()),
+        vp::ViewerMessage::SetLayout(layout.clone()),
+        vp::ViewerMessage::ClaimLayout,
+        vp::ViewerMessage::Control(control),
+    ] {
+        rt(m);
+    }
+    let added = vp::AddedWindow {
+        window: 4,
+        title: "menu".into(),
+        width: 200,
+        height: 300,
+        role: WindowRole::Popup,
+        parent: 1,
+        positioner: Some(positioner()),
+        grab: true,
+        ..Default::default()
+    };
+    for m in [
+        vp::HostMessage::WindowAdded(added),
+        vp::HostMessage::WindowMenuBar { window: 1, menu: menu() },
+        vp::HostMessage::ShowMenu { window: 1, menu: 7, items: menu(), anchor: rect(), input_seq: 3 },
+        vp::HostMessage::TextField { window: 1, field: field(), input_seq: 3 },
+        vp::HostMessage::ScrollAreas { window: 1, areas: vec![] },
+        vp::HostMessage::PointerConstraint { window: 1, kind: ConstraintKind::Confine, region: Some(rect()) },
+        vp::HostMessage::WarpPointer { window: 1, x: 1.0, y: 1.0 },
+        vp::HostMessage::ShortcutsInhibited { window: 1, inhibit: false },
+        vp::HostMessage::Theme(Box::default()),
+        vp::HostMessage::AccessibilitySettings(AccessibilitySettings::default()),
+        vp::HostMessage::ClipboardOffered { selection: Selection::Clipboard, types: vec![] },
+        vp::HostMessage::ClipboardRequest { request: 1, selection: Selection::Clipboard, mime: "text/plain".into() },
+        vp::HostMessage::ClipboardContents { request: 2, data: Some(Bytes::from_static(b"y")) },
+        vp::HostMessage::FocusWindow { window: 1 },
+        vp::HostMessage::DemandsAttention { window: 1 },
+        vp::HostMessage::Layout { record: layout, authority: true },
+        vp::HostMessage::ControlReply(vp::ControlReply { id: 1, result: Some(vp::control_reply::Result::Ok(true)) }),
+    ] {
+        rt(m);
+    }
+}
+
+fn app(msg: crate::wire::ap::v0::app_message::Msg) -> Result<ap::AppMessage, DecodeError> {
+    use prost::Message as _;
+    ap::AppMessage::decode(crate::wire::ap::v0::AppMessage { msg: Some(msg) }.encode_to_vec().into())
+}
+
+#[test]
+fn malformed_records_are_refused() {
+    use crate::wire::ap::v0 as w;
+    // A popup without a positioner.
+    let popup = w::CreateWindow { window: 2, parent: 1, role: WindowRole::Popup as i32, ..Default::default() };
+    assert!(app(w::app_message::Msg::CreateWindow(popup)).is_err());
+    // Duplicate menu item ids.
+    let dup = Menu { items: vec![MenuItem { id: 1, ..Default::default() }, MenuItem { id: 1, ..Default::default() }] };
+    assert!(app(w::app_message::Msg::SetMenuBar(w::SetMenuBar { window: 1, menu: Some(dup) })).is_err());
+    // A sensitive field that leaks its text.
+    let leak = TextField { enabled: true, hints: 1, before: "hunter2".into(), ..Default::default() };
+    assert!(app(w::app_message::Msg::SetTextField(w::SetTextField { window: 1, field: Some(leak), input_serial: 0 })).is_err());
+    // A selection outside the surrounding text.
+    let outside = TextField { enabled: true, before: "ab".into(), selection_anchor: -3, ..Default::default() };
+    assert!(app(w::app_message::Msg::SetTextField(w::SetTextField { window: 1, field: Some(outside), input_serial: 0 })).is_err());
+    // A split whose sizes don't match its children.
+    let bad = vp::LayoutRecord {
+        workspaces: vec![vp::Workspace {
+            id: 1,
+            tiles: Some(vp::LayoutNode { node: Some(vp::layout_node::Node::Split(vp::Split { sizes: vec![1.0], ..Default::default() })) }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(crate::records::layout(&bad).is_err());
+    // A capability that isn't one.
+    assert!(app(w::app_message::Msg::RequestCapability(w::RequestCapability { capability: 0, reason: String::new() })).is_err());
+}

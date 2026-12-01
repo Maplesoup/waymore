@@ -26,7 +26,10 @@ pub use pw_a11y::{Tree as A11yTree, TreeError};
 use pw_frame::{Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, video};
 use pw_proto::{
     VERSION,
-    common::{A11yAction, A11yUpdate, InputEvent},
+    common::{
+        A11yAction, A11yUpdate, AccessibilitySettings, ConstraintKind, InputEvent, KeyboardLayout, Menu, Positioner, Rect, ScrollArea,
+        Selection, TextField, Theme, WindowRole,
+    },
     vp::{self, AudioStreamId, HostDatagram, HostMessage, Update, ViewerMessage, WindowId},
 };
 
@@ -46,6 +49,44 @@ pub struct RemoteWindow {
     /// The window's accessibility tree, which the platform's screen reader
     /// queries locally (decision 18).
     pub a11y: A11yTree,
+    /// What it is and where it goes (decisions 16 and 26): its role, the
+    /// window it belongs to, an offset from it, a popup's placement rules.
+    pub role: WindowRole,
+    pub parent: WindowId,
+    pub offset: Option<(f64, f64)>,
+    pub positioner: Option<Positioner>,
+    pub grab: bool,
+    /// What it shows besides pixels: its menu bar as data, its focused text
+    /// field and caret (on the driving viewer, with the input it reflects),
+    /// its scroll areas, a pointer constraint, whether shortcuts go to it.
+    pub menu_bar: Menu,
+    pub text_field: Option<(TextField, u64)>,
+    pub scroll_areas: Vec<ScrollArea>,
+    pub constraint: (ConstraintKind, Option<Rect>),
+    pub inhibit_shortcuts: bool,
+}
+
+impl RemoteWindow {
+    fn new(a: vp::AddedWindow) -> Self {
+        Self {
+            id: a.window,
+            title: a.title,
+            width: a.width,
+            height: a.height,
+            picture: None,
+            a11y: A11yTree::default(),
+            role: a.role,
+            parent: a.parent,
+            offset: a.offset,
+            positioner: a.positioner,
+            grab: a.grab,
+            menu_bar: Menu::default(),
+            text_field: None,
+            scroll_areas: Vec::new(),
+            constraint: (ConstraintKind::None, None),
+            inhibit_shortcuts: false,
+        }
+    }
 }
 
 /// A decoded picture: packed BGRX, `width`×`height` buffer pixels at `scale`.
@@ -88,6 +129,45 @@ pub enum Effect {
     },
     /// A packet to play.
     AudioPacket(vp::AudioPacket),
+    /// A window's menu bar, text field, scroll areas, constraint or shortcut
+    /// inhibit changed (read them from [`RemoteWindow`]).
+    WindowChanged(WindowId),
+    /// Show this menu natively at `anchor`; answer with [`Viewer::menu_choice`].
+    ShowMenu {
+        window: WindowId,
+        menu: u32,
+        items: Menu,
+        anchor: Rect,
+    },
+    WarpPointer {
+        window: WindowId,
+        x: f64,
+        y: f64,
+    },
+    /// Focus this window (an app activated it with a valid token).
+    FocusWindow(WindowId),
+    /// Flash or badge this window; don't focus it.
+    DemandsAttention(WindowId),
+    /// The theme, accessibility settings or layout record changed.
+    ThemeChanged,
+    SettingsChanged,
+    LayoutChanged,
+    /// The session's selection changed (copy it to the device's clipboard).
+    ClipboardOffered {
+        selection: Selection,
+        types: Vec<String>,
+    },
+    /// The host wants a type the device offered: answer with [`Viewer::clipboard_data`].
+    ClipboardRequest {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
+    ClipboardContents {
+        request: u32,
+        data: Option<bytes::Bytes>,
+    },
+    ControlReply(vp::ControlReply),
 }
 
 /// The host broke the protocol; the connection can't continue.
@@ -137,6 +217,22 @@ pub enum UiEvent {
     AudioPreference {
         always: bool,
     },
+    /// The user chose an item of a menu the host showed (0: dismissed it).
+    MenuChoice {
+        window: WindowId,
+        menu: u32,
+        item: u32,
+    },
+    /// Where the platform put a popup, in its parent's logical pixels.
+    PopupPlaced {
+        window: WindowId,
+        geometry: Rect,
+    },
+    /// The platform engaged or released a window's pointer constraint.
+    ConstraintChanged {
+        window: WindowId,
+        active: bool,
+    },
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -149,6 +245,15 @@ pub trait Presenter {
     fn present(&mut self, window: &RemoteWindow);
     /// The window's accessibility tree changed by `update` (valid: the core checked it).
     fn accessibility_changed(&mut self, window: &RemoteWindow, update: &A11yUpdate);
+    /// The window's menu bar, text field, scroll areas, constraint or
+    /// shortcut inhibit changed.
+    fn window_changed(&mut self, _window: &RemoteWindow) {}
+    /// Show a menu natively; the platform answers through
+    /// [`UiEvent::MenuChoice`].
+    fn show_menu(&mut self, _window: &RemoteWindow, _menu: u32, _items: &Menu, _anchor: Rect) {}
+    fn warp_pointer(&mut self, _window: &RemoteWindow, _x: f64, _y: f64) {}
+    fn focus(&mut self, _window: &RemoteWindow) {}
+    fn demand_attention(&mut self, _window: &RemoteWindow) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -221,6 +326,9 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     last_input: u64,
     streams: BTreeMap<AudioStreamId, vp::AudioStart>,
     listening: bool,
+    theme: Theme,
+    settings: AccessibilitySettings,
+    layout: (vp::LayoutRecord, bool),
     decompressor: D,
     scratch: Vec<u8>,
     /// A delta's decompressed rows.
@@ -315,6 +423,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             last_input: 0,
             streams: BTreeMap::new(),
             listening: false,
+            theme: Theme::default(),
+            settings: AccessibilitySettings::default(),
+            layout: (vp::LayoutRecord::default(), false),
             decompressor,
             scratch: Vec::new(),
             xor: Vec::new(),
@@ -351,9 +462,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         }
         match msg {
             HostMessage::Welcome { .. } => {}
-            HostMessage::WindowAdded { window, title, width, height } => {
+            HostMessage::WindowAdded(added) => {
+                let window = added.window;
                 self.max_announced = self.max_announced.max(window);
-                self.windows.insert(window, RemoteWindow { id: window, title, width, height, picture: None, a11y: A11yTree::default() });
+                self.windows.insert(window, RemoteWindow::new(added));
                 out.push(Effect::WindowAdded(window));
                 for frame in self.early.remove(&window).unwrap_or_default() {
                     self.frame(frame, &mut out)?;
@@ -392,6 +504,38 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.listening = listening;
                 out.push(Effect::AudioRouting { listening });
             }
+            HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, &mut out),
+            HostMessage::TextField { window, field, input_seq } => {
+                let field = field.enabled.then_some((field, input_seq));
+                self.change(window, |w| w.text_field = field, &mut out);
+            }
+            HostMessage::ScrollAreas { window, areas } => self.change(window, |w| w.scroll_areas = areas, &mut out),
+            HostMessage::PointerConstraint { window, kind, region } => self.change(window, |w| w.constraint = (kind, region), &mut out),
+            HostMessage::ShortcutsInhibited { window, inhibit } => self.change(window, |w| w.inhibit_shortcuts = inhibit, &mut out),
+            HostMessage::ShowMenu { window, menu, items, anchor, .. } => {
+                if self.windows.contains_key(&window) {
+                    out.push(Effect::ShowMenu { window, menu, items, anchor });
+                }
+            }
+            HostMessage::WarpPointer { window, x, y } => out.push(Effect::WarpPointer { window, x, y }),
+            HostMessage::FocusWindow { window } => out.push(Effect::FocusWindow(window)),
+            HostMessage::DemandsAttention { window } => out.push(Effect::DemandsAttention(window)),
+            HostMessage::Theme(theme) => {
+                self.theme = *theme;
+                out.push(Effect::ThemeChanged);
+            }
+            HostMessage::AccessibilitySettings(settings) => {
+                self.settings = settings;
+                out.push(Effect::SettingsChanged);
+            }
+            HostMessage::Layout { record, authority } => {
+                self.layout = (record, authority);
+                out.push(Effect::LayoutChanged);
+            }
+            HostMessage::ClipboardOffered { selection, types } => out.push(Effect::ClipboardOffered { selection, types }),
+            HostMessage::ClipboardRequest { request, selection, mime } => out.push(Effect::ClipboardRequest { request, selection, mime }),
+            HostMessage::ClipboardContents { request, data } => out.push(Effect::ClipboardContents { request, data }),
+            HostMessage::ControlReply(reply) => out.push(Effect::ControlReply(reply)),
             HostMessage::Frame(frame) => {
                 if self.windows.contains_key(&frame.window) {
                     self.frame(frame, &mut out)?;
@@ -432,6 +576,85 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// Ask to play audio even when not driving (or stop asking).
     pub fn audio_preference(&self, always: bool) -> ViewerMessage {
         ViewerMessage::AudioPreference { always }
+    }
+
+    /// Applies a change to a window the host announced.
+    fn change(&mut self, window: WindowId, f: impl FnOnce(&mut RemoteWindow), out: &mut Vec<Effect>) {
+        if let Some(w) = self.windows.get_mut(&window) {
+            f(w);
+            out.push(Effect::WindowChanged(window));
+        }
+    }
+
+    /// The session's theme.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// The session's accessibility settings (the SDK's aids follow them).
+    pub fn accessibility_settings(&self) -> &AccessibilitySettings {
+        &self.settings
+    }
+
+    /// The session layout record, and whether this viewer is its authority.
+    pub fn layout(&self) -> (&vp::LayoutRecord, bool) {
+        (&self.layout.0, self.layout.1)
+    }
+
+    /// The user chose `item` of a menu the host showed (0: dismissed it).
+    pub fn menu_choice(&self, window: WindowId, menu: u32, item: u32) -> ViewerMessage {
+        ViewerMessage::MenuChoice { window, menu, item }
+    }
+
+    /// Where this viewer put a popup, in its parent's logical pixels.
+    pub fn popup_placed(&self, window: WindowId, geometry: Rect) -> ViewerMessage {
+        ViewerMessage::PopupPlaced { window, geometry }
+    }
+
+    /// The pointer constraint was engaged or released (the escape combination).
+    pub fn constraint_changed(&self, window: WindowId, active: bool) -> ViewerMessage {
+        ViewerMessage::ConstraintChanged { window, active }
+    }
+
+    pub fn keyboard_layout(&self, layout: KeyboardLayout) -> ViewerMessage {
+        ViewerMessage::KeyboardLayout(layout)
+    }
+
+    /// The device's clipboard changed.
+    pub fn clipboard_offer(&self, selection: Selection, types: Vec<String>) -> ViewerMessage {
+        ViewerMessage::ClipboardOffer { selection, types }
+    }
+
+    /// Answers [`Effect::ClipboardRequest`].
+    pub fn clipboard_data(&self, request: u32, data: Option<bytes::Bytes>) -> ViewerMessage {
+        ViewerMessage::ClipboardData { request, data }
+    }
+
+    /// The device pastes the session's selection.
+    pub fn clipboard_read(&self, request: u32, selection: Selection, mime: String) -> ViewerMessage {
+        ViewerMessage::ClipboardRead { request, selection, mime }
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> ViewerMessage {
+        ViewerMessage::SetTheme(Box::new(theme))
+    }
+
+    pub fn set_accessibility_settings(&self, settings: AccessibilitySettings) -> ViewerMessage {
+        ViewerMessage::SetAccessibilitySettings(settings)
+    }
+
+    /// Asks to be the layout's authority.
+    pub fn claim_layout(&self) -> ViewerMessage {
+        ViewerMessage::ClaimLayout
+    }
+
+    /// The authority's new layout.
+    pub fn set_layout(&self, record: vp::LayoutRecord) -> ViewerMessage {
+        ViewerMessage::SetLayout(record)
+    }
+
+    pub fn control(&self, request: vp::ControlRequest) -> ViewerMessage {
+        ViewerMessage::Control(request)
     }
 
     /// Numbers an input event for the host.
@@ -619,7 +842,8 @@ mod tests {
         let mut enc = WindowEncoder::default();
         let mut v = Viewer::with_video(Uncompressed, FakeVideo);
         v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
-        v.handle(HostMessage::WindowAdded { window: 7, title: "t".into(), width: 4, height: 40 }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, title: "t".into(), width: 4, height: 40, ..Default::default() }))
+            .unwrap();
         let mut seq = 0;
         let mut send = |v: &mut Viewer<Uncompressed, FakeVideo>, update: Update| {
             seq += 1;
@@ -681,7 +905,9 @@ mod tests {
         let mut v = welcomed();
         let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]) };
         assert_eq!(v.handle(frame(1, key)), Ok(vec![]));
-        let out = v.handle(HostMessage::WindowAdded { window: 7, title: "T".into(), width: 1, height: 2 }).unwrap();
+        let out = v
+            .handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, title: "T".into(), width: 1, height: 2, ..Default::default() }))
+            .unwrap();
         assert_eq!(out, [Effect::WindowAdded(7), Effect::Send(ViewerMessage::FrameAck { window: 7, seq: 1 }), Effect::Present(7)]);
         // A delta that moves row 1 up into row 0 and changes row 1.
         let delta = Update::Delta(Delta {
@@ -700,14 +926,23 @@ mod tests {
         let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 8]) };
         assert_eq!(v.handle(frame(1, key)), Ok(vec![]));
         v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
-        let out = v.handle(HostMessage::WindowAdded { window: 7, title: String::new(), width: 1, height: 2 }).unwrap();
+        let out = v
+            .handle(HostMessage::WindowAdded(vp::AddedWindow {
+                window: 7,
+                title: String::new(),
+                width: 1,
+                height: 2,
+                ..Default::default()
+            }))
+            .unwrap();
         assert!(out.contains(&Effect::Present(7)));
     }
 
     #[test]
     fn frames_of_removed_windows_are_dropped() {
         let mut v = welcomed();
-        v.handle(HostMessage::WindowAdded { window: 7, title: String::new(), width: 1, height: 2 }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, title: String::new(), width: 1, height: 2, ..Default::default() }))
+            .unwrap();
         v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
         for seq in 1..=MAX_EARLY_FRAMES as u64 + 1 {
             let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 8]) };
@@ -720,7 +955,8 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::WindowRemoved { window: 1 }), Err(ViewerError::NotWelcomed));
         let mut v = welcomed();
-        v.handle(HostMessage::WindowAdded { window: 7, title: String::new(), width: 1, height: 2 }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, title: String::new(), width: 1, height: 2, ..Default::default() }))
+            .unwrap();
         let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 8]) };
         assert!(matches!(v.handle(frame(2, key.clone())), Err(ViewerError::OutOfOrder { got: 2, expected: 1, .. })));
         let short = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 7]) };
@@ -730,7 +966,8 @@ mod tests {
     #[test]
     fn pictures_are_changed_in_place_or_built_into_a_spare() {
         let mut v = welcomed();
-        v.handle(HostMessage::WindowAdded { window: 7, title: String::new(), width: 1, height: 2 }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, title: String::new(), width: 1, height: 2, ..Default::default() }))
+            .unwrap();
         let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1; 8]) };
         v.handle(frame(1, key)).unwrap();
         let first = v.window(7).unwrap().picture.as_ref().unwrap().pixels.as_ptr();
@@ -767,7 +1004,7 @@ mod tests {
     fn input_is_numbered_in_order() {
         let mut v = welcomed();
         let a = v.input(1, InputEvent::PointerLeave);
-        let b = v.input(2, InputEvent::Text("x".into()));
+        let b = v.input(2, InputEvent::Text(pw_proto::common::TextEdit::commit(0, "x")));
         assert!(matches!((a, b), (ViewerMessage::Input(a), ViewerMessage::Input(b)) if (a.seq, b.seq) == (1, 2)));
     }
 }

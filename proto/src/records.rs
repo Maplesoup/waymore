@@ -1,0 +1,136 @@
+//! Checks on the plain-data records (the generated types re-exported in
+//! [`crate::common`]): what a decoder refuses so module cores can trust them.
+
+use crate::{
+    DecodeError,
+    common::{Menu, Positioner, Rect, ScrollArea, TextField},
+};
+
+/// Most scalar values of surrounding text each side of the caret.
+pub const MAX_SURROUNDING: usize = 1_024;
+/// Most items in a menu, all submenus counted.
+pub const MAX_MENU_ITEMS: usize = 4_096;
+/// Most scroll areas a window declares.
+pub const MAX_SCROLL_AREAS: usize = 256;
+
+fn finite(v: f64) -> Result<f64, DecodeError> {
+    if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
+}
+
+pub fn rect(r: &Rect) -> Result<(), DecodeError> {
+    for v in [r.x, r.y, r.width, r.height] {
+        finite(v)?;
+    }
+    if r.width < 0.0 || r.height < 0.0 {
+        return Err(DecodeError::Invalid("negative rectangle"));
+    }
+    Ok(())
+}
+
+/// Item ids unique (0 isn't one) across the menu and its submenus.
+pub fn menu(m: &Menu) -> Result<(), DecodeError> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut stack = vec![m];
+    while let Some(m) = stack.pop() {
+        for item in &m.items {
+            if item.id == 0 && item.kind() != crate::common::MenuItemKind::Separator || item.id != 0 && !ids.insert(item.id) {
+                return Err(DecodeError::Invalid("menu item ids"));
+            }
+            if ids.len() > MAX_MENU_ITEMS {
+                return Err(DecodeError::Invalid("menu too large"));
+            }
+            stack.extend(item.submenu.as_ref());
+        }
+    }
+    Ok(())
+}
+
+pub fn text_field(f: &TextField) -> Result<(), DecodeError> {
+    if let Some(c) = &f.caret
+        && let Some(r) = &c.rect
+    {
+        rect(r)?;
+        finite(c.font_size)?;
+    }
+    let (before, after) = (f.before.chars().count(), f.after.chars().count());
+    if before > MAX_SURROUNDING || after > MAX_SURROUNDING {
+        return Err(DecodeError::Invalid("surrounding text"));
+    }
+    let anchor = i64::from(f.selection_anchor);
+    if anchor < -(before as i64) || anchor > after as i64 {
+        return Err(DecodeError::Invalid("selection outside the surrounding text"));
+    }
+    if f.hints & 1 != 0 && !(f.before.is_empty() && f.after.is_empty()) {
+        return Err(DecodeError::Invalid("a sensitive field with surrounding text"));
+    }
+    Ok(())
+}
+
+pub fn positioner(p: &Positioner) -> Result<(), DecodeError> {
+    rect(p.anchor.as_ref().ok_or(DecodeError::Missing("positioner anchor"))?)?;
+    finite(p.offset_x)?;
+    finite(p.offset_y)?;
+    if !(finite(p.width)? > 0.0 && finite(p.height)? > 0.0) {
+        return Err(DecodeError::Invalid("positioner size"));
+    }
+    Ok(())
+}
+
+pub fn scroll_areas(areas: &[ScrollArea]) -> Result<(), DecodeError> {
+    if areas.len() > MAX_SCROLL_AREAS {
+        return Err(DecodeError::Invalid("too many scroll areas"));
+    }
+    for a in areas {
+        rect(a.rect.as_ref().ok_or(DecodeError::Missing("scroll area rectangle"))?)?;
+        for v in [a.position, a.range, a.page] {
+            if finite(v)? < 0.0 {
+                return Err(DecodeError::Invalid("scroll position"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Most nesting in a layout's tile tree.
+pub const MAX_LAYOUT_DEPTH: usize = 32;
+
+/// Splits with one relative size per child (positive), every node set,
+/// workspace ids unique, floating rectangles valid, the tree not too deep.
+pub fn layout(r: &crate::vp::LayoutRecord) -> Result<(), DecodeError> {
+    use crate::vp::layout_node::Node;
+    let mut ids = std::collections::BTreeSet::new();
+    for ws in &r.workspaces {
+        if !ids.insert(ws.id) {
+            return Err(DecodeError::Invalid("workspace ids"));
+        }
+        for f in &ws.floating {
+            rect(f.rect.as_ref().ok_or(DecodeError::Missing("floating rectangle"))?)?;
+        }
+        let mut stack: Vec<(&crate::vp::LayoutNode, usize)> = ws.tiles.iter().map(|t| (t, 0)).collect();
+        while let Some((node, depth)) = stack.pop() {
+            if depth > MAX_LAYOUT_DEPTH {
+                return Err(DecodeError::Invalid("layout too deep"));
+            }
+            match node.node.as_ref().ok_or(DecodeError::Missing("layout node"))? {
+                Node::Window(_) => {}
+                Node::Split(s) => {
+                    if s.sizes.len() != s.children.len() || s.sizes.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
+                        return Err(DecodeError::Invalid("split sizes"));
+                    }
+                    stack.extend(s.children.iter().map(|c| (c, depth + 1)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A command present, and a scripted input event a valid one.
+pub fn control(c: &crate::vp::ControlRequest) -> Result<(), DecodeError> {
+    use crate::vp::control_request::Command;
+    match c.command.as_ref().ok_or(DecodeError::Missing("control command"))? {
+        Command::Input(i) => crate::common::InputEvent::from_wire(i.event.clone()).map(|_| ()),
+        Command::Move(m) if !(m.x.is_finite() && m.y.is_finite()) => Err(DecodeError::Invalid("non-finite number")),
+        _ => Ok(()),
+    }
+}

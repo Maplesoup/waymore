@@ -280,7 +280,7 @@ async fn main() -> anyhow::Result<()> {
                         None if typed.is_multiple_of(2) => ("KeyA".into(), "a".into()),
                         None => ("Backspace".into(), "Backspace".into()),
                     };
-                    let key = |pressed| InputEvent::Key(Key { code: code.0.clone(), key: code.1.clone(), pressed, repeat: false, modifiers: Modifiers::default() });
+                    let key = |pressed| InputEvent::Key(Key { code: code.0.clone(), key: code.1.clone(), pressed, modifiers: Modifiers::default(), ..Default::default() });
                     let press = viewer.input(id, key(true));
                                         if let pw_proto::vp::ViewerMessage::Input(i) = &press {
                         latency.sent(i.seq, start.elapsed());

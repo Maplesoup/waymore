@@ -88,7 +88,21 @@ fn main() -> Result<(), pw_libap::Error> {
             Event::Disconnected | Event::CloseRequested { .. } => return Ok(()),
             Event::FrameDone { .. } => waiting = false,
             // Paint sends its pixels inline, so the host never holds its memory.
+            // Paint uses none of the session's records, menus or clipboard.
             Event::CommitCopied { .. } | Event::A11yAction { .. } | Event::A11yResync { .. } => {}
+            Event::Theme(_)
+            | Event::AccessibilitySettings(_)
+            | Event::KeyboardLayout(_)
+            | Event::PopupConfigured { .. }
+            | Event::MenuChosen { .. }
+            | Event::MenuClosed { .. }
+            | Event::PointerConstraintChanged { .. }
+            | Event::ClipboardOffered { .. }
+            | Event::ClipboardContents { .. }
+            | Event::ActivationToken { .. }
+            | Event::CapabilityResult { .. } => {}
+            // It offers nothing, so a request is answered empty.
+            Event::ClipboardRequest { request, .. } => conn.clipboard_data(request, None)?,
             Event::Configure { width, height, .. } => {
                 canvas.resize(width, height);
                 damage = Some(Rect { x: 0, y: 0, width, height });
@@ -118,7 +132,7 @@ fn main() -> Result<(), pw_libap::Error> {
                             None
                         }
                     },
-                    InputEvent::Text(text) => {
+                    InputEvent::Text(pw_libap::TextEdit::Commit { text, .. }) => {
                         typed.push_str(&text);
                         conn.set_title(window, &format!("Paint: {typed}"))?;
                         None

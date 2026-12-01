@@ -40,6 +40,13 @@ struct Args {
     h264_qp: u32,
 }
 
+/// A random value for activation tokens (std's per-process hasher keys,
+/// with the time): apps mustn't guess the tokens other apps were given.
+fn random_seed() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -67,7 +74,8 @@ async fn main() -> anyhow::Result<()> {
     let video = pw_codec_ffmpeg::FfmpegH264 { qp: args.h264_qp, device: None };
     let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(args.zstd_level)?, apps.shared_memory())
         .with_video(video, mode)
-        .with_audio(pw_codec_opus::Opus);
+        .with_audio(pw_codec_opus::Opus)
+        .with_token_seed(random_seed());
     pw_session_shell::run(session, events, apps, viewers.server).await;
     Ok(())
 }

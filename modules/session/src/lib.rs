@@ -21,6 +21,7 @@
 //! construction. The ports adapters implement are in [`ports`].
 
 pub mod ports;
+mod v0;
 
 use std::collections::BTreeMap;
 
@@ -94,6 +95,8 @@ pub enum Effect {
 #[derive(Debug, Default)]
 struct App {
     greeted: bool,
+    /// From its Hello (for the control channel's window list).
+    app_id: String,
 }
 
 #[derive(Debug)]
@@ -113,6 +116,8 @@ struct Viewer<E> {
     windows: BTreeMap<WindowId, ViewerWindow<E>>,
     /// What the transport last said about its path.
     path: PathNow,
+    /// Its device's keyboard layout, if it sent one (decision 23).
+    keyboard: Option<pw_proto::common::KeyboardLayout>,
 }
 
 /// One window as one viewer has it.
@@ -173,6 +178,23 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// The latest time `handle_at` was given, and the last wake asked for.
     now: u64,
     wake: Option<u64>,
+    /// Session-wide records (decisions 11, 12, 18).
+    theme: pw_proto::common::Theme,
+    settings: pw_proto::common::AccessibilitySettings,
+    layout: vp::LayoutRecord,
+    layout_authority: Option<ViewerId>,
+    /// Menus shown and not yet answered: (window, the app's menu number) -> the viewer showing it.
+    menus: BTreeMap<(WindowId, u32), ViewerId>,
+    clipboard: pw_clipboard::Clipboard<AppId, ViewerId>,
+    /// Activation tokens (decision 28): the seed they're derived from, how
+    /// many were minted, and the live ones (token -> minted for, when).
+    token_seed: u64,
+    tokens_minted: u64,
+    tokens: BTreeMap<String, (ViewerId, u64)>,
+    /// Recent input: (serial, from, when), oldest first.
+    recent_input: std::collections::VecDeque<(u64, ViewerId, u64)>,
+    /// The driving viewer when the last event was handled.
+    last_driver: Option<ViewerId>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -205,6 +227,17 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             mode: CodecMode::Auto,
             now: 0,
             wake: None,
+            theme: Default::default(),
+            settings: Default::default(),
+            layout: Default::default(),
+            layout_authority: None,
+            menus: BTreeMap::new(),
+            clipboard: Default::default(),
+            token_seed: 0,
+            tokens_minted: 0,
+            tokens: BTreeMap::new(),
+            recent_input: Default::default(),
+            last_driver: None,
         }
     }
 }
@@ -234,6 +267,17 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             mode,
             now: self.now,
             wake: self.wake,
+            theme: self.theme,
+            settings: self.settings,
+            layout: self.layout,
+            layout_authority: None,
+            menus: BTreeMap::new(),
+            clipboard: self.clipboard,
+            token_seed: self.token_seed,
+            tokens_minted: self.tokens_minted,
+            tokens: self.tokens,
+            recent_input: Default::default(),
+            last_driver: None,
         }
     }
 }
@@ -261,6 +305,17 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             mode: self.mode,
             now: self.now,
             wake: self.wake,
+            theme: self.theme,
+            settings: self.settings,
+            layout: self.layout,
+            layout_authority: None,
+            menus: BTreeMap::new(),
+            clipboard: self.clipboard,
+            token_seed: self.token_seed,
+            tokens_minted: self.tokens_minted,
+            tokens: self.tokens,
+            recent_input: Default::default(),
+            last_driver: None,
         }
     }
 }
@@ -269,6 +324,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// The window model, for inspection.
     pub fn windows(&self) -> &Windows {
         &self.windows
+    }
+
+    /// Seeds activation tokens (decision 28): give it a random value, so apps
+    /// can't guess the tokens other apps were given.
+    pub fn with_token_seed(mut self, seed: u64) -> Self {
+        self.token_seed = seed;
+        self
     }
 
     /// Handles an event at the time last given to [`Self::handle_at`].
@@ -281,6 +343,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     pub fn handle_at(&mut self, event: Event, now: u64) -> Vec<Effect> {
         self.now = self.now.max(now);
         let mut out = self.on_event(event);
+        let driver = self.driver();
+        if driver != self.last_driver {
+            self.last_driver = driver;
+            if let Some(v) = driver {
+                self.driver_changed(v, &mut out);
+            }
+        }
         let next = self.next_refresh();
         if let Some(at) = next
             && next != self.wake
@@ -315,6 +384,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         active: 0,
                         flow_open: true,
                         path: PathNow::default(),
+                        keyboard: None,
                         input: Reorder::new(1),
                         log: InputLog::default(),
                         windows: BTreeMap::new(),
@@ -324,6 +394,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, &mut out),
             Event::ViewerGone(viewer) => {
                 self.viewers.remove(&viewer);
+                self.viewer_left(viewer, &mut out);
                 self.route_audio(&mut out);
             }
             Event::ViewerFlow { viewer, open } => {
@@ -348,9 +419,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let Some(state) = self.apps.get_mut(&app) else { return };
         if !state.greeted {
             match msg {
-                ap::AppMessage::Hello { version: VERSION, .. } => {
+                ap::AppMessage::Hello { version: VERSION, app_id } => {
                     state.greeted = true;
+                    state.app_id = app_id;
                     out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version: VERSION }));
+                    self.app_greeted(app, out);
                 }
                 ap::AppMessage::Hello { version, .. } => self.close_app(app, format!("protocol draft {version} isn't {VERSION}"), out),
                 _ => self.close_app(app, "the first message must be Hello".into(), out),
@@ -359,9 +432,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         let result = match msg {
             ap::AppMessage::Hello { .. } => Err("Hello sent twice".to_string()),
-            ap::AppMessage::CreateWindow { window, title, width, height } => {
-                self.windows.create(app, window, title, width, height).map(|id| self.announce(id, out)).map_err(|e| e.to_string())
-            }
+            ap::AppMessage::CreateWindow(new) => self.windows.create(app, new).map(|id| self.announce(id, out)).map_err(|e| e.to_string()),
             ap::AppMessage::SetTitle { window, title } => self
                 .windows
                 .set_title(app, window, title.clone())
@@ -387,9 +458,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.a11y_update(app, window, update, input_serial, out);
                 Ok(())
             }
-            ap::AppMessage::DestroyWindow { window } => {
-                self.windows.destroy(app, window).map(|id| self.window_removed(id, out)).map_err(|e| e.to_string())
-            }
+            ap::AppMessage::DestroyWindow { window } => self
+                .windows
+                .destroy(app, window)
+                .map(|ids| ids.into_iter().for_each(|id| self.window_removed(id, out)))
+                .map_err(|e| e.to_string()),
             ap::AppMessage::AudioOpen(open) => self.audio_open(app, open, out),
             ap::AppMessage::AudioData { stream, pts_us, samples } => self.audio_data(app, stream, pts_us, &samples, out),
             ap::AppMessage::AudioClose { stream } => match self.streams.iter().find(|(_, s)| s.app == app && s.local == stream) {
@@ -400,6 +473,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 None => Err(format!("audio stream {stream} isn't open")),
             },
+            other => self.app_v0(app, other, out),
         };
         if let Err(reason) = result {
             self.close_app(app, reason, out);
@@ -420,6 +494,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     for s in self.streams.values() {
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::AudioStart(s.start.clone())));
                     }
+                    self.viewer_greeted(viewer, out);
+                    let Some(state) = self.viewers.get_mut(&viewer) else { return };
                     // Attaching counts as using it: it drives until another viewer is used.
                     self.activity += 1;
                     state.active = self.activity;
@@ -448,6 +524,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     let Some(window) = self.windows.get(input.window) else { continue };
                     self.last_serial += 1;
                     state.log.record(self.last_serial, input.seq);
+                    if self.recent_input.len() == v0::RECENT_INPUTS {
+                        self.recent_input.pop_front();
+                    }
+                    self.recent_input.push_back((self.last_serial, viewer, self.now));
                     let msg = ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event };
                     out.push(Effect::ToApp(window.app, msg));
                 }
@@ -496,6 +576,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     out.push(Effect::ToApp(w.app, ap::HostMessage::A11yAction { window: w.local, action }));
                 }
             }
+            other => self.viewer_v0(viewer, other, out),
         }
     }
 
@@ -674,6 +755,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         self.taken.remove(&id);
         self.trees.remove(&id);
+        self.menus.retain(|(w, _), _| *w != id);
+        if v0::remove_from_layout(&mut self.layout, id) {
+            self.broadcast_layout(out);
+        }
         for state in self.viewers.values_mut() {
             state.windows.remove(&id);
         }
@@ -698,6 +783,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         for id in self.windows.remove_app(app) {
             self.window_removed(id, out);
         }
+        let mut clip = Vec::new();
+        self.clipboard.gone(pw_clipboard::Party::App(app), &mut clip);
+        self.deliver_clipboard(clip, out);
     }
 
     fn close_app(&mut self, app: AppId, reason: String, out: &mut Vec<Effect>) {
@@ -708,12 +796,23 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn close_viewer(&mut self, viewer: ViewerId, reason: String, out: &mut Vec<Effect>) {
         out.push(Effect::CloseViewer(viewer, reason));
         self.viewers.remove(&viewer);
+        self.viewer_left(viewer, out);
         self.route_audio(out);
     }
 }
 
 fn window_added(w: &Window) -> vp::HostMessage {
-    vp::HostMessage::WindowAdded { window: w.id, title: w.title.clone(), width: w.width, height: w.height }
+    vp::HostMessage::WindowAdded(vp::AddedWindow {
+        window: w.id,
+        title: w.title.clone(),
+        width: w.width,
+        height: w.height,
+        role: w.role,
+        parent: w.parent,
+        offset: w.offset,
+        positioner: w.positioner,
+        grab: w.grab,
+    })
 }
 
 #[cfg(test)]

@@ -5,8 +5,11 @@ use prost::Message as _;
 
 use crate::{
     DecodeError, Message,
-    common::{self, A11yAction, A11yUpdate, InputEvent, PixelFormat},
-    required,
+    common::{
+        self, A11yAction, A11yUpdate, AccessibilitySettings, Capability, ConstraintKind, InputEvent, KeyboardLayout, Menu, PixelFormat,
+        Positioner, Rect, ScrollArea, Selection, TextField, Theme, WindowRole,
+    },
+    records, required,
     wire::ap::v0 as w,
 };
 
@@ -20,12 +23,7 @@ pub enum AppMessage {
         version: u32,
         app_id: String,
     },
-    CreateWindow {
-        window: LocalWindow,
-        title: String,
-        width: u32,
-        height: u32,
-    },
+    CreateWindow(NewWindow),
     SetTitle {
         window: LocalWindow,
         title: String,
@@ -59,6 +57,90 @@ pub enum AppMessage {
     AudioClose {
         stream: AudioStream,
     },
+    /// The window's menu bar as data (empty: none).
+    SetMenuBar {
+        window: LocalWindow,
+        menu: Menu,
+    },
+    /// Shows a menu at `anchor`; the driving viewer answers (MenuChosen / MenuClosed).
+    ShowMenu {
+        window: LocalWindow,
+        menu: u32,
+        items: Menu,
+        anchor: Rect,
+        input_serial: u64,
+    },
+    /// The window's focused text field and caret.
+    SetTextField {
+        window: LocalWindow,
+        field: TextField,
+        input_serial: u64,
+    },
+    SetScrollAreas {
+        window: LocalWindow,
+        areas: Vec<ScrollArea>,
+    },
+    PointerConstraint {
+        window: LocalWindow,
+        kind: ConstraintKind,
+        region: Option<Rect>,
+    },
+    WarpPointer {
+        window: LocalWindow,
+        x: f64,
+        y: f64,
+    },
+    InhibitShortcuts {
+        window: LocalWindow,
+        inhibit: bool,
+    },
+    ClipboardOffer {
+        selection: Selection,
+        types: Vec<String>,
+        sensitive: bool,
+    },
+    /// The answer to a ClipboardRequest (None: the app can't give that type).
+    ClipboardData {
+        request: u32,
+        data: Option<Bytes>,
+    },
+    ClipboardRead {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
+    RequestActivationToken {
+        request: u32,
+        input_serial: u64,
+    },
+    Activate {
+        window: LocalWindow,
+        token: String,
+    },
+    RequestAttention {
+        window: LocalWindow,
+    },
+    RequestCapability {
+        capability: Capability,
+        reason: String,
+    },
+}
+
+/// A window to create (see `schema/ap.proto`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewWindow {
+    pub window: LocalWindow,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub role: WindowRole,
+    /// The app's window this one belongs to (0: none).
+    pub parent: LocalWindow,
+    /// Where it would like to be relative to its parent.
+    pub offset: Option<(f64, f64)>,
+    /// A popup's placement rules.
+    pub positioner: Option<Positioner>,
+    pub grab: bool,
 }
 
 /// An app's own number for one of its audio streams.
@@ -151,6 +233,67 @@ pub enum HostMessage {
     A11yResync {
         window: LocalWindow,
     },
+    Theme(Box<Theme>),
+    AccessibilitySettings(AccessibilitySettings),
+    KeyboardLayout(KeyboardLayout),
+    PopupConfigured {
+        window: LocalWindow,
+        geometry: Rect,
+    },
+    MenuChosen {
+        window: LocalWindow,
+        menu: u32,
+        item: u32,
+    },
+    MenuClosed {
+        window: LocalWindow,
+        menu: u32,
+    },
+    PointerConstraintChanged {
+        window: LocalWindow,
+        active: bool,
+    },
+    ClipboardOffered {
+        selection: Selection,
+        types: Vec<String>,
+    },
+    ClipboardRequest {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
+    /// The answer to ClipboardRead (None: no such type).
+    ClipboardContents {
+        request: u32,
+        data: Option<Bytes>,
+    },
+    /// The answer to RequestActivationToken (None: not recent user input).
+    ActivationToken {
+        request: u32,
+        token: Option<String>,
+    },
+    CapabilityResult {
+        capability: Capability,
+        granted: bool,
+    },
+}
+
+fn selection(v: i32) -> Result<Selection, DecodeError> {
+    Selection::try_from(v).map_err(|_| DecodeError::Invalid("selection"))
+}
+
+fn rect(r: Option<common::Rect>, what: &'static str) -> Result<Rect, DecodeError> {
+    let r = required(r, what)?;
+    records::rect(&r)?;
+    Ok(r)
+}
+
+fn finite(v: f64) -> Result<f64, DecodeError> {
+    if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
+}
+
+fn present(data: Bytes, missing: bool) -> Option<Bytes> {
+    (!missing).then_some(data)
 }
 
 impl Message for AppMessage {
@@ -161,7 +304,31 @@ impl Message for AppMessage {
         use w::app_message::Msg;
         Ok(match required(w::AppMessage::decode(buf)?.msg, "app message")? {
             Msg::Hello(h) => AppMessage::Hello { version: h.version, app_id: h.app_id },
-            Msg::CreateWindow(c) => AppMessage::CreateWindow { window: c.window, title: c.title, width: c.width, height: c.height },
+            Msg::CreateWindow(c) => {
+                let role = WindowRole::try_from(c.role).map_err(|_| DecodeError::Invalid("window role"))?;
+                let offset = match (c.offset_x, c.offset_y) {
+                    (Some(x), Some(y)) => Some((finite(x)?, finite(y)?)),
+                    (None, None) => None,
+                    _ => return Err(DecodeError::Invalid("half an offset")),
+                };
+                if let Some(p) = &c.positioner {
+                    records::positioner(p)?;
+                }
+                if role == WindowRole::Popup && (c.parent == 0 || c.positioner.is_none()) {
+                    return Err(DecodeError::Invalid("a popup needs a parent and a positioner"));
+                }
+                AppMessage::CreateWindow(NewWindow {
+                    window: c.window,
+                    title: c.title,
+                    width: c.width,
+                    height: c.height,
+                    role,
+                    parent: c.parent,
+                    offset,
+                    positioner: c.positioner,
+                    grab: c.grab,
+                })
+            }
             Msg::SetTitle(s) => AppMessage::SetTitle { window: s.window, title: s.title },
             Msg::Commit(c) => AppMessage::Commit(Commit {
                 window: c.window,
@@ -190,6 +357,53 @@ impl Message for AppMessage {
             }
             Msg::AudioData(d) => AppMessage::AudioData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
             Msg::AudioClose(c) => AppMessage::AudioClose { stream: c.stream },
+            Msg::SetMenuBar(m) => {
+                let menu = m.menu.unwrap_or_default();
+                records::menu(&menu)?;
+                AppMessage::SetMenuBar { window: m.window, menu }
+            }
+            Msg::ShowMenu(m) => {
+                let items = required(m.items, "menu items")?;
+                records::menu(&items)?;
+                AppMessage::ShowMenu {
+                    window: m.window,
+                    menu: m.menu,
+                    items,
+                    anchor: rect(m.anchor, "menu anchor")?,
+                    input_serial: m.input_serial,
+                }
+            }
+            Msg::SetTextField(t) => {
+                let field = t.field.unwrap_or_default();
+                records::text_field(&field)?;
+                AppMessage::SetTextField { window: t.window, field, input_serial: t.input_serial }
+            }
+            Msg::SetScrollAreas(a) => {
+                records::scroll_areas(&a.areas)?;
+                AppMessage::SetScrollAreas { window: a.window, areas: a.areas }
+            }
+            Msg::PointerConstraint(c) => {
+                let kind = ConstraintKind::try_from(c.kind).map_err(|_| DecodeError::Invalid("constraint kind"))?;
+                let region = c.region.map(|r| records::rect(&r).map(|()| r)).transpose()?;
+                AppMessage::PointerConstraint { window: c.window, kind, region }
+            }
+            Msg::WarpPointer(p) => AppMessage::WarpPointer { window: p.window, x: finite(p.x)?, y: finite(p.y)? },
+            Msg::InhibitShortcuts(i) => AppMessage::InhibitShortcuts { window: i.window, inhibit: i.inhibit },
+            Msg::ClipboardOffer(o) => {
+                AppMessage::ClipboardOffer { selection: selection(o.selection)?, types: o.types, sensitive: o.sensitive }
+            }
+            Msg::ClipboardData(d) => AppMessage::ClipboardData { request: d.request, data: present(d.data, d.missing) },
+            Msg::ClipboardRead(r) => AppMessage::ClipboardRead { request: r.request, selection: selection(r.selection)?, mime: r.r#type },
+            Msg::RequestActivationToken(r) => AppMessage::RequestActivationToken { request: r.request, input_serial: r.input_serial },
+            Msg::Activate(a) => AppMessage::Activate { window: a.window, token: a.token },
+            Msg::RequestAttention(r) => AppMessage::RequestAttention { window: r.window },
+            Msg::RequestCapability(r) => AppMessage::RequestCapability {
+                capability: Capability::try_from(r.capability)
+                    .ok()
+                    .filter(|c| *c != Capability::Unspecified)
+                    .ok_or(DecodeError::Invalid("capability"))?,
+                reason: r.reason,
+            },
         })
     }
 
@@ -211,9 +425,18 @@ impl AppMessage {
         use w::app_message::Msg;
         let msg = match self {
             AppMessage::Hello { version, app_id } => Msg::Hello(w::Hello { version: *version, app_id: app_id.clone() }),
-            AppMessage::CreateWindow { window, title, width, height } => {
-                Msg::CreateWindow(w::CreateWindow { window: *window, title: title.clone(), width: *width, height: *height })
-            }
+            AppMessage::CreateWindow(n) => Msg::CreateWindow(w::CreateWindow {
+                window: n.window,
+                title: n.title.clone(),
+                width: n.width,
+                height: n.height,
+                role: n.role as i32,
+                parent: n.parent,
+                offset_x: n.offset.map(|o| o.0),
+                offset_y: n.offset.map(|o| o.1),
+                positioner: n.positioner,
+                grab: n.grab,
+            }),
             AppMessage::SetTitle { window, title } => Msg::SetTitle(w::SetTitle { window: *window, title: title.clone() }),
             AppMessage::Commit(c) => Msg::Commit(w::Commit {
                 window: c.window,
@@ -242,6 +465,44 @@ impl AppMessage {
                 Msg::AudioData(w::AudioData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
             }
             AppMessage::AudioClose { stream } => Msg::AudioClose(w::AudioClose { stream: *stream }),
+            AppMessage::SetMenuBar { window, menu } => Msg::SetMenuBar(w::SetMenuBar { window: *window, menu: Some(menu.clone()) }),
+            AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => Msg::ShowMenu(w::ShowMenu {
+                window: *window,
+                menu: *menu,
+                items: Some(items.clone()),
+                anchor: Some(*anchor),
+                input_serial: *input_serial,
+            }),
+            AppMessage::SetTextField { window, field, input_serial } => {
+                Msg::SetTextField(w::SetTextField { window: *window, field: Some(field.clone()), input_serial: *input_serial })
+            }
+            AppMessage::SetScrollAreas { window, areas } => {
+                Msg::SetScrollAreas(w::SetScrollAreas { window: *window, areas: areas.clone() })
+            }
+            AppMessage::PointerConstraint { window, kind, region } => {
+                Msg::PointerConstraint(w::PointerConstraint { window: *window, kind: *kind as i32, region: *region })
+            }
+            AppMessage::WarpPointer { window, x, y } => Msg::WarpPointer(w::WarpPointer { window: *window, x: *x, y: *y }),
+            AppMessage::InhibitShortcuts { window, inhibit } => {
+                Msg::InhibitShortcuts(w::InhibitShortcuts { window: *window, inhibit: *inhibit })
+            }
+            AppMessage::ClipboardOffer { selection, types, sensitive } => {
+                Msg::ClipboardOffer(w::ClipboardOffer { selection: *selection as i32, types: types.clone(), sensitive: *sensitive })
+            }
+            AppMessage::ClipboardData { request, data } => {
+                Msg::ClipboardData(w::ClipboardData { request: *request, data: data.clone().unwrap_or_default(), missing: data.is_none() })
+            }
+            AppMessage::ClipboardRead { request, selection, mime } => {
+                Msg::ClipboardRead(w::ClipboardRead { request: *request, selection: *selection as i32, r#type: mime.clone() })
+            }
+            AppMessage::RequestActivationToken { request, input_serial } => {
+                Msg::RequestActivationToken(w::RequestActivationToken { request: *request, input_serial: *input_serial })
+            }
+            AppMessage::Activate { window, token } => Msg::Activate(w::Activate { window: *window, token: token.clone() }),
+            AppMessage::RequestAttention { window } => Msg::RequestAttention(w::RequestAttention { window: *window }),
+            AppMessage::RequestCapability { capability, reason } => {
+                Msg::RequestCapability(w::RequestCapability { capability: *capability as i32, reason: reason.clone() })
+            }
         };
         w::AppMessage { msg: Some(msg) }
     }
@@ -263,6 +524,23 @@ impl Message for HostMessage {
             Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
             Msg::A11yAction(a) => HostMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::A11yResync(r) => HostMessage::A11yResync { window: r.window },
+            Msg::Theme(t) => HostMessage::Theme(Box::new(t.theme.unwrap_or_default())),
+            Msg::AccessibilitySettings(s) => HostMessage::AccessibilitySettings(s.settings.unwrap_or_default()),
+            Msg::KeyboardLayout(k) => HostMessage::KeyboardLayout(k.layout.unwrap_or_default()),
+            Msg::PopupConfigured(p) => HostMessage::PopupConfigured { window: p.window, geometry: rect(p.geometry, "popup geometry")? },
+            Msg::MenuChosen(m) => HostMessage::MenuChosen { window: m.window, menu: m.menu, item: m.item },
+            Msg::MenuClosed(m) => HostMessage::MenuClosed { window: m.window, menu: m.menu },
+            Msg::PointerConstraintChanged(c) => HostMessage::PointerConstraintChanged { window: c.window, active: c.active },
+            Msg::ClipboardOffered(o) => HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: o.types },
+            Msg::ClipboardRequest(r) => {
+                HostMessage::ClipboardRequest { request: r.request, selection: selection(r.selection)?, mime: r.r#type }
+            }
+            Msg::ClipboardContents(c) => HostMessage::ClipboardContents { request: c.request, data: present(c.data, c.missing) },
+            Msg::ActivationToken(t) => HostMessage::ActivationToken { request: t.request, token: (!t.token.is_empty()).then_some(t.token) },
+            Msg::CapabilityResult(c) => HostMessage::CapabilityResult {
+                capability: Capability::try_from(c.capability).map_err(|_| DecodeError::Invalid("capability"))?,
+                granted: c.granted,
+            },
         })
     }
 
@@ -297,6 +575,34 @@ impl HostMessage {
                 Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
             }
             HostMessage::A11yResync { window } => Msg::A11yResync(w::A11yResync { window: *window }),
+            HostMessage::Theme(t) => Msg::Theme(w::ThemeChanged { theme: Some((**t).clone()) }),
+            HostMessage::AccessibilitySettings(s) => Msg::AccessibilitySettings(w::AccessibilitySettingsChanged { settings: Some(*s) }),
+            HostMessage::KeyboardLayout(k) => Msg::KeyboardLayout(w::KeyboardLayoutChanged { layout: Some(k.clone()) }),
+            HostMessage::PopupConfigured { window, geometry } => {
+                Msg::PopupConfigured(w::PopupConfigured { window: *window, geometry: Some(*geometry) })
+            }
+            HostMessage::MenuChosen { window, menu, item } => Msg::MenuChosen(w::MenuChosen { window: *window, menu: *menu, item: *item }),
+            HostMessage::MenuClosed { window, menu } => Msg::MenuClosed(w::MenuClosed { window: *window, menu: *menu }),
+            HostMessage::PointerConstraintChanged { window, active } => {
+                Msg::PointerConstraintChanged(w::PointerConstraintChanged { window: *window, active: *active })
+            }
+            HostMessage::ClipboardOffered { selection, types } => {
+                Msg::ClipboardOffered(w::ClipboardOffered { selection: *selection as i32, types: types.clone() })
+            }
+            HostMessage::ClipboardRequest { request, selection, mime } => {
+                Msg::ClipboardRequest(w::ClipboardRequest { request: *request, selection: *selection as i32, r#type: mime.clone() })
+            }
+            HostMessage::ClipboardContents { request, data } => Msg::ClipboardContents(w::ClipboardContents {
+                request: *request,
+                data: data.clone().unwrap_or_default(),
+                missing: data.is_none(),
+            }),
+            HostMessage::ActivationToken { request, token } => {
+                Msg::ActivationToken(w::ActivationToken { request: *request, token: token.clone().unwrap_or_default() })
+            }
+            HostMessage::CapabilityResult { capability, granted } => {
+                Msg::CapabilityResult(w::CapabilityResult { capability: *capability as i32, granted: *granted })
+            }
         };
         w::HostMessage { msg: Some(msg) }
     }
