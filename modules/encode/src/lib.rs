@@ -550,6 +550,20 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         self.policy.lossy()
     }
 
+    /// Bytes of picture it keeps alive that the window's `current` picture
+    /// doesn't share: what the viewer has while it's behind, and a lossy
+    /// window's last lossless picture. None for an encoder that has sent
+    /// `current` losslessly (it shares the very bands: one comparison).
+    pub fn pinned_bytes(&self, current: &Pixels) -> usize {
+        let reference = self.reference.as_ref().map(|(p, _)| p);
+        let seen = self.seen.as_ref().map(|(p, _)| p);
+        reference.map_or(0, |r| r.unshared_bytes(&[current]))
+            + seen.map_or(0, |s| match reference {
+                Some(r) => s.unshared_bytes(&[current, r]),
+                None => s.unshared_bytes(&[current]),
+            })
+    }
+
     /// Bytes it keeps between frames beyond the pictures (whose bands it
     /// shares): its row hashes, and its own scratch if it was used.
     pub fn kept_bytes(&self) -> usize {

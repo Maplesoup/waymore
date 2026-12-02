@@ -891,3 +891,49 @@ fn refresh_bands_wait_for_acks_past_max_bands_ahead() {
     let out = s.handle_at(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: ids[0], seq: *seqs.last().expect("bands") }), now);
     assert_eq!(frames(&out).len(), 1, "the ack makes room for the next band");
 }
+
+#[test]
+fn a_stalled_viewers_old_pictures_are_let_go_past_the_limit() {
+    // A 4 x 4 picture is one 64-byte band; viewers may pin 50 bytes in all.
+    let mut s = session().with_limits(Limits { lagging_bytes: 50, ..Limits::default() });
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    const STALLED: ViewerId = ViewerId(2);
+    attach(&mut s, STALLED);
+    let mut stalled_frames = Vec::new();
+    for v in 1..=MAX_UNACKED as u8 + 4 {
+        let out = s.handle(Event::FromApp(APP, full_commit(v, 0)));
+        for e in &out {
+            if let Effect::ToViewer(viewer, V::Frame(f)) = e {
+                if *viewer == VIEWER {
+                    // The viewer keeping up acknowledges everything, and never needs a keyframe again.
+                    assert!(f.seq == 1 || matches!(f.update, Update::Delta(_)), "{f:?}");
+                    s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: f.window, seq: f.seq }));
+                } else {
+                    stalled_frames.push(f.seq);
+                }
+            }
+        }
+    }
+    // The stalled viewer took MAX_UNACKED frames, then fell behind: what it
+    // has (64 bytes) went past the limit and its encoder let it go.
+    assert_eq!(stalled_frames.len() as u64, MAX_UNACKED);
+    // When it catches up, the window comes whole.
+    let out = s.handle(Event::FromViewer(STALLED, ViewerMessage::FrameAck { window: 1, seq: MAX_UNACKED }));
+    let f = frames(&out);
+    assert_eq!(f.len(), 1);
+    assert!(matches!(f[0].update, Update::Keyframe { .. }), "{:?}", f[0]);
+    assert!(matches!(&f[0].update, Update::Keyframe { pixels, .. } if pixels[..] == [MAX_UNACKED as u8 + 4; 64]));
+}
+
+#[test]
+fn within_the_limit_a_stalled_viewer_resumes_with_a_delta() {
+    let mut s = session();
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    for v in 1..=MAX_UNACKED as u8 + 4 {
+        s.handle(Event::FromApp(APP, full_commit(v, 0)));
+    }
+    let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq: MAX_UNACKED }));
+    assert!(matches!(frames(&out)[0].update, Update::Delta(_)));
+}

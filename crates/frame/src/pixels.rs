@@ -140,6 +140,21 @@ impl Pixels {
         (self.width, self.height) == (other.width, other.height) && Arc::ptr_eq(&self.bands[y / BAND_ROWS], &other.bands[y / BAND_ROWS])
     }
 
+    /// Bytes of this picture's bands that none of `others` holds (the
+    /// memory it alone keeps alive among them). A picture sharing another's
+    /// band list costs one comparison.
+    pub fn unshared_bytes(&self, others: &[&Pixels]) -> usize {
+        if others.iter().any(|o| Arc::ptr_eq(&self.bands, &o.bands)) {
+            return 0;
+        }
+        self.bands
+            .iter()
+            .enumerate()
+            .filter(|(b, band)| !others.iter().any(|o| (o.width, o.height) == (self.width, self.height) && Arc::ptr_eq(band, &o.bands[*b])))
+            .map(|(_, band)| band.len())
+            .sum()
+    }
+
     /// Appends the picture, packed, to `out`.
     pub fn pack_into(&self, out: &mut Vec<u8>) {
         out.reserve(self.stride() * self.height as usize);
@@ -184,6 +199,20 @@ mod tests {
         c.row_mut(0)[0] = 9;
         assert!(!c.shares_row(&b, 0) && b.row(0)[0] == 0);
         assert_eq!(Pixels::from_packed(w, h, &a.to_packed()), a);
+    }
+
+    #[test]
+    fn unshared_bytes_count_what_only_this_picture_keeps() {
+        let (w, h) = (2u32, 40u32);
+        let a = Pixels::update(None, w, h, |_, _| true, |y, row| row.fill(y as u8));
+        // b changes the band holding rows 16..=31 (16 rows of 8 bytes).
+        let b = Pixels::update(Some(&a), w, h, |first, _| first == 16, |y, row| row.fill(200 + y as u8));
+        assert_eq!(b.unshared_bytes(&[&a]), 16 * 8);
+        assert_eq!(a.unshared_bytes(&[&b]), 16 * 8, "a's old band");
+        assert_eq!(a.unshared_bytes(&[&a.clone()]), 0);
+        assert_eq!(a.unshared_bytes(&[]), 40 * 8);
+        let other_size = Pixels::update(None, w, 8, |_, _| true, |_, _| {});
+        assert_eq!(a.unshared_bytes(&[&other_size]), 40 * 8);
     }
 
     #[test]

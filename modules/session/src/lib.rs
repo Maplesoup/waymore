@@ -236,6 +236,12 @@ pub struct Limits {
     /// is refused as a tree past its own limit is (see `a11y_update`).
     pub a11y_bytes_per_app: usize,
     pub a11y_bytes: usize,
+    /// Bytes of pictures viewers' encoders keep that the windows no longer
+    /// show ([`pw_encode::WindowEncoder::pinned_bytes`]): what a viewer has
+    /// while it's behind, a lossy window's lossless picture. Past it,
+    /// encoders let go of theirs (the viewer gets a keyframe next): those of
+    /// viewers not taking frames first, then the largest.
+    pub lagging_bytes: usize,
 }
 
 /// Audio streams an app may have open at once (the protocol's floor).
@@ -254,6 +260,7 @@ impl Default for Limits {
             video_encoders: 8,
             a11y_bytes_per_app: pw_a11y::MAX_TREE_BYTES,
             a11y_bytes: 4 * pw_a11y::MAX_TREE_BYTES,
+            lagging_bytes: 512 << 20,
         }
     }
 }
@@ -819,9 +826,53 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         Ok(())
     }
 
+    /// Sends what frames viewers have room for, then keeps the pictures
+    /// lagging viewers pin within bounds.
+    fn pump(&mut self, out: &mut Vec<Effect>) {
+        self.send_frames(out);
+        if self.let_go_of_lagging() {
+            // Encoders that let go send their window afresh, if they can now.
+            self.send_frames(out);
+        }
+    }
+
+    /// Keeps the pictures encoders pin within [`Limits::lagging_bytes`]: past
+    /// it, resets encoders (viewers not taking frames first, then the
+    /// largest) until within. True if it reset any.
+    fn let_go_of_lagging(&mut self) -> bool {
+        let Self { windows, viewers, limits, .. } = self;
+        let pinned = |vw: &ViewerWindow<V::Encoder>, id: WindowId| {
+            windows.get(id).and_then(|w| w.picture.as_ref()).map_or(0, |p| vw.encoder.pinned_bytes(&p.pixels))
+        };
+        let mut total: usize = viewers.values().flat_map(|v| v.windows.iter()).map(|(&id, vw)| pinned(vw, id)).sum();
+        let mut reset = false;
+        while total > limits.lagging_bytes {
+            // The encoder to let go: a stalled viewer's before a moving one's, then the most bytes.
+            let mut worst: Option<((bool, usize), ViewerId, WindowId)> = None;
+            for (&viewer, state) in viewers.iter() {
+                for (&id, vw) in &state.windows {
+                    let stalled = !state.flow_open || vw.sent - vw.acked >= MAX_UNACKED;
+                    let key = (stalled, pinned(vw, id));
+                    if key.1 > 0 && worst.is_none_or(|(k, _, _)| key > k) {
+                        worst = Some((key, viewer, id));
+                    }
+                }
+            }
+            let Some(((_, bytes), viewer, id)) = worst else { break };
+            if let Some(vw) = viewers.get_mut(&viewer).and_then(|v| v.windows.get_mut(&id)) {
+                vw.encoder.reset();
+                // Its picture goes again, whole.
+                vw.commit = 0;
+            }
+            total -= bytes;
+            reset = true;
+        }
+        reset
+    }
+
     /// Sends each greeted viewer whatever frames it has room for: new
     /// pictures first, then the next band of any lossless refresh that's due.
-    fn pump(&mut self, out: &mut Vec<Effect>) {
+    fn send_frames(&mut self, out: &mut Vec<Effect>) {
         let Self { windows, viewers, taken, compressor, scratch, video, mode, now, limits, .. } = self;
         let now = *now;
         // Video encoders: idle ones let go, the rest counted against the limit.
