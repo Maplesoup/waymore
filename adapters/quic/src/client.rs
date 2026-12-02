@@ -3,6 +3,7 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
+use pw_arena::Arena;
 use pw_proto::{Deframer, Message, vp};
 use pw_transport::{ErasureCoder, FrameReceiver, TICK_US};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
@@ -78,6 +79,7 @@ enum FramesIn {
     /// A frame, and if it came on a stream, its size and the spread of its
     /// arrival (microseconds from its first bytes to its last).
     Frame(vp::Frame, Option<(usize, u64)>),
+    WindowAdded(vp::WindowId),
     WindowRemoved(vp::WindowId),
 }
 
@@ -97,13 +99,17 @@ async fn start<E: ErasureCoder + Send + 'static>(
     let epoch = tokio::time::Instant::now();
 
     // Writes; holds the endpoint so it lives as long as the connection.
-    let input_conn = conn.clone();
+    let repeater = crate::Repeater::new(conn.clone());
     tokio::spawn(async move {
         let _endpoint = endpoint;
         let mut out = Vec::new();
+        let mut datagrams = Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES);
         while let Some(msg) = out_rx.recv().await {
             if let vp::ViewerMessage::Input(input) = &msg {
-                send_input_datagrams(&input_conn, input);
+                // Input goes as datagrams too, repeated (the control stream
+                // carries it as well; the host applies it once).
+                let datagram = vp::ViewerDatagram::Input(input.clone());
+                repeater.send(datagram.encode_sized(|len, encode| datagrams.write(len, |b| encode(b))));
             }
             out.clear();
             msg.encode_delimited_into(&mut out);
@@ -154,15 +160,19 @@ async fn frames<E: ErasureCoder>(
 ) {
     let mut receiver = FrameReceiver::<E, vp::Frame>::new(coder);
     let (mut fb, mut ready, mut out) = (Vec::new(), Vec::new(), Vec::new());
-    // Window ids aren't reused: late symbols and frames of removed windows are dropped.
-    let mut removed = std::collections::BTreeSet::new();
+    // Window ids increase and aren't reused (vp.proto): a window at or below
+    // the highest announced that isn't live was removed, and its late symbols
+    // and frames are dropped. Ids above it may be early: frames can overtake
+    // their window's announcement. (A set of removed ids grew for good.)
+    let (mut live, mut max_announced) = (std::collections::BTreeSet::new(), 0);
+    let removed = |live: &std::collections::BTreeSet<vp::WindowId>, max: vp::WindowId, w: vp::WindowId| w <= max && !live.contains(&w);
     let mut tick = tokio::time::interval(std::time::Duration::from_micros(TICK_US));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             msg = rx.recv() => match msg {
                 None => break,
-                Some(FramesIn::Symbol(s, _, _)) if removed.contains(&s.window) => {}
+                Some(FramesIn::Symbol(s, _, _)) if removed(&live, max_announced, s.window) => {}
                                 Some(FramesIn::Symbol(s, len, at)) => match receiver.on_symbol(&s, len, at, &mut fb) {
                     Ok(Some(object)) => match vp::HostMessage::decode(object) {
                         Ok(vp::HostMessage::Frame(f)) if (f.window, f.seq) == (s.window, s.seq) => receiver.on_frame(f.window, f.seq, f, &mut ready, &mut fb),
@@ -171,7 +181,7 @@ async fn frames<E: ErasureCoder>(
                     Ok(None) => {}
                     Err(e) => tracing::debug!(error = %e, "frame symbol"),
                 },
-                Some(FramesIn::Frame(f, _)) if removed.contains(&f.window) => {}
+                Some(FramesIn::Frame(f, _)) if removed(&live, max_announced, f.window) => {}
                 Some(FramesIn::Frame(f, spread)) => {
                     tracing::debug!(window = f.window, seq = f.seq, ?spread, "frame on the stream");
                     if let Some((bytes, span_us)) = spread {
@@ -179,8 +189,13 @@ async fn frames<E: ErasureCoder>(
                     }
                     receiver.on_frame(f.window, f.seq, f, &mut ready, &mut fb)
                 }
+                Some(FramesIn::WindowAdded(w)) => {
+                    live.insert(w);
+                    max_announced = max_announced.max(w);
+                }
                 Some(FramesIn::WindowRemoved(w)) => {
-                    removed.insert(w);
+                    live.remove(&w);
+                    max_announced = max_announced.max(w);
                     receiver.window_removed(w);
                 }
             },
@@ -211,12 +226,6 @@ async fn frames<E: ErasureCoder>(
     );
 }
 
-/// Sends an input as datagrams, repeated (the control stream carries it
-/// too; the host applies it once).
-fn send_input_datagrams(conn: &quinn::Connection, input: &vp::Input) {
-    crate::send_repeated(conn, bytes::Bytes::from(vp::ViewerDatagram::Input(input.clone()).encode()));
-}
-
 /// Reads a stream: frames go to the frames task, other messages straight on.
 async fn read_stream(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<vp::HostMessage>, frames: mpsc::UnboundedSender<FramesIn>) {
     let mut deframer = Deframer::for_message::<vp::HostMessage>();
@@ -241,8 +250,14 @@ async fn read_stream(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<vp::
                         let _ = frames.send(FramesIn::Frame(f, spread));
                     }
                     Ok(msg) => {
-                        if let vp::HostMessage::WindowRemoved { window } = &msg {
-                            let _ = frames.send(FramesIn::WindowRemoved(*window));
+                        match &msg {
+                            vp::HostMessage::WindowAdded(a) => {
+                                let _ = frames.send(FramesIn::WindowAdded(a.window));
+                            }
+                            vp::HostMessage::WindowRemoved { window } => {
+                                let _ = frames.send(FramesIn::WindowRemoved(*window));
+                            }
+                            _ => {}
                         }
                         if tx.send(msg).is_err() {
                             return;

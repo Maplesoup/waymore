@@ -68,6 +68,12 @@ pub trait Message: Sized {
     /// Encodes the message without a length prefix.
     fn encode(&self) -> Vec<u8>;
 
+    /// Encodes the message (without a length prefix) into memory of the
+    /// caller's: `f` gets the exact length and a writer that appends the
+    /// encoding to a `BytesMut` (an arena's chunk, say). The wire form is
+    /// built once.
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut BytesMut)) -> T) -> T;
+
     /// Encodes the message with its varint length prefix, for byte streams
     /// (in one pass: pixel payloads are copied once).
     fn encode_delimited(&self) -> Vec<u8>;

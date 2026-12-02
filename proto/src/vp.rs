@@ -292,6 +292,11 @@ impl Message for ViewerDatagram {
         self.wire().encode_to_vec()
     }
 
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
+    }
+
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
     }
@@ -374,6 +379,11 @@ impl Message for TransportFeedback {
 
     fn encode(&self) -> Vec<u8> {
         self.wire().encode_to_vec()
+    }
+
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
     }
 
     fn encode_delimited(&self) -> Vec<u8> {
@@ -598,6 +608,11 @@ impl Message for ViewerMessage {
         self.wire().encode_to_vec()
     }
 
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
+    }
+
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
     }
@@ -767,6 +782,11 @@ impl Message for HostMessage {
 
     fn encode(&self) -> Vec<u8> {
         self.wire().encode_to_vec()
+    }
+
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
     }
 
     fn encode_delimited(&self) -> Vec<u8> {
@@ -1015,6 +1035,11 @@ impl Message for HostDatagram {
         self.wire().encode_to_vec()
     }
 
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
+    }
+
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
     }
@@ -1066,6 +1091,36 @@ impl HostDatagram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_sized_writes_what_encode_does_at_the_length_it_says() {
+        let frame = HostMessage::Frame(Frame {
+            window: 3,
+            seq: 9,
+            width: 2,
+            height: 1,
+            scale: 1.0,
+            format: PixelFormat::Bgrx8888,
+            input_seq: 4,
+            pts_us: 5,
+            update: Update::Keyframe { compression: Compression::None, pixels: bytes::Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]) },
+        });
+        let mut out = bytes::BytesMut::new();
+        let len = frame.encode_sized(|len, encode| {
+            out.reserve(len);
+            encode(&mut out);
+            len
+        });
+        assert_eq!((len, &out[..]), (frame.encode().len(), &frame.encode()[..]));
+        let focus = HostDatagram::A11yFocus(A11yFocusChanged { window: 1, node: 2, seq: 3 });
+        let encoded = focus.encode_sized(|len, encode| {
+            let mut b = bytes::BytesMut::with_capacity(len);
+            encode(&mut b);
+            assert_eq!(b.len(), len);
+            b.freeze()
+        });
+        assert_eq!(&encoded[..], &focus.encode()[..]);
+    }
     use crate::common::{Key, Modifiers};
 
     fn round_trip<M: Message + PartialEq + std::fmt::Debug>(m: M) {

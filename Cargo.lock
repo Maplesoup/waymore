@@ -2956,6 +2956,7 @@ name = "pw-quic"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "pw-arena",
  "pw-proto",
  "pw-session",
  "pw-transport",

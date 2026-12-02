@@ -68,7 +68,15 @@ The rule for an oversized tree also fixed a loop. An update past a tree's byte l
 
 Lossy mode can now be driven in the session tests (the stand-in codec on a slow path), so `MAX_BANDS_AHEAD` has its test.
 
+## The QUIC adapter (2026-12-02)
+
+Adapters aren't under the rule, but the adapter on every frame's path was allocating per frame and per datagram, and keeping a set that only grew:
+- **Frame objects** (the encoded frame message the sender cuts into datagrams) were a fresh `Vec` per frame, as big as the frame. They're encoded into a per-connection arena now, sized exactly: `Message::encode_sized` builds the wire form once and hands its length to the arena.
+- **Datagrams besides frames** (audio packets, focus moves; the viewer's input) were copied into a fresh `Bytes` each. They come from small arenas.
+- **Repeated datagrams** (input and focus moves go three times) spawned a task per datagram to send the later copies. One task per connection keeps the copies due.
+- **Removed windows.** The client kept every removed window's id, to drop late symbols and frames for it. Window ids increase and are never reused (vp.proto), so it keeps the highest announced and the live ones instead, as the viewer SDK does: an id at or below the highest that isn't live was removed.
+
 ## Left
 
-- **Adapters.** The QUIC client's set of removed window ids grows by 8 bytes per window ever closed. The QUIC adapter allocates per datagram, and prost per message decoded. Adapters aren't under the rule, but a long session would notice the first.
+- **Inside dependencies.** quinn allocates each datagram it receives, and prost's decoding allocates a message's lists and strings. Changing either means patching the dependency (`docs/upstream.md`).
 - **A lint.** `check-arch` could list collection fields in core state types without a stated limit, as a prompt for review. It isn't written: it would need an annotation on each of about 100 fields first.

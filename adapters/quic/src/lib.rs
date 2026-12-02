@@ -101,18 +101,60 @@ fn endpoint(bind: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> 
 /// while typing fast).
 pub const DUPLICATE_DELAYS_MS: [u64; 2] = [8, 24];
 
-/// Sends a datagram now and again at [`DUPLICATE_DELAYS_MS`] (from a tokio
-/// runtime). A copy fails only if the peer can't take datagrams or the path
-/// is too small: the stream still carries the message.
-pub(crate) fn send_repeated(conn: &quinn::Connection, bytes: bytes::Bytes) {
-    let _ = conn.send_datagram(bytes.clone());
-    let conn = conn.clone();
-    tokio::spawn(async move {
-        let mut waited = 0;
-        for delay in DUPLICATE_DELAYS_MS {
-            tokio::time::sleep(Duration::from_millis(delay - waited)).await;
-            waited = delay;
-            let _ = conn.send_datagram(bytes.clone());
-        }
-    });
+/// Sends datagrams now and again at [`DUPLICATE_DELAYS_MS`]: one task per
+/// connection keeps the copies due, rather than a task per datagram. A copy
+/// fails only if the peer can't take datagrams or the path is too small:
+/// the stream still carries the message.
+#[derive(Clone)]
+pub(crate) struct Repeater {
+    conn: quinn::Connection,
+    later: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
 }
+
+impl Repeater {
+    /// Its task, spawned on the current tokio runtime, ends with the connection.
+    pub(crate) fn new(conn: quinn::Connection) -> Self {
+        let (later, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let sending = conn.clone();
+        tokio::spawn(async move {
+            // Copies due, by delay: each queue is in time order, as datagrams came.
+            let mut due: [std::collections::VecDeque<(tokio::time::Instant, bytes::Bytes)>; 2] = Default::default();
+            loop {
+                let next = due.iter().filter_map(|q| q.front().map(|(at, _)| *at)).min();
+                tokio::select! {
+                    bytes = rx.recv() => match bytes {
+                        Some(bytes) => {
+                            let now = tokio::time::Instant::now();
+                            for (queue, delay) in due.iter_mut().zip(DUPLICATE_DELAYS_MS) {
+                                queue.push_back((now + Duration::from_millis(delay), bytes.clone()));
+                            }
+                        }
+                        None => return,
+                    },
+                    _ = tokio::time::sleep_until(next.unwrap_or_else(tokio::time::Instant::now)), if next.is_some() => {
+                        let now = tokio::time::Instant::now();
+                        for queue in &mut due {
+                            while let Some((_, bytes)) = queue.pop_front_if(|(at, _)| *at <= now) {
+                                let _ = sending.send_datagram(bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { conn, later }
+    }
+
+    pub(crate) fn send(&self, bytes: bytes::Bytes) {
+        let _ = self.conn.send_datagram(bytes.clone());
+        let _ = self.later.send(bytes);
+    }
+}
+
+/// Payload arenas: datagrams the server sends besides frames (audio, focus
+/// moves) and the client's input, small; frame objects, up to the frames a
+/// connection has in flight.
+pub(crate) const SMALL_CHUNK: usize = 16 << 10;
+pub(crate) const SMALL_BYTES: usize = 256 << 10;
+pub(crate) const FRAME_CHUNK: usize = 256 << 10;
+pub(crate) const FRAME_BYTES: usize = 16 << 20;

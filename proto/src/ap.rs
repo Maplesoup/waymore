@@ -445,6 +445,11 @@ impl Message for AppMessage {
         self.wire().encode_to_vec()
     }
 
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
+    }
+
     fn encode_delimited(&self) -> Vec<u8> {
         self.wire().encode_length_delimited_to_vec()
     }
@@ -591,6 +596,11 @@ impl Message for HostMessage {
 
     fn encode(&self) -> Vec<u8> {
         self.wire().encode_to_vec()
+    }
+
+    fn encode_sized<T>(&self, f: impl FnOnce(usize, &mut dyn FnMut(&mut bytes::BytesMut)) -> T) -> T {
+        let wire = self.wire();
+        f(wire.encoded_len(), &mut |out| wire.encode(out).expect("the writer has room for encoded_len bytes or grows"))
     }
 
     fn encode_delimited(&self) -> Vec<u8> {

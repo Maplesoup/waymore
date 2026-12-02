@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 pw-proto.workspace = true
+pw-arena.workspace = true
 pw-session.workspace = true
 bytes.workspace = true
 pw-transport.workspace = true

@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use bytes::Bytes;
+use pw_arena::Arena;
 use pw_proto::{Deframer, Message, vp};
 use pw_session::{
     Event, PathNow, ViewerId,
@@ -39,6 +39,7 @@ enum Outgoing {
 struct Peer {
     tx: mpsc::UnboundedSender<Outgoing>,
     conn: quinn::Connection,
+    repeater: crate::Repeater,
 }
 
 type Connections = Arc<Mutex<BTreeMap<ViewerId, Peer>>>;
@@ -69,13 +70,13 @@ const MIN_RESUMED_RTT: std::time::Duration = std::time::Duration::from_millis(20
 /// Sends to connected viewers.
 pub struct VpServer {
     connections: Connections,
-    /// Each datagram is encoded here first.
-    datagram: Vec<u8>,
+    /// Datagrams are encoded into memory carved from here.
+    arena: Arena,
 }
 
 impl Clone for VpServer {
     fn clone(&self) -> Self {
-        Self { connections: self.connections.clone(), datagram: Vec::new() }
+        Self { connections: self.connections.clone(), arena: Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES) }
     }
 }
 
@@ -88,11 +89,10 @@ impl ViewerPort for VpServer {
 
     fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram) {
         if let Some(peer) = self.connections.lock().unwrap().get(&viewer) {
-            datagram.encode_into(&mut self.datagram);
-            let bytes = bytes::Bytes::copy_from_slice(&self.datagram);
+            let bytes = datagram.encode_sized(|len, encode| self.arena.write(len, |b| encode(b)));
             // Focus moves are repeated, like input (the stream carries them too).
             if datagram.repeated() {
-                crate::send_repeated(&peer.conn, bytes);
+                peer.repeater.send(bytes);
             // Fails only if the peer can't take datagrams or the path is too
             // small for this one: then it's lost, as datagrams may be.
             } else if let Err(e) = peer.conn.send_datagram(bytes) {
@@ -149,7 +149,7 @@ where
     let local_addr = endpoint.local_addr()?;
     let connections = Connections::default();
     let paths = Paths::default();
-    let server = VpServer { connections: connections.clone(), datagram: Vec::new() };
+    let server = VpServer { connections: connections.clone(), arena: Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES) };
     let next_id = AtomicU64::new(1);
     let accept = async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -220,7 +220,8 @@ where
     let (control, mut recv) = conn.accept_bi().await?;
     tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), resumed = ?memory, "viewer connected");
     let (tx, rx) = mpsc::unbounded_channel();
-    connections.lock().unwrap().insert(viewer, Peer { tx: tx.clone(), conn: conn.clone() });
+    let repeater = crate::Repeater::new(conn.clone());
+    connections.lock().unwrap().insert(viewer, Peer { tx: tx.clone(), conn: conn.clone(), repeater });
     sink.push(Event::ViewerConnected(viewer));
     let writer = tokio::spawn(write_loop(conn.clone(), control, rx, sender, viewer, sink.clone()));
     let feedback = tokio::spawn(read_feedback(conn.clone(), tx.clone()));
@@ -324,8 +325,10 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
     let epoch = tokio::time::Instant::now();
     let now = || epoch.elapsed().as_micros() as u64;
     let mut frames: BTreeMap<vp::WindowId, quinn::SendStream> = BTreeMap::new();
-    // One buffer for every control message: nothing allocated per message.
+    // One buffer for every control message, and an arena frame objects are
+    // encoded into: nothing allocated per message in steady state.
     let mut out = Vec::new();
+    let mut objects = Arena::new(crate::FRAME_CHUNK, crate::FRAME_BYTES);
     let mut flow_open = true;
     let mut reported = PathNow::default();
     loop {
@@ -344,7 +347,7 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
                         vp::Update::Lossy { .. } => "lossy",
                         vp::Update::Refresh { .. } => "band",
                     };
-                    let object = Bytes::from(vp::HostMessage::Frame(frame).encode());
+                    let object = vp::HostMessage::Frame(frame).encode_sized(|len, encode| objects.write(len, |b| encode(b)));
                     let bytes = object.len();
                     if let Err(e) = sender.send_frame(window, seq, key, object, now(), &path) {
                         tracing::warn!(viewer = viewer.0, window, seq, error = %e, "frame not sent");
