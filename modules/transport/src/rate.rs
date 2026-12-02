@@ -26,6 +26,7 @@ pub const TRAIN_WINDOW_US: u64 = 10_000_000;
 
 #[derive(Debug, Default, Clone)]
 pub struct TrainRate {
+    /// Bound: SAMPLES entries; the oldest is dropped (and any older than TRAIN_WINDOW_US).
     /// Recent train rates (when, bytes per second), newest last.
     samples: VecDeque<(u64, u64)>,
 }
@@ -86,6 +87,7 @@ const ACK_MIN_SPAN_US: u64 = 250_000;
 /// in-flight cap it spirals down (docs/design/transport.md, finding 4).
 #[derive(Debug, Default, Clone)]
 pub struct AckRate {
+    /// Bound: ACK_SAMPLES entries; the oldest is dropped.
     /// (when, bytes) of recent acknowledged frames, oldest first: the last
     /// ACK_WINDOW_US, and at most [`ACK_SAMPLES`] (each is a frame this host
     /// sent, so a second's worth is normally far fewer; past it the oldest

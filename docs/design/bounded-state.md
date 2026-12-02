@@ -76,7 +76,12 @@ Adapters aren't under the rule, but the adapter on every frame's path was alloca
 - **Repeated datagrams** (input and focus moves go three times) spawned a task per datagram to send the later copies. One task per connection keeps the copies due.
 - **Removed windows.** The client kept every removed window's id, to drop late symbols and frames for it. Window ids increase and are never reused (vp.proto), so it keeps the highest announced and the live ones instead, as the viewer SDK does: an id at or below the highest that isn't live was removed.
 
+## The lint (2026-12-02)
+
+`cargo xtask check-arch` parses the pure crates (with `syn`) and lists every struct field whose type holds a collection (`Vec`, `VecDeque`, maps, sets, heaps, boxed slices; references don't count) without a doc line starting `Bound:`. The schema crate is left out: its messages are bounded by the limits it states and checks on decode. Test and proof code is left out too. The lint asks only that the statement be there; review judges it.
+
+Writing the 102 statements found one real gap: nothing limited how many apps a session takes. `Limits::apps` (256) does now; one more is closed as it connects. Checking them against the code corrected several first drafts (what the audio playout and the session do at their stream limits, the predictor's cells, the row cache's spares), which is the review the lint is for.
+
 ## Left
 
 - **Inside dependencies.** quinn allocates each datagram it receives, and prost's decoding allocates a message's lists and strings. Changing either means patching the dependency (`docs/upstream.md`).
-- **A lint.** `check-arch` could list collection fields in core state types without a stated limit, as a prompt for review. It isn't written: it would need an annotation on each of about 100 fields first.

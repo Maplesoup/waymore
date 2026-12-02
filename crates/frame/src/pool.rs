@@ -21,12 +21,15 @@ pub(crate) type BandList = Arc<Vec<Arc<Vec<u8>>>>;
 
 #[derive(Debug, Default)]
 pub struct BufferPool {
+    /// Bound: buffers in use plus spares, spares at most max(in use, MIN_SPARE, the floor `keep_spares` sets); the rest are dropped when it sweeps.
     /// Every buffer the pool owns, shared or not.
     all: Vec<Arc<Vec<u8>>>,
+    /// Bound: indices into `all`.
     /// Indices into `all` believed unshared and big enough for recent requests.
     free: Vec<usize>,
     /// Buffers made (for tests and statistics).
     made: usize,
+    /// Bound: MAX_LISTS band lists; pictures past it get lists of their own.
     /// Band lists handed out; one only the pool holds is free.
     lists: Vec<BandList>,
     /// Spares to keep whatever is in use ([`Self::keep_spares`]).

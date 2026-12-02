@@ -86,6 +86,7 @@ struct WindowRx<T> {
     asm: Assembler,
     /// The next frame to deliver.
     next: u64,
+    /// Bound: `frames_ahead` slots made up front; a frame that far ahead of the next undelivered is refused.
     slots: Box<[RxSlot<T>]>,
     /// Slots holding a frame, and slots with a loss pending.
     held: usize,
@@ -125,6 +126,7 @@ pub const ARENA_BYTES: usize = 8 << 20;
 pub struct FrameReceiver<E, T> {
     coder: E,
     limits: ReceiverLimits,
+    /// Bound: `limits.windows`; a symbol or frame for another is refused.
     windows: BTreeMap<WindowId, WindowRx<T>>,
     arena: Arena,
     pub stats: ReceiverStats,

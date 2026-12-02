@@ -55,23 +55,32 @@ pub const ARENA_BYTES: usize = 16 << 20;
 /// and viewer, where each kept a picture's worth after its first keyframe.
 #[derive(Debug)]
 pub struct EncodeScratch {
+    /// Bound: one picture's packed rows, the largest encoded (MAX_DIMENSION a side); one per session, not per window.
     /// Raw rows (packed keyframe or XORed delta rows), then their compression.
     raw: Vec<u8>,
+    /// Bound: the compression of `raw`: about its size at most.
     packed: Vec<u8>,
+    /// Bound: the compression of a keyframe: about one picture at most.
     /// A keyframe candidate's compression, when a delta changes most rows.
     key_packed: Vec<u8>,
+    /// Bound: at most one per tile of the largest picture (MAX_DIMENSION / TILE squared).
     /// The tile cache plan of the lossless candidate: tiles the viewer has
     /// (column, row, slot), new ones worth keeping (column, row, hash), and
     /// where each changed row sits in `raw`.
     tile_refs: Vec<(u32, u32, u32)>,
+    /// Bound: MAX_STORES; changed tiles past it aren't offered for keeping this frame.
     tile_new: Vec<(u32, u32, u64)>,
+    /// Bound: one per row of the largest picture (MAX_DIMENSION).
     row_at: Vec<u32>,
     /// Delta planning's working memory; the refresh's plan and band hashes.
     delta: DeltaScratch,
     refresh_plan: RefreshPlan,
+    /// Bound: one per row of the largest picture refreshed (MAX_DIMENSION).
     band_hashes: Vec<u64>,
+    /// Bound: one picture, the largest coded lossily (MAX_DIMENSION a side).
     /// The lossy picture laid out for the codec, and its access unit.
     lossy_picture: Vec<u8>,
+    /// Bound: one access unit: what the codec makes of one picture.
     au: Vec<u8>,
     arena: Arena,
     /// Refresh band buffers: the spares kept, and when a band last went.
@@ -141,12 +150,15 @@ impl EncodeScratch {
 /// (the `_in` methods); the others use one of the encoder's own.
 #[derive(Debug)]
 pub struct WindowEncoder<V = NoVideoCoder> {
+    /// Bound: one picture and its hashes; the bands only it keeps count against the session's `lagging_bytes`, past which it lets go (reset).
     /// The lossless picture the viewer has, and its row hashes: deltas and
     /// refresh bands are against it.
     reference: Option<(Pixels, Vec<u64>)>,
+    /// Bound: one picture and its hashes, like `reference`.
     /// The last picture sent in any form, and its hashes (the lossy codec's
     /// motion, and the refresh's target).
     seen: Option<(Pixels, Vec<u64>)>,
+    /// Bound: one per row of the window's picture (MAX_DIMENSION).
     hashes: Vec<u64>,
     lossy: Lossy<V>,
     policy: CodecPolicy,

@@ -62,6 +62,7 @@ pub struct Window {
     /// constraint, whether shortcuts go to it.
     pub menu_bar: Menu,
     pub text_field: Option<(TextField, u64)>,
+    /// Bound: MAX_SCROLL_AREAS, checked on decode.
     pub scroll_areas: Vec<ScrollArea>,
     pub constraint: (ConstraintKind, Option<Rect>),
     pub inhibit_shortcuts: bool,
@@ -131,7 +132,9 @@ impl Default for WindowLimits {
 #[derive(Debug, Default)]
 pub struct Windows {
     limits: WindowLimits,
+    /// Bound: `limits.total` windows, `limits.per_app` per app; another is refused (WindowError::TooMany, and the session closes the app).
     windows: BTreeMap<WindowId, Window>,
+    /// Bound: one entry per window: within `windows`.
     index: BTreeMap<(AppId, LocalWindow), WindowId>,
     last_id: WindowId,
     /// Band buffers for every window's pictures.

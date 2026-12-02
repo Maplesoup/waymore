@@ -95,8 +95,10 @@ struct Slot {
     shape: (usize, usize, usize, usize),
     last_seen: u64,
     sources: Option<BytesMut>,
+    /// Bound: one per source symbol of the frame: k, at most what MAX_FEC_FRAME needs (shape_ok).
     present: Vec<bool>,
     have: usize,
+    /// Bound: at most max(k, 1) repair symbols (shape_ok); duplicates aren't kept.
     repairs: Vec<(usize, Bytes)>,
 }
 
@@ -138,6 +140,7 @@ pub struct Assembler {
     window: u64,
     /// Bytes held for unfinished frames.
     bytes: usize,
+    /// Bound: `window` slots made up front; a symbol `window` or more frames ahead of the floor is refused.
     slots: Box<[Slot]>,
     /// Frames below this are done (delivered or given up on).
     floor: u64,

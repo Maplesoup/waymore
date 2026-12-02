@@ -1,6 +1,6 @@
 [package]
 name = "pw-xtask"
-description = "Repository checks: `cargo xtask check-arch` enforces the ports-and-adapters rules and the Wayland-free gate."
+description = "Repository checks: `cargo xtask check-arch` enforces the ports-and-adapters rules, the Wayland-free gate and stated bounds on core state."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit", "printing"] }
 
 [lints]
 workspace = true

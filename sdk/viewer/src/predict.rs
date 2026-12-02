@@ -116,6 +116,7 @@ pub struct Cell {
 pub struct TextOverlay {
     pub y: f64,
     pub h: f64,
+    /// Bound: one per character the pending edits insert: MAX_PENDING edits, each within MAX_INPUT_TEXT.
     pub cells: Vec<Cell>,
     pub cursor_x: f64,
     pub cursor_w: f64,
@@ -137,6 +138,7 @@ pub const MAX_PENDING: usize = 256;
 pub struct TextPredictor {
     /// The latest caret whose frame has been shown.
     anchor: Option<Caret>,
+    /// Bound: MAX_PENDING; past it, guesses stop until the host confirms (as for an unpredictable key).
     /// Edits the anchor doesn't reflect yet, by input seq.
     pending: VecDeque<(u64, Edit)>,
     /// Nothing is predicted until a caret reflects input this far.
@@ -295,6 +297,7 @@ fn advance(caret: &Caret, edits: &[Edit], measure: &dyn TextMeasure) -> (f64, Ve
 /// content, switch it off.
 #[derive(Debug, Default)]
 pub struct ScrollPredictor {
+    /// Bound: MAX_PENDING; past it, the pending movement is dropped and predictions wait for a frame.
     /// Wheel movement not yet reflected in a frame: (input seq, + = down).
     pending: VecDeque<(u64, f64)>,
     /// Picture rows moved per unit of wheel movement, from the last scroll.
@@ -375,9 +378,12 @@ pub struct RowCache {
     height: u32,
     /// The scrolling region: picture rows `region.0..region.1`.
     region: (u32, u32),
+    /// Bound: SCREENS screens either side of the region and MAX_BYTES; rows beyond are evicted into `spare`.
     rows: BTreeMap<i64, Box<[u8]>>,
+    /// Bound: 64 buffers evicted from `rows`; others are dropped.
     /// Row buffers evicted, reused (steady scrolling allocates nothing).
     spare: Vec<Box<[u8]>>,
+    /// Bound: the rows one delta scrolls out: one region at most.
     /// Rows from before the current delta that it scrolls out (filled by
     /// [`RowCache::before_delta`], stored by [`RowCache::after_delta`]).
     leaving: Vec<(i64, Box<[u8]>)>,

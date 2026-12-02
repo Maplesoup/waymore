@@ -70,7 +70,9 @@ pub struct Tree {
     /// What the nodes hold ([`node_bytes`] summed), at most `max_bytes`.
     bytes: usize,
     max_bytes: usize,
+    /// Bound: MAX_NODES nodes and `max_bytes` of node text; an update past either is refused (TreeError::TooBig, TooManyBytes) and the tree is unchanged.
     nodes: BTreeMap<u64, A11yNode>,
+    /// Bound: one entry per node with a parent: within `nodes`.
     /// Each node's parent (the root has none). Kept with the nodes, so an
     /// update is checked and applied in proportion to what it touches, not
     /// to the tree (a browser page has 50,000 nodes; a keystroke touches one).
@@ -91,16 +93,21 @@ const SPARE_ENTRIES: usize = 4096;
 /// are equal whatever their scratch holds, and a clone starts without one.
 #[derive(Default)]
 struct Scratch {
+    /// Bound: one entry per node an update touches (cleared after it); room for SPARE_ENTRIES kept.
     /// Touched nodes: (id, touch order, its copy in `copies` as it was before
     /// the update, None: it didn't exist).
     was: Vec<(u64, usize, Option<usize>)>,
+    /// Bound: SPARE_COPIES kept between updates; an update touching more copies the rest into memory dropped after it.
     /// Node copies in reused buffers; the first `used` are this update's.
     copies: Vec<A11yNode>,
     used: usize,
+    /// Bound: one entry per parent an update changes (cleared after it); room for SPARE_ENTRIES kept.
     /// Parents changed: (child, its parent before), in order.
     parents_were: Vec<(u64, Option<u64>)>,
+    /// Bound: the nodes an update touches and their parents (cleared after it); room for SPARE_ENTRIES kept.
     /// Nodes to check or to collect from, and a walk's stack.
     ids: Vec<u64>,
+    /// Bound: the nodes an update orphans (cleared after it); room for SPARE_ENTRIES kept.
     stack: Vec<u64>,
 }
 

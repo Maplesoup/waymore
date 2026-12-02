@@ -150,6 +150,7 @@ pub struct Packetizer {
     rate: u64,
     channels: usize,
     frame: usize,
+    /// Bound: less than one 10 ms frame (whole frames are handed on as they complete).
     pending: Vec<f32>,
     /// When `pending[0]` is heard.
     pts: u64,

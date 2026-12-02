@@ -74,6 +74,7 @@ pub enum Effect<A, V> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub selection: Selection,
+    /// Bound: MAX_CLIPBOARD_TYPES, checked on decode (more is a protocol error).
     pub types: Vec<String>,
     /// Never offered to devices, gone with its app.
     pub sensitive: bool,
@@ -83,8 +84,10 @@ struct Held<A, V> {
     owner: Party<A, V>,
     /// The owner is still there to ask.
     live: bool,
+    /// Bound: the offer's types: MAX_CLIPBOARD_TYPES.
     types: Vec<String>,
     sensitive: bool,
+    /// Bound: `limits.kept_bytes` in all, each at most `limits.type_bytes`; a copy past either isn't kept (later pastes ask the owner).
     copies: BTreeMap<String, Bytes>,
 }
 
@@ -93,12 +96,15 @@ struct Fetch<A, V> {
     owner: Party<A, V>,
     selection: Selection,
     mime: String,
+    /// Bound: `limits.waiting` pastes; another is answered empty at once.
     waiting: Vec<(Party<A, V>, u32)>,
 }
 
 pub struct Clipboard<A, V> {
     limits: ClipboardLimits,
+    /// Bound: one per Selection (two).
     held: BTreeMap<Selection, Held<A, V>>,
+    /// Bound: `limits.fetches`; past it, a paste is answered empty and eager fetches stop.
     fetches: BTreeMap<u32, Fetch<A, V>>,
     last_request: u32,
 }

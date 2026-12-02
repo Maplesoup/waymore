@@ -937,3 +937,16 @@ fn within_the_limit_a_stalled_viewer_resumes_with_a_delta() {
     let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq: MAX_UNACKED }));
     assert!(matches!(frames(&out)[0].update, Update::Delta(_)));
 }
+
+#[test]
+fn an_app_past_the_limit_is_closed_as_it_connects() {
+    let mut s = session().with_limits(Limits { apps: 1, ..Limits::default() });
+    app_with_window(&mut s);
+    const OTHER: AppId = AppId(2);
+    assert_eq!(s.handle(Event::AppConnected(OTHER)), [Effect::CloseApp(OTHER, "more than 1 apps".into())]);
+    // Room again once the first has gone.
+    s.handle(Event::AppGone(APP));
+    s.handle(Event::AppConnected(OTHER));
+    let out = s.handle(Event::FromApp(OTHER, AppMessage::Hello { version: VERSION, app_id: "other".into() }));
+    assert_eq!(out[0], Effect::ToApp(OTHER, ap::HostMessage::Welcome { version: VERSION }));
+}

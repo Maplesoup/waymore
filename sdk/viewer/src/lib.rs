@@ -102,6 +102,7 @@ pub struct RemoteWindow {
     /// its scroll areas, a pointer constraint, whether shortcuts go to it.
     pub menu_bar: Menu,
     pub text_field: Option<(TextField, u64)>,
+    /// Bound: MAX_SCROLL_AREAS, checked on decode.
     pub scroll_areas: Vec<ScrollArea>,
     pub constraint: (ConstraintKind, Option<Rect>),
     pub inhibit_shortcuts: bool,
@@ -112,6 +113,7 @@ pub struct RemoteWindow {
     /// ahead of its update by datagram: (the update's seq, the node).
     a11y_seq: u64,
     focus_ahead: Option<(u64, u64)>,
+    /// Bound: text runs asked about; when it outnumbers the tree's nodes, runs no longer in the tree are forgotten (so within the tree's nodes plus one request, MAX_GEOMETRY_NODES).
     /// Text runs whose geometry this viewer asked for, and whether the next
     /// update must look at the whole tree for runs to ask about.
     geometry_asked: std::collections::BTreeSet<u64>,
@@ -237,6 +239,7 @@ pub struct Picture {
     pub seq: u64,
     /// The last of this viewer's inputs it reflects.
     pub input_seq: u64,
+    /// Bound: one picture of the window (MAX_DIMENSION a side, checked on decode).
     /// Shared with the presenter, which should drop it once drawn: the next
     /// delta then changes it in place.
     pub pixels: Arc<Vec<u8>>,
@@ -457,7 +460,9 @@ impl Speaker for NoSpeaker {
 /// lossless picture (refresh bands patch it; deltas are against it).
 struct WindowVideo<Dec> {
     decoder: Option<(Dec, u32, u32)>,
+    /// Bound: one picture, while the window is lossy; dropped when it's lossless again.
     lossless: Option<Vec<u8>>,
+    /// Bound: one decoded picture, while the window is lossy.
     decoded: Vec<u8>,
 }
 
@@ -470,19 +475,24 @@ impl<Dec> Default for WindowVideo<Dec> {
 pub struct Viewer<D, V: VideoCodec = NoVideo> {
     limits: ViewerLimits,
     video_codec: V,
+    /// Bound: one per window lossy now, decoders at most `limits.video_decoders` (a host past it is an error); a window's goes when it's lossless again.
     video: BTreeMap<WindowId, WindowVideo<V::Decoder>>,
     welcomed: bool,
+    /// Bound: `limits.windows`; a host announcing more is an error.
     windows: BTreeMap<WindowId, RemoteWindow>,
+    /// Bound: `limits.early_windows` windows of `limits.early_frames` frames each; a host past either is an error.
     early: BTreeMap<WindowId, Vec<vp::Frame>>,
     /// The highest window id announced (ids increase and aren't reused).
     max_announced: WindowId,
     last_input: u64,
+    /// Bound: `limits.streams`; a host starting more is an error.
     streams: BTreeMap<AudioStreamId, vp::AudioStart>,
     listening: bool,
     /// Whether the platform's screen reader runs (it gets geometry).
     screen_reader: bool,
     /// Whether this viewer asked to play audio even when not driving.
     audio_always: bool,
+    /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
     theme: Theme,
@@ -493,7 +503,9 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     measure: Box<dyn predict::TextMeasure>,
     /// Tiles frames refer to (VP draft 8); kept across reattaches.
     tiles: TileStore,
+    /// Bound: one picture (MAX_DIMENSION a side).
     scratch: Vec<u8>,
+    /// Bound: one delta's rows: one picture at most.
     /// A delta's decompressed rows.
     xor: Vec<u8>,
     pictures: Pictures,
@@ -502,8 +514,10 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
 /// Picture buffers coming back from the presenter.
 #[derive(Default)]
 struct Pictures {
+    /// Bound: MAX_RETIRED; the oldest is let go.
     /// Replaced pictures the presenter may still hold.
     retired: Vec<Arc<Vec<u8>>>,
+    /// Bound: MAX_SPARES; others are dropped.
     /// Unshared buffers ready for the next picture.
     spares: Vec<Arc<Vec<u8>>>,
 }

@@ -18,9 +18,16 @@
 //!   quinn, zstd, rand, ...); shells only on the async runtime and logging.
 //! - No crate reaches `wayland-*` or Smithay, except the Wayland bridge, the
 //!   Linux guest viewer and its window adapter.
+//! - Bounded state (decision 31): every struct field in a pure crate whose
+//!   type holds a collection (`Vec`, `VecDeque`, maps, sets, heaps, boxed
+//!   slices) has a doc line starting `Bound:` saying what limits it and what
+//!   happens at the limit. The schema crate (`proto/`) is left out: its
+//!   messages are bounded by the limits it states and checks on decode.
+//!   The lint only asks for the statement; review judges it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
 
@@ -189,8 +196,31 @@ fn check_arch() -> ExitCode {
         }
     }
 
+    // Bounded state: pure crates' collection fields state their bound.
+    let mut fields = 0;
+    for p in packages.iter().filter(|p| layers.get(p["name"].as_str().unwrap_or_default()) == Some(&Layer::Pure)) {
+        let manifest = Path::new(p["manifest_path"].as_str().unwrap_or_default());
+        let dir = manifest.parent().expect("a manifest's directory");
+        if dir.ends_with("proto") {
+            continue;
+        }
+        for file in rust_files(&dir.join("src")) {
+            let rel = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+            match unbounded_fields(&file) {
+                Ok((checked, missing)) => {
+                    fields += checked;
+                    violations.extend(missing.into_iter().map(|m| format!("{rel}:{m}")));
+                }
+                Err(e) => violations.push(format!("{rel}: {e}")),
+            }
+        }
+    }
+
     if violations.is_empty() {
-        println!("check-arch: {} crates follow the layer rules and the Wayland-free gate", layers.len());
+        println!(
+            "check-arch: {} crates follow the layer rules and the Wayland-free gate; {fields} collection fields state their bounds",
+            layers.len()
+        );
         ExitCode::SUCCESS
     } else {
         for v in &violations {
@@ -200,9 +230,142 @@ fn check_arch() -> ExitCode {
     }
 }
 
+/// The `.rs` files under `dir`, test-only files (`tests.rs`) left out.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") && path.file_name().is_some_and(|n| n != "tests.rs") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Collections a field's type may hold, which need a stated bound.
+const COLLECTIONS: &[&str] = &["Vec", "VecDeque", "BTreeMap", "BTreeSet", "BinaryHeap", "HashMap", "HashSet"];
+
+/// The collection fields in a file's structs (test and proof code left
+/// out), and those without a `Bound:` doc line (`line: Struct.field`).
+fn unbounded_fields(file: &Path) -> Result<(usize, Vec<String>), String> {
+    let src = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let ast = syn::parse_file(&src).map_err(|e| format!("doesn't parse: {e}"))?;
+    let mut fields = Fields::default();
+    syn::visit::Visit::visit_file(&mut fields, &ast);
+    Ok((fields.checked, fields.missing))
+}
+
+#[derive(Default)]
+struct Fields {
+    checked: usize,
+    missing: Vec<String>,
+}
+
+/// `#[cfg(test)]`, `#[cfg(kani)]` and the like: not shipped code.
+fn test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "test" || i == "kani"))
+}
+
+fn has_bound(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| match &a.meta {
+        syn::Meta::NameValue(nv) if nv.path.is_ident("doc") => {
+            matches!(&nv.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) if s.value().trim_start().starts_with("Bound:"))
+        }
+        _ => false,
+    })
+}
+
+impl<'a> syn::visit::Visit<'a> for Fields {
+    fn visit_item_mod(&mut self, m: &'a syn::ItemMod) {
+        if !test_only(&m.attrs) {
+            syn::visit::visit_item_mod(self, m);
+        }
+    }
+
+    fn visit_item_fn(&mut self, f: &'a syn::ItemFn) {
+        if !test_only(&f.attrs) {
+            syn::visit::visit_item_fn(self, f);
+        }
+    }
+
+    fn visit_item_struct(&mut self, s: &'a syn::ItemStruct) {
+        if test_only(&s.attrs) {
+            return;
+        }
+        for (i, field) in s.fields.iter().enumerate() {
+            let mut holds = HoldsCollection(false);
+            syn::visit::Visit::visit_type(&mut holds, &field.ty);
+            if !holds.0 {
+                continue;
+            }
+            self.checked += 1;
+            if !has_bound(&field.attrs) {
+                let name = field.ident.as_ref().map_or(i.to_string(), ToString::to_string);
+                let line = syn::spanned::Spanned::span(field).start().line;
+                self.missing.push(format!("{line}: {}.{name} holds a collection without a `Bound:` line (decision 31)", s.ident));
+            }
+        }
+    }
+}
+
+/// Whether a type owns a collection (references, like a view's slices, don't).
+struct HoldsCollection(bool);
+
+impl<'a> syn::visit::Visit<'a> for HoldsCollection {
+    fn visit_path_segment(&mut self, seg: &'a syn::PathSegment) {
+        if COLLECTIONS.iter().any(|c| seg.ident == c) {
+            self.0 = true;
+        }
+        syn::visit::visit_path_segment(self, seg);
+    }
+
+    fn visit_type_slice(&mut self, _: &'a syn::TypeSlice) {
+        self.0 = true;
+    }
+
+    fn visit_type_reference(&mut self, _: &'a syn::TypeReference) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_fields_need_a_bound_line() {
+        let src = r#"
+            struct State {
+                /// The windows.
+                /// Bound: Limits::windows; past it, CreateWindow fails.
+                windows: BTreeMap<u64, Window>,
+                /// No bound stated.
+                queue: VecDeque<u8>,
+                ring: Box<[Option<u8>]>,
+                count: usize,
+                view: &'static [u8],
+                nested: Option<(u8, Vec<u64>)>,
+            }
+            #[cfg(test)]
+            mod tests {
+                struct Fake { all: Vec<u8> }
+            }
+        "#;
+        let dir = std::env::temp_dir().join(format!("pw-xtask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        std::fs::write(&file, src).unwrap();
+        let (checked, missing) = unbounded_fields(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(checked, 4, "windows, queue, ring, nested (not count, the borrowed view or test code)");
+        let names: Vec<&str> = missing.iter().map(|m| m.split_whitespace().nth(1).unwrap()).collect();
+        assert_eq!(names, ["State.queue", "State.ring", "State.nested"]);
+    }
 
     #[test]
     fn paths_map_to_layers() {

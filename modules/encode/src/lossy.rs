@@ -104,9 +104,11 @@ impl RateControl {
 /// The first band's frame moves every zone, so later bands see no motion.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefreshPlan {
+    /// Bound: one per row of the picture refreshed (MAX_DIMENSION).
     /// Per row: the lossless picture's row its content comes from (None
     /// where a scroll uncovered it).
     pub sources: Vec<Option<usize>>,
+    /// Bound: one per row of the picture refreshed (MAX_DIMENSION).
     /// Per row: a band must code it.
     pub coded: Vec<bool>,
 }

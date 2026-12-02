@@ -38,8 +38,10 @@ pub fn tile_uniform<'a>(row: impl Fn(usize) -> &'a [u8], tx: usize, ty: usize) -
 /// least recently used first out.
 #[derive(Clone, Debug, Default)]
 pub struct TileIndex {
+    /// Bound: the viewer's slot count, at most MAX_SLOTS, made up front; a new tile takes the least recently used slot.
     /// Per slot: the tile's hash and when it was last used.
     slots: Vec<Option<(u64, u64)>>,
+    /// Bound: one entry per occupied slot: within `slots`.
     by_hash: BTreeMap<u64, u32>,
     tick: u64,
 }
@@ -105,6 +107,7 @@ impl TileIndex {
 /// A viewer's cache: tiles by slot, with their hashes (to offer on reattach).
 #[derive(Clone, Debug, Default)]
 pub struct TileStore {
+    /// Bound: the slot count, at most MAX_SLOTS, made up front; the host says which slot each tile replaces.
     slots: Vec<Option<(u64, Box<[u8]>)>>,
 }
 

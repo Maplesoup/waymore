@@ -129,6 +129,7 @@ struct Sent {
 
 #[derive(Default)]
 struct WindowState {
+    /// Bound: the frames the session lets a window have unacknowledged (its MAX_UNACKED, refresh bands included); each leaves when acknowledged.
     unacked: VecDeque<Sent>,
     /// The previous frame's repair count if it went as datagrams.
     prev_r: Option<u16>,
@@ -138,6 +139,7 @@ struct WindowState {
 pub struct FrameSender<E> {
     coder: E,
     config: SenderConfig,
+    /// Bound: one per window of the session (its Limits::windows); removed with the window.
     windows: BTreeMap<WindowId, WindowState>,
     loss: LossEstimate,
     use_fec: bool,
@@ -146,10 +148,12 @@ pub struct FrameSender<E> {
     /// The acknowledgement rate last measured while frames were late, and when.
     late_rate: Option<(u64, u64)>,
     min_rtt_us: u64,
+    /// Bound: the datagrams and stream pieces of the frames in `unacked`, each until its send time.
     /// Datagrams and stream pieces waiting for their send time, soonest
     /// first (a heap: its memory is reused, where a map allocated a node per
     /// datagram).
     queue: BinaryHeap<Queued>,
+    /// Bound: LATE_FRAMES entries; the oldest is dropped.
     /// How late the last few acknowledged frames were, microseconds.
     lateness: VecDeque<u64>,
     queued: u64,
@@ -157,6 +161,7 @@ pub struct FrameSender<E> {
     pace_free: u64,
     /// Datagrams and padded frames are carved from here.
     arena: Arena,
+    /// Bound: one frame's repair symbols: at most MAX_FEC_FRAME bytes (r ≤ k).
     repairs: Vec<u8>,
     pub stats: SenderStats,
 }

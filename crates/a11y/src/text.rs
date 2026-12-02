@@ -12,8 +12,10 @@
 pub struct TextRun {
     /// The run's text, with the line break that ends it (if any).
     pub text: String,
+    /// Bound: one per character of the run, at most MAX_RUN (runs are split there).
     /// Each character's length in UTF-8 bytes.
     pub character_lengths: Vec<u8>,
+    /// Bound: at most one per character of the run (MAX_RUN).
     /// Character indices where words start: after whitespace, and at the
     /// start of a line (a line's leading whitespace is its own word).
     pub word_starts: Vec<u8>,

@@ -24,6 +24,7 @@ pub const MAX_BYTES: usize = 1 << 20;
 
 #[derive(Debug)]
 pub struct Arena {
+    /// Bound: chunks holding at most `max_bytes` in all; past it, a payload gets memory of its own, freed with it.
     /// Each chunk and the capacity it was made with.
     chunks: Vec<(BytesMut, usize)>,
     /// The chunk written last.

@@ -39,6 +39,7 @@ pub enum Pushed {
 #[derive(Debug, Clone)]
 pub struct Reorder<T, const N: usize = REORDER_WINDOW> {
     next: u64,
+    /// Bound: N slots made up front; a copy N or more ahead of the next expected is dropped (Pushed::TooFarAhead: the stream copy follows in order).
     /// Slot `i` holds the item numbered `s` for the one `s` in
     /// `next..next + N` with `s % N == i`, once it has arrived.
     slots: Box<[Option<T>]>,
@@ -91,6 +92,7 @@ pub const LOG_LEN: usize = 4096;
 /// `s` can tell the viewer which of its events it reflects.
 #[derive(Debug, Clone, Default)]
 pub struct InputLog {
+    /// Bound: LOG_LEN entries; the oldest is dropped.
     /// (serial, viewer seq), both increasing.
     entries: VecDeque<(u64, u64)>,
 }

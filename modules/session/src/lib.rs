@@ -111,9 +111,12 @@ pub const A11Y_RESYNC_US: u64 = 30_000_000;
 /// was last asked for it).
 #[derive(Debug, Default)]
 struct A11yBudget {
+    /// Bound: one entry per window with a tree: within Limits::windows.
     windows: BTreeMap<WindowId, (AppId, usize)>,
+    /// Bound: one entry per app with trees: Limits::apps.
     per_app: BTreeMap<AppId, usize>,
     total: usize,
+    /// Bound: one entry per window: within Limits::windows; removed with the window or when a tree fits.
     refused: BTreeMap<WindowId, u64>,
 }
 
@@ -164,6 +167,7 @@ struct Viewer<E> {
     flow_open: bool,
     input: Reorder<vp::Input>,
     log: InputLog,
+    /// Bound: `limits.windows`; a host announcing more is an error.
     windows: BTreeMap<WindowId, ViewerWindow<E>>,
     /// What the transport last said about its path.
     path: PathNow,
@@ -222,6 +226,10 @@ pub struct Limits {
     /// Live activation tokens per app.
     pub tokens_per_app: usize,
     pub clipboard: pw_clipboard::ClipboardLimits,
+    /// Apps connected at once (bridges count as one each). One more is
+    /// closed as it connects. Each app's own state is bounded by the limits
+    /// per app here.
+    pub apps: usize,
     /// Viewers connected at once: each keeps per window the pictures it has
     /// (old bands while it lags), its input buffers and its window states.
     /// One more is closed as it connects.
@@ -256,6 +264,7 @@ impl Default for Limits {
             menus_per_window: 16,
             tokens_per_app: 16,
             clipboard: pw_clipboard::ClipboardLimits::default(),
+            apps: 256,
             viewers: 32,
             video_encoders: 8,
             a11y_bytes_per_app: pw_a11y::MAX_TREE_BYTES,
@@ -268,26 +277,35 @@ impl Default for Limits {
 pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec = NoVideo> {
     limits: Limits,
     windows: Windows,
+    /// Bound: Limits::apps; one more is closed as it connects.
     apps: BTreeMap<AppId, App>,
+    /// Bound: Limits::viewers; one more is closed as it connects.
     viewers: BTreeMap<ViewerId, Viewer<V::Encoder>>,
+    /// Bound: one per window: Limits::windows.
     /// Per window, the last commit an app was told was taken.
     taken: BTreeMap<WindowId, u64>,
+    /// Bound: one per window (Limits::windows), their bytes within Limits::a11y_bytes_per_app and a11y_bytes (see `a11y_update`).
     /// Per window, its accessibility tree, for viewers that attach later.
     trees: BTreeMap<WindowId, Tree>,
     /// Their bytes against the session's limits.
     a11y: A11yBudget,
+    /// Bound: one per window: Limits::windows.
     /// How many updates each window's tree has had (VP's `seq`).
     tree_seq: BTreeMap<WindowId, u64>,
     last_serial: u64,
+    /// Bound: Limits::streams, Limits::streams_per_app per app; another AudioOpen is a protocol error: the app is closed.
     streams: BTreeMap<vp::AudioStreamId, Stream<A::Encoder>>,
     last_stream: vp::AudioStreamId,
     /// Counts attachments and changes of driving viewer.
     activity: u64,
+    /// Bound: one AudioData's samples: within the AP message size limit.
     /// Reused per AudioData: the samples as floats, an encoded packet, and
     /// who's listening; packets are carved from an arena.
     pcm: Vec<f32>,
+    /// Bound: one encoded packet (10 ms of audio).
     packet: Vec<u8>,
     packets: Arena,
+    /// Bound: the greeted viewers: Limits::viewers.
     listeners: Vec<ViewerId>,
     compressor: C,
     /// Encoding's working memory, shared by every window and viewer.
@@ -304,6 +322,7 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     settings: pw_proto::common::AccessibilitySettings,
     layout: vp::LayoutRecord,
     layout_authority: Option<ViewerId>,
+    /// Bound: Limits::menus_per_window per window; another ShowMenu gets MenuClosed at once.
     /// Menus shown and not yet answered: (window, the app's menu number) -> the viewer showing it.
     menus: BTreeMap<(WindowId, u32), ViewerId>,
     clipboard: pw_clipboard::Clipboard<AppId, ViewerId>,
@@ -311,7 +330,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// many were minted, and the live ones (token -> minted for, when).
     token_seed: u64,
     tokens_minted: u64,
+    /// Bound: Limits::tokens_per_app per app; minting another drops the app's oldest.
     tokens: BTreeMap<String, (ViewerId, u64, AppId)>,
+    /// Bound: RECENT_INPUTS entries; the oldest is dropped.
     /// Recent input: (serial, from, when), oldest first.
     recent_input: std::collections::VecDeque<(u64, ViewerId, u64)>,
     /// The driving viewer when the last event was handled.
@@ -518,6 +539,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     fn on_event(&mut self, event: Event, out: &mut Vec<Effect>) {
         match event {
+            Event::AppConnected(app) | Event::SystemAppConnected(app)
+                if !self.apps.contains_key(&app) && self.apps.len() >= self.limits.apps =>
+            {
+                out.push(Effect::CloseApp(app, format!("more than {} apps", self.limits.apps)));
+            }
             Event::AppConnected(app) => {
                 self.apps.insert(app, App::default());
             }

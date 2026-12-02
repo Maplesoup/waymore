@@ -27,6 +27,7 @@ pub enum Change {
 pub struct Pixels {
     width: u32,
     height: u32,
+    /// Bound: the picture's rows / BAND_ROWS bands, its size checked against MAX_DIMENSION where pictures are made.
     bands: Arc<Vec<Arc<Vec<u8>>>>,
 }
 

@@ -46,6 +46,7 @@ pub struct Playout<C: AudioCodec> {
     codec: C,
     /// At most this many (a start past it is refused).
     max_streams: usize,
+    /// Bound: `max_streams` (MAX_STREAMS by default); a stream past it is refused as it starts.
     streams: BTreeMap<u64, Stream<C::Decoder>>,
     stats: PlayoutStats,
 }
@@ -66,7 +67,9 @@ struct Cursor {
 
 struct Stream<D> {
     decoder: D,
+    /// Bound: SLOTS packet slots made up front, a ring (packet `seq % SLOTS`); a late packet is dropped (counted late), and one a ring ahead replaces the packet in its slot.
     slots: Vec<Option<Slot>>,
+    /// Bound: DELAYS entries, a ring: the oldest is overwritten.
     /// (arrival, arrival - pts) of recent packets, a ring.
     delays: Vec<(u64, i64)>,
     next_delay: usize,

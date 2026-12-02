@@ -110,8 +110,10 @@ pub fn zone_source(y: usize, shift: i32, height: usize) -> Option<usize> {
 /// How a picture differs from the previous one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeltaPlan {
+    /// Bound: at most one per row of the picture (MAX_DIMENSION); made per frame, owned by its message.
     /// Zones tiling the picture top to bottom.
     pub zones: Vec<Zone>,
+    /// Bound: at most one run per two rows of the picture (MAX_DIMENSION); made per frame, owned by its message.
     /// Runs of rows that differ from their reference.
     pub rows: Vec<RowRun>,
     /// Rows in `rows`.
@@ -133,16 +135,22 @@ impl DeltaPlan {
 /// to frame so planning allocates only the plan it returns.
 #[derive(Clone, Debug, Default)]
 pub struct DeltaScratch {
+    /// Bound: one entry per row of the largest picture planned (MAX_DIMENSION).
     /// The rows that changed: (hash, row).
     changed: Vec<(u64, u32)>,
+    /// Bound: twice the changed rows, rounded up to a power of two: within 2 × MAX_DIMENSION.
     /// Their distinct hashes, by open addressing (deterministic: keyed by
     /// the row hash itself), with how often each occurs in the previous picture.
     table: Vec<Seen>,
+    /// Bound: at most one per row of the largest picture planned (MAX_DIMENSION).
     /// One shift per uniquely matched row, then sorted.
     votes: Vec<i32>,
+    /// Bound: one per row of the largest picture planned (MAX_DIMENSION).
     /// Per row: moved (Some(true)), stayed (Some(false)), or undecided.
     choice: Vec<Option<bool>>,
+    /// Bound: at most one per row of the largest picture planned (MAX_DIMENSION).
     zones: Vec<Zone>,
+    /// Bound: at most one per row of the largest picture planned (MAX_DIMENSION).
     rows: Vec<RowRun>,
 }
 
