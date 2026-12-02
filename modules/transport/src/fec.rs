@@ -94,8 +94,23 @@ struct Partial {
     repairs: Vec<(usize, Bytes)>,
 }
 
+/// How many frames past the oldest undelivered one a window's symbols may
+/// be for (the default [`Assembler`] window). The host has at most
+/// `MAX_UNACKED` (16) frames of a window waiting for an ack, plus a few
+/// refresh bands, so a correct host stays well inside it.
+pub const FRAMES_AHEAD: u64 = 64;
+
 /// Collects one window's symbols and rebuilds each frame once.
+///
+/// Bounded state: frames more than its window ahead of the floor are
+/// refused, and a frame's shape must be one the sender makes (at most
+/// [`crate::MAX_FEC_FRAME`] bytes, symbols sized to fit it, at most k
+/// repairs), so it holds at most window × about `MAX_FEC_FRAME` bytes. A
+/// symbol over either limit is an error and allocates nothing.
 pub struct Assembler {
+    window: u64,
+    /// Bytes allocated for unfinished frames.
+    bytes: usize,
     partial: BTreeMap<u64, Partial>,
     /// Frames below this are done (delivered or given up on).
     floor: u64,
@@ -114,9 +129,17 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    /// Frames from `first` on.
+    /// Frames from `first` on, at most [`FRAMES_AHEAD`] ahead.
     pub fn new(first: u64) -> Self {
+        Self::with_window(first, FRAMES_AHEAD)
+    }
+
+    /// Frames from `first` on, at most `window` ahead of the oldest
+    /// undelivered one.
+    pub fn with_window(first: u64, window: u64) -> Self {
         Self {
+            window: window.max(1),
+            bytes: 0,
             partial: BTreeMap::new(),
             floor: first,
             done: BTreeSet::new(),
@@ -130,6 +153,12 @@ impl Assembler {
     /// Adds a symbol that arrived at `now`; returns the rebuilt frame object
     /// the first time its frame completes.
     pub fn push<E: ErasureCoder>(&mut self, coder: &mut E, s: &FrameSymbol, now: u64) -> Result<Option<Bytes>, FecError> {
+        if s.seq >= self.floor && s.seq - self.floor >= self.window {
+            return Err(FecError(format!("frame {} is {} or more past frame {}", s.seq, self.window, self.floor)));
+        }
+        if let Err(why) = shape_ok(s) {
+            return Err(FecError(format!("frame {}: {why}", s.seq)));
+        }
         if s.index >= s.k {
             self.latest_repair = self.latest_repair.max(Some(s.seq));
         }
@@ -146,7 +175,10 @@ impl Assembler {
             return Ok(None);
         }
         let (k, r, size) = (usize::from(s.k), usize::from(s.r), s.data.len());
-        let p = self.partial.entry(s.seq).or_insert_with(|| Partial {
+        let bytes = &mut self.bytes;
+        let p = self.partial.entry(s.seq).or_insert_with(|| {
+            *bytes += k * size;
+            Partial {
             len: s.len as usize,
             k,
             r,
@@ -156,6 +188,7 @@ impl Assembler {
             present: vec![false; k],
             have: 0,
             repairs: Vec::new(),
+            }
         });
         if (p.k, p.r, p.size, p.len) != (k, r, size, s.len as usize) {
             return Err(FecError(format!("frame {}: symbols disagree on its shape", s.seq)));
@@ -176,6 +209,7 @@ impl Assembler {
             return Ok(None);
         }
         let mut p = self.partial.remove(&s.seq).expect("present");
+        self.bytes -= p.k * p.size;
         self.done.insert(s.seq);
         if p.present.iter().any(|&b| !b) {
             self.repaired += 1;
@@ -189,7 +223,9 @@ impl Assembler {
     /// Forgets everything below `seq` (delivered).
     pub fn advance(&mut self, seq: u64) {
         self.floor = self.floor.max(seq);
-        self.partial = self.partial.split_off(&self.floor);
+        let keep = self.partial.split_off(&self.floor);
+        self.bytes -= self.partial.values().map(|p| p.k * p.size).sum::<usize>();
+        self.partial = keep;
         self.done = self.done.split_off(&self.floor);
         self.known_r = self.known_r.split_off(&self.floor);
     }
@@ -212,7 +248,40 @@ impl Assembler {
         self.partial.iter().filter(move |(_, p)| p.last_seen < cutoff).map(|(&seq, _)| seq)
     }
 
+    /// Bytes allocated for unfinished frames.
+    pub fn partial_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The bytes a symbol would allocate if it starts a frame (0 if its
+    /// frame is already started or finished).
+    pub fn would_allocate(&self, s: &FrameSymbol) -> usize {
+        if s.seq < self.floor || self.done.contains(&s.seq) || self.partial.contains_key(&s.seq) {
+            0
+        } else {
+            usize::from(s.k) * s.data.len()
+        }
+    }
+
     pub fn has_partial(&self) -> bool {
         !self.partial.is_empty()
     }
+}
+
+/// Whether a symbol's frame has a shape the sender makes: the frame at most
+/// `MAX_FEC_FRAME` bytes, cut into k symbols of the smallest even size that
+/// holds it, with at most max(k, 1) repairs (`repair_count`'s ceiling).
+fn shape_ok(s: &FrameSymbol) -> Result<(), &'static str> {
+    let (k, r, size, len) = (usize::from(s.k), usize::from(s.r), s.data.len(), s.len as usize);
+    if len > crate::MAX_FEC_FRAME {
+        return Err("larger than a datagram frame can be");
+    }
+    // size = ceil(len / k) rounded up to even, so k × size < len + 2k.
+    if k * size >= len + 2 * k {
+        return Err("symbols larger than the frame needs");
+    }
+    if r > k.max(1) {
+        return Err("more repairs than the sender makes");
+    }
+    Ok(())
 }

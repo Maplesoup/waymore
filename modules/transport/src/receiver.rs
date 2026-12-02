@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use pw_proto::vp::{FrameSymbol, TransportFeedback, WindowId};
 
-use crate::{Assembler, ErasureCoder, FecError};
+use crate::{Assembler, ErasureCoder, FRAMES_AHEAD, FecError};
 
 /// An unfinished frame with no new symbol for this long counts as lost. Only
 /// the newest frame needs it (later frames prove earlier ones lost), and it
@@ -20,6 +20,28 @@ const STREAM_PACKET: usize = 1_200;
 /// How often [`FrameReceiver::tick`] wants calling while frames are pending.
 pub const TICK_US: u64 = 2_000;
 
+/// What a [`FrameReceiver`] holds at most (bounded state). A correct host
+/// stays well inside each; past one, a symbol is refused with an error (the
+/// caller drops it) and a frame is dropped and counted in
+/// [`ReceiverStats::refused`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverLimits {
+    /// Frames past the next undelivered one, per window.
+    pub frames_ahead: u64,
+    /// Windows with frames in flight.
+    pub windows: usize,
+    /// Bytes allocated for frames still being rebuilt, over all windows.
+    pub partial_bytes: usize,
+}
+
+impl Default for ReceiverLimits {
+    fn default() -> Self {
+        // 64 MiB: 256 frames of the largest datagram frame, far more than a
+        // host has in flight.
+        Self { frames_ahead: FRAMES_AHEAD, windows: 1024, partial_bytes: 64 << 20 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReceiverStats {
     pub symbols: u64,
@@ -27,6 +49,8 @@ pub struct ReceiverStats {
     pub repaired: u64,
     pub nacks: u64,
     pub duplicates: u64,
+    /// Frames dropped for going past a limit.
+    pub refused: u64,
 }
 
 #[derive(Default)]
@@ -49,9 +73,9 @@ struct WindowRx<T> {
 }
 
 impl<T> WindowRx<T> {
-    fn new() -> Self {
+    fn new(frames_ahead: u64) -> Self {
         Self {
-            asm: Assembler::new(1),
+            asm: Assembler::with_window(1, frames_ahead),
             next: 1,
             held: BTreeMap::new(),
             lost_since: BTreeMap::new(),
@@ -64,13 +88,31 @@ impl<T> WindowRx<T> {
 /// One host connection's frames, of any item type (decoded frames).
 pub struct FrameReceiver<E, T> {
     coder: E,
+    limits: ReceiverLimits,
     windows: BTreeMap<WindowId, WindowRx<T>>,
     pub stats: ReceiverStats,
 }
 
 impl<E: ErasureCoder, T> FrameReceiver<E, T> {
     pub fn new(coder: E) -> Self {
-        Self { coder, windows: BTreeMap::new(), stats: ReceiverStats::default() }
+        Self::with_limits(coder, ReceiverLimits::default())
+    }
+
+    pub fn with_limits(coder: E, limits: ReceiverLimits) -> Self {
+        Self { coder, limits, windows: BTreeMap::new(), stats: ReceiverStats::default() }
+    }
+
+    /// The window's state, made if there's room for another window.
+    fn window(windows: &mut BTreeMap<WindowId, WindowRx<T>>, limits: ReceiverLimits, window: WindowId) -> Option<&mut WindowRx<T>> {
+        if !windows.contains_key(&window) && windows.len() >= limits.windows {
+            return None;
+        }
+        Some(windows.entry(window).or_insert_with(|| WindowRx::new(limits.frames_ahead)))
+    }
+
+    /// Bytes allocated for frames being rebuilt, over all windows.
+    pub fn partial_bytes(&self) -> usize {
+        self.windows.values().map(|w| w.asm.partial_bytes()).sum()
     }
 
     /// A symbol arrived at `now` in a datagram of `datagram_len` bytes.
@@ -84,9 +126,18 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
         feedback: &mut Vec<TransportFeedback>,
     ) -> Result<Option<Bytes>, FecError> {
         self.stats.symbols += 1;
-        let w = self.windows.entry(s.window).or_insert_with(WindowRx::new);
+        let (limits, partial) = (self.limits, self.partial_bytes());
+        let Some(w) = Self::window(&mut self.windows, limits, s.window) else {
+            return Err(FecError(format!("window {}: more than {} windows", s.window, limits.windows)));
+        };
         if s.seq < w.next {
             return Ok(None);
+        }
+        if s.seq - w.next >= limits.frames_ahead {
+            return Err(FecError(format!("frame {} is {} or more past frame {}", s.seq, limits.frames_ahead, w.next)));
+        }
+        if partial + w.asm.would_allocate(s) > limits.partial_bytes {
+            return Err(FecError(format!("frame {}: frames being rebuilt would pass {} bytes", s.seq, limits.partial_bytes)));
         }
         if s.index < s.k {
             let train = w.trains.entry(s.seq).or_default();
@@ -114,9 +165,17 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
     /// now deliverable go to `ready` in order; a frame that must wait for an
     /// earlier one is reported received, so the host won't resend it.
     pub fn on_frame(&mut self, window: WindowId, seq: u64, frame: T, ready: &mut Vec<T>, feedback: &mut Vec<TransportFeedback>) {
-        let w = self.windows.entry(window).or_insert_with(WindowRx::new);
+        let frames_ahead = self.limits.frames_ahead;
+        let Some(w) = Self::window(&mut self.windows, self.limits, window) else {
+            self.stats.refused += 1;
+            return;
+        };
         if seq < w.next || w.held.contains_key(&seq) {
             self.stats.duplicates += 1;
+            return;
+        }
+        if seq - w.next >= frames_ahead {
+            self.stats.refused += 1;
             return;
         }
         w.held.insert(seq, frame);

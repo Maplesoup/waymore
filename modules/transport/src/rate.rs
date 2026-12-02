@@ -86,13 +86,19 @@ const ACK_MIN_SPAN_US: u64 = 250_000;
 /// in-flight cap it spirals down (docs/design/transport.md, finding 4).
 #[derive(Debug, Default, Clone)]
 pub struct AckRate {
-    /// (when, bytes) of recent acknowledged frames, oldest first.
+    /// (when, bytes) of recent acknowledged frames, oldest first: the last
+    /// ACK_WINDOW_US, and at most [`ACK_SAMPLES`] (each is a frame this host
+    /// sent, so a second's worth is normally far fewer; past it the oldest
+    /// goes, which only shortens the span measured over).
     recent: VecDeque<(u64, u64)>,
 }
 
+/// The most acknowledgements an [`AckRate`] remembers.
+pub const ACK_SAMPLES: usize = 1024;
+
 impl AckRate {
     pub fn on_ack(&mut self, now: u64, bytes: u64) {
-        while self.recent.front().is_some_and(|(at, _)| at + ACK_WINDOW_US < now) {
+        while self.recent.front().is_some_and(|(at, _)| at + ACK_WINDOW_US < now) || self.recent.len() >= ACK_SAMPLES {
             self.recent.pop_front();
         }
         self.recent.push_back((now, bytes));
@@ -108,5 +114,26 @@ impl AckRate {
         }
         let bytes: u64 = self.recent.iter().skip(1).map(|(_, b)| b).sum();
         Some(bytes * 1_000_000 / span)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ack_rate_keeps_at_most_its_samples() {
+        let mut a = AckRate::default();
+        for i in 0..(ACK_SAMPLES as u64 * 3) {
+            a.on_ack(i, 1_000);
+        }
+        assert_eq!(a.recent.len(), ACK_SAMPLES);
+        assert_eq!(a.rate(), None, "too short a span to say");
+        // Every 0.5 ms: the cap binds before the 1 s window does.
+        let mut a = AckRate::default();
+        for i in 0..(ACK_SAMPLES as u64 * 3) {
+            a.on_ack(i * 500, 1_000);
+        }
+        assert_eq!((a.recent.len(), a.rate()), (ACK_SAMPLES, Some(2_000_000)));
     }
 }

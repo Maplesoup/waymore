@@ -292,3 +292,76 @@ fn stream_frames_are_paced_in_pieces_once_a_rate_is_measured() {
     let gap = times[1] - times[0];
     assert_eq!(gap, STREAM_CHUNK as u64 * 1_000_000 / 1_500_000);
 }
+
+fn symbol(window: u64, seq: u64, len: u32, k: u16, r: u16, size: usize) -> pw_proto::vp::FrameSymbol {
+    pw_proto::vp::FrameSymbol { window, seq, len, k, r, index: 0, prev_r: None, data: Bytes::from(vec![1u8; size]) }
+}
+
+proptest! {
+    /// The receiver's shape check accepts every symbol the sender makes,
+    /// whatever the frame and datagram sizes.
+    #[test]
+    fn the_senders_symbols_always_pass_the_shape_check(len in 1usize..=MAX_FEC_FRAME, datagram in 600usize..=1500) {
+        let path = PathStats { max_datagram: Some(datagram), ..PATH };
+        let mut s = FrameSender::new(XorParity, SenderConfig::default());
+        let mut r = FrameReceiver::<_, Bytes>::new(XorParity);
+        s.send_frame(1, 1, false, object(1, len), 0, &path).unwrap();
+        let (symbols, _) = drain_all(&mut s, 10_000_000);
+        prop_assert!(!symbols.is_empty());
+        let mut fb = Vec::new();
+        for sym in &symbols {
+            prop_assert!(r.on_symbol(sym, 0, 0, &mut fb).is_ok(), "refused {:?}", (sym.k, sym.r, sym.data.len(), sym.len));
+        }
+    }
+}
+
+#[test]
+fn a_symbol_shaped_to_allocate_gigabytes_is_refused_without_allocating() {
+    let mut r = FrameReceiver::<_, Bytes>::new(XorParity);
+    let mut fb = Vec::new();
+    // 65,534 symbols of 64 KiB claimed for a 100-byte frame: 4 GiB.
+    assert!(r.on_symbol(&symbol(1, 1, 100, 65_534, 0, 65_534), 0, 0, &mut fb).is_err());
+    // A frame larger than datagram frames can be.
+    assert!(r.on_symbol(&symbol(1, 1, MAX_FEC_FRAME as u32 + 2, 1_000, 0, 264), 0, 0, &mut fb).is_err());
+    // More repairs than the sender ever makes.
+    assert!(r.on_symbol(&symbol(1, 1, 1_000, 1, 2, 1_000), 0, 0, &mut fb).is_err());
+    assert_eq!(r.partial_bytes(), 0);
+    assert!(!r.wants_tick());
+}
+
+#[test]
+fn frames_far_ahead_are_refused_and_tick_stays_short() {
+    let mut r = FrameReceiver::<_, Bytes>::new(XorParity);
+    let mut fb = Vec::new();
+    assert!(r.on_symbol(&symbol(1, u64::MAX - 1, 100, 1, 0, 100), 0, 0, &mut fb).is_err());
+    assert!(r.on_symbol(&symbol(1, 1 + FRAMES_AHEAD, 100, 2, 0, 50), 0, 0, &mut fb).is_err());
+    assert!(r.on_symbol(&symbol(1, FRAMES_AHEAD, 100, 2, 0, 50), 0, 0, &mut fb).unwrap().is_none(), "the window's last frame is held");
+    // Only frames inside the window can be proven lost or NACKed.
+    r.tick(10_000_000, &mut fb);
+    assert!(fb.iter().all(|f| matches!(f, TransportFeedback::Nack { seq, .. } if *seq <= FRAMES_AHEAD)));
+    let mut ready = Vec::new();
+    r.on_frame(1, 1 + FRAMES_AHEAD, Bytes::new(), &mut ready, &mut fb);
+    assert_eq!((ready.len(), r.stats.refused), (0, 1));
+}
+
+#[test]
+fn windows_and_bytes_being_rebuilt_have_limits() {
+    let limits = ReceiverLimits { frames_ahead: 4, windows: 2, partial_bytes: 3_000 };
+    let mut r = FrameReceiver::<_, Bytes>::with_limits(XorParity, limits);
+    let mut fb = Vec::new();
+    // Two symbols of 1,000-byte frames: 2,000 bytes held.
+    assert!(r.on_symbol(&symbol(1, 1, 1_000, 2, 0, 500), 0, 0, &mut fb).unwrap().is_none());
+    assert!(r.on_symbol(&symbol(2, 1, 1_000, 2, 0, 500), 0, 0, &mut fb).unwrap().is_none());
+    assert_eq!(r.partial_bytes(), 2_000);
+    assert!(r.on_symbol(&symbol(3, 1, 100, 1, 0, 100), 0, 0, &mut fb).is_err(), "a third window");
+    assert!(r.on_symbol(&symbol(1, 2, 1_002, 1, 0, 1_002), 0, 0, &mut fb).is_err(), "past the byte budget");
+    assert!(r.on_symbol(&symbol(1, 5, 100, 1, 0, 100), 0, 0, &mut fb).is_err(), "past frames_ahead");
+    // Finishing a frame frees its bytes.
+    let mut done = symbol(1, 1, 1_000, 2, 0, 500);
+    done.index = 1;
+    assert!(r.on_symbol(&done, 0, 0, &mut fb).unwrap().is_some());
+    assert_eq!(r.partial_bytes(), 1_000);
+    let mut ready = Vec::new();
+    r.on_frame(3, 1, Bytes::new(), &mut ready, &mut fb);
+    assert_eq!((ready.len(), r.stats.refused), (0, 1), "a frame for a third window is dropped");
+}
