@@ -4,6 +4,16 @@
 // Over QUIC, the viewer opens one bidirectional stream for everything except
 // frames; the host sends each window's frames on its own unidirectional
 // stream. Messages are length-delimited (a varint length, then the message).
+//
+// Limits (decision 31). A message past one is a protocol error:
+// - names (viewer, MIME types, stream names, fonts): 256 bytes; window
+//   titles: 4096 bytes; MIME types per clipboard offer: 64;
+// - frames: 1 to 16384 pixels a side; frames sent as datagrams at most
+//   256 KiB, cut into symbols the smallest even size that holds them, with
+//   at most as many repair symbols as source symbols (at least one), and
+//   at most 64 frames past a window's next undelivered one;
+// - input numbered more than the host's reorder window (4096) ahead of the
+//   next expected number is dropped (its copy on the stream comes in order).
 syntax = "proto3";
 
 package vp.v0;

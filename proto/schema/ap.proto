@@ -3,6 +3,18 @@
 // Messages are length-delimited (a varint length, then the message) on a
 // byte stream. libap hides the stream; apps never see a file descriptor,
 // path or platform type in the protocol (decision 7).
+//
+// Limits (decision 31: every collection is bounded). A message past one is
+// a protocol error and the host closes the app; the per-app counts are
+// floors every host allows, so a correct app can rely on them:
+// - names and identifiers (app id, MIME types, stream names, fonts): 256
+//   bytes; window titles: 4096 bytes; MIME types per clipboard offer: 64;
+// - windows open at once: 256 per app; audio streams open: 64 per app;
+// - buffer sizes: 1 to 16384 pixels a side;
+// - an accessibility tree: 200,000 nodes and 64 MiB of node text (past
+//   either, the host drops the tree and sends A11yResync);
+// - menus shown and unanswered: 16 per window (past it, MenuClosed at once);
+// - live activation tokens: 16 per app (minting another drops its oldest).
 syntax = "proto3";
 
 package ap.v0;

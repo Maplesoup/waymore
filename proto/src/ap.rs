@@ -319,7 +319,7 @@ impl Message for AppMessage {
     fn decode(buf: Bytes) -> Result<Self, DecodeError> {
         use w::app_message::Msg;
         Ok(match required(w::AppMessage::decode(buf)?.msg, "app message")? {
-            Msg::Hello(h) => AppMessage::Hello { version: h.version, app_id: h.app_id },
+            Msg::Hello(h) => AppMessage::Hello { version: h.version, app_id: records::name(h.app_id, "app id")? },
             Msg::CreateWindow(c) => {
                 let role = WindowRole::try_from(c.role).map_err(|_| DecodeError::Invalid("window role"))?;
                 let offset = match (c.offset_x, c.offset_y) {
@@ -335,7 +335,7 @@ impl Message for AppMessage {
                 }
                 AppMessage::CreateWindow(NewWindow {
                     window: c.window,
-                    title: c.title,
+                    title: records::title(c.title)?,
                     width: c.width,
                     height: c.height,
                     role,
@@ -345,7 +345,7 @@ impl Message for AppMessage {
                     grab: c.grab,
                 })
             }
-            Msg::SetTitle(s) => AppMessage::SetTitle { window: s.window, title: s.title },
+            Msg::SetTitle(s) => AppMessage::SetTitle { window: s.window, title: records::title(s.title)? },
             Msg::Commit(c) => AppMessage::Commit(Commit {
                 window: c.window,
                 width: c.width,
@@ -369,7 +369,13 @@ impl Message for AppMessage {
                 if !(1..=2).contains(&o.channels) {
                     return Err(DecodeError::Invalid("audio channels"));
                 }
-                AppMessage::AudioOpen(AudioOpen { stream: o.stream, window: o.window, rate: o.rate, channels: o.channels, name: o.name })
+                AppMessage::AudioOpen(AudioOpen {
+                    stream: o.stream,
+                    window: o.window,
+                    rate: o.rate,
+                    channels: o.channels,
+                    name: records::name(o.name, "audio stream name")?,
+                })
             }
             Msg::AudioData(d) => AppMessage::AudioData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
             Msg::AudioClose(c) => AppMessage::AudioClose { stream: c.stream },
@@ -405,11 +411,17 @@ impl Message for AppMessage {
             }
             Msg::WarpPointer(p) => AppMessage::WarpPointer { window: p.window, x: finite(p.x)?, y: finite(p.y)? },
             Msg::InhibitShortcuts(i) => AppMessage::InhibitShortcuts { window: i.window, inhibit: i.inhibit },
-            Msg::ClipboardOffer(o) => {
-                AppMessage::ClipboardOffer { selection: selection(o.selection)?, types: o.types, sensitive: o.sensitive }
-            }
+            Msg::ClipboardOffer(o) => AppMessage::ClipboardOffer {
+                selection: selection(o.selection)?,
+                types: records::clipboard_types(o.types)?,
+                sensitive: o.sensitive,
+            },
             Msg::ClipboardData(d) => AppMessage::ClipboardData { request: d.request, data: present(d.data, d.missing) },
-            Msg::ClipboardRead(r) => AppMessage::ClipboardRead { request: r.request, selection: selection(r.selection)?, mime: r.r#type },
+            Msg::ClipboardRead(r) => AppMessage::ClipboardRead {
+                request: r.request,
+                selection: selection(r.selection)?,
+                mime: records::name(r.r#type, "clipboard type")?,
+            },
             Msg::RequestActivationToken(r) => AppMessage::RequestActivationToken { request: r.request, input_serial: r.input_serial },
             Msg::Activate(a) => AppMessage::Activate { window: a.window, token: a.token },
             Msg::RequestAttention(r) => AppMessage::RequestAttention { window: r.window },
@@ -556,7 +568,9 @@ impl Message for HostMessage {
             Msg::MenuChosen(m) => HostMessage::MenuChosen { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuClosed(m) => HostMessage::MenuClosed { window: m.window, menu: m.menu },
             Msg::PointerConstraintChanged(c) => HostMessage::PointerConstraintChanged { window: c.window, active: c.active },
-            Msg::ClipboardOffered(o) => HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: o.types },
+            Msg::ClipboardOffered(o) => {
+                HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: records::clipboard_types(o.types)? }
+            }
             Msg::ClipboardRequest(r) => {
                 HostMessage::ClipboardRequest { request: r.request, selection: selection(r.selection)?, mime: r.r#type }
             }
@@ -665,6 +679,20 @@ impl Region {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_titles_and_type_lists_have_limits() {
+        use records::{MAX_CLIPBOARD_TYPES, MAX_NAME, MAX_TITLE};
+        let decodes = |m: AppMessage| AppMessage::decode(Bytes::from(m.encode())).is_ok();
+        let hello = |n| AppMessage::Hello { version: crate::VERSION, app_id: "a".repeat(n) };
+        assert!(decodes(hello(MAX_NAME)) && !decodes(hello(MAX_NAME + 1)));
+        let title = |n| AppMessage::SetTitle { window: 1, title: "t".repeat(n) };
+        assert!(decodes(title(MAX_TITLE)) && !decodes(title(MAX_TITLE + 1)));
+        let offer = |n| AppMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into(); n], sensitive: false };
+        assert!(decodes(offer(MAX_CLIPBOARD_TYPES)) && !decodes(offer(MAX_CLIPBOARD_TYPES + 1)));
+        let read = |n| AppMessage::ClipboardRead { request: 1, selection: Selection::Clipboard, mime: "m".repeat(n) };
+        assert!(decodes(read(MAX_NAME)) && !decodes(read(MAX_NAME + 1)));
+    }
 
     #[test]
     fn every_message_round_trips() {

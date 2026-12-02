@@ -218,7 +218,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.to_greeted_viewers(out, |v| vp::HostMessage::Layout { record: self.layout.clone(), authority: authority == Some(v) });
     }
 
-    fn mint_token(&mut self, input_serial: u64) -> Option<String> {
+    fn mint_token(&mut self, app: AppId, input_serial: u64) -> Option<String> {
         let driver = self.driver()?;
         let recent = self
             .recent_input
@@ -234,15 +234,22 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             xxhash_rust::xxh3::xxh3_64_with_seed(&n.to_le_bytes(), self.token_seed),
             xxhash_rust::xxh3::xxh3_64_with_seed(&n.to_le_bytes(), self.token_seed.rotate_left(32) ^ 0x9e37_79b9_7f4a_7c15)
         );
-        self.tokens.retain(|_, (_, at)| self.now.saturating_sub(*at) <= TOKEN_LIFETIME_US);
-        self.tokens.insert(token.clone(), (driver, self.now));
+        self.tokens.retain(|_, (_, at, _)| self.now.saturating_sub(*at) <= TOKEN_LIFETIME_US);
+        // At the app's limit its oldest token goes (other apps' stay).
+        let mine = || self.tokens.iter().filter(|(_, t)| t.2 == app);
+        if mine().count() >= self.limits.tokens_per_app
+            && let Some(oldest) = mine().min_by_key(|(_, t)| t.1).map(|(k, _)| k.clone())
+        {
+            self.tokens.remove(&oldest);
+        }
+        self.tokens.insert(token.clone(), (driver, self.now, app));
         Some(token)
     }
 
     /// Spends a token: the viewer it was minted for, if it's still valid and
     /// that viewer still drives.
     fn spend_token(&mut self, token: &str) -> Option<ViewerId> {
-        let (viewer, at) = self.tokens.remove(token)?;
+        let (viewer, at, _) = self.tokens.remove(token)?;
         (self.now.saturating_sub(at) <= TOKEN_LIFETIME_US && self.driver() == Some(viewer)).then_some(viewer)
     }
 
@@ -257,6 +264,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => {
                 let id = id_of(self, window)?;
                 match self.driver().and_then(|v| self.viewers.get(&v).map(|s| (v, s.log.seq_at(input_serial)))) {
+                    // Past the window's limit of open menus, answered closed.
+                    Some(_)
+                        if !self.menus.contains_key(&(id, menu))
+                            && self.menus.range((id, 0)..=(id, u32::MAX)).count() >= self.limits.menus_per_window =>
+                    {
+                        out.push(Effect::ToApp(app, ap::HostMessage::MenuClosed { window, menu }))
+                    }
                     Some((viewer, input_seq)) => {
                         self.menus.insert((id, menu), viewer);
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::ShowMenu { window: id, menu, items, anchor, input_seq }));
@@ -312,7 +326,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.deliver_clipboard(clip, out);
             }
             ap::AppMessage::RequestActivationToken { request, input_serial } => {
-                let token = self.mint_token(input_serial);
+                let token = self.mint_token(app, input_serial);
                 out.push(Effect::ToApp(app, ap::HostMessage::ActivationToken { request, token }));
             }
             ap::AppMessage::Activate { window, token } => {

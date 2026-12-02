@@ -24,6 +24,22 @@ pub use text::{TextRun, position_in_runs, text_runs, text_runs_at};
 
 /// The most nodes a tree may hold (a 60 K-node browser page fits).
 pub const MAX_NODES: usize = 200_000;
+/// The most bytes a tree's nodes may hold by default ([`Tree::bytes`]): a
+/// 60 K-node page is about 10 MB. Without it, splices could grow one node's
+/// text without limit.
+pub const MAX_TREE_BYTES: usize = 64 << 20;
+
+/// About what a node costs: its text and lists, and a fixed overhead.
+fn node_bytes(n: &A11yNode) -> usize {
+    64 + n.role.len()
+        + n.label.len()
+        + n.description.len()
+        + n.value.len()
+        + 8 * n.children.len()
+        + n.character_lengths.len()
+        + n.word_starts.len()
+        + 2 * (n.character_positions.len() + n.character_widths.len())
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TreeError {
@@ -39,6 +55,8 @@ pub enum TreeError {
     RootIsChild(u64),
     #[error("more than {MAX_NODES} nodes")]
     TooBig,
+    #[error("more than {0} bytes")]
+    TooManyBytes(usize),
     #[error("node {0}: a splice outside its value")]
     BadSplice(u64),
     #[error("text run {0}: {1}")]
@@ -47,8 +65,11 @@ pub enum TreeError {
     BadSelection(u64, u64),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tree {
+    /// What the nodes hold ([`node_bytes`] summed), at most `max_bytes`.
+    bytes: usize,
+    max_bytes: usize,
     nodes: BTreeMap<u64, A11yNode>,
     /// Each node's parent (the root has none). Kept with the nodes, so an
     /// update is checked and applied in proportion to what it touches, not
@@ -58,13 +79,31 @@ pub struct Tree {
     focus: u64,
 }
 
+impl Default for Tree {
+    fn default() -> Self {
+        Self::with_max_bytes(MAX_TREE_BYTES)
+    }
+}
+
 impl Tree {
+    /// An empty tree whose nodes may hold at most `max_bytes` (bounded
+    /// state: an update past it is refused with [`TreeError::TooManyBytes`],
+    /// judged before the nodes it orphans are collected).
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self { bytes: 0, max_bytes, nodes: BTreeMap::new(), parents: BTreeMap::new(), root: 0, focus: 0 }
+    }
+
+    /// What the nodes hold, about.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Applies an update; on error the tree is unchanged. Only the nodes it
     /// touches are checked (and the structure around them): every node is
     /// reachable from the root before and after.
     pub fn apply(&mut self, update: &A11yUpdate) -> Result<(), TreeError> {
         if update.reset {
-            let mut next = Tree::default();
+            let mut next = Tree::with_max_bytes(self.max_bytes);
             next.apply_touching(update)?;
             *self = next;
             return Ok(());
@@ -77,7 +116,7 @@ impl Tree {
         // against and to restore on error.
         let mut was: BTreeMap<u64, Option<A11yNode>> = BTreeMap::new();
         let mut parents_were: BTreeMap<u64, Option<u64>> = BTreeMap::new();
-        let (old_root, old_focus) = (self.root, self.focus);
+        let (old_root, old_focus, old_bytes) = (self.root, self.focus, self.bytes);
         let result = self.change(update, &mut was, &mut parents_were);
         match result {
             Ok(()) => {
@@ -97,7 +136,7 @@ impl Tree {
                         None => self.parents.remove(&child),
                     };
                 }
-                (self.root, self.focus) = (old_root, old_focus);
+                (self.root, self.focus, self.bytes) = (old_root, old_focus, old_bytes);
                 Err(e)
             }
         }
@@ -122,6 +161,12 @@ impl Tree {
         (self.root, self.focus) = (update.root, update.focus);
         if self.nodes.len() > MAX_NODES {
             return Err(TreeError::TooBig);
+        }
+        let before: usize = was.values().flatten().map(node_bytes).sum();
+        let after: usize = was.keys().filter_map(|id| self.nodes.get(id)).map(node_bytes).sum();
+        self.bytes = self.bytes - before + after;
+        if self.bytes > self.max_bytes {
+            return Err(TreeError::TooManyBytes(self.max_bytes));
         }
         let mut set_parent = |parents: &mut BTreeMap<u64, u64>, child: u64, parent: Option<u64>| {
             parents_were.entry(child).or_insert_with(|| parents.get(&child).copied());
@@ -251,6 +296,7 @@ impl Tree {
                     continue;
                 }
                 if let Some(n) = self.nodes.remove(&id) {
+                    self.bytes -= node_bytes(&n);
                     stack.extend(n.children);
                 }
                 self.parents.remove(&id);
@@ -502,6 +548,44 @@ mod tests {
         A11yUpdate { nodes: nodes.iter().map(whole).collect(), removed: removed.to_vec(), root, focus, reset }
     }
 
+    #[test]
+    fn splices_cannot_grow_a_tree_past_its_bytes() {
+        let mut t = Tree::with_max_bytes(1_000);
+        let window = A11yNode { id: 1, role: "Window".into(), children: vec![2], ..Default::default() };
+        let label = A11yNode { id: 2, role: "Label".into(), ..Default::default() };
+        t.apply(&update(vec![window, label], &[], 1, 0, true)).unwrap();
+        let grow = A11yUpdate {
+            nodes: vec![A11yNodeChange { id: 2, set: vec![A11yProperty::ValueSplice { start: 0, delete: 0, insert: "x".repeat(100) }], cleared: vec![] }],
+            root: 1,
+            ..Default::default()
+        };
+        let mut grew = 0;
+        while t.apply(&grow).is_ok() {
+            grew += 1;
+        }
+        assert_eq!(grew, 8, "147 bytes to start, then 100 a splice, up to 1,000");
+        let before = t.clone();
+        assert_eq!(t.apply(&grow), Err(TreeError::TooManyBytes(1_000)));
+        assert_eq!(t, before, "refused whole");
+        // Dropping the node frees its bytes.
+        let shrink = A11yUpdate {
+            nodes: vec![A11yNodeChange { id: 1, set: vec![A11yProperty::Children(vec![])], cleared: vec![] }],
+            root: 1,
+            ..Default::default()
+        };
+        t.apply(&shrink).unwrap();
+        assert_eq!(t.bytes(), 64 + "Window".len());
+    }
+
+    #[test]
+    fn a_tree_past_max_nodes_is_refused() {
+        let mut nodes = vec![A11yNode { id: 1, role: "W".into(), children: (2..=MAX_NODES as u64 + 1).collect(), ..Default::default() }];
+        nodes.extend((2..=MAX_NODES as u64 + 1).map(|id| A11yNode { id, ..Default::default() }));
+        let mut t = Tree::with_max_bytes(usize::MAX);
+        assert_eq!(t.apply(&update(nodes, &[], 1, 0, true)), Err(TreeError::TooBig));
+        assert_eq!(t, Tree::with_max_bytes(usize::MAX));
+    }
+
     fn run(id: u64, text: &str) -> A11yNode {
         let r = &text_runs(text)[0];
         A11yNode {
@@ -711,6 +795,7 @@ mod tests {
             next.focus = 0;
         }
         next.parents = next.nodes.values().flat_map(|n| n.children.iter().map(move |&c| (c, n.id))).collect();
+        next.bytes = next.nodes.values().map(node_bytes).sum();
         Ok(next)
     }
 

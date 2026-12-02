@@ -35,7 +35,7 @@ use pw_proto::{
     VERSION, ap,
     vp::{self, WindowId},
 };
-pub use pw_windows::{AppId, NoSharedMemory, SharedMemory};
+pub use pw_windows::{AppId, NoSharedMemory, SharedMemory, WindowLimits};
 use pw_windows::{MAX_DIMENSION, Window, Windows};
 
 /// A viewer connection, numbered by its adapter.
@@ -159,7 +159,43 @@ struct Stream<E> {
     seq: u64,
 }
 
+/// What the session holds for apps at most (bounded state), beyond the
+/// window limits. Past one, an app's request is refused: a stream or window
+/// past its limit is an error that closes the app (the protocol guarantees
+/// the per-app floors, so a correct app never meets them), a menu is
+/// answered closed, and minting a token drops that app's oldest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub windows: WindowLimits,
+    /// Audio streams open per app (the protocol's floor: ap.proto, AudioOpen).
+    pub streams_per_app: usize,
+    /// Audio streams open in the session.
+    pub streams: usize,
+    /// Menus shown and not yet answered, per window.
+    pub menus_per_window: usize,
+    /// Live activation tokens per app.
+    pub tokens_per_app: usize,
+    pub clipboard: pw_clipboard::ClipboardLimits,
+}
+
+/// Audio streams an app may have open at once (the protocol's floor).
+pub const STREAMS_PER_APP: usize = 64;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            windows: WindowLimits::default(),
+            streams_per_app: STREAMS_PER_APP,
+            streams: 256,
+            menus_per_window: 16,
+            tokens_per_app: 16,
+            clipboard: pw_clipboard::ClipboardLimits::default(),
+        }
+    }
+}
+
 pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec = NoVideo> {
+    limits: Limits,
     windows: Windows,
     apps: BTreeMap<AppId, App>,
     viewers: BTreeMap<ViewerId, Viewer<V::Encoder>>,
@@ -199,7 +235,7 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// many were minted, and the live ones (token -> minted for, when).
     token_seed: u64,
     tokens_minted: u64,
-    tokens: BTreeMap<String, (ViewerId, u64)>,
+    tokens: BTreeMap<String, (ViewerId, u64, AppId)>,
     /// Recent input: (serial, from, when), oldest first.
     recent_input: std::collections::VecDeque<(u64, ViewerId, u64)>,
     /// The driving viewer when the last event was handled.
@@ -217,6 +253,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
     /// A session that reads apps' shared buffers through `shared`.
     pub fn with_shared_memory(compressor: C, shared: S) -> Self {
         Self {
+            limits: Limits::default(),
             windows: Windows::default(),
             apps: BTreeMap::new(),
             viewers: BTreeMap::new(),
@@ -258,6 +295,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
     pub fn with_video<V: VideoCodec>(self, video: V, mode: CodecMode) -> Session<C, S, A, V> {
         debug_assert!(self.viewers.is_empty(), "set the video codec before viewers connect");
         Session {
+            limits: self.limits,
             windows: self.windows,
             apps: self.apps,
             viewers: BTreeMap::new(),
@@ -297,6 +335,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
     /// The session with `audio` encoding apps' streams.
     pub fn with_audio<A: AudioCodec>(self, audio: A) -> Session<C, S, A, V> {
         Session {
+            limits: self.limits,
             windows: self.windows,
             apps: self.apps,
             viewers: self.viewers,
@@ -340,6 +379,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     /// Seeds activation tokens (decision 28): give it a random value, so apps
     /// can't guess the tokens other apps were given.
+    /// The same session with other limits (before any app connects).
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self.windows.set_limits(limits.windows);
+        self.clipboard = pw_clipboard::Clipboard::with_limits(limits.clipboard);
+        self
+    }
+
     pub fn with_token_seed(mut self, seed: u64) -> Self {
         self.token_seed = seed;
         self
@@ -629,6 +676,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn audio_open(&mut self, app: AppId, open: ap::AudioOpen, out: &mut Vec<Effect>) -> Result<(), String> {
         if self.streams.values().any(|s| s.app == app && s.local == open.stream) {
             return Err(format!("audio stream {} is already open", open.stream));
+        }
+        let (per_app, total) = (self.limits.streams_per_app, self.limits.streams);
+        if self.streams.values().filter(|s| s.app == app).count() >= per_app {
+            return Err(format!("this app already has {per_app} audio streams open"));
+        }
+        if self.streams.len() >= total {
+            return Err(format!("the session already has {total} audio streams open"));
         }
         let encoder = self.audio.encoder(open.rate, open.channels).map_err(|e| e.to_string())?;
         self.last_stream += 1;

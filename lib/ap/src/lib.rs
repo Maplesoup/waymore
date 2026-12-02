@@ -83,6 +83,15 @@ pub enum Error {
     Invalid(&'static str),
 }
 
+/// Cuts a title to the protocol's limit, at a character boundary.
+fn truncate_title(title: &mut String) {
+    let max = pw_proto::records::MAX_TITLE;
+    if title.len() > max {
+        let end = (0..=max).rev().find(|&i| title.is_char_boundary(i)).unwrap_or(0);
+        title.truncate(end);
+    }
+}
+
 /// Something the host told the app.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -248,6 +257,9 @@ impl Connection {
     /// to `on_event` on libap's reader thread (to feed another event loop).
     /// The `*_event` methods then report [`Event::Disconnected`].
     pub fn connect_with(path: &Path, app_id: &str, on_event: impl FnMut(Event) + Send + 'static) -> Result<Self, Error> {
+        if app_id.len() > pw_proto::records::MAX_NAME {
+            return Err(Error::Invalid("an app id is at most 256 bytes"));
+        }
         let mut stream = UnixStream::connect(path)?;
         stream.write_all(&AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited())?;
         let (welcome_tx, welcome_rx) = mpsc::channel();
@@ -277,6 +289,7 @@ impl Connection {
     /// Opens a window as described (a dialog or utility with a parent and an
     /// offset from it, a popup with a positioner); `window` is filled in.
     pub fn create(&mut self, mut new: NewWindow) -> Result<Window, Error> {
+        truncate_title(&mut new.title);
         self.last_window += 1;
         new.window = self.last_window;
         let window = new.window;
@@ -375,8 +388,11 @@ impl Connection {
         self.send(&AppMessage::A11yAnnounce { window, text: text.to_string(), assertive })
     }
 
+    /// Titles longer than the protocol allows (4096 bytes) are cut short.
     pub fn set_title(&mut self, window: Window, title: &str) -> Result<(), Error> {
-        self.send(&AppMessage::SetTitle { window, title: title.to_string() })
+        let mut title = title.to_string();
+        truncate_title(&mut title);
+        self.send(&AppMessage::SetTitle { window, title })
     }
 
     /// Shows `pixels` (packed BGRX, `width`×`height`) in the window, sending
@@ -663,5 +679,22 @@ impl SharedBuffer {
 
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_titles_are_cut_at_a_character_boundary() {
+        let max = pw_proto::records::MAX_TITLE;
+        // "é" is two bytes: one straddling the limit goes whole.
+        let mut title = format!("{}é", "a".repeat(max - 1));
+        truncate_title(&mut title);
+        assert_eq!(title, "a".repeat(max - 1));
+        let mut short = "Hello".to_string();
+        truncate_title(&mut short);
+        assert_eq!(short, "Hello");
     }
 }

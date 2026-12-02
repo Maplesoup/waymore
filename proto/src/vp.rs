@@ -547,7 +547,7 @@ impl Message for ViewerMessage {
                         Ok(TileCacheOffer { slots: t.slots, held: t.held.into_iter().map(|h| (h.slot, h.hash)).collect() })
                     })
                     .transpose()?;
-                ViewerMessage::Hello { version: h.version, name: h.name, tiles }
+                ViewerMessage::Hello { version: h.version, name: records::name(h.name, "viewer name")?, tiles }
             }
             Msg::Input(i) => {
                 if i.seq == 0 {
@@ -565,11 +565,15 @@ impl Message for ViewerMessage {
             Msg::PopupPlaced(p) => ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")? },
             Msg::ConstraintChanged(c) => ViewerMessage::ConstraintChanged { window: c.window, active: c.active },
             Msg::KeyboardLayout(k) => ViewerMessage::KeyboardLayout(k),
-            Msg::ClipboardOffer(o) => ViewerMessage::ClipboardOffer { selection: selection(o.selection)?, types: o.types },
-            Msg::ClipboardData(d) => ViewerMessage::ClipboardData { request: d.request, data: present(d.data, d.missing) },
-            Msg::ClipboardRead(r) => {
-                ViewerMessage::ClipboardRead { request: r.request, selection: selection(r.selection)?, mime: r.r#type }
+            Msg::ClipboardOffer(o) => {
+                ViewerMessage::ClipboardOffer { selection: selection(o.selection)?, types: records::clipboard_types(o.types)? }
             }
+            Msg::ClipboardData(d) => ViewerMessage::ClipboardData { request: d.request, data: present(d.data, d.missing) },
+            Msg::ClipboardRead(r) => ViewerMessage::ClipboardRead {
+                request: r.request,
+                selection: selection(r.selection)?,
+                mime: records::name(r.r#type, "clipboard type")?,
+            },
             Msg::SetTheme(t) => ViewerMessage::SetTheme(Box::new(t)),
             Msg::SetAccessibilitySettings(a) => ViewerMessage::SetAccessibilitySettings(a),
             Msg::SetLayout(l) => {
@@ -676,7 +680,7 @@ impl Message for HostMessage {
                 }
                 HostMessage::WindowAdded(AddedWindow {
                     window: a.window,
-                    title: a.title,
+                    title: records::title(a.title)?,
                     width: a.width,
                     height: a.height,
                     role,
@@ -688,7 +692,7 @@ impl Message for HostMessage {
                 })
             }
             Msg::WindowRemoved(r) => HostMessage::WindowRemoved { window: r.window },
-            Msg::WindowTitle(t) => HostMessage::WindowTitle { window: t.window, title: t.title },
+            Msg::WindowTitle(t) => HostMessage::WindowTitle { window: t.window, title: records::title(t.title)? },
             Msg::Frame(f) => HostMessage::Frame(Frame::from_wire(f)?),
             Msg::A11yUpdate(u) => {
                 HostMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_seq: u.input_seq, seq: u.seq }
@@ -699,7 +703,7 @@ impl Message for HostMessage {
                 rate: s.rate,
                 channels: s.channels,
                 codec: AudioCodec::from_wire(s.codec)?,
-                name: s.name,
+                name: records::name(s.name, "audio stream name")?,
             }),
             Msg::AudioEnd(e) => HostMessage::AudioEnd { stream: e.stream },
             Msg::AudioRouting(r) => HostMessage::AudioRouting { listening: r.listening },
@@ -737,7 +741,9 @@ impl Message for HostMessage {
             Msg::ShortcutsInhibited(i) => HostMessage::ShortcutsInhibited { window: i.window, inhibit: i.inhibit },
             Msg::Theme(t) => HostMessage::Theme(Box::new(t)),
             Msg::AccessibilitySettings(a) => HostMessage::AccessibilitySettings(a),
-            Msg::ClipboardOffered(o) => HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: o.types },
+            Msg::ClipboardOffered(o) => {
+                HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: records::clipboard_types(o.types)? }
+            }
             Msg::ClipboardRequest(r) => {
                 HostMessage::ClipboardRequest { request: r.request, selection: selection(r.selection)?, mime: r.r#type }
             }

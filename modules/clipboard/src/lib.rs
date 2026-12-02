@@ -18,8 +18,33 @@ use bytes::Bytes;
 /// Types copied eagerly per offer, and the most bytes kept per type.
 pub const EAGER_TYPES: usize = 4;
 pub const MAX_BYTES: usize = 16 << 20;
-/// Pastes waiting for data, at most.
+/// Fetches out to owners, and pastes waiting on each, at most.
 pub const MAX_PENDING: usize = 64;
+/// The most bytes kept per selection, all types together.
+pub const MAX_KEPT: usize = 32 << 20;
+
+/// What the broker holds at most (bounded state). Past a limit: data too
+/// big to keep is passed to the waiting readers but not kept; a fetch or a
+/// waiting paste past its limit isn't made, and the reader gets nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardLimits {
+    /// Types fetched as soon as they're offered.
+    pub eager_types: usize,
+    /// Bytes of one type kept.
+    pub type_bytes: usize,
+    /// Bytes kept per selection, all types together.
+    pub kept_bytes: usize,
+    /// Fetches out to owners at once.
+    pub fetches: usize,
+    /// Pastes waiting on one fetch.
+    pub waiting: usize,
+}
+
+impl Default for ClipboardLimits {
+    fn default() -> Self {
+        Self { eager_types: EAGER_TYPES, type_bytes: MAX_BYTES, kept_bytes: MAX_KEPT, fetches: MAX_PENDING, waiting: MAX_PENDING }
+    }
+}
 
 /// Who holds or wants a selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +97,7 @@ struct Fetch<A, V> {
 }
 
 pub struct Clipboard<A, V> {
+    limits: ClipboardLimits,
     held: BTreeMap<Selection, Held<A, V>>,
     fetches: BTreeMap<u32, Fetch<A, V>>,
     last_request: u32,
@@ -79,7 +105,13 @@ pub struct Clipboard<A, V> {
 
 impl<A, V> Default for Clipboard<A, V> {
     fn default() -> Self {
-        Self { held: BTreeMap::new(), fetches: BTreeMap::new(), last_request: 0 }
+        Self::with_limits(ClipboardLimits::default())
+    }
+}
+
+impl<A, V> Clipboard<A, V> {
+    pub fn with_limits(limits: ClipboardLimits) -> Self {
+        Self { limits, held: BTreeMap::new(), fetches: BTreeMap::new(), last_request: 0 }
     }
 }
 
@@ -91,7 +123,10 @@ impl<A: Copy + Ord, V: Copy + Ord> Clipboard<A, V> {
         let Offer { selection, types, sensitive } = offer;
         // Fetches for the old selection answer nobody now.
         self.fetches.retain(|_, f| f.selection != selection || !f.waiting.is_empty());
-        for mime in types.iter().take(EAGER_TYPES) {
+        for mime in types.iter().take(self.limits.eager_types) {
+            if self.fetches.len() >= self.limits.fetches {
+                break;
+            }
             self.last_request += 1;
             self.fetches.insert(self.last_request, Fetch { owner, selection, mime: mime.clone(), waiting: Vec::new() });
             out.push(Effect::Fetch { from: owner, request: self.last_request, selection, mime: mime.clone() });
@@ -108,11 +143,14 @@ impl<A: Copy + Ord, V: Copy + Ord> Clipboard<A, V> {
     /// The owner answered fetch `request`.
     pub fn data(&mut self, from: Party<A, V>, request: u32, data: Option<Bytes>, out: &mut Vec<Effect<A, V>>) {
         let Some(fetch) = self.fetches.remove(&request).filter(|f| f.owner == from) else { return };
-        let data = data.filter(|d| d.len() <= MAX_BYTES);
+        let data = data.filter(|d| d.len() <= self.limits.type_bytes);
         if let (Some(d), Some(held)) = (&data, self.held.get_mut(&fetch.selection))
             && held.owner == from
         {
-            held.copies.insert(fetch.mime.clone(), d.clone());
+            let kept: usize = held.copies.iter().filter(|(m, _)| **m != fetch.mime).map(|(_, c)| c.len()).sum();
+            if kept + d.len() <= self.limits.kept_bytes {
+                held.copies.insert(fetch.mime.clone(), d.clone());
+            }
         }
         for (to, req) in fetch.waiting {
             out.push(Effect::Contents { to, request: req, data: data.clone() });
@@ -132,14 +170,14 @@ impl<A: Copy + Ord, V: Copy + Ord> Clipboard<A, V> {
         }
         // Being fetched already: wait for it.
         if let Some(f) = self.fetches.values_mut().find(|f| f.selection == selection && f.mime == mime && f.owner == held.owner) {
-            if f.waiting.len() < MAX_PENDING {
+            if f.waiting.len() < self.limits.waiting {
                 f.waiting.push((reader, request));
             } else {
                 out.push(missing);
             }
             return;
         }
-        if !held.live || self.fetches.len() >= MAX_PENDING {
+        if !held.live || self.fetches.len() >= self.limits.fetches {
             return out.push(missing);
         }
         self.last_request += 1;
@@ -226,6 +264,42 @@ mod tests {
         assert_eq!(out.len(), 2);
         c.read(Party::App(2), 3, Selection::Primary, "nope".into(), &mut out);
         assert_eq!(out.last(), Some(&Effect::Contents { to: Party::App(2), request: 3, data: None }));
+    }
+
+    fn fetches(out: &[Effect<u32, u32>]) -> Vec<(u32, String)> {
+        out.iter().filter_map(|e| if let Effect::Fetch { request, mime, .. } = e { Some((*request, mime.clone())) } else { None }).collect()
+    }
+
+    #[test]
+    fn copies_kept_per_selection_have_a_byte_budget() {
+        let limits = ClipboardLimits { type_bytes: 10, kept_bytes: 15, ..ClipboardLimits::default() };
+        let (mut c, mut out) = (C::with_limits(limits), Vec::new());
+        let three: Vec<String> = (0..3).map(|i| format!("x/{i}")).collect();
+        c.offer(Party::App(1), Offer { selection: Selection::Clipboard, types: three, sensitive: false }, &[1, 2], None, &mut out);
+        let f = fetches(&out);
+        out.clear();
+        c.data(Party::App(1), f[0].0, Some(Bytes::from_static(b"0123456789")), &mut out);
+        c.data(Party::App(1), f[1].0, Some(Bytes::from_static(b"01234567")), &mut out);
+        c.data(Party::App(1), f[2].0, Some(Bytes::from_static(b"0123456789a")), &mut out);
+        c.gone(Party::App(1), &mut out);
+        // 10 bytes kept; 8 more would pass 15; 11 is over a type's 10.
+        assert_eq!(c.types(Selection::Clipboard), ["x/0".to_string()]);
+    }
+
+    #[test]
+    fn an_owner_that_never_answers_cannot_grow_the_fetches() {
+        let limits = ClipboardLimits { fetches: 3, ..ClipboardLimits::default() };
+        let (mut c, mut out) = (C::with_limits(limits), Vec::new());
+        // Offer a type, paste it (the fetch now has a waiter and outlives
+        // the next offer), offer another, and so on, never answering.
+        for i in 0..10u32 {
+            let mime = format!("x/{i}");
+            c.offer(Party::App(1), Offer { selection: Selection::Clipboard, types: vec![mime.clone()], sensitive: false }, &[1, 2], None, &mut out);
+            c.read(Party::App(2), i, Selection::Clipboard, mime, &mut out);
+        }
+        assert!(c.fetches.len() <= 3, "{} fetches", c.fetches.len());
+        // Pastes past the limit are answered at once with nothing.
+        assert!(out.iter().any(|e| matches!(e, Effect::Contents { to: Party::App(2), data: None, .. })));
     }
 
     #[test]

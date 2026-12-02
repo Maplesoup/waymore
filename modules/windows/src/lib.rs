@@ -84,6 +84,8 @@ pub enum WindowError {
     NeedsFullRegion,
     #[error("shared pixels: {0}")]
     Shared(String),
+    #[error("{of} already has {limit} windows open")]
+    TooMany { limit: usize, of: &'static str },
     #[error("window {0}'s parent {1} doesn't exist")]
     UnknownParent(LocalWindow, LocalWindow),
 }
@@ -106,8 +108,29 @@ impl SharedMemory for NoSharedMemory {
     }
 }
 
+/// How many windows the host holds at most (bounded state). Each window
+/// costs its picture (up to MAX_DIMENSION squared) and, per viewer, an
+/// encoder; a host allows every app at least [`WINDOWS_PER_APP`]. Past a
+/// limit, creating a window is an error (and the session closes the app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowLimits {
+    pub per_app: usize,
+    pub total: usize,
+}
+
+/// The windows an app may have open at once, the protocol's floor (ap.proto,
+/// CreateWindow).
+pub const WINDOWS_PER_APP: usize = 256;
+
+impl Default for WindowLimits {
+    fn default() -> Self {
+        Self { per_app: WINDOWS_PER_APP, total: 4096 }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Windows {
+    limits: WindowLimits,
     windows: BTreeMap<WindowId, Window>,
     index: BTreeMap<(AppId, LocalWindow), WindowId>,
     last_id: WindowId,
@@ -116,10 +139,25 @@ pub struct Windows {
 }
 
 impl Windows {
+    pub fn with_limits(limits: WindowLimits) -> Self {
+        Self { limits, ..Self::default() }
+    }
+
+    /// Changes the limits; windows already open stay.
+    pub fn set_limits(&mut self, limits: WindowLimits) {
+        self.limits = limits;
+    }
+
     pub fn create(&mut self, app: AppId, new: NewWindow) -> Result<WindowId, WindowError> {
         let NewWindow { window: local, title, width, height, role, parent, offset, positioner, grab } = new;
         if self.index.contains_key(&(app, local)) {
             return Err(WindowError::DuplicateWindow(local));
+        }
+        if self.index.range((app, LocalWindow::MIN)..=(app, LocalWindow::MAX)).count() >= self.limits.per_app {
+            return Err(WindowError::TooMany { limit: self.limits.per_app, of: "this app" });
+        }
+        if self.windows.len() >= self.limits.total {
+            return Err(WindowError::TooMany { limit: self.limits.total, of: "the session" });
         }
         if !valid_size(width, height) {
             return Err(WindowError::BadSize(width, height));
@@ -336,6 +374,19 @@ mod tests {
     use pw_proto::ap::Region;
 
     const APP: AppId = AppId(1);
+
+    #[test]
+    fn windows_per_app_and_in_all_have_limits() {
+        let mut w = Windows::with_limits(WindowLimits { per_app: 2, total: 3 });
+        let (a, b) = (AppId(1), AppId(2));
+        w.create(a, new(1, "a1", 4, 4)).unwrap();
+        w.create(a, new(2, "a2", 4, 4)).unwrap();
+        assert!(matches!(w.create(a, new(3, "a3", 4, 4)), Err(WindowError::TooMany { limit: 2, .. })));
+        w.create(b, new(1, "b1", 4, 4)).expect("another app has its own allowance");
+        assert!(matches!(w.create(b, new(2, "b2", 4, 4)), Err(WindowError::TooMany { limit: 3, .. })), "the session's");
+        w.destroy(a, 1).unwrap();
+        w.create(b, new(2, "b2", 4, 4)).expect("room again");
+    }
 
     fn region(x: u32, y: u32, width: u32, height: u32, value: u8) -> Region {
         Region { x, y, width, height, source: Source::Inline(Bytes::from(vec![value; (width * height * 4) as usize])) }

@@ -161,6 +161,15 @@ fn resize_and_close_go_to_the_app() {
 }
 
 #[test]
+fn an_app_past_its_window_limit_is_closed() {
+    let limits = Limits { windows: WindowLimits { per_app: 1, total: 10 }, ..Limits::default() };
+    let mut s = session().with_limits(limits);
+    app_with_window(&mut s);
+    let second = AppMessage::CreateWindow(ap::NewWindow { window: 2, width: 4, height: 4, ..Default::default() });
+    assert!(matches!(&s.handle(Event::FromApp(APP, second))[..], [Effect::CloseApp(APP, why)] if why.contains("1 windows")));
+}
+
+#[test]
 fn an_app_leaving_removes_its_windows() {
     let mut s = session();
     app_with_window(&mut s);
@@ -379,6 +388,12 @@ fn streams_are_announced_ended_and_checked() {
     app_with_window(&mut s);
     let unknown = AppMessage::AudioData { stream: 9, pts_us: 0, samples: samples(10, 0.0) };
     assert!(matches!(&s.handle(Event::FromApp(APP, unknown))[..], [Effect::CloseApp(APP, _)]));
+    // Streams past the app's limit close it (the protocol's floor is 64).
+    let mut s = audio_session().with_limits(Limits { streams_per_app: 1, ..Limits::default() });
+    app_with_window(&mut s);
+    assert!(!matches!(&s.handle(Event::FromApp(APP, open_audio()))[..], [Effect::CloseApp(..)]));
+    let second = AppMessage::AudioOpen(ap::AudioOpen { stream: 8, window: 1, rate: 48_000, channels: 1, name: String::new() });
+    assert!(matches!(&s.handle(Event::FromApp(APP, second))[..], [Effect::CloseApp(APP, why)] if why.contains("1 audio streams")));
     // A host without a codec refuses streams.
     let mut s = session();
     app_with_window(&mut s);
@@ -527,6 +542,37 @@ mod v0 {
         // Input too old for a token.
         let out = s.handle_at(Event::FromApp(APP, AppMessage::RequestActivationToken { request: 2, input_serial: 1 }), 20_000_000);
         assert_eq!(to_app(&out), [&ap::HostMessage::ActivationToken { request: 2, token: None }]);
+    }
+
+    #[test]
+    fn menus_and_tokens_have_limits_per_window_and_per_app() {
+        let limits = Limits { menus_per_window: 2, tokens_per_app: 2, ..Limits::default() };
+        let mut s = session().with_token_seed(7).with_limits(limits);
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        let anchor = Rect { x: 1.0, y: 1.0, width: 1.0, height: 1.0 };
+        let show = |menu| AppMessage::ShowMenu { window: 1, menu, items: Menu::default(), anchor, input_serial: 0 };
+        assert!(matches!(to_viewer(&s.handle(Event::FromApp(APP, show(1))), V1)[..], [V::ShowMenu { menu: 1, .. }]));
+        assert!(matches!(to_viewer(&s.handle(Event::FromApp(APP, show(2))), V1)[..], [V::ShowMenu { menu: 2, .. }]));
+        let out = s.handle(Event::FromApp(APP, show(3)));
+        assert_eq!(to_app(&out), [&ap::HostMessage::MenuClosed { window: 1, menu: 3 }], "past the limit: answered closed");
+        assert!(to_viewer(&out, V1).is_empty());
+        assert!(!to_viewer(&s.handle(Event::FromApp(APP, show(2))), V1).is_empty(), "showing one again is fine");
+
+        // Tokens: the app's oldest goes when it mints past its limit.
+        input(&mut s, V1, 1, 1_000_000);
+        let mut tokens = Vec::new();
+        for request in 1..=3 {
+            let out = s.handle_at(Event::FromApp(APP, AppMessage::RequestActivationToken { request, input_serial: 1 }), 1_000_000 + u64::from(request));
+            let [ap::HostMessage::ActivationToken { token: Some(t), .. }] = to_app(&out)[..] else { panic!("{out:?}") };
+            tokens.push(t.clone());
+        }
+        let activate = |s: &mut Session<Uncompressed>, token: &str| {
+            let out = s.handle(Event::FromApp(APP, AppMessage::Activate { window: 1, token: token.into() }));
+            to_viewer(&out, V1) == [&V::FocusWindow { window: 1 }]
+        };
+        assert!(!activate(&mut s, &tokens[0]), "the oldest was dropped");
+        assert!(activate(&mut s, &tokens[1]) && activate(&mut s, &tokens[2]));
     }
 
     #[test]

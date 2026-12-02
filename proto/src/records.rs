@@ -12,6 +12,31 @@ pub const MAX_SURROUNDING: usize = 1_024;
 pub const MAX_MENU_ITEMS: usize = 4_096;
 /// Most scroll areas a window declares.
 pub const MAX_SCROLL_AREAS: usize = 256;
+/// The longest name or identifier (an app id, a MIME type, a stream, viewer
+/// or font name), in bytes.
+pub const MAX_NAME: usize = 256;
+/// The longest window title, in bytes.
+pub const MAX_TITLE: usize = 4_096;
+/// The most MIME types one clipboard offer lists.
+pub const MAX_CLIPBOARD_TYPES: usize = 64;
+
+/// A name or identifier no longer than [`MAX_NAME`].
+pub fn name(s: String, what: &'static str) -> Result<String, DecodeError> {
+    if s.len() > MAX_NAME { Err(DecodeError::Invalid(what)) } else { Ok(s) }
+}
+
+/// A title no longer than [`MAX_TITLE`].
+pub fn title(s: String) -> Result<String, DecodeError> {
+    if s.len() > MAX_TITLE { Err(DecodeError::Invalid("window title")) } else { Ok(s) }
+}
+
+/// A clipboard offer's types: at most [`MAX_CLIPBOARD_TYPES`], each a name.
+pub fn clipboard_types(types: Vec<String>) -> Result<Vec<String>, DecodeError> {
+    if types.len() > MAX_CLIPBOARD_TYPES || types.iter().any(|t| t.len() > MAX_NAME) {
+        return Err(DecodeError::Invalid("clipboard types"));
+    }
+    Ok(types)
+}
 
 fn finite(v: f64) -> Result<f64, DecodeError> {
     if v.is_finite() { Ok(v) } else { Err(DecodeError::Invalid("non-finite number")) }
@@ -51,6 +76,9 @@ pub fn text_field(f: &TextField) -> Result<(), DecodeError> {
     {
         rect(r)?;
         finite(c.font_size)?;
+    }
+    if f.caret.as_ref().is_some_and(|c| c.font.len() > MAX_NAME) {
+        return Err(DecodeError::Invalid("caret font"));
     }
     let (before, after) = (f.before.chars().count(), f.after.chars().count());
     if before > MAX_SURROUNDING || after > MAX_SURROUNDING {
