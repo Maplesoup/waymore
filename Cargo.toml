@@ -120,4 +120,5 @@ debug = 1
 [patch.crates-io]
 smithay = { path = "patches/smithay" }
 quinn-proto = { path = "patches/quinn-proto" }
+quinn = { path = "patches/quinn" }
 

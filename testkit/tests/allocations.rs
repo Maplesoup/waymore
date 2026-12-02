@@ -298,6 +298,72 @@ fn flipping_screens_with_the_tile_cache() {
     assert!(per.allocs <= 4.0 && per.largest <= 12 * tiles, "the frame's lists only: {per:?}");
 }
 
+/// Decoding what arrives on the hot paths: a frame symbol datagram and a
+/// rebuilt frame (viewer), an input datagram and a frame ack (host).
+#[test]
+fn decoding_hot_path_messages() {
+    use pw_proto::common::InputEvent;
+    let symbol = vp::HostDatagram::Symbol(vp::FrameSymbol {
+        window: 1,
+        seq: 2,
+        len: 1000,
+        k: 1,
+        r: 1,
+        index: 0,
+        prev_r: None,
+        data: Bytes::from(vec![3u8; 1000]),
+    });
+    let symbol = Bytes::from(symbol.encode());
+    let per = measure("decode: frame symbol datagram", 10, 1000, |_| {
+        let decoded = vp::HostDatagram::decode(symbol.clone()).expect("valid");
+        drop(decoded);
+    });
+    assert_eq!(per.allocs, 0.0, "{per:?}");
+
+    let delta = vp::Delta {
+        zones: vec![vp::Zone { first: 0, last: 1079, shift: 20 }],
+        rows: (0..12).map(|i| vp::RowRun { first: i * 90, last: i * 90 + 19 }).collect(),
+        compression: vp::Compression::Zstd,
+        data: Bytes::from(vec![5u8; 40_000]),
+        ..Default::default()
+    };
+    let frame = HostMessage::Frame(vp::Frame {
+        window: 1,
+        seq: 9,
+        width: 1920,
+        height: 1080,
+        scale: 1.0,
+        format: PixelFormat::Bgrx8888,
+        input_seq: 3,
+        pts_us: 4,
+        update: vp::Update::Delta(delta),
+    });
+    let frame = Bytes::from(frame.encode());
+    let per = measure("decode: scroll frame", 10, 1000, |_| {
+        let decoded = HostMessage::decode(frame.clone()).expect("valid");
+        drop(decoded);
+    });
+    // The frame's zone and row lists, which it owns (the conversion from
+    // prost's types reuses prost's buffers); prost grows a repeated field by
+    // doubling, so 12 row runs take 3 growths. Nothing else.
+    assert!(per.allocs <= 4.0 && per.largest <= 16 * 12, "{per:?}");
+
+    let input = vp::ViewerDatagram::Input(vp::Input { window: 1, seq: 7, event: InputEvent::PointerMotion { x: 10.5, y: 20.25 } });
+    let input = Bytes::from(input.encode());
+    let per = measure("decode: input datagram", 10, 1000, |_| {
+        let decoded = vp::ViewerDatagram::decode(input.clone()).expect("valid");
+        drop(decoded);
+    });
+    assert_eq!(per.allocs, 0.0, "{per:?}");
+
+    let ack = Bytes::from(ViewerMessage::FrameAck { window: 1, seq: 9 }.encode());
+    let per = measure("decode: frame ack", 10, 1000, |_| {
+        let decoded = ViewerMessage::decode(ack.clone()).expect("valid");
+        drop(decoded);
+    });
+    assert_eq!(per.allocs, 0.0, "{per:?}");
+}
+
 /// 10 ms of stereo audio to one listening viewer.
 #[test]
 fn an_audio_packet_through_the_session() {

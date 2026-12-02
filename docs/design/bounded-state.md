@@ -82,6 +82,14 @@ Adapters aren't under the rule, but the adapter on every frame's path was alloca
 
 Writing the 102 statements found one real gap: nothing limited how many apps a session takes. `Limits::apps` (256) does now; one more is closed as it connects. Checking them against the code corrected several first drafts (what the audio playout and the session do at their stream limits, the predictor's cells, the row cache's spares), which is the review the lint is for.
 
+## Inside dependencies (2026-12-02)
+
+Measured, then fixed at the source (`docs/upstream.md`):
+- **quinn** copied every received UDP message into a fresh buffer and allocated again splitting it into packets. `patches/quinn` copies them into reused chunks, bounded (16 of 256 KB).
+- **quinn-proto** tracked sent packets in a `BTreeMap`, allocating nodes as packets came and went. `patches/quinn-proto` keeps them in a ring indexed by packet number (they only increase).
+- Together: 0.45 → 0.00 allocations per datagram through quinn, held there by `adapters/quic/tests/allocations.rs`.
+- **prost** needed nothing: our hot-path messages decode without allocating, except the lists a frame owns (its conversion to our types reuses prost's buffers).
+
 ## Left
 
-- **Inside dependencies.** quinn allocates each datagram it receives, and prost's decoding allocates a message's lists and strings. Changing either means patching the dependency (`docs/upstream.md`).
+- Nothing on the list. prost's growth of repeated fields while decoding (a few small reallocations per frame) is a finding, not a patch (`docs/upstream.md`).

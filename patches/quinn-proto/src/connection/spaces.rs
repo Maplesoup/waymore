@@ -1,6 +1,6 @@
 use std::{
     cmp,
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem,
     ops::{Bound, Index, IndexMut, Range},
 };
@@ -38,8 +38,7 @@ pub(super) struct PacketSpace {
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
     /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    pub(super) sent_packets: SentPackets,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -84,7 +83,7 @@ impl PacketSpace {
             largest_acked_packet_sent: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: SentPackets::default(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
@@ -229,7 +228,7 @@ impl PacketSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = *self
+            let oldest_after_ack_eliciting = self
                 .sent_packets
                 .range((
                     Bound::Excluded(self.largest_ack_eliciting_sent),
@@ -262,6 +261,111 @@ impl PacketSpace {
         // should be small, since otherwise congestion control wouldn't be effective. Therefore,
         // this shouldn't need to visit many packets before finishing one way or another.
         self.sent_packets.values().any(|x| x.size != 0)
+    }
+}
+
+/// Packets sent and not yet acknowledged or lost, by packet number, queried
+/// by number and by range on ACK and for loss detection. Numbers only
+/// increase within a space, so they sit in a ring indexed from the oldest
+/// held (gaps, such as skipped numbers, as empty slots), whose memory is
+/// reused: a `BTreeMap` allocated and freed nodes as packets came and went.
+#[derive(Debug, Default)]
+pub(super) struct SentPackets {
+    /// The packet number of `slots[0]`.
+    base: u64,
+    slots: VecDeque<Option<SentPacket>>,
+    /// Slots holding a packet.
+    len: usize,
+}
+
+impl SentPackets {
+    fn slot(&self, number: u64) -> Option<usize> {
+        let i = usize::try_from(number.checked_sub(self.base)?).ok()?;
+        (i < self.slots.len()).then_some(i)
+    }
+
+    /// Adds packet `number`, above every number held.
+    pub(super) fn insert(&mut self, number: u64, packet: SentPacket) {
+        if self.slots.is_empty() {
+            self.base = number;
+        }
+        match number.checked_sub(self.base).and_then(|i| usize::try_from(i).ok()) {
+            Some(i) if i >= self.slots.len() => {
+                self.slots.resize_with(i, || None);
+                self.slots.push_back(Some(packet));
+                self.len += 1;
+            }
+            Some(i) => {
+                debug_assert!(false, "packet numbers increase");
+                if self.slots[i].replace(packet).is_none() {
+                    self.len += 1;
+                }
+            }
+            None => debug_assert!(false, "packet numbers increase"),
+        }
+    }
+
+    pub(super) fn get(&self, number: &u64) -> Option<&SentPacket> {
+        self.slots[self.slot(*number)?].as_ref()
+    }
+
+    pub(super) fn remove(&mut self, number: &u64) -> Option<SentPacket> {
+        let i = self.slot(*number)?;
+        let packet = self.slots[i].take()?;
+        self.len -= 1;
+        // Empty slots at the front go, so the ring holds from the oldest packet.
+        while self.slots.front().is_some_and(Option::is_none) {
+            self.slots.pop_front();
+            self.base += 1;
+        }
+        Some(packet)
+    }
+
+    /// The packets with numbers in `range`, in order: only the slots held
+    /// are visited, however wide the range (a peer's ACK ranges can be huge).
+    pub(super) fn range(&self, range: impl std::ops::RangeBounds<u64>) -> impl Iterator<Item = (u64, &SentPacket)> {
+        let start = match range.start_bound() {
+            Bound::Included(&s) => s,
+            Bound::Excluded(&s) => s.saturating_add(1),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&e) => e.saturating_add(1),
+            Bound::Excluded(&e) => e,
+            Bound::Unbounded => u64::MAX,
+        };
+        let held = self.slots.len() as u64;
+        let first = start.saturating_sub(self.base).min(held);
+        let last = end.saturating_sub(self.base).min(held).max(first);
+        let base = self.base;
+        self.slots
+            .range(first as usize..last as usize)
+            .enumerate()
+            .filter_map(move |(i, p)| p.as_ref().map(|p| (base + first + i as u64, p)))
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &SentPacket> {
+        self.slots.iter().flatten()
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> {
+        self.slots.iter_mut().flatten()
+    }
+
+    pub(super) fn into_values(self) -> impl Iterator<Item = SentPacket> {
+        self.slots.into_iter().flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Index<&u64> for SentPackets {
+    type Output = SentPacket;
+    fn index(&self, number: &u64) -> &SentPacket {
+        self.get(number).expect("a packet held")
     }
 }
 
@@ -926,6 +1030,50 @@ const MAX_ACK_BLOCKS: usize = 64;
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn sent(size: u16) -> SentPacket {
+        SentPacket {
+            path_generation: 0,
+            time_sent: Instant::now(),
+            size,
+            ack_eliciting: true,
+            largest_acked: None,
+            retransmits: ThinRetransmits::default(),
+            stream_frames: frame::StreamMetaVec::new(),
+        }
+    }
+
+    #[test]
+    fn sent_packets_ring_matches_a_map() {
+        use std::collections::BTreeMap;
+        // Numbers with gaps (skipped numbers), removed out of order, queried by range.
+        let mut ring = SentPackets::default();
+        let mut map = BTreeMap::new();
+        let mut rng = rand::rng();
+        let mut next = 5u64;
+        for step in 0..5_000u32 {
+            if rng.random_bool(0.55) {
+                next += if rng.random_bool(0.05) { 2 } else { 1 };
+                ring.insert(next, sent(step as u16));
+                map.insert(next, step as u16);
+            } else if let Some(&pn) = map.keys().nth(rng.random_range(0..map.len().max(1)).min(map.len().saturating_sub(1))) {
+                // Mostly the oldest (acked in order), sometimes any.
+                let pn = if rng.random_bool(0.7) { *map.keys().next().unwrap() } else { pn };
+                assert_eq!(ring.remove(&pn).map(|p| p.size), map.remove(&pn));
+            }
+            assert_eq!(ring.len(), map.len());
+            let (a, b) = (rng.random_range(0..next + 3), rng.random_range(0..next + 3));
+            let (lo, hi) = (a.min(b), a.max(b));
+            let got: Vec<(u64, u16)> = ring.range(lo..hi).map(|(pn, p)| (pn, p.size)).collect();
+            let want: Vec<(u64, u16)> = map.range(lo..hi).map(|(&pn, &s)| (pn, s)).collect();
+            assert_eq!(got, want);
+            assert!(ring.slots.len() as u64 <= next + 1 - ring.base);
+        }
+        // An ACK range far wider than what's held visits only what's held.
+        assert_eq!(ring.range(0..u64::MAX).count(), map.len());
+        assert_eq!(ring.range((Bound::Excluded(0), Bound::Unbounded)).count(), map.range(1..).count());
+        assert!(ring.remove(&u64::MAX).is_none() && ring.get(&0).is_none());
+    }
 
     #[test]
     fn sanity() {
