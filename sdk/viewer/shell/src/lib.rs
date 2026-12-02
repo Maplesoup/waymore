@@ -99,12 +99,15 @@ where
     for msg in viewer.greeting(name) {
         send(msg)?;
     }
+    // One list of effects, drained and reused for every message.
+    let mut effects = Vec::new();
     loop {
         tokio::select! {
             msg = incoming.recv() => {
                 let msg = msg.ok_or(ShellError::Disconnected)?;
-                let effects = tokio::task::block_in_place(|| viewer.handle(msg))?;
-                for effect in effects {
+                effects.clear();
+                tokio::task::block_in_place(|| viewer.handle_into(msg, &mut effects))?;
+                for effect in effects.drain(..) {
                     let effect_name = std::mem::discriminant(&effect);
                     match effect {
                         Effect::Send(msg) => send(msg)?,

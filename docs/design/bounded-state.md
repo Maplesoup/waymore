@@ -25,14 +25,35 @@ Limits that existed but were untested now have tests: `MAX_NODES`, the audio del
 
 Settling the reorder buffer's rule also found a bug. After a reconnect, a viewer kept numbering input from its last connection, while the host started again at 1. So its input was held until 4,096 events had piled up.
 
+## Hot-path allocation (2026-12-02)
+
+Measured first. `testkit/tests/allocations.rs` counts allocations per operation on each hot path, with a counting allocator, frames kept in flight and the effect list reused. `PW_ALLOC_TRACE=1` shows where each comes from. The numbers it holds:
+
+| Path | Before | After |
+|---|---|---|
+| A keystroke through the session (4K window) | 9 allocations, 6.6 KB | 2, 20 B |
+| A scrolling frame encoded (1080p) | 10 | 2 |
+| Screens flipping, with the tile cache | 10 | 3 |
+| A lossy window's refresh (1080p, per episode) | about 92 band buffers of 120 KB, thousands of map nodes | 2 per band |
+| A 10 ms audio packet | 3 | 0 |
+| A frame through the transport, both ends | 6 or 7 | 0 |
+| A frame applied by the viewer | 1 | 0 |
+| A keystroke's accessibility update, host and viewer | 11 and 9, with a copy of each touched node's text | 0 |
+
+The fixes:
+- **Pictures:** a picture's list of bands is shared, so cloning one allocates nothing, and comes from the pool like the bands.
+- **The encoder:** refresh band pictures come from the encoder's pool instead of fresh buffers. The pool keeps a picture's worth of spares until the window has gone 10 s without a refresh. The refresh plan and hashes are reused.
+- **Scroll detection:** the maps it built per frame are gone. Only changed rows can vote for a shift, so it looks up just their hashes, in a table it keeps. A keystroke now costs one pass instead of building a map: 4K keystrokes encode faster than before.
+- **Payloads:** `crates/arena` carves payloads from a few chunks, each reused once its payloads are dropped. A plain `BytesMut` reclaims only when every payload is gone, which never happens with frames in flight. It is bounded by bytes kept. The encoder, the sender, the session's audio and the receiver use it.
+- **The transport:** the sender's queue is a heap instead of a map. The receiver keeps each window's frames in rings of `frames_ahead` slots made up front, the same shape as the input reorder buffer.
+- **Accessibility:** the tree copies touched nodes into reused buffers, field by field, instead of cloning them, and keeps its other working memory between updates (bounded: 64 copies). A proptest now checks that a refused update leaves the tree exactly as it was. The viewer asks for geometry by looking at the runs an update touched, not the whole tree.
+- **Effects:** `Session::handle_into` and `Viewer::handle_into` append to a list the shell reuses.
+
+What remains is by design: the lists a frame message owns, made once at their size.
+
 ## Left
 
 - **`MAX_BANDS_AHEAD`** (session) has no test. The session tests have no fake video codec or slow path to drive lossy mode with.
 - **Totals across a session.** Each tree is capped, but not all trees together (windows × 64 MiB). Each encoder is sized by its window, but not all encoders together (viewers × windows).
-- **Adapters.** The QUIC client's set of removed window ids grows by 8 bytes per window ever closed. Adapters aren't under the rule, but a long session would notice it.
-- **Hot-path allocation** the audit found, a separate cleanup:
-  - per audio packet: a `Bytes` copy;
-  - per frame: `Pixels` band vectors on commit and on clone, scroll detection's per-row maps, and a BTreeMap node per datagram in the sender's queue;
-  - per refresh band: buffers outside the pool;
-  - per accessibility update: several small maps, plus a scan of the whole tree for geometry on the viewer.
+- **Adapters.** The QUIC client's set of removed window ids grows by 8 bytes per window ever closed. The QUIC adapter allocates per datagram, and prost per message decoded. Adapters aren't under the rule, but a long session would notice the first.
 - **A lint.** `check-arch` could list collection fields in core state types without a stated limit, as a prompt for review. It isn't written: it would need an annotation on each of about 100 fields first.

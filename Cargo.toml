@@ -5,6 +5,7 @@
 resolver = "3"
 members = [
     "proto",
+    "crates/arena",
     "crates/frame",
     "crates/keymap",
     "crates/a11y",
@@ -74,6 +75,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.14"
 
 pw-proto = { path = "proto" }
+pw-arena = { path = "crates/arena" }
 pw-frame = { path = "crates/frame" }
 pw-keymap = { path = "crates/keymap" }
 pw-a11y = { path = "crates/a11y" }

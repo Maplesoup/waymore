@@ -17,8 +17,6 @@ mod pool;
 pub mod tiles;
 pub mod video;
 
-use std::collections::BTreeMap;
-
 pub use pixels::{BAND_ROWS, Change, Pixels};
 pub use pool::BufferPool;
 use pw_proto::vp::{Compression, RowRun, Zone};
@@ -123,18 +121,72 @@ pub struct DeltaPlan {
 impl DeltaPlan {
     /// The largest zone's shift (0 if nothing moved).
     pub fn scroll(&self) -> i32 {
-        self.zones.iter().filter(|z| z.shift != 0).max_by_key(|z| z.last - z.first).map_or(0, |z| z.shift)
+        self.view().scroll()
     }
+
+    pub fn view(&self) -> DeltaView<'_> {
+        DeltaView { zones: &self.zones, rows: &self.rows, changed_rows: self.changed_rows }
+    }
+}
+
+/// Working memory for planning deltas ([`plan_delta_in`]), kept from frame
+/// to frame so planning allocates only the plan it returns.
+#[derive(Clone, Debug, Default)]
+pub struct DeltaScratch {
+    /// The rows that changed: (hash, row).
+    changed: Vec<(u64, u32)>,
+    /// Their distinct hashes, by open addressing (deterministic: keyed by
+    /// the row hash itself), with how often each occurs in the previous picture.
+    table: Vec<Seen>,
+    /// One shift per uniquely matched row, then sorted.
+    votes: Vec<i32>,
+    /// Per row: moved (Some(true)), stayed (Some(false)), or undecided.
+    choice: Vec<Option<bool>>,
+    zones: Vec<Zone>,
+    rows: Vec<RowRun>,
 }
 
 /// Plans a delta from the current and previous pictures' row hashes (same height).
 pub fn plan_delta(cur: &[u64], prev: &[u64]) -> DeltaPlan {
+    plan_delta_in(cur, prev, &mut DeltaScratch::default())
+}
+
+/// A delta plan in a [`DeltaScratch`]'s memory ([`plan_delta_view`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaView<'a> {
+    pub zones: &'a [Zone],
+    pub rows: &'a [RowRun],
+    pub changed_rows: usize,
+}
+
+impl DeltaView<'_> {
+    pub fn to_plan(&self) -> DeltaPlan {
+        DeltaPlan { zones: self.zones.to_vec(), rows: self.rows.to_vec(), changed_rows: self.changed_rows }
+    }
+
+    /// The largest zone's shift (0 if nothing moved).
+    pub fn scroll(&self) -> i32 {
+        self.zones.iter().filter(|z| z.shift != 0).max_by_key(|z| z.last - z.first).map_or(0, |z| z.shift)
+    }
+}
+
+/// [`plan_delta`] with reused working memory: the plan's two lists are the
+/// only allocations.
+pub fn plan_delta_in(cur: &[u64], prev: &[u64], scratch: &mut DeltaScratch) -> DeltaPlan {
+    plan_delta_view(cur, prev, scratch).to_plan()
+}
+
+/// [`plan_delta`] into `scratch`, allocating nothing (once `scratch` has
+/// grown to the picture's height).
+pub fn plan_delta_view<'a>(cur: &[u64], prev: &[u64], scratch: &'a mut DeltaScratch) -> DeltaView<'a> {
     assert_eq!(cur.len(), prev.len(), "a delta needs pictures of one height");
     let height = cur.len();
-    let zones = plan_zones(cur, prev, detect_scroll(cur, prev));
-    let mut rows: Vec<RowRun> = Vec::new();
+    let scroll = detect_scroll(cur, prev, scratch);
+    plan_zones(cur, prev, scroll, scratch);
+    let DeltaScratch { zones, rows, .. } = scratch;
+    rows.clear();
     let mut changed_rows = 0;
-    for z in &zones {
+    for z in zones.iter() {
         for (y, &hash) in cur.iter().enumerate().take(z.last as usize + 1).skip(z.first as usize) {
             if zone_source(y, z.shift, height).is_none_or(|r| hash != prev[r]) {
                 changed_rows += 1;
@@ -145,7 +197,7 @@ pub fn plan_delta(cur: &[u64], prev: &[u64]) -> DeltaPlan {
             }
         }
     }
-    DeltaPlan { zones, rows, changed_rows }
+    DeltaView { zones, rows, changed_rows }
 }
 
 /// Appends the plan's changed rows to `out`, each XORed with its reference
@@ -269,33 +321,55 @@ fn move_zones(from: &[u8], to: &mut [u8], stride: usize, height: usize, zones: &
     }
 }
 
-/// Splits the picture into a static part and a part that moved by `scroll`:
-/// a row whose hash matches its shifted source moves, one that matches the
-/// same row stays, and rows that match both or neither (blank rows, new
-/// content, a moved scrollbar thumb) join the row above (below, at the top).
-fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32) -> Vec<Zone> {
+/// Splits the picture into a static part and a part that moved by `scroll`
+/// (into `scratch.zones`): a row whose hash matches its shifted source
+/// moves, one that matches the same row stays, and rows that match both or
+/// neither (blank rows, new content, a moved scrollbar thumb) join the row
+/// above (below, at the top).
+fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32, scratch: &mut DeltaScratch) {
     let h = cur.len();
     let shifted = |y: usize| zone_source(y, scroll, h).is_some_and(|src| cur[y] == prev[src]);
-    let mut choice: Vec<Option<bool>> = (0..h)
-        .map(|y| match (shifted(y), cur[y] == prev[y]) {
-            (true, false) => Some(true),
-            (false, true) => Some(false),
-            _ => None,
-        })
-        .collect();
+    let DeltaScratch { choice, zones, .. } = scratch;
+    choice.clear();
+    choice.extend((0..h).map(|y| match (shifted(y), cur[y] == prev[y]) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }));
     let mut last = choice.iter().flatten().next().copied().unwrap_or(scroll != 0);
-    for c in &mut choice {
+    for c in choice.iter_mut() {
         last = *c.get_or_insert(last);
     }
-    let mut zones: Vec<Zone> = Vec::new();
-    for (y, c) in choice.into_iter().enumerate() {
+    zones.clear();
+    for (y, &c) in choice.iter().enumerate() {
         let shift = if c == Some(true) { scroll } else { 0 };
         match zones.last_mut() {
             Some(z) if z.shift == shift => z.last = y as u32,
             _ => zones.push(Zone { first: y as u32, last: y as u32, shift }),
         }
     }
-    zones
+}
+
+/// A distinct hash among the changed rows ([`DeltaScratch::table`]): how
+/// many rows of the previous picture have it, and the last of them.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    hash: u64,
+    count: u32,
+    at: u32,
+}
+
+/// An unused [`Seen`] slot.
+const FREE: Seen = Seen { hash: 0, count: u32::MAX, at: 0 };
+
+/// The slot holding `hash`, or the free one where it would go.
+fn slot_of(table: &[Seen], hash: u64) -> usize {
+    let mask = table.len() - 1;
+    let mut i = hash as usize & mask;
+    while table[i].count != u32::MAX && table[i].hash != hash {
+        i = (i + 1) & mask;
+    }
+    i
 }
 
 /// How many rows the content moved up between two pictures (negative: down).
@@ -303,25 +377,50 @@ fn plan_zones(cur: &[u64], prev: &[u64], scroll: i32) -> Vec<Zone> {
 /// winner must match more rows than leaving the picture in place does,
 /// counting every row both ways (blank rows match either way, and
 /// line-spaced text has hundreds of them). Ties go to the smallest shift.
-fn detect_scroll(cur: &[u64], prev: &[u64]) -> i32 {
-    let mut seen: BTreeMap<u64, Option<usize>> = BTreeMap::new();
-    for (y, &h) in prev.iter().enumerate() {
-        seen.entry(h).and_modify(|e| *e = None).or_insert(Some(y));
+///
+/// Only a changed row can vote for a shift (an unchanged one's unique hash
+/// votes 0), and a winner needs 8 votes; so only changed rows' hashes are
+/// looked up, in a table sized for them, with one pass over the previous
+/// picture: a keystroke's few changed rows cost a pass, not a sort.
+fn detect_scroll(cur: &[u64], prev: &[u64], scratch: &mut DeltaScratch) -> i32 {
+    let DeltaScratch { changed, table, votes, .. } = scratch;
+    changed.clear();
+    changed.extend(cur.iter().zip(prev).enumerate().filter(|(_, (c, p))| c != p).map(|(y, (&c, _))| (c, y as u32)));
+    if changed.len() < 8 {
+        return 0;
     }
-    let mut votes: BTreeMap<i32, usize> = BTreeMap::new();
-    for (y, h) in cur.iter().enumerate() {
-        if let Some(Some(py)) = seen.get(h) {
-            *votes.entry(*py as i32 - y as i32).or_default() += 1;
+    table.clear();
+    table.resize((changed.len() * 2).next_power_of_two(), FREE);
+    for &(hash, _) in changed.iter() {
+        let i = slot_of(table, hash);
+        if table[i].count == u32::MAX {
+            table[i] = Seen { hash, count: 0, at: 0 };
         }
     }
-    let Some((scroll, count)) = votes.into_iter().filter(|(dy, _)| *dy != 0).fold(None, |best: Option<(i32, usize)>, (dy, n)| match best {
-        Some((_, bn)) if bn >= n => best,
-        _ => Some((dy, n)),
-    }) else {
-        return 0;
-    };
+    for (y, &hash) in prev.iter().enumerate() {
+        let i = slot_of(table, hash);
+        if table[i].count != u32::MAX {
+            table[i].count += 1;
+            table[i].at = y as u32;
+        }
+    }
+    votes.clear();
+    for &(hash, y) in changed.iter() {
+        let seen = table[slot_of(table, hash)];
+        if seen.count == 1 {
+            votes.push(seen.at as i32 - y as i32);
+        }
+    }
+    votes.sort_unstable();
+    let mut best: Option<(i32, usize)> = None;
+    for run in votes.chunk_by(|a, b| a == b).filter(|run| run[0] != 0) {
+        if best.is_none_or(|(_, n)| run.len() > n) {
+            best = Some((run[0], run.len()));
+        }
+    }
+    let Some((scroll, count)) = best else { return 0 };
     let h = cur.len();
-    let unchanged = cur.iter().zip(prev).filter(|(a, b)| a == b).count();
+    let unchanged = h - changed.len();
     let shifted = (0..h).filter(|&y| prev[zone_source(y, scroll, h).unwrap_or(y)] == cur[y]).count();
     if count >= 8 && shifted > unchanged { scroll } else { 0 }
 }
@@ -419,5 +518,61 @@ mod tests {
             }
             round_trip(&picture(&before), &picture(&after));
         }
+
+        /// The scroll found with reused sorted vectors is the one the
+        /// original map-based vote found, and reusing scratch changes nothing.
+        #[test]
+        fn scroll_detection_matches_the_map_based_vote(
+            height in 1usize..120,
+            seed in prop::collection::vec(0u64..40, 120),
+            spread in prop::bool::ANY,
+            scroll in -60i32..60,
+            edits in prop::collection::vec((0usize..120, 0u64..1000), 0..20),
+        ) {
+            let edits_were_few = edits.len() <= 3;
+            // Repetitive rows (few unique) or mostly unique ones (scrolls found).
+            let before: Vec<u64> = seed[..height].iter().enumerate().map(|(y, &v)| if spread { v * 1000 + y as u64 } else { v }).collect();
+            let mut after: Vec<u64> = (0..height).map(|y| zone_source(y, scroll, height).map_or(5000 + y as u64, |s| before[s])).collect();
+            for (y, v) in edits {
+                if y < height {
+                    after[y] = v;
+                }
+            }
+            let mut scratch = DeltaScratch::default();
+            plan_delta_in(&before, &after, &mut scratch);
+            let found = detect_scroll(&after, &before, &mut scratch);
+            prop_assert_eq!(found, detect_scroll_by_map(&after, &before));
+            if spread && edits_were_few && height >= 40 && (10..=height as i32 / 3).contains(&scroll.abs()) {
+                prop_assert_eq!(found, scroll, "a clear scroll of unique rows is found");
+            }
+            prop_assert_eq!(plan_delta_in(&after, &before, &mut scratch), plan_delta(&after, &before));
+        }
+    }
+
+    /// The vote as first written, with maps: the reference for the above.
+    fn detect_scroll_by_map(cur: &[u64], prev: &[u64]) -> i32 {
+        use std::collections::BTreeMap;
+        let mut seen: BTreeMap<u64, Option<usize>> = BTreeMap::new();
+        for (y, &h) in prev.iter().enumerate() {
+            seen.entry(h).and_modify(|e| *e = None).or_insert(Some(y));
+        }
+        let mut votes: BTreeMap<i32, usize> = BTreeMap::new();
+        for (y, h) in cur.iter().enumerate() {
+            if let Some(Some(py)) = seen.get(h) {
+                *votes.entry(*py as i32 - y as i32).or_default() += 1;
+            }
+        }
+        let Some((scroll, count)) =
+            votes.into_iter().filter(|(dy, _)| *dy != 0).fold(None, |best: Option<(i32, usize)>, (dy, n)| match best {
+                Some((_, bn)) if bn >= n => best,
+                _ => Some((dy, n)),
+            })
+        else {
+            return 0;
+        };
+        let h = cur.len();
+        let unchanged = cur.iter().zip(prev).filter(|(a, b)| a == b).count();
+        let shifted = (0..h).filter(|&y| prev[zone_source(y, scroll, h).unwrap_or(y)] == cur[y]).count();
+        if count >= 8 && shifted > unchanged { scroll } else { 0 }
     }
 }

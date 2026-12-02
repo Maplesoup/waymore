@@ -100,8 +100,10 @@ pub struct RemoteWindow {
     /// ahead of its update by datagram: (the update's seq, the node).
     a11y_seq: u64,
     focus_ahead: Option<(u64, u64)>,
-    /// Text runs whose geometry this viewer asked for.
+    /// Text runs whose geometry this viewer asked for, and whether the next
+    /// update must look at the whole tree for runs to ask about.
     geometry_asked: std::collections::BTreeSet<u64>,
+    geometry_scan: bool,
     /// Predictive echo and scrolling (decisions 21 and 22): what to draw
     /// over the picture now, if anything. The text overlay is in logical
     /// pixels; the scroll is picture rows to shift the scrolling region up
@@ -144,6 +146,7 @@ impl RemoteWindow {
             a11y_seq: 0,
             focus_ahead: None,
             geometry_asked: Default::default(),
+            geometry_scan: true,
             text_prediction: None,
             scroll_prediction: None,
             predict: Predictions::default(),
@@ -637,15 +640,24 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
 
     pub fn handle(&mut self, msg: HostMessage) -> Result<Vec<Effect>, ViewerError> {
         let mut out = Vec::new();
+        self.handle_into(msg, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::handle`], appending the effects to `out`: a shell that drains
+    /// and reuses one list allocates none per message. On error, what was
+    /// appended is incomplete: drop it.
+    pub fn handle_into(&mut self, msg: HostMessage, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
         if !self.welcomed {
             return match msg {
                 HostMessage::Welcome { version: VERSION } => {
                     self.welcomed = true;
-                    Ok(vec![Effect::Welcomed])
+                    out.push(Effect::Welcomed);
+                    Ok(())
                 }
                 HostMessage::Welcome { version } => Err(ViewerError::Version(version)),
                 // Frames travel on their own streams and can overtake the Welcome.
-                HostMessage::Frame(frame) => self.hold(frame).map(|()| Vec::new()),
+                HostMessage::Frame(frame) => self.hold(frame),
                 _ => Err(ViewerError::NotWelcomed),
             };
         }
@@ -661,7 +673,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.windows.insert(window, RemoteWindow::new(added));
                 out.push(Effect::WindowAdded(window));
                 for frame in self.early.remove(&window).unwrap_or_default() {
-                    self.frame(frame, &mut out)?;
+                    self.frame(frame, out)?;
                 }
             }
             HostMessage::WindowRemoved { window } => {
@@ -692,10 +704,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                         }
                         _ => w.focus_ahead = None,
                     }
+                    let geometry = if self.screen_reader { geometry_wanted(w, &update) } else { None };
                     out.push(Effect::A11yChanged { window, update, input_seq });
-                    if self.screen_reader
-                        && let Some(nodes) = geometry_wanted(w)
-                    {
+                    if let Some(nodes) = geometry {
                         out.push(Effect::Send(ViewerMessage::A11yGeometry { window, nodes }));
                     }
                 }
@@ -721,7 +732,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.listening = listening;
                 out.push(Effect::AudioRouting { listening });
             }
-            HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, &mut out),
+            HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, out),
             HostMessage::TextField { window, field, input_seq } => {
                 if let Some(w) = self.windows.get_mut(&window) {
                     // The caret for predictive echo, shown with its picture.
@@ -749,11 +760,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                     w.predict(self.measure.as_ref());
                 }
                 let field = field.enabled.then_some((field, input_seq));
-                self.change(window, |w| w.text_field = field, &mut out);
+                self.change(window, |w| w.text_field = field, out);
             }
-            HostMessage::ScrollAreas { window, areas } => self.change(window, |w| w.scroll_areas = areas, &mut out),
-            HostMessage::PointerConstraint { window, kind, region } => self.change(window, |w| w.constraint = (kind, region), &mut out),
-            HostMessage::ShortcutsInhibited { window, inhibit } => self.change(window, |w| w.inhibit_shortcuts = inhibit, &mut out),
+            HostMessage::ScrollAreas { window, areas } => self.change(window, |w| w.scroll_areas = areas, out),
+            HostMessage::PointerConstraint { window, kind, region } => self.change(window, |w| w.constraint = (kind, region), out),
+            HostMessage::ShortcutsInhibited { window, inhibit } => self.change(window, |w| w.inhibit_shortcuts = inhibit, out),
             HostMessage::ShowMenu { window, menu, items, anchor, .. } => {
                 if self.windows.contains_key(&window) {
                     out.push(Effect::ShowMenu { window, menu, items, anchor });
@@ -784,7 +795,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::ControlReply(reply) => out.push(Effect::ControlReply(reply)),
             HostMessage::Frame(frame) => {
                 if self.windows.contains_key(&frame.window) {
-                    self.frame(frame, &mut out)?;
+                    self.frame(frame, out)?;
                 } else if frame.window <= self.max_announced {
                     // A removed window's frame, still in flight when it went.
                 } else {
@@ -792,7 +803,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// A datagram arrived: a packet to play if this viewer listens and knows
@@ -945,6 +956,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     pub fn resize(&mut self, window: WindowId, width: u32, height: u32) -> ViewerMessage {
         if let Some(w) = self.windows.get_mut(&window) {
             (w.width, w.height) = (width, height);
+            w.geometry_scan = true;
         }
         ViewerMessage::ResizeWindow { window, width, height }
     }
@@ -962,8 +974,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// only while it runs (a viewer without one pays nothing for them).
     pub fn screen_reader(&mut self, active: bool) -> ViewerMessage {
         self.screen_reader = active;
-        if !active {
-            for w in self.windows.values_mut() {
+        for w in self.windows.values_mut() {
+            w.geometry_scan = true;
+            if !active {
                 w.geometry_asked.clear();
             }
         }
@@ -1151,20 +1164,43 @@ pub fn reconnect_delay(attempt: u32) -> std::time::Duration {
 const GEOMETRY_MARGIN_SCREENS: f64 = 1.0;
 
 /// Text runs in view or within a screen of it that have no geometry and
-/// weren't asked about yet (marked asked); None if there are none. Runs the
-/// tree no longer holds are forgotten.
-fn geometry_wanted(w: &mut RemoteWindow) -> Option<Vec<u64>> {
+/// weren't asked about yet (marked asked); None if there are none.
+///
+/// Only runs `update` touched can newly qualify, so only they are looked
+/// at, unless the whole tree must be: after the window's size or the screen
+/// reader changed, a new tree, a scan that found more than one request
+/// carries, or runs asked about outnumbering the tree's nodes (runs the
+/// tree no longer holds are then forgotten, so the set stays bounded).
+fn geometry_wanted(w: &mut RemoteWindow, update: &A11yUpdate) -> Option<Vec<u64>> {
     let tree = &w.a11y;
-    w.geometry_asked.retain(|&id| tree.get(id).is_some());
     let height = f64::from(w.height.max(1));
     let (top, bottom) = (-height * GEOMETRY_MARGIN_SCREENS, height * (1.0 + GEOMETRY_MARGIN_SCREENS));
-    let wanted: Vec<u64> = tree
-        .nodes()
-        .filter(|n| n.role == "TextRun" && n.character_widths.is_empty() && !w.geometry_asked.contains(&n.id))
-        .filter(|n| n.bounds[1] < bottom && n.bounds[1] + n.bounds[3] > top)
-        .map(|n| n.id)
-        .take(pw_proto::ap::MAX_GEOMETRY_NODES)
-        .collect();
+    let asked = &w.geometry_asked;
+    let wants = |n: &&pw_proto::common::A11yNode| {
+        n.role == "TextRun"
+            && n.character_widths.is_empty()
+            && !asked.contains(&n.id)
+            && n.bounds[1] < bottom
+            && n.bounds[1] + n.bounds[3] > top
+    };
+    let max = pw_proto::ap::MAX_GEOMETRY_NODES;
+    let full = w.geometry_scan || update.reset || asked.len() > tree.len();
+    let mut wanted: Vec<u64> = if full {
+        tree.nodes().filter(wants).map(|n| n.id).take(max + 1).collect()
+    } else {
+        update.nodes.iter().filter_map(|c| tree.get(c.id)).filter(wants).map(|n| n.id).collect()
+    };
+    wanted.sort_unstable();
+    wanted.dedup();
+    w.geometry_scan = wanted.len() > max;
+    wanted.truncate(max);
+    if full {
+        w.geometry_asked.retain(|&id| tree.get(id).is_some());
+    } else {
+        for id in &update.removed {
+            w.geometry_asked.remove(id);
+        }
+    }
     w.geometry_asked.extend(&wanted);
     (!wanted.is_empty()).then_some(wanted)
 }
@@ -1221,6 +1257,46 @@ mod tests {
         let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 1 }).unwrap();
         assert!(out.contains(&Effect::Send(ViewerMessage::A11yGeometry { window: 7, nodes: vec![3] })), "only the run near view: {out:?}");
         v
+    }
+
+    #[test]
+    fn geometry_follows_the_runs_an_update_touches_and_a_resize_looks_again() {
+        use pw_proto::common::{A11yNodeChange, A11yProperty};
+        let mut v = reading_viewer();
+        let asked = |out: &[Effect]| {
+            out.iter().find_map(|e| match e {
+                Effect::Send(ViewerMessage::A11yGeometry { nodes, .. }) => Some(nodes.clone()),
+                _ => None,
+            })
+        };
+        // Run 4 (at y = 350, beyond the margin) scrolls into view: asked.
+        let moved = A11yNodeChange { id: 4, set: vec![A11yProperty::Bounds([0.0, 120.0, 20.0, 10.0])], cleared: vec![] };
+        let update = A11yUpdate { nodes: vec![moved], root: 1, focus: 2, ..Default::default() };
+        let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 2 }).unwrap();
+        assert_eq!(asked(&out), Some(vec![4]));
+        // An update touching only the button asks nothing.
+        let other = A11yNodeChange { id: 5, set: vec![A11yProperty::Label("OK".into())], cleared: vec![] };
+        let update = A11yUpdate { nodes: vec![other.clone()], root: 1, focus: 2, ..Default::default() };
+        let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 3 }).unwrap();
+        assert_eq!(asked(&out), None);
+        // A new run far below; a taller window brings it within the margin,
+        // and the next update looks at the whole tree.
+        let far = pw_a11y::whole(&pw_proto::common::A11yNode {
+            id: 6,
+            role: "TextRun".into(),
+            value: "c".into(),
+            bounds: [0.0, 500.0, 20.0, 10.0],
+            character_lengths: vec![1],
+            ..Default::default()
+        });
+        let input = A11yNodeChange { id: 2, set: vec![A11yProperty::Children(vec![3, 4, 6])], cleared: vec![] };
+        let update = A11yUpdate { nodes: vec![far, input], root: 1, focus: 2, ..Default::default() };
+        let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 4 }).unwrap();
+        assert_eq!(asked(&out), None, "out of reach");
+        v.resize(7, 100, 300);
+        let update = A11yUpdate { nodes: vec![other], root: 1, focus: 2, ..Default::default() };
+        let out = v.handle(HostMessage::A11yUpdate { window: 7, update, input_seq: 0, seq: 5 }).unwrap();
+        assert_eq!(asked(&out), Some(vec![6]));
     }
 
     #[test]

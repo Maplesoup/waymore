@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 pw-proto.workspace = true
 pw-frame.workspace = true
+pw-arena.workspace = true
 pw-windows.workspace = true
 pw-input.workspace = true
 pw-encode.workspace = true

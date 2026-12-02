@@ -2768,6 +2768,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-arena"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "proptest",
+]
+
+[[package]]
 name = "pw-audio"
 version = "0.0.0"
 dependencies = [
@@ -2844,8 +2852,8 @@ dependencies = [
 name = "pw-encode"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "proptest",
+ "pw-arena",
  "pw-frame",
  "pw-proto",
 ]
@@ -2966,6 +2974,7 @@ dependencies = [
  "bytes",
  "proptest",
  "pw-a11y",
+ "pw-arena",
  "pw-audio",
  "pw-clipboard",
  "pw-encode",
@@ -3023,6 +3032,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "proptest",
+ "pw-arena",
  "pw-proto",
  "thiserror 2.0.21",
 ]

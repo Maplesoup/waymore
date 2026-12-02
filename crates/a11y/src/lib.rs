@@ -17,7 +17,7 @@
 
 mod text;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pw_proto::common::{A11yNode, A11yNodeChange, A11yProperty, A11yPropertyKind, A11yUpdate};
 pub use text::{TextRun, position_in_runs, text_runs, text_runs_at};
@@ -77,6 +77,113 @@ pub struct Tree {
     parents: BTreeMap<u64, u64>,
     root: u64,
     focus: u64,
+    scratch: Scratch,
+}
+
+/// Copies of touched nodes kept for the next update, at most (bounded
+/// state: an update touching more copies the rest into fresh memory).
+const SPARE_COPIES: usize = 64;
+/// Entries the scratch lists keep room for between updates.
+const SPARE_ENTRIES: usize = 4096;
+
+/// Working memory for applying updates, kept between them so a keystroke's
+/// update allocates nothing. Not part of the tree: trees with the same nodes
+/// are equal whatever their scratch holds, and a clone starts without one.
+#[derive(Default)]
+struct Scratch {
+    /// Touched nodes: (id, touch order, its copy in `copies` as it was before
+    /// the update, None: it didn't exist).
+    was: Vec<(u64, usize, Option<usize>)>,
+    /// Node copies in reused buffers; the first `used` are this update's.
+    copies: Vec<A11yNode>,
+    used: usize,
+    /// Parents changed: (child, its parent before), in order.
+    parents_were: Vec<(u64, Option<u64>)>,
+    /// Nodes to check or to collect from, and a walk's stack.
+    ids: Vec<u64>,
+    stack: Vec<u64>,
+}
+
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Scratch {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Scratch")
+    }
+}
+
+impl Scratch {
+    /// Records `id` as touched, copying it as it is now.
+    fn touch(&mut self, nodes: &BTreeMap<u64, A11yNode>, id: u64) {
+        let copy = nodes.get(&id).map(|n| {
+            if self.used == self.copies.len() {
+                self.copies.push(A11yNode::default());
+            }
+            copy_node(&mut self.copies[self.used], n);
+            self.used += 1;
+            self.used - 1
+        });
+        self.was.push((id, self.was.len(), copy));
+    }
+
+    /// Empties it for the next update, keeping bounded room.
+    fn finish(&mut self) {
+        self.used = 0;
+        self.copies.truncate(SPARE_COPIES);
+        for v in [&mut self.ids, &mut self.stack] {
+            v.clear();
+            v.shrink_to(SPARE_ENTRIES);
+        }
+        self.was.clear();
+        self.was.shrink_to(SPARE_ENTRIES);
+        self.parents_were.clear();
+        self.parents_were.shrink_to(SPARE_ENTRIES);
+    }
+}
+
+/// `dst` becomes a copy of `src`, reusing `dst`'s memory. (Every field is
+/// named, so a new one can't be missed.)
+fn copy_node(dst: &mut A11yNode, src: &A11yNode) {
+    let A11yNode {
+        id,
+        role,
+        label,
+        description,
+        value,
+        bounds,
+        states,
+        children,
+        actions,
+        character_lengths,
+        word_starts,
+        text_selection,
+        character_positions,
+        character_widths,
+    } = src;
+    dst.id = *id;
+    dst.role.clone_from(role);
+    dst.label.clone_from(label);
+    dst.description.clone_from(description);
+    dst.value.clone_from(value);
+    dst.bounds = *bounds;
+    dst.states = *states;
+    dst.children.clone_from(children);
+    dst.actions = *actions;
+    dst.character_lengths.clone_from(character_lengths);
+    dst.word_starts.clone_from(word_starts);
+    dst.text_selection = *text_selection;
+    dst.character_positions.clone_from(character_positions);
+    dst.character_widths.clone_from(character_widths);
 }
 
 impl Default for Tree {
@@ -90,7 +197,7 @@ impl Tree {
     /// state: an update past it is refused with [`TreeError::TooManyBytes`],
     /// judged before the nodes it orphans are collected).
     pub fn with_max_bytes(max_bytes: usize) -> Self {
-        Self { bytes: 0, max_bytes, nodes: BTreeMap::new(), parents: BTreeMap::new(), root: 0, focus: 0 }
+        Self { bytes: 0, max_bytes, nodes: BTreeMap::new(), parents: BTreeMap::new(), root: 0, focus: 0, scratch: Scratch::default() }
     }
 
     /// What the nodes hold, about.
@@ -104,87 +211,94 @@ impl Tree {
     pub fn apply(&mut self, update: &A11yUpdate) -> Result<(), TreeError> {
         if update.reset {
             let mut next = Tree::with_max_bytes(self.max_bytes);
-            next.apply_touching(update)?;
-            *self = next;
-            return Ok(());
+            next.scratch = std::mem::take(&mut self.scratch);
+            let result = next.apply_touching(update);
+            match result {
+                Ok(()) => *self = next,
+                Err(_) => self.scratch = std::mem::take(&mut next.scratch),
+            }
+            return result;
         }
         self.apply_touching(update)
     }
 
     fn apply_touching(&mut self, update: &A11yUpdate) -> Result<(), TreeError> {
-        // What each touched node was (None: it didn't exist), to check
-        // against and to restore on error.
-        let mut was: BTreeMap<u64, Option<A11yNode>> = BTreeMap::new();
-        let mut parents_were: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+        let mut scratch = std::mem::take(&mut self.scratch);
         let (old_root, old_focus, old_bytes) = (self.root, self.focus, self.bytes);
-        let result = self.change(update, &mut was, &mut parents_were);
-        match result {
-            Ok(()) => {
-                self.collect_from(&was, old_root);
-                Ok(())
-            }
-            Err(e) => {
-                for (id, node) in was {
-                    match node {
-                        Some(n) => self.nodes.insert(id, n),
-                        None => self.nodes.remove(&id),
-                    };
+        let result = self.change(update, &mut scratch);
+        match &result {
+            Ok(()) => self.collect_from(&mut scratch, old_root),
+            Err(_) => {
+                // Latest first: a node touched twice ends as its first copy.
+                for &(id, _, copy) in scratch.was.iter().rev() {
+                    match copy {
+                        Some(i) => match self.nodes.get_mut(&id) {
+                            Some(node) => std::mem::swap(node, &mut scratch.copies[i]),
+                            None => {
+                                self.nodes.insert(id, std::mem::take(&mut scratch.copies[i]));
+                            }
+                        },
+                        None => {
+                            self.nodes.remove(&id);
+                        }
+                    }
                 }
-                for (child, parent) in parents_were {
+                for &(child, parent) in scratch.parents_were.iter().rev() {
                     match parent {
                         Some(p) => self.parents.insert(child, p),
                         None => self.parents.remove(&child),
                     };
                 }
                 (self.root, self.focus, self.bytes) = (old_root, old_focus, old_bytes);
-                Err(e)
             }
         }
+        scratch.finish();
+        self.scratch = scratch;
+        result
     }
 
     /// Applies the update's changes, then checks what they touched.
-    fn change(
-        &mut self,
-        update: &A11yUpdate,
-        was: &mut BTreeMap<u64, Option<A11yNode>>,
-        parents_were: &mut BTreeMap<u64, Option<u64>>,
-    ) -> Result<(), TreeError> {
+    fn change(&mut self, update: &A11yUpdate, scratch: &mut Scratch) -> Result<(), TreeError> {
         for id in &update.removed {
-            was.entry(*id).or_insert_with(|| self.nodes.get(id).cloned());
+            scratch.touch(&self.nodes, *id);
             self.nodes.remove(id);
         }
         for change in &update.nodes {
-            was.entry(change.id).or_insert_with(|| self.nodes.get(&change.id).cloned());
+            scratch.touch(&self.nodes, change.id);
             let node = self.nodes.entry(change.id).or_insert_with(|| A11yNode { id: change.id, ..Default::default() });
             apply_change(node, change)?;
         }
+        // Each touched node once, as it was at its first touch, in id order.
+        scratch.was.sort_unstable_by_key(|&(id, order, _)| (id, order));
+        scratch.was.dedup_by_key(|e| e.0);
         (self.root, self.focus) = (update.root, update.focus);
         if self.nodes.len() > MAX_NODES {
             return Err(TreeError::TooBig);
         }
-        let before: usize = was.values().flatten().map(node_bytes).sum();
-        let after: usize = was.keys().filter_map(|id| self.nodes.get(id)).map(node_bytes).sum();
+        let Scratch { was, parents_were, ids, .. } = scratch;
+        let before: usize = was.iter().filter_map(|e| scratch.copies.get(e.2?)).map(node_bytes).sum();
+        let after: usize = was.iter().filter_map(|e| self.nodes.get(&e.0)).map(node_bytes).sum();
         self.bytes = self.bytes - before + after;
         if self.bytes > self.max_bytes {
             return Err(TreeError::TooManyBytes(self.max_bytes));
         }
         let mut set_parent = |parents: &mut BTreeMap<u64, u64>, child: u64, parent: Option<u64>| {
-            parents_were.entry(child).or_insert_with(|| parents.get(&child).copied());
+            parents_were.push((child, parents.get(&child).copied()));
             match parent {
                 Some(p) => parents.insert(child, p),
                 None => parents.remove(&child),
             };
         };
         // Children a touched node let go of lose it as their parent...
-        for (&id, before) in was.iter() {
-            for &child in before.iter().flat_map(|n| &n.children) {
+        for &(id, _, copy) in was.iter() {
+            for &child in copy.iter().flat_map(|&i| &scratch.copies[i].children) {
                 if self.parents.get(&child) == Some(&id) {
                     set_parent(&mut self.parents, child, None);
                 }
             }
         }
         // ...then each child named takes its parent: one only, and it exists.
-        for &id in was.keys() {
+        for &(id, _, _) in was.iter() {
             let Some(node) = self.nodes.get(&id) else { continue };
             for &child in &node.children {
                 if !self.nodes.contains_key(&child) {
@@ -197,7 +311,7 @@ impl Tree {
             }
         }
         // A node gone that someone untouched still names.
-        for &id in was.keys() {
+        for &(id, _, _) in was.iter() {
             if !self.nodes.contains_key(&id)
                 && let Some(&parent) = self.parents.get(&id)
             {
@@ -217,15 +331,17 @@ impl Tree {
         }
         // Text runs and selections as AccessKit requires them (it panics
         // otherwise): the touched nodes, and the parents of touched ones
-        // (a field holds the selection in its runs).
-        let mut checked = BTreeSet::new();
-        for &id in was.keys() {
-            for n in [Some(id), self.parents.get(&id).copied()].into_iter().flatten() {
-                if checked.insert(n)
-                    && let Some(node) = self.nodes.get(&n)
-                {
-                    self.check_node(node)?;
-                }
+        // (a field holds the selection in its runs), each once.
+        ids.clear();
+        for &(id, _, _) in was.iter() {
+            ids.push(id);
+            ids.extend(self.parents.get(&id).copied());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids.iter() {
+            if let Some(node) = self.nodes.get(id) {
+                self.check_node(node)?;
             }
         }
         Ok(())
@@ -269,40 +385,45 @@ impl Tree {
 
     /// Drops what the update left unreachable from the root (and so any
     /// cycle): only the touched nodes and those they let go of can be.
-    fn collect_from(&mut self, was: &BTreeMap<u64, Option<A11yNode>>, old_root: u64) {
-        let mut candidates: Vec<u64> = was.keys().copied().collect();
-        candidates.extend(was.values().flatten().flat_map(|n| n.children.iter().copied()));
+    fn collect_from(&mut self, scratch: &mut Scratch, old_root: u64) {
+        let Scratch { was, copies, ids: candidates, stack, .. } = scratch;
+        candidates.clear();
+        candidates.extend(was.iter().map(|e| e.0));
+        candidates.extend(was.iter().filter_map(|e| e.2).flat_map(|i| copies[i].children.iter().copied()));
         candidates.push(old_root);
-        for start in candidates {
+        for &start in candidates.iter() {
             if !self.nodes.contains_key(&start) {
                 continue;
             }
-            // Climb to the top; a node seen twice is in a cycle.
-            let (mut top, mut seen) = (start, BTreeSet::new());
+            // Climb to the top, or into a cycle (Brent's algorithm: no memory).
+            let (mut top, mut tortoise, mut power, mut steps) = (start, start, 1usize, 0usize);
             while let Some(&p) = self.parents.get(&top) {
-                if !seen.insert(top) {
+                top = p;
+                if top == tortoise {
                     break;
                 }
-                top = p;
+                steps += 1;
+                if steps == power {
+                    (tortoise, power, steps) = (top, power * 2, 0);
+                }
             }
             let reachable = top == self.root && self.root != 0 && !self.parents.contains_key(&top);
             if reachable {
                 continue;
             }
-            let mut stack = vec![top];
-            let mut dropped = BTreeSet::new();
+            // Drop everything below the top (a node is removed on its first
+            // visit, so a cycle ends the walk).
+            stack.clear();
+            stack.push(top);
             while let Some(id) = stack.pop() {
-                if !dropped.insert(id) {
-                    continue;
-                }
                 if let Some(n) = self.nodes.remove(&id) {
                     self.bytes -= node_bytes(&n);
-                    stack.extend(n.children);
+                    stack.extend(&n.children);
+                    if id == self.focus {
+                        self.focus = 0;
+                    }
                 }
                 self.parents.remove(&id);
-            }
-            if dropped.contains(&self.focus) {
-                self.focus = 0;
             }
         }
     }
@@ -539,6 +660,7 @@ fn value_change(old: &str, new: &str) -> A11yProperty {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::collections::BTreeSet;
 
     fn node(id: u64, children: &[u64]) -> A11yNode {
         A11yNode { id, role: "GenericContainer".into(), children: children.to_vec(), ..Default::default() }
@@ -818,13 +940,86 @@ mod tests {
                 let nodes = changes.into_iter().map(|(id, kids)| whole(&node(id, &kids))).collect();
                 let update = A11yUpdate { nodes, removed, root, focus, reset };
                 let want = reference(&tree, &update);
+                let before = tree.clone();
                 let got = tree.apply(&update);
                 prop_assert_eq!(got.is_ok(), want.is_ok(), "{:?}", update);
-                if let Ok(want) = want {
-                    prop_assert_eq!(&tree, &want);
+                match want {
+                    Ok(want) => prop_assert_eq!(&tree, &want),
+                    Err(()) => prop_assert_eq!(&tree, &before, "a refused update changed nothing"),
                 }
             }
         }
+    }
+
+    /// A property-level change for the test below.
+    fn prop_change(id: u64, kind: u8, a: u32, b: u32, kids: &[u64]) -> A11yNodeChange {
+        let set = match kind % 5 {
+            0 => vec![A11yProperty::ValueSplice { start: a, delete: b, insert: "zé".into() }],
+            1 => vec![A11yProperty::Label(format!("l{a}"))],
+            2 => vec![A11yProperty::Children(kids.to_vec())],
+            3 => vec![A11yProperty::Value("abcdef".into()), A11yProperty::ValueSplice { start: a, delete: b, insert: String::new() }],
+            _ => vec![],
+        };
+        let cleared = if kind % 5 == 4 { vec![A11yPropertyKind::Children, A11yPropertyKind::Value] } else { vec![] };
+        A11yNodeChange { id, set, cleared }
+    }
+
+    proptest! {
+        /// Property-level changes (splices that fit and that don't, children
+        /// replaced and cleared, nodes touched twice in one update) give the
+        /// whole-tree check's answer, and a refused one leaves the tree as it
+        /// was: the copies taken for undoing restore every node exactly.
+        #[test]
+        fn property_changes_match_the_whole_tree_check_and_undo_exactly(
+            steps in prop::collection::vec(
+                (prop::collection::vec((1u64..8, 0u8..5, 0u32..9, 0u32..4, prop::collection::vec(1u64..8, 0..3)), 1..4),
+                 prop::collection::vec(1u64..8, 0..2), 1u64..3),
+                1..30),
+        ) {
+            let mut tree = Tree::default();
+            let start = vec![node(1, &[2]), A11yNode { value: "hello".into(), ..node(2, &[3]) }, node(3, &[])];
+            tree.apply(&update(start, &[], 1, 0, true)).unwrap();
+            for (changes, removed, root) in steps {
+                let nodes = changes.iter().map(|(id, kind, a, b, kids)| prop_change(*id, *kind, *a, *b, kids)).collect();
+                let update = A11yUpdate { nodes, removed, root, focus: 0, reset: false };
+                let want = reference(&tree, &update);
+                let before = tree.clone();
+                let got = tree.apply(&update);
+                prop_assert_eq!(got.is_ok(), want.is_ok(), "{:?}", update);
+                match want {
+                    Ok(want) => prop_assert_eq!(&tree, &want),
+                    Err(()) => prop_assert_eq!(&tree, &before, "a refused update changed nothing"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_node_copies_every_field() {
+        let full = A11yNode {
+            id: 9,
+            role: "TextRun".into(),
+            label: "l".into(),
+            description: "d".into(),
+            value: "ab".into(),
+            bounds: [1.0, 2.0, 3.0, 4.0],
+            states: 5,
+            children: vec![1, 2],
+            actions: 6,
+            character_lengths: vec![1, 1],
+            word_starts: vec![0],
+            text_selection: Some(pw_proto::common::A11yTextSelection {
+                anchor_node: 9,
+                anchor_character: 0,
+                focus_node: 9,
+                focus_character: 1,
+            }),
+            character_positions: vec![0, 8],
+            character_widths: vec![8, 8],
+        };
+        let mut dst = A11yNode { value: "old".repeat(10), ..Default::default() };
+        copy_node(&mut dst, &full);
+        assert_eq!(dst, full);
     }
 
     proptest! {

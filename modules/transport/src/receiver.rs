@@ -1,9 +1,10 @@
 //! The viewer's side: rebuilds frames sent as datagrams, delivers every frame
 //! once and in sequence, and reports what arrived and what didn't.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use pw_arena::Arena;
 use pw_proto::vp::{FrameSymbol, TransportFeedback, WindowId};
 
 use crate::{Assembler, ErasureCoder, FRAMES_AHEAD, FecError};
@@ -53,7 +54,7 @@ pub struct ReceiverStats {
     pub refused: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Train {
     first: u64,
     last: u64,
@@ -62,34 +63,70 @@ struct Train {
     datagrams: u32,
 }
 
+/// What a window knows of one frame it hasn't delivered.
+struct RxSlot<T> {
+    /// Arrived, waiting for an earlier frame.
+    held: Option<T>,
+    /// When it was found lost (NACKed after a grace for reordering).
+    lost_since: Option<u64>,
+    nacked: bool,
+    train: Option<Train>,
+}
+
+impl<T> Default for RxSlot<T> {
+    fn default() -> Self {
+        Self { held: None, lost_since: None, nacked: false, train: None }
+    }
+}
+
+/// One window's frames. Frames from `next` to `next + frames_ahead` (the
+/// only ones accepted) each have a slot in a ring made up front, frame `seq`
+/// in slot `seq % frames_ahead`; a slot is emptied as `next` passes it.
 struct WindowRx<T> {
     asm: Assembler,
     /// The next frame to deliver.
     next: u64,
-    held: BTreeMap<u64, T>,
-    lost_since: BTreeMap<u64, u64>,
-    nacked: BTreeSet<u64>,
-    trains: BTreeMap<u64, Train>,
+    slots: Box<[RxSlot<T>]>,
+    /// Slots holding a frame, and slots with a loss pending.
+    held: usize,
+    lost: usize,
 }
 
 impl<T> WindowRx<T> {
     fn new(frames_ahead: u64) -> Self {
+        let frames_ahead = frames_ahead.max(1);
         Self {
             asm: Assembler::with_window(1, frames_ahead),
             next: 1,
-            held: BTreeMap::new(),
-            lost_since: BTreeMap::new(),
-            nacked: BTreeSet::new(),
-            trains: BTreeMap::new(),
+            slots: (0..frames_ahead).map(|_| RxSlot::default()).collect(),
+            held: 0,
+            lost: 0,
         }
     }
+
+    fn slot(&mut self, seq: u64) -> &mut RxSlot<T> {
+        let n = self.slots.len() as u64;
+        &mut self.slots[(seq % n) as usize]
+    }
+
+    fn holds(&self, seq: u64) -> bool {
+        let n = self.slots.len() as u64;
+        seq >= self.next && seq - self.next < n && self.slots[(seq % n) as usize].held.is_some()
+    }
 }
+
+/// Frames are rebuilt in memory carved from arena chunks this big, and at
+/// most [`ARENA_BYTES`] of them are kept (frames being rebuilt, and rebuilt
+/// ones not yet dropped by the caller).
+pub const ARENA_CHUNK: usize = 256 << 10;
+pub const ARENA_BYTES: usize = 8 << 20;
 
 /// One host connection's frames, of any item type (decoded frames).
 pub struct FrameReceiver<E, T> {
     coder: E,
     limits: ReceiverLimits,
     windows: BTreeMap<WindowId, WindowRx<T>>,
+    arena: Arena,
     pub stats: ReceiverStats,
 }
 
@@ -99,7 +136,7 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
     }
 
     pub fn with_limits(coder: E, limits: ReceiverLimits) -> Self {
-        Self { coder, limits, windows: BTreeMap::new(), stats: ReceiverStats::default() }
+        Self { coder, limits, windows: BTreeMap::new(), arena: Arena::new(ARENA_CHUNK, ARENA_BYTES), stats: ReceiverStats::default() }
     }
 
     /// The window's state, made if there's room for another window.
@@ -140,7 +177,7 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
             return Err(FecError(format!("frame {}: frames being rebuilt would pass {} bytes", s.seq, limits.partial_bytes)));
         }
         if s.index < s.k {
-            let train = w.trains.entry(s.seq).or_default();
+            let train = w.slot(s.seq).train.get_or_insert_default();
             if train.datagrams == 0 {
                 train.first = now;
             } else {
@@ -150,10 +187,10 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
             train.datagrams += 1;
         }
         let repaired = w.asm.repaired;
-        let Some(object) = w.asm.push(&mut self.coder, s, now)? else { return Ok(None) };
+        let Some(object) = w.asm.push(&mut self.coder, &mut self.arena, s, now)? else { return Ok(None) };
         self.stats.rebuilt += 1;
         self.stats.repaired += w.asm.repaired - repaired;
-        if let Some(t) = w.trains.remove(&s.seq) {
+        if let Some(t) = w.slot(s.seq).train.take() {
             let span_us = u32::try_from(t.last - t.first).unwrap_or(u32::MAX);
             let bytes = u32::try_from(t.bytes).unwrap_or(u32::MAX);
             feedback.push(TransportFeedback::Delivered { window: s.window, seq: s.seq, datagrams: t.datagrams, bytes, span_us });
@@ -170,7 +207,7 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
             self.stats.refused += 1;
             return;
         };
-        if seq < w.next || w.held.contains_key(&seq) {
+        if seq < w.next || w.holds(seq) {
             self.stats.duplicates += 1;
             return;
         }
@@ -178,19 +215,27 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
             self.stats.refused += 1;
             return;
         }
-        w.held.insert(seq, frame);
-        while let Some(f) = w.held.remove(&w.next) {
+        w.slot(seq).held = Some(frame);
+        w.held += 1;
+        // Deliver what's in order, emptying each slot as `next` passes it.
+        let old = w.next;
+        while let Some(f) = w.slot(w.next).held.take() {
+            w.held -= 1;
             ready.push(f);
+            let next = w.next;
+            let slot = w.slot(next);
+            let was_lost = slot.lost_since.take().is_some();
+            (slot.nacked, slot.train) = (false, None);
+            w.lost -= usize::from(was_lost);
             w.next += 1;
         }
-        if w.held.contains_key(&seq) {
+        if w.holds(seq) {
             feedback.push(TransportFeedback::Received { window, seq });
         }
-        let next = w.next;
-        w.asm.advance(next);
-        w.nacked = w.nacked.split_off(&next);
-        w.lost_since = w.lost_since.split_off(&next);
-        w.trains = w.trains.split_off(&next);
+        if w.next != old {
+            let next = w.next;
+            w.asm.advance(next);
+        }
     }
 
     /// A frame of `bytes` came on a stream, its bytes arriving over `span_us`:
@@ -215,17 +260,30 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
     /// NACKs frames proven lost (after a reordering grace) or stuck.
     pub fn tick(&mut self, now: u64, feedback: &mut Vec<TransportFeedback>) {
         for (&window, w) in &mut self.windows {
-            for seq in w.asm.proven_lost() {
-                if !w.held.contains_key(&seq) {
-                    w.lost_since.entry(seq).or_insert(now);
+            let WindowRx { asm, next, slots, lost, .. } = w;
+            let n = slots.len() as u64;
+            for seq in asm.proven_lost() {
+                let slot = &mut slots[(seq % n) as usize];
+                if slot.held.is_none() && slot.lost_since.is_none() {
+                    slot.lost_since = Some(now);
+                    *lost += 1;
                 }
             }
-            let mut lost: Vec<u64> = w.asm.stuck(now.saturating_sub(STUCK_AFTER_US)).collect();
-            lost.extend(w.lost_since.iter().filter(|&(_, &t)| now - t >= REORDER_GRACE_US).map(|(&seq, _)| seq));
-            for seq in lost {
-                if seq >= w.next && !w.held.contains_key(&seq) && w.nacked.insert(seq) {
+            // Stuck frames, then frames lost past the grace, each NACKed once.
+            let mut nack = |slot: &mut RxSlot<T>, seq: u64| {
+                if seq >= *next && slot.held.is_none() && !slot.nacked {
+                    slot.nacked = true;
                     self.stats.nacks += 1;
                     feedback.push(TransportFeedback::Nack { window, seq });
+                }
+            };
+            for seq in asm.stuck(now.saturating_sub(STUCK_AFTER_US)) {
+                nack(&mut slots[(seq % n) as usize], seq);
+            }
+            for seq in *next..*next + n {
+                let slot = &mut slots[(seq % n) as usize];
+                if slot.lost_since.is_some_and(|t| now - t >= REORDER_GRACE_US) {
+                    nack(slot, seq);
                 }
             }
         }
@@ -233,7 +291,7 @@ impl<E: ErasureCoder, T> FrameReceiver<E, T> {
 
     /// Whether anything is pending that [`Self::tick`] may need to NACK.
     pub fn wants_tick(&self) -> bool {
-        self.windows.values().any(|w| w.asm.has_partial() || !w.lost_since.is_empty() || !w.held.is_empty())
+        self.windows.values().any(|w| w.asm.has_partial() || w.lost > 0 || w.held > 0)
     }
 
     pub fn window_removed(&mut self, window: WindowId) {

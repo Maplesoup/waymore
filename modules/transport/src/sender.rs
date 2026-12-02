@@ -1,9 +1,13 @@
 //! The host's side: chooses how each frame travels and sends it again when
 //! it doesn't arrive.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, VecDeque},
+};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
+use pw_arena::Arena;
 use pw_proto::vp::{FrameSymbol, HostDatagram, TransportFeedback, WindowId};
 
 use crate::{
@@ -55,6 +59,39 @@ pub struct StreamWrite {
 pub enum Outbound {
     Datagram(Bytes),
     Stream(StreamWrite),
+}
+
+/// Datagrams and stream pieces are carved from arena chunks this big, and
+/// at most [`ARENA_BYTES`] of them are kept: what's queued and not yet sent.
+pub const ARENA_CHUNK: usize = 64 << 10;
+pub const ARENA_BYTES: usize = 4 << 20;
+
+/// Something queued to leave at `at` (`order` breaks ties: first queued,
+/// first out). Ordered for a min-heap on (at, order).
+struct Queued {
+    at: u64,
+    order: u64,
+    out: Outbound,
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.order) == (other.at, other.order)
+    }
+}
+
+impl Eq for Queued {}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        Reverse((self.at, self.order)).cmp(&Reverse((other.at, other.order)))
+    }
 }
 
 /// Stream frames are paced in pieces this big once a rate is measured: quinn
@@ -109,15 +146,17 @@ pub struct FrameSender<E> {
     /// The acknowledgement rate last measured while frames were late, and when.
     late_rate: Option<(u64, u64)>,
     min_rtt_us: u64,
-    /// Datagrams and stream pieces waiting for their send time: (time, order).
-    queue: BTreeMap<(u64, u64), Outbound>,
+    /// Datagrams and stream pieces waiting for their send time, soonest
+    /// first (a heap: its memory is reused, where a map allocated a node per
+    /// datagram).
+    queue: BinaryHeap<Queued>,
     /// How late the last few acknowledged frames were, microseconds.
     lateness: VecDeque<u64>,
     queued: u64,
     /// When the pacer is next free.
     pace_free: u64,
     /// Datagrams and padded frames are carved from here.
-    arena: BytesMut,
+    arena: Arena,
     repairs: Vec<u8>,
     pub stats: SenderStats,
 }
@@ -134,11 +173,11 @@ impl<E: ErasureCoder> FrameSender<E> {
             acks: crate::rate::AckRate::default(),
             late_rate: None,
             min_rtt_us: u64::MAX,
-            queue: BTreeMap::new(),
+            queue: BinaryHeap::new(),
             lateness: VecDeque::new(),
             queued: 0,
             pace_free: 0,
-            arena: BytesMut::new(),
+            arena: Arena::new(ARENA_CHUNK, ARENA_BYTES),
             repairs: Vec::new(),
             stats: SenderStats::default(),
         }
@@ -228,18 +267,16 @@ impl<E: ErasureCoder> FrameSender<E> {
         if k + r > usize::from(u16::MAX) {
             return Err(FecError(format!("a frame of {} bytes is too big for FEC", object.len())));
         }
-        self.arena.reserve(k * size);
-        self.arena.put_slice(object);
-        self.arena.put_bytes(0, k * size - object.len());
-        let padded = self.arena.split().freeze();
+        let padded = self.arena.write(k * size, |b| {
+            b.put_slice(object);
+            b.put_bytes(0, k * size - object.len());
+        });
         self.repairs.clear();
         self.repairs.resize(r * size, 0);
         if r > 0 {
             self.coder.encode(k, r, size, &padded, &mut self.repairs)?;
         }
-        self.arena.reserve(r * size);
-        self.arena.put_slice(&self.repairs);
-        let repairs = self.arena.split().freeze();
+        let repairs = self.arena.carve(&self.repairs);
         // Pace sources at the measured rate (if any) behind earlier frames;
         // repairs follow their sources by REPAIR_DELAY_US.
         let pacing = self.pacing_rate();
@@ -248,8 +285,7 @@ impl<E: ErasureCoder> FrameSender<E> {
         for i in 0..k + r {
             let data = if i < k { padded.slice(i * size..(i + 1) * size) } else { repairs.slice((i - k) * size..(i - k + 1) * size) };
             let symbol = FrameSymbol { window, seq, len: object.len() as u32, k: k as u16, r: r as u16, index: i as u16, prev_r, data };
-            HostDatagram::Symbol(symbol).encode_to(&mut self.arena);
-            let datagram = self.arena.split().freeze();
+            let datagram = self.arena.write(size + SYMBOL_OVERHEAD, |b| HostDatagram::Symbol(symbol).encode_to(b));
             wire += datagram.len();
             if i == k {
                 at += REPAIR_DELAY_US;
@@ -262,21 +298,22 @@ impl<E: ErasureCoder> FrameSender<E> {
                 self.pace_free = at;
             }
             self.queued += 1;
-            self.queue.insert((send_at, self.queued), Outbound::Datagram(datagram));
+            self.queue.push(Queued { at: send_at, order: self.queued, out: Outbound::Datagram(datagram) });
         }
         self.stats.repairs += r as u64;
         Ok((wire, r as u16))
     }
 
     fn delimit(&mut self, object: &[u8]) -> Bytes {
-        let mut len = object.len() as u64;
-        while len >= 0x80 {
-            self.arena.put_u8((len as u8 & 0x7f) | 0x80);
-            len >>= 7;
-        }
-        self.arena.put_u8(len as u8);
-        self.arena.put_slice(object);
-        self.arena.split().freeze()
+        self.arena.write(object.len() + 10, |b| {
+            let mut len = object.len() as u64;
+            while len >= 0x80 {
+                b.put_u8((len as u8 & 0x7f) | 0x80);
+                len >>= 7;
+            }
+            b.put_u8(len as u8);
+            b.put_slice(object);
+        })
     }
 
     /// Queues stream bytes behind everything queued: paced in
@@ -293,7 +330,7 @@ impl<E: ErasureCoder> FrameSender<E> {
             offset += piece.len();
             self.queued += 1;
             let len = piece.len() as u64;
-            self.queue.insert((at, self.queued), Outbound::Stream(StreamWrite { window, bytes: piece }));
+            self.queue.push(Queued { at, order: self.queued, out: Outbound::Stream(StreamWrite { window, bytes: piece }) });
             if let Some(rate) = pacing {
                 at += len * 1_000_000 / rate.max(1);
             }
@@ -303,13 +340,13 @@ impl<E: ErasureCoder> FrameSender<E> {
 
     /// The next datagram or stream piece due by `now`.
     pub fn poll(&mut self, now: u64) -> Option<Outbound> {
-        let (&key, _) = self.queue.first_key_value().filter(|((at, _), _)| *at <= now)?;
-        self.queue.remove(&key)
+        self.queue.peek().filter(|q| q.at <= now)?;
+        self.queue.pop().map(|q| q.out)
     }
 
     /// When the next queued item is due.
     pub fn next_send_at(&self) -> Option<u64> {
-        self.queue.first_key_value().map(|((at, _), _)| *at)
+        self.queue.peek().map(|q| q.at)
     }
 
     fn resend(&mut self, window: WindowId, seq: u64, now: u64) -> bool {

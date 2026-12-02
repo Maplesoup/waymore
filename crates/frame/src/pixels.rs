@@ -21,12 +21,13 @@ pub enum Change {
 }
 
 /// Tightly packed BGRX (stride = width * 4), in bands of [`BAND_ROWS`] rows
-/// (the last may be shorter).
+/// (the last may be shorter). Cloning shares everything: the list of bands
+/// too (from the pool, like the bands), so a clone allocates nothing.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Pixels {
     width: u32,
     height: u32,
-    bands: Vec<Arc<Vec<u8>>>,
+    bands: Arc<Vec<Arc<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for Pixels {
@@ -41,9 +42,9 @@ impl Pixels {
         let stride = width as usize * 4;
         assert_eq!(bgrx.len(), stride * height as usize, "not a packed {width}x{height} picture");
         if stride == 0 {
-            return Self { width, height, bands: Vec::new() };
+            return Self { width, height, bands: Arc::default() };
         }
-        Self { width, height, bands: bgrx.chunks(stride * BAND_ROWS).map(|b| Arc::new(b.to_vec())).collect() }
+        Self { width, height, bands: Arc::new(bgrx.chunks(stride * BAND_ROWS).map(|b| Arc::new(b.to_vec())).collect()) }
     }
 
     /// A picture of `width`×`height` built from `prev` (same size) with band
@@ -64,9 +65,11 @@ impl Pixels {
         let stride = width as usize * 4;
         let prev = prev.filter(|p| (p.width, p.height) == (width, height));
         if stride == 0 {
-            return Ok(Self { width, height, bands: Vec::new() });
+            return Ok(Self { width, height, bands: Arc::default() });
         }
-        let mut bands = Vec::with_capacity((height as usize).div_ceil(BAND_ROWS));
+        let mut list = pool.band_list();
+        let bands = Arc::get_mut(&mut list).expect("the pool hands out unshared lists");
+        bands.reserve((height as usize).div_ceil(BAND_ROWS));
         for b in 0..(height as usize).div_ceil(BAND_ROWS) {
             let (first, last) = (b * BAND_ROWS, ((b + 1) * BAND_ROWS).min(height as usize) - 1);
             let band = match (prev, change(first, last)) {
@@ -82,7 +85,8 @@ impl Pixels {
             };
             bands.push(band);
         }
-        Ok(Self { width, height, bands })
+        pool.keep_list(&list);
+        Ok(Self { width, height, bands: list })
     }
 
     /// [`Pixels::update_in`] for one-off pictures (tests, tools): no pool,
@@ -128,7 +132,7 @@ impl Pixels {
     /// Row `y` for writing; its band is copied first if another picture shares it.
     pub fn row_mut(&mut self, y: usize) -> &mut [u8] {
         let stride = self.stride();
-        &mut Arc::make_mut(&mut self.bands[y / BAND_ROWS])[(y % BAND_ROWS) * stride..][..stride]
+        &mut Arc::make_mut(&mut Arc::make_mut(&mut self.bands)[y / BAND_ROWS])[(y % BAND_ROWS) * stride..][..stride]
     }
 
     /// Row `y` is the very same memory as row `y` of `other` (so equal).
@@ -139,7 +143,7 @@ impl Pixels {
     /// Appends the picture, packed, to `out`.
     pub fn pack_into(&self, out: &mut Vec<u8>) {
         out.reserve(self.stride() * self.height as usize);
-        for band in &self.bands {
+        for band in self.bands.iter() {
             out.extend_from_slice(band);
         }
     }
@@ -180,5 +184,22 @@ mod tests {
         c.row_mut(0)[0] = 9;
         assert!(!c.shares_row(&b, 0) && b.row(0)[0] == 0);
         assert_eq!(Pixels::from_packed(w, h, &a.to_packed()), a);
+    }
+
+    #[test]
+    fn band_lists_are_reused_and_hold_no_bands_once_free() {
+        let mut pool = BufferPool::default();
+        let fill = |_: usize, band: &mut [u8]| -> Result<(), ()> {
+            band.fill(1);
+            Ok(())
+        };
+        let a = Pixels::update_in(None, 4, 40, &mut pool, |_, _| Change::Wholly, fill).unwrap();
+        let list = Arc::as_ptr(&a.bands);
+        drop(a);
+        let made = pool.made();
+        // The freed picture's list and bands come back: nothing new is made.
+        let b = Pixels::update_in(None, 4, 40, &mut pool, |_, _| Change::Wholly, fill).unwrap();
+        assert_eq!(Arc::as_ptr(&b.bands), list);
+        assert_eq!(pool.made(), made, "the bands were released with the list");
     }
 }

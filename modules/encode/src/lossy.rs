@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use pw_frame::{Pixels, plan_delta, zone_source};
+use pw_frame::{BufferPool, Change, DeltaScratch, Pixels, plan_delta_view, zone_source};
 
 /// A frame that would take longer than this to cross the path goes lossy.
 /// Lossy costs more per frame (encode, decode) and caps the viewer's frame
@@ -102,7 +102,7 @@ impl RateControl {
 /// where each target row's content is in it once its scroll zone has moved,
 /// and which rows it doesn't hold at all (the only rows that cost bytes).
 /// The first band's frame moves every zone, so later bands see no motion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefreshPlan {
     /// Per row: the lossless picture's row its content comes from (None
     /// where a scroll uncovered it).
@@ -114,36 +114,53 @@ pub struct RefreshPlan {
 impl RefreshPlan {
     /// From the target's and the lossless picture's row hashes (one height).
     pub fn new(target: &[u64], lossless: &[u64]) -> Self {
+        let mut plan = Self::default();
+        plan.update(target, lossless, &mut DeltaScratch::default());
+        plan
+    }
+
+    /// Plans afresh, reusing the plan's and `scratch`'s memory.
+    pub fn update(&mut self, target: &[u64], lossless: &[u64], scratch: &mut DeltaScratch) {
         let height = target.len();
-        let zones = plan_delta(target, lossless).zones;
-        let mut sources = Vec::with_capacity(height);
-        for z in &zones {
-            sources.extend((z.first as usize..=z.last as usize).map(|y| zone_source(y, z.shift, height)));
+        let zones = plan_delta_view(target, lossless, scratch).zones;
+        self.sources.clear();
+        for z in zones {
+            self.sources.extend((z.first as usize..=z.last as usize).map(|y| zone_source(y, z.shift, height)));
         }
-        let coded = sources.iter().enumerate().map(|(y, s)| s.is_none_or(|s| target[y] != lossless[s])).collect();
-        Self { sources, coded }
+        self.coded.clear();
+        self.coded.extend(self.sources.iter().enumerate().map(|(y, s)| s.is_none_or(|s| target[y] != lossless[s])));
     }
 
     /// A band's frame: the target's rows in `band`, elsewhere the lossless
     /// picture's rows where the plan moves them (uncovered rows blank).
     pub fn compose(&self, lossless: &Pixels, target: &Pixels, band: Range<usize>) -> Pixels {
+        self.compose_in(lossless, target, band, &mut BufferPool::default())
+    }
+
+    /// [`Self::compose`] with band buffers from `pool`.
+    pub fn compose_in(&self, lossless: &Pixels, target: &Pixels, band: Range<usize>, pool: &mut BufferPool) -> Pixels {
         let moved = |y: usize| band.contains(&y) || self.sources[y] != Some(y);
-        Pixels::update(
-            Some(lossless),
-            target.width(),
-            target.height(),
-            |first, last| (first..=last).any(moved),
-            |y, row| {
-                if band.contains(&y) {
-                    row.copy_from_slice(target.row(y));
-                } else {
-                    match self.sources[y] {
-                        Some(s) => row.copy_from_slice(lossless.row(s)),
-                        None => row.fill(0),
+        let stride = target.stride();
+        // A changed band's rows are all written below: none need copying first.
+        let change = |first, last| if (first..=last).any(moved) { Change::Wholly } else { Change::Unchanged };
+        let result: Result<Pixels, std::convert::Infallible> =
+            Pixels::update_in(Some(lossless), target.width(), target.height(), pool, change, |first, rows| {
+                for (i, row) in rows.chunks_exact_mut(stride).enumerate() {
+                    let y = first + i;
+                    if band.contains(&y) {
+                        row.copy_from_slice(target.row(y));
+                    } else {
+                        match self.sources[y] {
+                            Some(s) => row.copy_from_slice(lossless.row(s)),
+                            None => row.fill(0),
+                        }
                     }
                 }
-            },
-        )
+                Ok(())
+            });
+        match result {
+            Ok(p) => p,
+        }
     }
 }
 

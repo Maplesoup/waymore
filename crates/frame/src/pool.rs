@@ -12,6 +12,12 @@ use std::sync::Arc;
 
 /// Spare buffers always worth keeping, whatever is in use.
 const MIN_SPARE: usize = 8;
+/// Band lists ([`crate::Pixels`]) the pool keeps for reuse; pictures past
+/// this many alive at once get lists of their own.
+const MAX_LISTS: usize = 32;
+
+/// A picture's bands, in order.
+pub(crate) type BandList = Arc<Vec<Arc<Vec<u8>>>>;
 
 #[derive(Debug, Default)]
 pub struct BufferPool {
@@ -21,6 +27,10 @@ pub struct BufferPool {
     free: Vec<usize>,
     /// Buffers made (for tests and statistics).
     made: usize,
+    /// Band lists handed out; one only the pool holds is free.
+    lists: Vec<BandList>,
+    /// Spares to keep whatever is in use ([`Self::keep_spares`]).
+    floor: usize,
 }
 
 impl BufferPool {
@@ -34,6 +44,41 @@ impl BufferPool {
         buf.resize(len, 0);
         fill(buf)?;
         Ok(self.all[i].clone())
+    }
+
+    /// An empty, unshared band list. Free lists let go of their bands first,
+    /// so the bands of pictures no longer alive can be reused.
+    pub(crate) fn band_list(&mut self) -> BandList {
+        let mut found = None;
+        for (i, list) in self.lists.iter_mut().enumerate() {
+            if let Some(bands) = Arc::get_mut(list) {
+                bands.clear();
+                found.get_or_insert(i);
+            }
+        }
+        match found {
+            Some(i) => self.lists.swap_remove(i),
+            None => Arc::new(Vec::new()),
+        }
+    }
+
+    /// Keeps `list` to reuse once its picture is gone (if there's room).
+    pub(crate) fn keep_list(&mut self, list: &BandList) {
+        if self.lists.len() < MAX_LISTS {
+            self.lists.push(list.clone());
+        }
+    }
+
+    /// Keeps at least `n` spare buffers from now on, for a working set that
+    /// comes and goes (a lossless refresh's band pictures, alive only while
+    /// it runs): kept, the next one reuses them. Lowering it drops spares
+    /// beyond the new bound at once.
+    pub fn keep_spares(&mut self, n: usize) {
+        let lower = n < self.floor;
+        self.floor = n;
+        if lower {
+            self.sweep(0);
+        }
     }
 
     /// Buffers made since the pool was created.
@@ -70,7 +115,7 @@ impl BufferPool {
     /// those big enough for `len`.
     fn sweep(&mut self, len: usize) {
         let in_use = self.all.iter().filter(|b| Arc::strong_count(b) > 1).count();
-        let mut spares = in_use.max(MIN_SPARE);
+        let mut spares = in_use.max(MIN_SPARE).max(self.floor);
         // Keep the largest spares: they fit any smaller request.
         self.all.sort_by_key(|b| std::cmp::Reverse(b.capacity()));
         self.all.retain(|b| {
@@ -125,6 +170,19 @@ mod tests {
         // One request sweeps: 100 spares with nothing in use shrink to the minimum.
         let _one = pool.fill::<()>(10, |_| Ok(())).unwrap();
         assert!(pool.len() <= MIN_SPARE + 1, "{} buffers kept", pool.len());
+    }
+
+    #[test]
+    fn a_floor_keeps_spares_for_a_working_set_that_comes_and_goes() {
+        let mut pool = BufferPool::default();
+        pool.keep_spares(20);
+        for round in 0..3 {
+            let held: Vec<_> = (0..20).map(|_| pool.fill::<()>(10, |_| Ok(())).unwrap()).collect();
+            drop(held);
+            assert_eq!(pool.made(), 20, "round {round} reused the last one's buffers");
+        }
+        pool.keep_spares(0);
+        assert!(pool.len() <= MIN_SPARE, "lowering the floor drops the spares: {} kept", pool.len());
     }
 
     #[test]

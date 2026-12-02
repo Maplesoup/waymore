@@ -62,7 +62,7 @@ The method is the transport note's: typing into foot while it scrolls about 60 l
 5. **The video contract found an odd-size bug in the ported encoder.** The colour converter scaled 321×201 to 322×202 instead of padding: 9.5 dB. Odd pictures are now padded by repeating the last column and row.
 6. **Picture buffers.**
    - **When a window goes lossy,** the viewer copies its lossless picture once.
-   - **Each refresh band** clones the encoder's row hashes, small allocations at most every 16 ms.
+   - **Refresh bands** reuse everything: the plan, the row hashes, and band buffers from the encoder's pool. The pool keeps a picture's worth of buffers until the window has gone 10 s without a refresh. Each band's message owns two small lists.
    - **Steady lossy frames** allocate nothing beyond FFmpeg's own packet handling.
 
 ## Still to come

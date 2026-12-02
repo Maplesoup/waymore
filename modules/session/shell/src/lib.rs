@@ -45,6 +45,8 @@ pub async fn run<C, S, Au, Vc, A, V>(
     let epoch = tokio::time::Instant::now();
     let now = || epoch.elapsed().as_micros() as u64;
     let mut wake: Option<u64> = None;
+    // One list of effects, drained and reused for every event.
+    let mut effects = Vec::new();
     loop {
         let wake_at = epoch + std::time::Duration::from_micros(wake.unwrap_or(0));
         let event = tokio::select! {
@@ -57,8 +59,8 @@ pub async fn run<C, S, Au, Vc, A, V>(
                 Event::Wake
             }
         };
-        let effects = tokio::task::block_in_place(|| session.handle_at(event, now()));
-        for effect in effects {
+        tokio::task::block_in_place(|| session.handle_into(event, now(), &mut effects));
+        for effect in effects.drain(..) {
             match effect {
                 Effect::ToApp(app, msg) => apps.send(app, msg),
                 Effect::CloseApp(app, reason) => {

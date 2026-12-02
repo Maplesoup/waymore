@@ -26,6 +26,7 @@ mod v0;
 use std::collections::BTreeMap;
 
 use pw_a11y::Tree;
+use pw_arena::Arena;
 use pw_audio::{AudioCodec, AudioEncoder, NoAudio, Packetizer};
 use pw_encode::WindowEncoder;
 pub use pw_encode::{CodecMode, PathNow};
@@ -48,6 +49,12 @@ pub struct ViewerId(pub u64);
 /// congestion window and the measured delivery rate). A count this low would
 /// cap frame rate at count / RTT (3 frames: 20 fps at 150 ms).
 pub const MAX_UNACKED: u64 = 16;
+
+/// Audio packets are carved from chunks this big, and at most
+/// [`PACKET_BYTES`] of them are kept: a 10 ms Opus packet is about 160 bytes,
+/// alive until the transport has sent it.
+pub const PACKET_CHUNK: usize = 16 << 10;
+pub const PACKET_BYTES: usize = 256 << 10;
 
 /// Something that happened at an adapter.
 #[derive(Clone, Debug, PartialEq)]
@@ -211,9 +218,10 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Counts attachments and changes of driving viewer.
     activity: u64,
     /// Reused per AudioData: the samples as floats, an encoded packet, and
-    /// who's listening.
+    /// who's listening; packets are carved from an arena.
     pcm: Vec<f32>,
     packet: Vec<u8>,
+    packets: Arena,
     listeners: Vec<ViewerId>,
     compressor: C,
     shared: S,
@@ -266,6 +274,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             activity: 0,
             pcm: Vec::new(),
             packet: Vec::new(),
+            packets: Arena::new(PACKET_CHUNK, PACKET_BYTES),
             listeners: Vec::new(),
             compressor,
             shared,
@@ -308,6 +317,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             activity: self.activity,
             pcm: self.pcm,
             packet: self.packet,
+            packets: self.packets,
             listeners: self.listeners,
             compressor: self.compressor,
             shared: self.shared,
@@ -348,6 +358,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             activity: self.activity,
             pcm: self.pcm,
             packet: self.packet,
+            packets: self.packets,
             listeners: self.listeners,
             compressor: self.compressor,
             shared: self.shared,
@@ -400,13 +411,21 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Handles an event that happened at `now` (microseconds, any monotonic
     /// clock; it only ever moves forward).
     pub fn handle_at(&mut self, event: Event, now: u64) -> Vec<Effect> {
+        let mut out = Vec::new();
+        self.handle_into(event, now, &mut out);
+        out
+    }
+
+    /// [`Self::handle_at`], appending the effects to `out`: a shell that
+    /// drains and reuses one list allocates none per event.
+    pub fn handle_into(&mut self, event: Event, now: u64, out: &mut Vec<Effect>) {
         self.now = self.now.max(now);
-        let mut out = self.on_event(event);
+        self.on_event(event, out);
         let driver = self.driver();
         if driver != self.last_driver {
             self.last_driver = driver;
             if let Some(v) = driver {
-                self.driver_changed(v, &mut out);
+                self.driver_changed(v, out);
             }
         }
         let next = self.next_refresh();
@@ -416,7 +435,6 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             out.push(Effect::WakeAt(at));
         }
         self.wake = next;
-        out
     }
 
     /// The earliest refresh band due later than now.
@@ -424,8 +442,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.viewers.values().flat_map(|v| v.windows.values()).filter_map(|w| w.encoder.refresh_at()).filter(|&at| at > self.now).min()
     }
 
-    fn on_event(&mut self, event: Event) -> Vec<Effect> {
-        let mut out = Vec::new();
+    fn on_event(&mut self, event: Event, out: &mut Vec<Effect>) {
         match event {
             Event::AppConnected(app) => {
                 self.apps.insert(app, App::default());
@@ -433,8 +450,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Event::SystemAppConnected(app) => {
                 self.apps.insert(app, App { system: true, ..App::default() });
             }
-            Event::FromApp(app, msg) => self.on_app(app, msg, &mut out),
-            Event::AppGone(app) => self.drop_app(app, &mut out),
+            Event::FromApp(app, msg) => self.on_app(app, msg, out),
+            Event::AppGone(app) => self.drop_app(app, out),
             Event::ViewerConnected(viewer) => {
                 self.viewers.insert(
                     viewer,
@@ -454,17 +471,17 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     },
                 );
             }
-            Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, &mut out),
+            Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, out),
             Event::ViewerGone(viewer) => {
                 self.viewers.remove(&viewer);
-                self.viewer_left(viewer, &mut out);
-                self.route_audio(&mut out);
+                self.viewer_left(viewer, out);
+                self.route_audio(out);
             }
             Event::ViewerFlow { viewer, open } => {
                 if let Some(v) = self.viewers.get_mut(&viewer) {
                     v.flow_open = open;
                     if open {
-                        self.pump(&mut out);
+                        self.pump(out);
                     }
                 }
             }
@@ -473,9 +490,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     v.path = path;
                 }
             }
-            Event::Wake => self.pump(&mut out),
+            Event::Wake => self.pump(out),
         }
-        out
     }
 
     fn on_app(&mut self, app: AppId, msg: ap::AppMessage, out: &mut Vec<Effect>) {
@@ -706,7 +722,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         samples: &[u8],
         out: &mut Vec<Effect>,
     ) -> Result<(), String> {
-        let Self { streams, viewers, pcm, packet, listeners, .. } = self;
+        let Self { streams, viewers, pcm, packet, packets, listeners, .. } = self;
         let Some((&id, s)) = streams.iter_mut().find(|(_, s)| s.app == app && s.local == stream) else {
             return Err(format!("audio stream {stream} isn't open"));
         };
@@ -723,7 +739,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             if listeners.is_empty() || encoder.encode(frame, packet).is_err() {
                 return;
             }
-            let data = bytes::Bytes::copy_from_slice(packet);
+            let data = packets.carve(packet);
             for &viewer in listeners.iter() {
                 let packet = vp::AudioPacket { stream: id, seq: *seq, pts_us: pts, data: data.clone() };
                 out.push(Effect::DatagramToViewer(viewer, vp::HostDatagram::Audio(packet)));
@@ -832,9 +848,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let seq = self.tree_seq.entry(id).or_default();
         *seq += 1;
         let seq = *seq;
-        for (&viewer, state) in self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader) {
+        // Each reader gets a copy, the last the update itself.
+        let mut readers = self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader).peekable();
+        let mut update = Some(update);
+        while let Some((&viewer, state)) = readers.next() {
             let input_seq = state.log.seq_at(input_serial);
-            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: update.clone(), input_seq, seq }));
+            let update = if readers.peek().is_some() { update.clone() } else { update.take() }.expect("taken by the last reader only");
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update, input_seq, seq }));
             // Focus moves also go as datagrams (see `A11yFocusChanged`).
             if focus != focus_before && focus != 0 {
                 let changed = vp::A11yFocusChanged { window: id, node: focus, seq };

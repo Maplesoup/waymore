@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 pw-proto.workspace = true
 pw-frame.workspace = true
-bytes.workspace = true
+pw-arena.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

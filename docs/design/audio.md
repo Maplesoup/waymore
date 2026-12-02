@@ -20,7 +20,7 @@ The maximum folds the clock difference, network delay and jitter into one number
 - **Ahead.** It runs 2 ms ahead of where it should be, which happens when the delay rose. It pads silence at once, because every packet later than the margin is lost.
 - **Behind.** It runs 30 ms behind. It skips ahead, but rarely: the windowed maximum falls back after jitter, and a lower threshold would re-time the stream back and forth.
 
-Nothing is allocated per packet or render once a stream has started. Packets sit in a fixed ring of 64 slots, holding the received datagram's bytes without copying them, and decode into a fixed frame. The host allocates one small `Bytes` per packet, about 80 bytes, plus one per datagram in the QUIC adapter, like prost's per-message allocations.
+Nothing is allocated per packet or render once a stream has started. Packets sit in a fixed ring of 64 slots, holding the received datagram's bytes without copying them, and decode into a fixed frame. The host carves each encoded packet from a small arena (`pw-arena`), so it allocates nothing per packet either. The QUIC adapter still allocates one buffer per datagram it sends.
 
 ## Measurements
 

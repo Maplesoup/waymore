@@ -89,4 +89,4 @@ The budget is ≤ 300 ms on a LAN and ≤ 1 s at 150 ms; the spike measured 314 
 - **Careful resume:** confirm the remembered RTT before trusting it.
 - **Burst-tolerant repairs:** spreading or interleaving repair symbols across frames.
 - **quinn:** datagrams and stream data scheduled together. quinn sends every queued datagram before any stream data, so a resend can wait behind a datagram backlog (spike finding 14).
-- **Allocation:** each frame's symbols are carved from an arena that can't reclaim memory while queued datagrams hold it, so the frame path still allocates once per frame. A bounded pool of datagram buffers would fix that.
+- **Allocation (done, 2026-12-02):** the frame path allocates nothing per frame at either end. The sender carves symbols from `pw-arena`, a few chunks each reused once its datagrams are gone, and queues them in a heap rather than a map. The receiver keeps each window's frames in a ring of slots, and rebuilds frames in arena memory. `testkit/tests/allocations.rs` holds it there.

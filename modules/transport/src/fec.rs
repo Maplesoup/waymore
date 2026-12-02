@@ -1,8 +1,7 @@
 //! Repair counts, the loss estimate, and rebuilding frames from symbols.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use pw_arena::Arena;
 use pw_proto::vp::FrameSymbol;
 
 use crate::{ErasureCoder, FecError};
@@ -81,17 +80,42 @@ impl LossEstimate {
     }
 }
 
-struct Partial {
-    len: usize,
-    k: usize,
-    r: usize,
-    size: usize,
-    /// When the latest symbol arrived (big frames are paced out).
+/// One frame's slot in the [`Assembler`]'s ring. Its lists keep their
+/// memory from frame to frame; the frame's bytes come from the arena.
+#[derive(Default)]
+struct Slot {
+    /// The frame it holds, if any frame at or above the floor has used it.
+    seq: Option<u64>,
+    /// Its repair count, known from its symbols or the next frame's `prev_r`.
+    known_r: Option<u16>,
+    /// Rebuilt already.
+    done: bool,
+    /// Rebuilding: (len, k, r, size), when the latest symbol arrived (big
+    /// frames are paced out), and the source symbols so far.
+    shape: (usize, usize, usize, usize),
     last_seen: u64,
-    sources: Vec<u8>,
+    sources: Option<BytesMut>,
     present: Vec<bool>,
     have: usize,
     repairs: Vec<(usize, Bytes)>,
+}
+
+impl Slot {
+    /// Empty, for frame `seq`; returns the bytes it let go of.
+    fn reset(&mut self, seq: Option<u64>) -> usize {
+        let freed = if self.sources.take().is_some() { self.shape.1 * self.shape.3 } else { 0 };
+        self.seq = seq;
+        self.known_r = None;
+        self.done = false;
+        self.present.clear();
+        self.have = 0;
+        self.repairs.clear();
+        freed
+    }
+
+    fn partial(&self) -> bool {
+        self.sources.is_some()
+    }
 }
 
 /// How many frames past the oldest undelivered one a window's symbols may
@@ -106,24 +130,23 @@ pub const FRAMES_AHEAD: u64 = 64;
 /// refused, and a frame's shape must be one the sender makes (at most
 /// [`crate::MAX_FEC_FRAME`] bytes, symbols sized to fit it, at most k
 /// repairs), so it holds at most window × about `MAX_FEC_FRAME` bytes. A
-/// symbol over either limit is an error and allocates nothing.
+/// symbol over either limit is an error and allocates nothing. What it
+/// knows of each frame sits in a ring of `window` slots made up front (frame
+/// `seq` in slot `seq % window`), so symbols allocate no bookkeeping; the
+/// frames' bytes are carved from the caller's arena.
 pub struct Assembler {
     window: u64,
-    /// Bytes allocated for unfinished frames.
+    /// Bytes held for unfinished frames.
     bytes: usize,
-    partial: BTreeMap<u64, Partial>,
+    slots: Box<[Slot]>,
     /// Frames below this are done (delivered or given up on).
     floor: u64,
-    /// Frames at or above the floor already rebuilt.
-    done: BTreeSet<u64>,
     /// The highest frame a repair symbol arrived for: every symbol of an
     /// earlier frame has been sent (repairs are queued behind everything).
     latest_repair: Option<u64>,
     /// The highest frame any symbol arrived for: every source symbol of an
     /// earlier frame has been sent.
     latest: Option<u64>,
-    /// Repair counts known from a frame's symbols or the next one's `prev_r`.
-    known_r: BTreeMap<u64, u16>,
     /// Frames that needed repairs.
     pub repaired: u64,
 }
@@ -137,22 +160,39 @@ impl Assembler {
     /// Frames from `first` on, at most `window` ahead of the oldest
     /// undelivered one.
     pub fn with_window(first: u64, window: u64) -> Self {
+        let window = window.max(1);
         Self {
-            window: window.max(1),
+            window,
             bytes: 0,
-            partial: BTreeMap::new(),
+            slots: (0..window).map(|_| Slot::default()).collect(),
             floor: first,
-            done: BTreeSet::new(),
             latest_repair: None,
             latest: None,
-            known_r: BTreeMap::new(),
             repaired: 0,
         }
     }
 
+    /// Frame `seq`'s slot, if `seq` is in the window: emptied first if it
+    /// held an older frame.
+    fn slot(&mut self, seq: u64) -> Option<&mut Slot> {
+        slot_in(&mut self.slots, self.window, self.floor, &mut self.bytes, seq)
+    }
+
+    /// Frame `seq`'s slot if it holds that frame.
+    fn get(&self, seq: u64) -> Option<&Slot> {
+        let slot = &self.slots[(seq % self.window) as usize];
+        (slot.seq == Some(seq) && seq >= self.floor).then_some(slot)
+    }
+
     /// Adds a symbol that arrived at `now`; returns the rebuilt frame object
-    /// the first time its frame completes.
-    pub fn push<E: ErasureCoder>(&mut self, coder: &mut E, s: &FrameSymbol, now: u64) -> Result<Option<Bytes>, FecError> {
+    /// the first time its frame completes (its bytes carved from `arena`).
+    pub fn push<E: ErasureCoder>(
+        &mut self,
+        coder: &mut E,
+        arena: &mut Arena,
+        s: &FrameSymbol,
+        now: u64,
+    ) -> Result<Option<Bytes>, FecError> {
         if s.seq >= self.floor && s.seq - self.floor >= self.window {
             return Err(FecError(format!("frame {} is {} or more past frame {}", s.seq, self.window, self.floor)));
         }
@@ -163,71 +203,70 @@ impl Assembler {
             self.latest_repair = self.latest_repair.max(Some(s.seq));
         }
         self.latest = self.latest.max(Some(s.seq));
-        if s.seq >= self.floor {
-            self.known_r.insert(s.seq, s.r);
-        }
         if let Some(prev) = s.prev_r
             && s.seq > self.floor
+            && let Some(slot) = self.slot(s.seq - 1)
         {
-            self.known_r.insert(s.seq - 1, prev);
+            slot.known_r = Some(prev);
         }
-        if s.seq < self.floor || self.done.contains(&s.seq) {
+        let Some(slot) = slot_in(&mut self.slots, self.window, self.floor, &mut self.bytes, s.seq) else { return Ok(None) };
+        slot.known_r = Some(s.r);
+        if slot.done {
             return Ok(None);
         }
-        let (k, r, size) = (usize::from(s.k), usize::from(s.r), s.data.len());
-        let bytes = &mut self.bytes;
-        let p = self.partial.entry(s.seq).or_insert_with(|| {
-            *bytes += k * size;
-            Partial {
-                len: s.len as usize,
-                k,
-                r,
-                size,
-                last_seen: now,
-                sources: vec![0; k * size],
-                present: vec![false; k],
-                have: 0,
-                repairs: Vec::new(),
-            }
-        });
-        if (p.k, p.r, p.size, p.len) != (k, r, size, s.len as usize) {
+        let (k, r, size, len) = (usize::from(s.k), usize::from(s.r), s.data.len(), s.len as usize);
+        if !slot.partial() {
+            slot.shape = (len, k, r, size);
+            slot.sources = Some(arena.take_zeroed(k * size));
+            slot.present.resize(k, false);
+            self.bytes += k * size;
+        }
+        if slot.shape != (len, k, r, size) {
             return Err(FecError(format!("frame {}: symbols disagree on its shape", s.seq)));
         }
-        p.last_seen = now;
+        slot.last_seen = now;
         let index = usize::from(s.index);
         if index < k {
-            if !p.present[index] {
-                p.present[index] = true;
-                p.sources[index * size..(index + 1) * size].copy_from_slice(&s.data);
-                p.have += 1;
+            if !slot.present[index] {
+                slot.present[index] = true;
+                slot.sources.as_mut().expect("partial")[index * size..(index + 1) * size].copy_from_slice(&s.data);
+                slot.have += 1;
             }
-        } else if !p.repairs.iter().any(|(i, _)| *i == index - k) {
-            p.repairs.push((index - k, s.data.clone()));
-            p.have += 1;
+        } else if !slot.repairs.iter().any(|(i, _)| *i == index - k) {
+            slot.repairs.push((index - k, s.data.clone()));
+            slot.have += 1;
         }
-        if p.have < k {
+        if slot.have < k {
             return Ok(None);
         }
-        let mut p = self.partial.remove(&s.seq).expect("present");
-        self.bytes -= p.k * p.size;
-        self.done.insert(s.seq);
-        if p.present.iter().any(|&b| !b) {
+        let mut sources = slot.sources.take().expect("partial");
+        self.bytes -= k * size;
+        slot.done = true;
+        let decoded = if slot.present.iter().any(|&b| !b) {
             self.repaired += 1;
-            let repairs: Vec<(usize, &[u8])> = p.repairs.iter().map(|(i, d)| (*i, &d[..])).collect();
-            coder.decode(k, r, size, &mut p.sources, &p.present, &repairs)?;
-        }
-        p.sources.truncate(p.len);
-        Ok(Some(Bytes::from(p.sources)))
+            let repairs: Vec<(usize, &[u8])> = slot.repairs.iter().map(|(i, d)| (*i, &d[..])).collect();
+            coder.decode(k, r, size, &mut sources, &slot.present, &repairs)
+        } else {
+            Ok(())
+        };
+        slot.present.clear();
+        slot.repairs.clear();
+        decoded?;
+        sources.truncate(len);
+        Ok(Some(sources.freeze()))
     }
 
     /// Forgets everything below `seq` (delivered).
     pub fn advance(&mut self, seq: u64) {
+        let old = self.floor;
         self.floor = self.floor.max(seq);
-        let keep = self.partial.split_off(&self.floor);
-        self.bytes -= self.partial.values().map(|p| p.k * p.size).sum::<usize>();
-        self.partial = keep;
-        self.done = self.done.split_off(&self.floor);
-        self.known_r = self.known_r.split_off(&self.floor);
+        // The slots of frames now below the floor (all of them, past a window).
+        for done in old..self.floor.min(old + self.window) {
+            let slot = &mut self.slots[(done % self.window) as usize];
+            if slot.seq.is_some_and(|s| s < self.floor) {
+                self.bytes -= slot.reset(None);
+            }
+        }
     }
 
     /// Unfinished frames whose missing symbols must have been lost, because
@@ -240,23 +279,24 @@ impl Assembler {
         let all_sent = self.latest_repair.map_or(self.floor, |s| s.max(self.floor));
         let sources_sent = self.latest.map_or(self.floor, |s| s.max(self.floor));
         (self.floor..sources_sent)
-            .filter(move |seq| !self.done.contains(seq) && self.known_r.get(seq).is_some_and(|&r| *seq < all_sent || r == 0))
+            .filter(move |&seq| self.get(seq).is_some_and(|slot| !slot.done && slot.known_r.is_some_and(|r| seq < all_sent || r == 0)))
     }
 
-    /// Unfinished frames with no new symbol since `cutoff`.
+    /// Unfinished frames with no new symbol since `cutoff`, in order.
     pub fn stuck(&self, cutoff: u64) -> impl Iterator<Item = u64> + '_ {
-        self.partial.iter().filter(move |(_, p)| p.last_seen < cutoff).map(|(&seq, _)| seq)
+        (self.floor..self.floor + self.window)
+            .filter(move |&seq| self.get(seq).is_some_and(|slot| slot.partial() && slot.last_seen < cutoff))
     }
 
-    /// Bytes allocated for unfinished frames.
+    /// Bytes held for unfinished frames.
     pub fn partial_bytes(&self) -> usize {
         self.bytes
     }
 
-    /// The bytes a symbol would allocate if it starts a frame (0 if its
-    /// frame is already started or finished).
+    /// The bytes a symbol would take if it starts a frame (0 if its frame is
+    /// already started or finished).
     pub fn would_allocate(&self, s: &FrameSymbol) -> usize {
-        if s.seq < self.floor || self.done.contains(&s.seq) || self.partial.contains_key(&s.seq) {
+        if s.seq < self.floor || self.get(s.seq).is_some_and(|slot| slot.done || slot.partial()) {
             0
         } else {
             usize::from(s.k) * s.data.len()
@@ -264,8 +304,21 @@ impl Assembler {
     }
 
     pub fn has_partial(&self) -> bool {
-        !self.partial.is_empty()
+        self.slots.iter().any(Slot::partial)
     }
+}
+
+/// [`Assembler::slot`], on its parts (so the slot and the byte count can be
+/// used together).
+fn slot_in<'a>(slots: &'a mut [Slot], window: u64, floor: u64, bytes: &mut usize, seq: u64) -> Option<&'a mut Slot> {
+    if seq < floor || seq - floor >= window {
+        return None;
+    }
+    let slot = &mut slots[(seq % window) as usize];
+    if slot.seq != Some(seq) {
+        *bytes -= slot.reset(Some(seq));
+    }
+    Some(slot)
 }
 
 /// Whether a symbol's frame has a shape the sender makes: the frame at most

@@ -1,0 +1,16 @@
+[package]
+name = "pw-arena"
+description = "Payload memory reused instead of allocated: encoded payloads carved as shared Bytes from a bounded set of chunks, each written again once its payloads are dropped. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
