@@ -28,8 +28,8 @@ use std::collections::BTreeMap;
 use pw_a11y::Tree;
 use pw_arena::Arena;
 use pw_audio::{AudioCodec, AudioEncoder, NoAudio, Packetizer};
-use pw_encode::WindowEncoder;
 pub use pw_encode::{CodecMode, PathNow};
+use pw_encode::{EncodeScratch, WindowEncoder};
 use pw_frame::{Compressor, NoVideo, VideoCodec};
 use pw_input::{InputLog, Reorder};
 use pw_proto::{
@@ -100,6 +100,45 @@ pub enum Effect {
     /// Send unreliably (a QUIC datagram): late is worse than lost.
     DatagramToViewer(ViewerId, vp::HostDatagram),
     CloseViewer(ViewerId, String),
+}
+
+/// After a tree is refused for its size, the app is asked for it whole
+/// again at most this often.
+pub const A11Y_RESYNC_US: u64 = 30_000_000;
+
+/// Accessibility trees' bytes: per window (with its app), per app and in
+/// all; and the windows whose tree was refused for its size (when the app
+/// was last asked for it).
+#[derive(Debug, Default)]
+struct A11yBudget {
+    windows: BTreeMap<WindowId, (AppId, usize)>,
+    per_app: BTreeMap<AppId, usize>,
+    total: usize,
+    refused: BTreeMap<WindowId, u64>,
+}
+
+impl A11yBudget {
+    /// `app`'s window `id` has a tree of `bytes` now (0: none).
+    fn set(&mut self, id: WindowId, app: AppId, bytes: usize) {
+        let before = match bytes {
+            0 => self.windows.remove(&id).map_or(0, |(_, b)| b),
+            _ => self.windows.insert(id, (app, bytes)).map_or(0, |(_, b)| b),
+        };
+        let mine = self.per_app.entry(app).or_default();
+        *mine = *mine - before + bytes;
+        self.total = self.total - before + bytes;
+        if *mine == 0 {
+            self.per_app.remove(&app);
+        }
+    }
+
+    /// The window is gone.
+    fn remove(&mut self, id: WindowId) {
+        if let Some(&(app, _)) = self.windows.get(&id) {
+            self.set(id, app, 0);
+        }
+        self.refused.remove(&id);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -183,6 +222,20 @@ pub struct Limits {
     /// Live activation tokens per app.
     pub tokens_per_app: usize,
     pub clipboard: pw_clipboard::ClipboardLimits,
+    /// Viewers connected at once: each keeps per window the pictures it has
+    /// (old bands while it lags), its input buffers and its window states.
+    /// One more is closed as it connects.
+    pub viewers: usize,
+    /// Video encoders in the session (each holds codec state for its
+    /// window's size). A window that would go lossy without one stays
+    /// lossless until one is free: they're let go after a window has been
+    /// lossless for `pw_encode::REFRESH_SPARES_US`.
+    pub video_encoders: usize,
+    /// Bytes of accessibility trees ([`pw_a11y::Tree::bytes`]), all of an
+    /// app's windows together, and all apps together. An update past either
+    /// is refused as a tree past its own limit is (see `a11y_update`).
+    pub a11y_bytes_per_app: usize,
+    pub a11y_bytes: usize,
 }
 
 /// Audio streams an app may have open at once (the protocol's floor).
@@ -197,6 +250,10 @@ impl Default for Limits {
             menus_per_window: 16,
             tokens_per_app: 16,
             clipboard: pw_clipboard::ClipboardLimits::default(),
+            viewers: 32,
+            video_encoders: 8,
+            a11y_bytes_per_app: pw_a11y::MAX_TREE_BYTES,
+            a11y_bytes: 4 * pw_a11y::MAX_TREE_BYTES,
         }
     }
 }
@@ -210,6 +267,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     taken: BTreeMap<WindowId, u64>,
     /// Per window, its accessibility tree, for viewers that attach later.
     trees: BTreeMap<WindowId, Tree>,
+    /// Their bytes against the session's limits.
+    a11y: A11yBudget,
     /// How many updates each window's tree has had (VP's `seq`).
     tree_seq: BTreeMap<WindowId, u64>,
     last_serial: u64,
@@ -224,6 +283,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     packets: Arena,
     listeners: Vec<ViewerId>,
     compressor: C,
+    /// Encoding's working memory, shared by every window and viewer.
+    scratch: EncodeScratch,
     shared: S,
     audio: A,
     video: V,
@@ -267,6 +328,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             viewers: BTreeMap::new(),
             taken: BTreeMap::new(),
             trees: BTreeMap::new(),
+            a11y: A11yBudget::default(),
             tree_seq: BTreeMap::new(),
             last_serial: 0,
             streams: BTreeMap::new(),
@@ -277,6 +339,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             packets: Arena::new(PACKET_CHUNK, PACKET_BYTES),
             listeners: Vec::new(),
             compressor,
+            scratch: EncodeScratch::default(),
             shared,
             audio: NoAudio,
             video: NoVideo,
@@ -310,6 +373,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             viewers: BTreeMap::new(),
             taken: self.taken,
             trees: self.trees,
+            a11y: self.a11y,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: self.streams,
@@ -320,6 +384,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             packets: self.packets,
             listeners: self.listeners,
             compressor: self.compressor,
+            scratch: self.scratch,
             shared: self.shared,
             audio: self.audio,
             video,
@@ -351,6 +416,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             viewers: self.viewers,
             taken: self.taken,
             trees: self.trees,
+            a11y: self.a11y,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: BTreeMap::new(),
@@ -361,6 +427,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             packets: self.packets,
             listeners: self.listeners,
             compressor: self.compressor,
+            scratch: self.scratch,
             shared: self.shared,
             audio,
             video: self.video,
@@ -453,6 +520,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Event::FromApp(app, msg) => self.on_app(app, msg, out),
             Event::AppGone(app) => self.drop_app(app, out),
             Event::ViewerConnected(viewer) => {
+                if !self.viewers.contains_key(&viewer) && self.viewers.len() >= self.limits.viewers {
+                    out.push(Effect::CloseViewer(viewer, format!("more than {} viewers", self.limits.viewers)));
+                    return;
+                }
                 self.viewers.insert(
                     viewer,
                     Viewer {
@@ -751,8 +822,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Sends each greeted viewer whatever frames it has room for: new
     /// pictures first, then the next band of any lossless refresh that's due.
     fn pump(&mut self, out: &mut Vec<Effect>) {
-        let Self { windows, viewers, taken, compressor, video, mode, now, .. } = self;
+        let Self { windows, viewers, taken, compressor, scratch, video, mode, now, limits, .. } = self;
         let now = *now;
+        // Video encoders: idle ones let go, the rest counted against the limit.
+        let mut video_encoders = 0;
+        for vw in viewers.values_mut().flat_map(|v| v.windows.values_mut()) {
+            vw.encoder.release_idle(now);
+            video_encoders += usize::from(vw.encoder.has_video_encoder());
+        }
         for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted && v.flow_open) {
             for (&id, vw) in state.windows.iter_mut() {
                 let Some(window) = windows.get(id) else { continue };
@@ -762,7 +839,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     let due = vw.encoder.refresh_at().is_some_and(|at| at <= now) && vw.sent - vw.acked < MAX_BANDS_AHEAD;
                     if due
                         && picture.commit == vw.commit
-                        && let Some(update) = vw.encoder.refresh(compressor, &state.path, now)
+                        && let Some(update) = vw.encoder.refresh_in(scratch, compressor, &state.path, now)
                     {
                         vw.sent += 1;
                         out.push(Effect::ToViewer(
@@ -785,7 +862,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if vw.sent - vw.acked >= MAX_UNACKED {
                     continue;
                 }
-                let update = vw.encoder.encode_for(&picture.pixels, compressor, video, *mode, &state.path, now, state.tiles.as_mut());
+                scratch.set_video_room(video_encoders < limits.video_encoders);
+                let had_video = vw.encoder.has_video_encoder();
+                let update =
+                    vw.encoder.encode_for_in(scratch, &picture.pixels, compressor, video, *mode, &state.path, now, state.tiles.as_mut());
+                video_encoders = video_encoders + usize::from(vw.encoder.has_video_encoder()) - usize::from(had_video);
                 vw.sent += 1;
                 vw.commit = picture.commit;
                 out.push(Effect::ToViewer(
@@ -825,6 +906,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// reflects. A change that doesn't hang together drops the window's tree
     /// (viewers get it empty) and asks the app for it whole: a bridge serves
     /// many windows, so its connection stays up.
+    ///
+    /// Bounded state: a tree may grow only as far as its own limit, its app's
+    /// share ([`Limits::a11y_bytes_per_app`]) and the session's
+    /// ([`Limits::a11y_bytes`]) allow. A change past one is refused the same
+    /// way, except that asking again at once would loop (the whole tree is too
+    /// big too): the app is asked at most every [`A11Y_RESYNC_US`], and the
+    /// window's changes are ignored until a whole tree that fits arrives.
     fn a11y_update(
         &mut self,
         app: AppId,
@@ -834,16 +922,40 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         out: &mut Vec<Effect>,
     ) {
         let Some(id) = self.windows.iter().find(|w| w.app == app && w.local == window).map(|w| w.id) else { return };
+        let now = self.now;
+        if let Some(&asked) = self.a11y.refused.get(&id)
+            && !update.reset
+        {
+            // Changes to a tree the host dropped: ignored, but the app hears again in time.
+            if now.saturating_sub(asked) >= A11Y_RESYNC_US {
+                self.a11y.refused.insert(id, now);
+                out.push(Effect::ToApp(app, ap::HostMessage::A11yResync { window }));
+            }
+            return;
+        }
         let tree = self.trees.entry(id).or_default();
+        let before = tree.bytes();
+        let app_room = self.limits.a11y_bytes_per_app.saturating_sub(self.a11y.per_app.get(&app).copied().unwrap_or(0));
+        let session_room = self.limits.a11y_bytes.saturating_sub(self.a11y.total);
+        tree.set_max_bytes(pw_a11y::MAX_TREE_BYTES.min(before + app_room).min(before + session_room));
         let focus_before = tree.focus();
         let update = match tree.apply(&update) {
-            Ok(()) => update,
-            Err(_) => {
+            Ok(()) => {
+                self.a11y.refused.remove(&id);
+                update
+            }
+            Err(error) => {
                 *tree = Tree::default();
-                out.push(Effect::ToApp(app, ap::HostMessage::A11yResync { window }));
+                if !matches!(error, pw_a11y::TreeError::TooManyBytes(_)) {
+                    out.push(Effect::ToApp(app, ap::HostMessage::A11yResync { window }));
+                } else if self.a11y.refused.get(&id).is_none_or(|&asked| now.saturating_sub(asked) >= A11Y_RESYNC_US) {
+                    self.a11y.refused.insert(id, now);
+                    out.push(Effect::ToApp(app, ap::HostMessage::A11yResync { window }));
+                }
                 pw_proto::common::A11yUpdate { reset: true, ..Default::default() }
             }
         };
+        self.a11y.set(id, app, tree.bytes());
         let focus = tree.focus();
         let seq = self.tree_seq.entry(id).or_default();
         *seq += 1;
@@ -866,6 +978,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         self.taken.remove(&id);
         self.trees.remove(&id);
+        self.a11y.remove(id);
         self.tree_seq.remove(&id);
         self.menus.retain(|(w, _), _| *w != id);
         if v0::remove_from_layout(&mut self.layout, id) {

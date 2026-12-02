@@ -200,6 +200,12 @@ impl Tree {
         Self { bytes: 0, max_bytes, nodes: BTreeMap::new(), parents: BTreeMap::new(), root: 0, focus: 0, scratch: Scratch::default() }
     }
 
+    /// Changes the limit on what its nodes may hold. Applies to updates
+    /// from now on; what it holds already stays.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
     /// What the nodes hold, about.
     pub fn bytes(&self) -> usize {
         self.bytes

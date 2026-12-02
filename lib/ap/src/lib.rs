@@ -127,8 +127,9 @@ pub enum Event {
         window: Window,
         action: A11yAction,
     },
-    /// The window's accessibility tree didn't hang together and the host
-    /// dropped it: send it whole (an update with reset).
+    /// The window's accessibility tree didn't hang together, or was past a
+    /// limit (ap.proto), and the host dropped it: send it whole (an update
+    /// with reset).
     A11yResync {
         window: Window,
     },

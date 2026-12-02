@@ -11,8 +11,11 @@
 //   bytes; window titles: 4096 bytes; MIME types per clipboard offer: 64;
 // - windows open at once: 256 per app; audio streams open: 64 per app;
 // - buffer sizes: 1 to 16384 pixels a side;
-// - an accessibility tree: 200,000 nodes and 64 MiB of node text (past
-//   either, the host drops the tree and sends A11yResync);
+// - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
+//   64 MiB for all of an app's trees together (a session may also hold
+//   less in all, shared by its apps). Past one the host drops the tree and
+//   sends A11yResync; past a byte limit it ignores that window's changes
+//   until a whole tree that fits arrives, asking again at most every 30 s;
 // - menus shown and unanswered: 16 per window (past it, MenuClosed at once);
 // - live activation tokens: 16 per app (minting another drops its oldest).
 syntax = "proto3";

@@ -51,9 +51,24 @@ The fixes:
 
 What remains is by design: the lists a frame message owns, made once at their size.
 
+## Totals across a session (2026-12-02)
+
+Limits per item still let the session grow as items multiply: trees × 64 MiB, and encoders × viewers × windows.
+
+| What | Grew with | Now |
+|---|---|---|
+| Encoders' working memory (raw and compressed rows, a keyframe candidate, the lossy picture, refresh band buffers, payload arena) | viewers × windows, each holding a picture's worth after its first keyframe (over 33 MB at 4K) | One `EncodeScratch` per session, sized by the largest frame (the session encodes one frame at a time); an encoder keeps only its pictures, which share bands with the window model, and their row hashes. The payload arena is session-wide: 16 MiB kept |
+| Video encoders | windows going lossy, never let go | `Limits::video_encoders` (8). A window that would go lossy without one stays lossless; a window lossless for 10 s lets go of its encoder |
+| Viewers | connections | `Limits::viewers` (32); one more is closed as it connects |
+| Accessibility trees | windows × 64 MiB | 64 MiB per app, all its windows together (stated in ap.proto as a floor), and 256 MiB in all |
+| The viewer's video decoders, and its trees | windows, decoders kept for good | `ViewerLimits::video_decoders` (16; a window's goes once it's lossless again) and `ViewerLimits::a11y_bytes` (256 MiB) |
+
+The rule for an oversized tree also fixed a loop. An update past a tree's byte limit used to drop the tree and ask the app for it whole, and the whole tree was refused again: a bridge resends at once. Now a byte refusal asks at most every 30 s (`A11Y_RESYNC_US`), and the window's changes are ignored until a whole tree that fits arrives. Structural errors still ask at once.
+
+Lossy mode can now be driven in the session tests (the stand-in codec on a slow path), so `MAX_BANDS_AHEAD` has its test.
+
 ## Left
 
-- **`MAX_BANDS_AHEAD`** (session) has no test. The session tests have no fake video codec or slow path to drive lossy mode with.
-- **Totals across a session.** Each tree is capped, but not all trees together (windows × 64 MiB). Each encoder is sized by its window, but not all encoders together (viewers × windows).
+- **Pictures viewers lag on.** Each viewer's encoder keeps the pictures it has; one that stops acknowledging pins the bands of an old picture per window. That is bounded by viewers × windows × 2 pictures, now with a viewer limit, but not by bytes.
 - **Adapters.** The QUIC client's set of removed window ids grows by 8 bytes per window ever closed. The QUIC adapter allocates per datagram, and prost per message decoded. Adapters aren't under the rule, but a long session would notice the first.
 - **A lint.** `check-arch` could list collection fields in core state types without a stated limit, as a prompt for review. It isn't written: it would need an annotation on each of about 100 fields first.

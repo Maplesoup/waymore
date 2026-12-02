@@ -717,3 +717,177 @@ mod a11y_tiers {
         assert!(out.iter().all(|e| !matches!(e, Effect::ToViewer(ViewerId(2), _))));
     }
 }
+
+#[test]
+fn a_viewer_past_the_limit_is_closed_as_it_connects() {
+    let mut s = session().with_limits(Limits { viewers: 1, ..Limits::default() });
+    attach(&mut s, VIEWER);
+    let out = s.handle(Event::ViewerConnected(ViewerId(2)));
+    assert_eq!(out, [Effect::CloseViewer(ViewerId(2), "more than 1 viewers".into())]);
+    // Room again once the first has gone.
+    s.handle(Event::ViewerGone(VIEWER));
+    assert!(attach(&mut s, ViewerId(2)).iter().any(|e| matches!(e, Effect::ToViewer(_, V::Welcome { .. }))));
+}
+
+/// A tree of one node labelled with `label_len` bytes, whole.
+fn labelled_tree(label_len: usize) -> pw_proto::common::A11yUpdate {
+    let node = pw_proto::common::A11yNode { id: 1, role: "Window".into(), label: "x".repeat(label_len), ..Default::default() };
+    pw_proto::common::A11yUpdate { nodes: vec![pw_a11y::whole(&node)], root: 1, reset: true, ..Default::default() }
+}
+
+#[test]
+fn accessibility_trees_share_an_apps_budget_and_the_sessions() {
+    use pw_proto::common::{A11yNodeChange, A11yProperty, A11yUpdate};
+    // A one-node tree with an n-byte label is 70 + n bytes; an app may have 300, the session 500.
+    let mut s = session().with_limits(Limits { a11y_bytes_per_app: 300, a11y_bytes: 500, ..Limits::default() });
+    app_with_window(&mut s);
+    s.handle(Event::FromApp(APP, AppMessage::CreateWindow(ap::NewWindow { window: 2, width: 4, height: 4, ..Default::default() })));
+    attach(&mut s, VIEWER);
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::ScreenReader { active: true }));
+    let tree = |s: &mut Session<Uncompressed>, window, update, now| {
+        s.handle_at(Event::FromApp(APP, AppMessage::A11yUpdate { window, update, input_serial: 0 }), now)
+    };
+    let resync = |window| Effect::ToApp(APP, ap::HostMessage::A11yResync { window });
+    assert!(!tree(&mut s, 1, labelled_tree(100), 0).contains(&resync(1)));
+    // The second window's tree would take the app past its share: dropped, asked for once.
+    let out = tree(&mut s, 2, labelled_tree(100), 0);
+    assert_eq!(out[0], resync(2));
+    assert!(matches!(&out[1], Effect::ToViewer(VIEWER, V::A11yUpdate { update, .. }) if update.reset && update.nodes.is_empty()));
+    // Its changes meanwhile describe a tree the host dropped: ignored, and not asked again at once...
+    let label = A11yNodeChange { id: 1, set: vec![A11yProperty::Label("y".into())], cleared: vec![] };
+    let change = A11yUpdate { nodes: vec![label], root: 1, ..Default::default() };
+    assert!(tree(&mut s, 2, change.clone(), 1_000_000).is_empty());
+    // ...but again once A11Y_RESYNC_US has passed.
+    assert_eq!(tree(&mut s, 2, change.clone(), A11Y_RESYNC_US), [resync(2)]);
+    // A whole tree that fits is taken.
+    let out = tree(&mut s, 2, labelled_tree(10), A11Y_RESYNC_US + 1);
+    assert!(matches!(&out[..], [Effect::ToViewer(VIEWER, V::A11yUpdate { update, .. })] if update.nodes.len() == 1));
+    // Another app: within its share, but past the session's.
+    const OTHER: AppId = AppId(2);
+    s.handle(Event::AppConnected(OTHER));
+    s.handle(Event::FromApp(OTHER, AppMessage::Hello { version: VERSION, app_id: "other".into() }));
+    for window in [1, 2] {
+        s.handle(Event::FromApp(OTHER, AppMessage::CreateWindow(ap::NewWindow { window, width: 4, height: 4, ..Default::default() })));
+    }
+    let other = |s: &mut Session<Uncompressed>, window| {
+        s.handle(Event::FromApp(OTHER, AppMessage::A11yUpdate { window, update: labelled_tree(70), input_serial: 0 }))
+    };
+    let other_resync = |window| Effect::ToApp(OTHER, ap::HostMessage::A11yResync { window });
+    assert!(!other(&mut s, 1).contains(&other_resync(1)), "250 + 140 bytes fit in 500");
+    assert!(other(&mut s, 2).contains(&other_resync(2)), "another 140 don't");
+    // A window closing gives its bytes back.
+    s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+    assert!(!other(&mut s, 2).contains(&other_resync(2)));
+}
+
+/// A session coding windows by `Auto` with the stand-in video codec, on a
+/// path so slow (and late) that no lossless frame fits: windows go lossy.
+fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_audio::NoAudio, pw_frame::FakeVideo>, Vec<WindowId>) {
+    let mut s = Session::new(Uncompressed).with_video(pw_frame::FakeVideo, CodecMode::Auto).with_limits(limits);
+    s.handle(Event::AppConnected(APP));
+    s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
+    let mut ids = Vec::new();
+    for window in [1, 2] {
+        let out =
+            s.handle(Event::FromApp(APP, AppMessage::CreateWindow(ap::NewWindow { window, width: 4, height: 4, ..Default::default() })));
+        ids.extend(s.windows().iter().filter(|w| w.local == window).map(|w| w.id));
+        drop(out);
+    }
+    s.handle(Event::ViewerConnected(VIEWER));
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None }));
+    let slow = PathNow { rate: Some(10), queued: 0, late: true };
+    s.handle(Event::ViewerPath { viewer: VIEWER, path: slow });
+    (s, ids)
+}
+
+/// Handles `event` at `now`, acknowledging every frame sent; returns the frames' (window, update).
+fn handle_acked<Vc: VideoCodec>(
+    s: &mut Session<Uncompressed, NoSharedMemory, pw_audio::NoAudio, Vc>,
+    event: Event,
+    now: u64,
+) -> Vec<(WindowId, Update)> {
+    let out = s.handle_at(event, now);
+    let sent: Vec<(WindowId, u64, Update)> = out
+        .into_iter()
+        .filter_map(|e| if let Effect::ToViewer(_, V::Frame(f)) = e { Some((f.window, f.seq, f.update)) } else { None })
+        .collect();
+    for (window, seq, _) in &sent {
+        s.handle_at(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: *window, seq: *seq }), now);
+    }
+    sent.into_iter().map(|(w, _, u)| (w, u)).collect()
+}
+
+fn commit_to(window: u32, value: u8) -> AppMessage {
+    let AppMessage::Commit(mut c) = full_commit(value, 0) else { unreachable!() };
+    c.window = window;
+    AppMessage::Commit(c)
+}
+
+#[test]
+fn video_encoders_are_limited_and_let_go_once_a_window_is_lossless() {
+    let (mut s, ids) = lossy_session(Limits { video_encoders: 1, ..Limits::default() });
+    let lossy = |frames: &[(WindowId, Update)], window| frames.iter().any(|(w, u)| *w == window && matches!(u, Update::Lossy { .. }));
+    let lossless = |frames: &[(WindowId, Update)], window| {
+        frames.iter().any(|(w, u)| *w == window && matches!(u, Update::Keyframe { .. } | Update::Delta(_)))
+    };
+    let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(1, 1)), 1_000);
+    assert!(lossy(&f, ids[0]), "{f:?}");
+    // The one video encoder is taken: the second window stays lossless.
+    let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(2, 1)), 2_000);
+    assert!(lossless(&f, ids[1]), "{f:?}");
+    // The first window, still, is refreshed losslessly, band by band.
+    let mut now = 1_000 + pw_encode::REFRESH_DELAY_US;
+    let mut bands = 0;
+    while bands < 100 {
+        let f = handle_acked(&mut s, Event::Wake, now);
+        if f.is_empty() {
+            break;
+        }
+        bands += f.len();
+        now += pw_encode::REFRESH_DRAIN_US;
+    }
+    assert!(bands > 0 && bands < 100);
+    // Lossless long enough: its encoder is let go, and the second window may go lossy.
+    now += pw_encode::REFRESH_SPARES_US;
+    let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(2, 2)), now);
+    assert!(lossy(&f, ids[1]), "{f:?}");
+}
+
+#[test]
+fn refresh_bands_wait_for_acks_past_max_bands_ahead() {
+    let (mut s, ids) = lossy_session(Limits::default());
+    // A 4 x 16 picture, each row its own value plus `v`.
+    let tall = |v: u8| {
+        let pixels: Vec<u8> = (0..16u8).flat_map(|y| [y.wrapping_mul(7).wrapping_add(v); 16]).collect();
+        AppMessage::Commit(Commit {
+            window: 1,
+            width: 4,
+            height: 16,
+            scale: 1.0,
+            format: PixelFormat::Bgrx8888,
+            regions: vec![Region { x: 0, y: 0, width: 4, height: 16, source: Source::Inline(Bytes::from(pixels)) }],
+            input_serial: 0,
+            pts_us: 0,
+        })
+    };
+    // The viewer gets it losslessly on a fast path, then the path slows
+    // (each band then carries one row) and a change goes lossy.
+    s.handle(Event::ViewerPath { viewer: VIEWER, path: PathNow::default() });
+    let f = handle_acked(&mut s, Event::FromApp(APP, tall(0)), 0);
+    assert!(matches!(&f[..], [(_, Update::Keyframe { .. })]), "{f:?}");
+    s.handle(Event::ViewerPath { viewer: VIEWER, path: PathNow { rate: Some(10), queued: 0, late: true } });
+    let f = handle_acked(&mut s, Event::FromApp(APP, tall(100)), 1);
+    assert!(matches!(&f[..], [(w, Update::Lossy { .. })] if *w == ids[0]), "{f:?}");
+    // Bands go while fewer than MAX_BANDS_AHEAD are unacknowledged...
+    let mut now = 1 + pw_encode::REFRESH_DELAY_US;
+    let mut seqs = Vec::new();
+    for _ in 0..10 {
+        let out = s.handle_at(Event::Wake, now);
+        seqs.extend(frames(&out).iter().map(|f| f.seq));
+        now += pw_encode::REFRESH_DRAIN_US;
+    }
+    assert_eq!(seqs.len() as u64, MAX_BANDS_AHEAD, "{seqs:?}");
+    // ...and more once they're acknowledged.
+    let out = s.handle_at(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: ids[0], seq: *seqs.last().expect("bands") }), now);
+    assert_eq!(frames(&out).len(), 1, "the ack makes room for the next band");
+}

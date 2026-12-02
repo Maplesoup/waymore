@@ -57,12 +57,24 @@ pub struct ViewerLimits {
     pub early_windows: usize,
     /// Frames held for each of them.
     pub early_frames: usize,
+    /// Video decoders at once (windows lossy now; a window's goes when it's
+    /// lossless again).
+    pub video_decoders: usize,
+    /// Bytes of accessibility trees, all windows together.
+    pub a11y_bytes: usize,
 }
 
 impl Default for ViewerLimits {
     fn default() -> Self {
         // The host's own limits are lower (per app and in all).
-        Self { windows: 4096, streams: 256, early_windows: 16, early_frames: MAX_EARLY_FRAMES }
+        Self {
+            windows: 4096,
+            streams: 256,
+            early_windows: 16,
+            early_frames: MAX_EARLY_FRAMES,
+            video_decoders: 16,
+            a11y_bytes: 4 * pw_a11y::MAX_TREE_BYTES,
+        }
     }
 }
 
@@ -691,8 +703,15 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             }
             HostMessage::A11yUpdate { window, mut update, input_seq, seq } => {
                 // Like frames, trees of removed windows may still be in flight.
+                // All trees together stay within the limit (the host's are lower).
+                let others: usize = self.windows.iter().filter(|(id, _)| **id != window).map(|(_, w)| w.a11y.bytes()).sum();
+                let limit = self.limits.a11y_bytes;
                 if let Some(w) = self.windows.get_mut(&window) {
-                    w.a11y.apply(&update).map_err(|error| ViewerError::A11y { window, error })?;
+                    w.a11y.set_max_bytes(pw_a11y::MAX_TREE_BYTES.min(limit.saturating_sub(others)));
+                    w.a11y.apply(&update).map_err(|error| match error {
+                        pw_a11y::TreeError::TooManyBytes(_) if others > 0 => ViewerError::Limit { what: "accessibility bytes", limit },
+                        error => ViewerError::A11y { window, error },
+                    })?;
                     w.a11y_seq = seq;
                     // A focus move that came ahead by datagram stands until its
                     // own update arrives (older ones mustn't move focus back).
@@ -998,7 +1017,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
-        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, tiles, .. } = self;
+        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, tiles, limits, .. } = self;
         let window = windows.get_mut(&frame.window).expect("caller checked");
         let expected = window.picture.as_ref().map_or(1, |p| p.seq + 1);
         if frame.seq != expected {
@@ -1010,7 +1029,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         let stride = width as usize * frame.format.bytes_per_pixel();
         let len = stride * height as usize;
         let same_size = |p: &Picture| (p.width, p.height) == (width, height);
-        let state = video.entry(frame.window).or_default();
+        // A lossless frame ends lossy mode: the window's video state (its
+        // decoder, the picture kept for the refresh) goes, so decoders exist
+        // only for windows lossy now.
+        let lossless_frame = matches!(frame.update, Update::Keyframe { .. } | Update::Delta(_));
+        let left_lossy = if lossless_frame { video.remove(&frame.window) } else { None };
+        let decoders = video.values().filter(|v| v.decoder.is_some()).count();
         let prev = window.picture.take();
         // How far the content scrolled (a delta's), for scroll prediction.
         let mut scrolled = None;
@@ -1021,7 +1045,6 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         }
         let pixels = match frame.update {
             Update::Keyframe { compression, pixels: data } => {
-                state.lossless = None;
                 let mut target = pictures.reuse(prev);
                 let buf = Arc::get_mut(&mut target).expect("unshared");
                 buf.resize(len, 0);
@@ -1034,7 +1057,6 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 decompressor.decompress_into(d.compression, &d.data, xor).map_err(err)?;
                 if d.blank {
                     // Against zeros: an attach's first frame, made of cached tiles.
-                    state.lossless = None;
                     window.predict.rows.forget();
                     let mut target = pictures.reuse(prev);
                     let buf = Arc::get_mut(&mut target).expect("unshared");
@@ -1046,12 +1068,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 } else {
                     tile_ops = Some((std::mem::take(&mut d.tiles), std::mem::take(&mut d.store)));
                     // Rows this delta scrolls out are remembered first: it's applied in place.
-                    match prev.as_ref().filter(|p| same_size(p) && state.lossless.is_none()) {
+                    let mut kept = left_lossy.and_then(|v| v.lossless);
+                    match prev.as_ref().filter(|p| same_size(p) && kept.is_none()) {
                         Some(p) => window.predict.rows.before_delta(&p.pixels, stride, height, &d.zones, &d.rows),
                         None => window.predict.rows.forget(),
                     }
                     scrolled = Some(predict::delta_scroll(&d.zones).map_or(0, |z| z.shift));
-                    if let Some(mut lossless) = state.lossless.take().filter(|l| l.len() == len) {
+                    if let Some(mut lossless) = kept.take().filter(|l| l.len() == len) {
                         // Lossless again: the delta is against the picture kept through lossy mode.
                         apply_delta(&mut lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
                         let mut target = pictures.reuse(prev);
@@ -1082,6 +1105,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 }
             }
             Update::Lossy { key, ring, data } => {
+                let state = video.entry(frame.window).or_default();
+                if state.decoder.is_none() && decoders >= limits.video_decoders {
+                    return Err(ViewerError::Limit { what: "video decoders", limit: limits.video_decoders });
+                }
                 // Entering lossy mode: keep the lossless picture for the refresh.
                 if state.lossless.is_none()
                     && let Some(p) = prev.as_ref().filter(|p| same_size(p))
@@ -1106,6 +1133,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 target
             }
             Update::Refresh { first, last, delta: d } => {
+                let state = video.entry(frame.window).or_default();
                 let (Some(lossless), Some(prev)) = (state.lossless.as_mut().filter(|l| l.len() == len), prev.filter(same_size)) else {
                     return Err(err(FrameError::NoReference));
                 };
@@ -1119,7 +1147,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 let rows = first as usize * stride..(last as usize + 1) * stride;
                 buf[rows.clone()].copy_from_slice(&lossless[rows]);
                 if last + 1 == height {
-                    state.lossless = None;
+                    // The refresh is done: lossless again.
+                    video.remove(&frame.window);
                 }
                 target
             }
@@ -1689,7 +1718,7 @@ mod tests {
 
     #[test]
     fn a_host_past_the_viewers_limits_is_an_error() {
-        let limits = ViewerLimits { windows: 2, streams: 1, early_windows: 1, early_frames: 2 };
+        let limits = ViewerLimits { windows: 2, streams: 1, early_windows: 1, early_frames: 2, ..ViewerLimits::default() };
         let mut v = Viewer::new(Uncompressed).with_limits(limits);
         v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
         let add = |window| HostMessage::WindowAdded(vp::AddedWindow { window, width: 1, height: 2, ..Default::default() });
@@ -1712,6 +1741,48 @@ mod tests {
         v.handle(early(10, 2)).unwrap();
         assert_eq!(v.handle(early(10, 3)), Err(ViewerError::TooEarly(10)));
         assert!(matches!(v.handle(early(11, 1)), Err(ViewerError::Limit { limit: 1, .. })));
+    }
+
+    #[test]
+    fn video_decoders_are_limited_and_go_when_a_window_is_lossless_again() {
+        let limits = ViewerLimits { video_decoders: 1, ..ViewerLimits::default() };
+        let mut v = Viewer::with_video(Uncompressed, pw_frame::FakeVideo).with_limits(limits);
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        for window in [1, 2] {
+            v.handle(HostMessage::WindowAdded(vp::AddedWindow { window, width: 1, height: 2, ..Default::default() })).unwrap();
+        }
+        // FakeVideo's access unit: a key flag, then the picture.
+        let lossy = |window, seq| {
+            let update = Update::Lossy { key: true, ring: Default::default(), data: Bytes::from_static(&[1, 0, 0, 0, 0, 0, 0, 0, 0]) };
+            HostMessage::Frame(vp::Frame { window, seq, width: 1, height: 2, scale: 1.0, update, ..frame_fields() })
+        };
+        let key = |window, seq| {
+            let update = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 8]) };
+            HostMessage::Frame(vp::Frame { window, seq, width: 1, height: 2, scale: 1.0, update, ..frame_fields() })
+        };
+        v.handle(lossy(1, 1)).unwrap();
+        assert_eq!(v.handle(lossy(2, 1)), Err(ViewerError::Limit { what: "video decoders", limit: 1 }));
+        // Window 1 is lossless again: its decoder goes, and window 2 may have one.
+        v.handle(key(1, 2)).unwrap();
+        v.handle(lossy(2, 1)).expect("room again");
+    }
+
+    #[test]
+    fn all_accessibility_trees_together_are_limited() {
+        use pw_proto::common::A11yNode;
+        let limits = ViewerLimits { a11y_bytes: 400, ..ViewerLimits::default() };
+        let mut v = welcomed().with_limits(limits);
+        v.screen_reader(true);
+        let tree = |label: &str| {
+            let node = A11yNode { id: 1, role: "Window".into(), label: label.into(), ..Default::default() };
+            A11yUpdate { nodes: vec![pw_a11y::whole(&node)], root: 1, reset: true, ..Default::default() }
+        };
+        for window in [1, 2] {
+            v.handle(HostMessage::WindowAdded(vp::AddedWindow { window, width: 1, height: 2, ..Default::default() })).unwrap();
+            v.handle(HostMessage::A11yUpdate { window, update: tree(&"x".repeat(100)), input_seq: 0, seq: 1 }).unwrap();
+        }
+        let big = HostMessage::A11yUpdate { window: 2, update: tree(&"x".repeat(250)), input_seq: 0, seq: 2 };
+        assert_eq!(v.handle(big), Err(ViewerError::Limit { what: "accessibility bytes", limit: 400 }));
     }
 
     fn frame_fields() -> vp::Frame {

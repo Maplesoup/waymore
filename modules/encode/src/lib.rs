@@ -36,21 +36,109 @@ use pw_proto::vp::{Delta, Ring, RowRun, TileRef, Update, Zone};
 /// The most new tiles one frame asks the viewer to keep.
 pub const MAX_STORES: usize = 256;
 /// A refresh's band pictures need a picture's worth of buffers. They are
-/// kept for the next refresh until the window has gone this long without
-/// one, then let go.
+/// kept for the next refresh until no window has refreshed for this long,
+/// then let go. A window lossless this long lets go of its video encoder too.
 pub const REFRESH_SPARES_US: u64 = 10_000_000;
 
 /// Payload arena chunks: a typical frame's data fits many times over.
 pub const ARENA_CHUNK: usize = 256 << 10;
-/// The most payload memory one window's encoder keeps: frames in flight
-/// (up to the session's unacknowledged limit) carved from it. Past it, a
-/// frame's payload gets memory of its own.
-pub const ARENA_BYTES: usize = 4 << 20;
+/// The most payload memory an [`EncodeScratch`] keeps: frames in flight,
+/// over every window and viewer it serves. Past it, a frame's payload gets
+/// memory of its own, freed with it.
+pub const ARENA_BYTES: usize = 16 << 20;
 
-/// Encodes one window for one viewer. Every buffer is reused from frame to
-/// frame; payloads are carved from an arena ([`pw_arena`]) whose chunks come
-/// back once the frames carved from them are dropped, so steady state
-/// allocates nothing large.
+/// Working memory for encoding, shared by all of a session's window
+/// encoders (it encodes one frame at a time): the buffers a frame needs
+/// while it's encoded (its raw and compressed rows, a keyframe candidate,
+/// the lossy picture, the refresh's plan and band buffers) and the payload
+/// arena. Held once and sized by the largest frame, rather than per window
+/// and viewer, where each kept a picture's worth after its first keyframe.
+#[derive(Debug)]
+pub struct EncodeScratch {
+    /// Raw rows (packed keyframe or XORed delta rows), then their compression.
+    raw: Vec<u8>,
+    packed: Vec<u8>,
+    /// A keyframe candidate's compression, when a delta changes most rows.
+    key_packed: Vec<u8>,
+    /// The tile cache plan of the lossless candidate: tiles the viewer has
+    /// (column, row, slot), new ones worth keeping (column, row, hash), and
+    /// where each changed row sits in `raw`.
+    tile_refs: Vec<(u32, u32, u32)>,
+    tile_new: Vec<(u32, u32, u64)>,
+    row_at: Vec<u32>,
+    /// Delta planning's working memory; the refresh's plan and band hashes.
+    delta: DeltaScratch,
+    refresh_plan: RefreshPlan,
+    band_hashes: Vec<u64>,
+    /// The lossy picture laid out for the codec, and its access unit.
+    lossy_picture: Vec<u8>,
+    au: Vec<u8>,
+    arena: Arena,
+    /// Refresh band buffers: the spares kept, and when a band last went.
+    pool: BufferPool,
+    spares: usize,
+    last_band: Option<u64>,
+    /// Whether an encoder that has no video encoder may make one now (the
+    /// session's limit on them: [`EncodeScratch::set_video_room`]).
+    video_room: bool,
+}
+
+impl Default for EncodeScratch {
+    fn default() -> Self {
+        Self::with_arena(ARENA_CHUNK, ARENA_BYTES)
+    }
+}
+
+impl EncodeScratch {
+    /// With a payload arena of `chunk`-byte chunks keeping at most `bytes`.
+    pub fn with_arena(chunk: usize, bytes: usize) -> Self {
+        Self {
+            raw: Vec::new(),
+            packed: Vec::new(),
+            key_packed: Vec::new(),
+            tile_refs: Vec::new(),
+            tile_new: Vec::new(),
+            row_at: Vec::new(),
+            delta: DeltaScratch::default(),
+            refresh_plan: RefreshPlan::default(),
+            band_hashes: Vec::new(),
+            lossy_picture: Vec::new(),
+            au: Vec::new(),
+            arena: Arena::new(chunk, bytes),
+            pool: BufferPool::default(),
+            spares: 0,
+            last_band: None,
+            video_room: true,
+        }
+    }
+
+    /// Whether encoders may make video encoders from now on. A window that
+    /// would go lossy without one stays lossless meanwhile.
+    pub fn set_video_room(&mut self, room: bool) {
+        self.video_room = room;
+    }
+
+    /// Bytes its buffers hold (for tests and statistics; arena and pool
+    /// aside).
+    pub fn buffer_bytes(&self) -> usize {
+        self.raw.capacity() + self.packed.capacity() + self.key_packed.capacity() + self.lossy_picture.capacity() + self.au.capacity()
+    }
+
+    /// Lets go of the refresh spares once no band has gone for [`REFRESH_SPARES_US`].
+    fn expire_spares(&mut self, now: u64) {
+        if self.last_band.is_some_and(|at| now.saturating_sub(at) >= REFRESH_SPARES_US) {
+            self.last_band = None;
+            self.spares = 0;
+            self.pool.keep_spares(0);
+        }
+    }
+}
+
+/// Encodes one window for one viewer. What it keeps between frames is what
+/// the window's encoding depends on: the pictures the viewer has (sharing
+/// their bands with the window model's), their row hashes, the lossy codec's
+/// state. Working memory comes from an [`EncodeScratch`] the session shares
+/// (the `_in` methods); the others use one of the encoder's own.
 #[derive(Debug)]
 pub struct WindowEncoder<V = NoVideoCoder> {
     /// The lossless picture the viewer has, and its row hashes: deltas and
@@ -60,29 +148,11 @@ pub struct WindowEncoder<V = NoVideoCoder> {
     /// motion, and the refresh's target).
     seen: Option<(Pixels, Vec<u64>)>,
     hashes: Vec<u64>,
-    /// Raw rows (packed keyframe or XORed delta rows), then their compression.
-    raw: Vec<u8>,
-    packed: Vec<u8>,
-    /// A keyframe candidate's compression, when a delta changes most rows.
-    key_packed: Vec<u8>,
-    arena: Arena,
     lossy: Lossy<V>,
     policy: CodecPolicy,
     bands: RefreshBands,
-    /// The tile cache plan of the lossless candidate: tiles the viewer has
-    /// (column, row, slot), new ones worth keeping (column, row, hash), and
-    /// where each changed row sits in `raw`.
-    tile_refs: Vec<(u32, u32, u32)>,
-    tile_new: Vec<(u32, u32, u64)>,
-    row_at: Vec<u32>,
-    /// Delta planning's working memory, and the refresh's: its plan, its
-    /// band pictures' buffers and their row hashes.
-    delta: DeltaScratch,
-    refresh_plan: RefreshPlan,
-    pool: BufferPool,
-    band_hashes: Vec<u64>,
-    /// When the last refresh band went, while its spares are kept.
-    last_band: Option<u64>,
+    /// Scratch for the methods that aren't given one.
+    own: Option<Box<EncodeScratch>>,
 }
 
 /// The lossy codec's state for the window.
@@ -94,8 +164,8 @@ struct Lossy<V> {
     force_key: bool,
     ring: Ring,
     rate: RateControl,
-    picture: Vec<u8>,
-    au: Vec<u8>,
+    /// When the window last sent something lossy or part of its refresh.
+    last: u64,
 }
 
 impl<V> Default for WindowEncoder<V> {
@@ -104,29 +174,17 @@ impl<V> Default for WindowEncoder<V> {
             reference: None,
             seen: None,
             hashes: Vec::new(),
-            raw: Vec::new(),
-            packed: Vec::new(),
-            key_packed: Vec::new(),
-            arena: Arena::new(ARENA_CHUNK, ARENA_BYTES),
             lossy: Lossy {
                 encoder: None,
                 unavailable: false,
                 force_key: true,
                 ring: Ring::default(),
                 rate: RateControl::default(),
-                picture: Vec::new(),
-                au: Vec::new(),
+                last: 0,
             },
             policy: CodecPolicy::default(),
             bands: RefreshBands::default(),
-            tile_refs: Vec::new(),
-            tile_new: Vec::new(),
-            row_at: Vec::new(),
-            delta: DeltaScratch::default(),
-            refresh_plan: RefreshPlan::default(),
-            pool: BufferPool::default(),
-            band_hashes: Vec::new(),
-            last_band: None,
+            own: None,
         }
     }
 }
@@ -147,8 +205,15 @@ impl WindowEncoder<NoVideoCoder> {
 }
 
 impl<V: VideoEncoder> WindowEncoder<V> {
-    /// Encodes `picture` for the path as it is (at `now`, microseconds),
-    /// using and filling the viewer's tile cache if it has one.
+    /// Runs `f` with the encoder's own scratch.
+    fn with_own<T>(&mut self, f: impl FnOnce(&mut Self, &mut EncodeScratch) -> T) -> T {
+        let mut scratch = self.own.take().unwrap_or_default();
+        let out = f(self, &mut scratch);
+        self.own = Some(scratch);
+        out
+    }
+
+    /// [`Self::encode_for_in`] with the encoder's own scratch.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_for<C: Compressor, F: VideoCodec<Encoder = V>>(
         &mut self,
@@ -160,87 +225,118 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         now: u64,
         tiles: Option<&mut TileIndex>,
     ) -> Update {
-        if self.last_band.is_some_and(|at| now.saturating_sub(at) >= REFRESH_SPARES_US) {
-            self.last_band = None;
-            self.pool.keep_spares(0);
-        }
+        self.with_own(|enc, s| enc.encode_for_in(s, picture, compressor, video, mode, path, now, tiles))
+    }
+
+    /// Encodes `picture` for the path as it is (at `now`, microseconds),
+    /// using and filling the viewer's tile cache if it has one, with working
+    /// memory from `s`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_for_in<C: Compressor, F: VideoCodec<Encoder = V>>(
+        &mut self,
+        s: &mut EncodeScratch,
+        picture: &Pixels,
+        compressor: &mut C,
+        video: &F,
+        mode: CodecMode,
+        path: &PathNow,
+        now: u64,
+        tiles: Option<&mut TileIndex>,
+    ) -> Update {
+        s.expire_spares(now);
+        self.release_idle(now);
         row_hashes(picture, self.seen.as_ref().map(|(p, h)| (p, h.as_slice())), &mut self.hashes);
         let can_lossy = mode != CodecMode::Lossless && !self.lossy.unavailable;
         let lossy_now = self.policy.lossy();
         // A lossy window tries lossless again once frames are on time.
         let try_lossless = mode == CodecMode::Lossless || !can_lossy || (mode == CodecMode::Auto && (!lossy_now || !path.late));
         if try_lossless {
-            let candidate = self.lossless(picture, compressor, tiles.as_deref());
+            let candidate = self.lossless(s, picture, compressor, tiles.as_deref());
             let bytes = match candidate {
-                Lossless::Key if self.reference.is_some() => self.key_packed.len(),
-                Lossless::Key => self.packed.len(),
-                Lossless::Delta(_) => self.packed.len(),
-                Lossless::Blank => self.key_packed.len(),
+                Lossless::Key if self.reference.is_some() => s.key_packed.len(),
+                Lossless::Key => s.packed.len(),
+                Lossless::Delta(_) => s.packed.len(),
+                Lossless::Blank => s.key_packed.len(),
             };
             let fits = if lossy_now { CodecPolicy::lossless_returns(bytes, path) } else { CodecPolicy::lossless_fits(bytes, path) };
             if !can_lossy || mode == CodecMode::Lossless || fits {
-                return self.commit_lossless(picture, candidate, compressor, tiles);
+                return self.commit_lossless(s, picture, candidate, compressor, tiles);
             }
             if !lossy_now {
                 // Too big for the path: the viewer's lossy picture (if any) is stale.
                 self.lossy.force_key = true;
             }
         }
-        match self.encode_lossy(picture, video, path) {
+        match self.encode_lossy(s, picture, video, path) {
             Some(update) => {
+                self.lossy.last = now;
                 if mode == CodecMode::Auto {
                     self.policy.sent_lossy(now);
                 }
                 update
             }
             None => {
-                let candidate = self.lossless(picture, compressor, tiles.as_deref());
-                self.commit_lossless(picture, candidate, compressor, tiles)
+                let candidate = self.lossless(s, picture, compressor, tiles.as_deref());
+                self.commit_lossless(s, picture, candidate, compressor, tiles)
             }
         }
     }
 
+    /// Whether it holds a video encoder (the session counts them).
+    pub fn has_video_encoder(&self) -> bool {
+        self.lossy.encoder.is_some()
+    }
+
+    /// Lets go of the video encoder if the window has been lossless for
+    /// [`REFRESH_SPARES_US`]; true if it did.
+    pub fn release_idle(&mut self, now: u64) -> bool {
+        let idle = self.lossy.encoder.is_some() && !self.policy.lossy() && now.saturating_sub(self.lossy.last) >= REFRESH_SPARES_US;
+        if idle {
+            self.lossy.encoder = None;
+            self.lossy.force_key = true;
+        }
+        idle
+    }
+
     /// Computes the lossless encoding of `picture` into the buffers.
-    fn lossless<C: Compressor>(&mut self, picture: &Pixels, compressor: &mut C, tiles: Option<&TileIndex>) -> Lossless {
+    fn lossless<C: Compressor>(
+        &mut self,
+        s: &mut EncodeScratch,
+        picture: &Pixels,
+        compressor: &mut C,
+        tiles: Option<&TileIndex>,
+    ) -> Lossless {
         let height = picture.height() as usize;
-        self.tile_refs.clear();
-        self.tile_new.clear();
+        s.tile_refs.clear();
+        s.tile_new.clear();
         let reference = self.reference.as_ref().filter(|(p, _)| (p.width(), p.height()) == (picture.width(), picture.height()));
         match reference {
             Some((prev, prev_hashes)) => {
-                let plan = plan_delta_in(&self.hashes, prev_hashes, &mut self.delta);
-                self.raw.clear();
-                write_delta(picture, prev, &plan, &mut self.raw);
+                let plan = plan_delta_in(&self.hashes, prev_hashes, &mut s.delta);
+                s.raw.clear();
+                write_delta(picture, prev, &plan, &mut s.raw);
                 if let Some(index) = tiles {
-                    plan_tiles(picture, &plan.rows, index, &mut self.raw, &mut self.row_at, &mut self.tile_refs, &mut self.tile_new);
+                    plan_tiles(picture, &plan.rows, index, &mut s.raw, &mut s.row_at, &mut s.tile_refs, &mut s.tile_new);
                 }
-                compressor.compress_into(&self.raw, &mut self.packed);
+                compressor.compress_into(&s.raw, &mut s.packed);
                 let key_smaller = plan.changed_rows > height / 2 && {
-                    self.raw.clear();
-                    picture.pack_into(&mut self.raw);
-                    compressor.compress_into(&self.raw, &mut self.key_packed);
-                    self.key_packed.len() < self.packed.len()
+                    s.raw.clear();
+                    picture.pack_into(&mut s.raw);
+                    compressor.compress_into(&s.raw, &mut s.key_packed);
+                    s.key_packed.len() < s.packed.len()
                 };
                 if key_smaller { Lossless::Key } else { Lossless::Delta(plan) }
             }
             None => {
-                self.raw.clear();
-                picture.pack_into(&mut self.raw);
-                compressor.compress_into(&self.raw, &mut self.packed);
+                s.raw.clear();
+                picture.pack_into(&mut s.raw);
+                compressor.compress_into(&s.raw, &mut s.packed);
                 // A viewer with a tile cache gets a blank delta instead: the
                 // same data with cached tiles left out, and tiles to keep.
                 let Some(index) = tiles.filter(|i| i.capacity() > 0) else { return Lossless::Key };
                 let all = [RowRun { first: 0, last: height.saturating_sub(1) as u32 }];
-                plan_tiles(
-                    picture,
-                    &all[..usize::from(height > 0)],
-                    index,
-                    &mut self.raw,
-                    &mut self.row_at,
-                    &mut self.tile_refs,
-                    &mut self.tile_new,
-                );
-                compressor.compress_into(&self.raw, &mut self.key_packed);
+                plan_tiles(picture, &all[..usize::from(height > 0)], index, &mut s.raw, &mut s.row_at, &mut s.tile_refs, &mut s.tile_new);
+                compressor.compress_into(&s.raw, &mut s.key_packed);
                 Lossless::Blank
             }
         }
@@ -248,6 +344,7 @@ impl<V: VideoEncoder> WindowEncoder<V> {
 
     fn commit_lossless<C: Compressor>(
         &mut self,
+        s: &mut EncodeScratch,
         picture: &Pixels,
         candidate: Lossless,
         compressor: &mut C,
@@ -257,13 +354,13 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         // The message owns these lists: sized once, not grown.
         let (mut refs, mut store) = (Vec::new(), Vec::new());
         if let (Some(index), Lossless::Delta(_) | Lossless::Blank) = (tiles, &candidate) {
-            refs.reserve_exact(self.tile_refs.len());
-            store.reserve_exact(self.tile_new.len());
-            for &(x, y, slot) in &self.tile_refs {
+            refs.reserve_exact(s.tile_refs.len());
+            store.reserve_exact(s.tile_new.len());
+            for &(x, y, slot) in &s.tile_refs {
                 index.touch(slot);
                 refs.push(TileRef { x, y, slot });
             }
-            for &(x, y, hash) in &self.tile_new {
+            for &(x, y, hash) in &s.tile_new {
                 if let Some(slot) = index.insert(hash) {
                     store.push(TileRef { x, y, slot });
                 }
@@ -272,14 +369,14 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         let had_reference = self.reference.as_ref().is_some_and(|(p, _)| (p.width(), p.height()) == (picture.width(), picture.height()));
         let update = match candidate {
             Lossless::Key => {
-                let data = if had_reference { &self.key_packed } else { &self.packed };
-                Update::Keyframe { compression: compressor.compression(), pixels: self.arena.carve(data) }
+                let data = if had_reference { &s.key_packed } else { &s.packed };
+                Update::Keyframe { compression: compressor.compression(), pixels: s.arena.carve(data) }
             }
             Lossless::Delta(plan) => Update::Delta(Delta {
                 zones: plan.zones,
                 rows: plan.rows,
                 compression: compressor.compression(),
-                data: self.arena.carve(&self.packed),
+                data: s.arena.carve(&s.packed),
                 tiles: refs,
                 store,
                 blank: false,
@@ -290,7 +387,7 @@ impl<V: VideoEncoder> WindowEncoder<V> {
                     zones: vec![Zone { first: 0, last, shift: 0 }],
                     rows: if picture.height() > 0 { vec![RowRun { first: 0, last }] } else { Vec::new() },
                     compression: compressor.compression(),
-                    data: self.arena.carve(&self.key_packed),
+                    data: s.arena.carve(&s.key_packed),
                     tiles: refs,
                     store,
                     blank: true,
@@ -309,15 +406,26 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         update
     }
 
-    /// Encodes `picture` lossily; None if no encoder can be had.
-    fn encode_lossy<F: VideoCodec<Encoder = V>>(&mut self, picture: &Pixels, video: &F, path: &PathNow) -> Option<Update> {
+    /// Encodes `picture` lossily; None if no encoder can be had (or made now).
+    fn encode_lossy<F: VideoCodec<Encoder = V>>(
+        &mut self,
+        s: &mut EncodeScratch,
+        picture: &Pixels,
+        video: &F,
+        path: &PathNow,
+    ) -> Option<Update> {
         let (width, height) = (picture.width(), picture.height());
         let l = &mut self.lossy;
         let fresh = !matches!(&l.encoder, Some((_, w, h)) if (*w, *h) == (width, height));
         if fresh {
+            // A new size replaces the encoder; a first one needs room for it.
+            if l.encoder.is_none() && !s.video_room {
+                return None;
+            }
             match video.encoder(width, height) {
                 Ok(e) => l.encoder = Some((e, width, height)),
                 Err(_) => {
+                    l.encoder = None;
                     l.unavailable = true;
                     return None;
                 }
@@ -328,7 +436,7 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         let key = fresh || forced;
         // How it moved since the last picture sent (in either form).
         let seen = self.seen.as_ref().filter(|(p, _)| (p.width(), p.height()) == (width, height));
-        let plan = seen.map(|(_, h)| plan_delta_view(&self.hashes, h, &mut self.delta));
+        let plan = seen.map(|(_, h)| plan_delta_view(&self.hashes, h, &mut s.delta));
         if let Some(zone) = plan.as_ref().and_then(|p| video::moving_span(p.zones)) {
             video::follow(&mut l.ring, &zone, height, key);
         } else if key {
@@ -339,15 +447,15 @@ impl<V: VideoEncoder> WindowEncoder<V> {
             _ => u64::from(width) * u64::from(height),
         };
         let offset = l.rate.offset(key, pixels, path.rate);
-        video::pack(&l.ring, picture, &mut l.picture);
+        video::pack(&l.ring, picture, &mut s.lossy_picture);
         let (encoder, _, _) = l.encoder.as_mut().expect("made above");
-        let Ok(key) = encoder.encode(&l.picture, key, offset, &mut l.au) else {
+        let Ok(key) = encoder.encode(&s.lossy_picture, key, offset, &mut s.au) else {
             l.encoder = None;
             l.force_key = true;
             return None;
         };
-        l.rate.update(key, pixels, offset, l.au.len());
-        let update = Update::Lossy { key, ring: l.ring, data: self.arena.carve(&self.lossy.au) };
+        l.rate.update(key, pixels, offset, s.au.len());
+        let update = Update::Lossy { key, ring: l.ring, data: s.arena.carve(&s.au) };
         if let Some((_, old)) = self.seen.replace((picture.clone(), std::mem::take(&mut self.hashes))) {
             self.hashes = old;
         }
@@ -359,10 +467,15 @@ impl<V: VideoEncoder> WindowEncoder<V> {
         self.policy.refresh_at()
     }
 
+    /// [`Self::refresh_in`] with the encoder's own scratch.
+    pub fn refresh<C: Compressor>(&mut self, compressor: &mut C, path: &PathNow, now: u64) -> Option<Update> {
+        self.with_own(|enc, s| enc.refresh_in(s, compressor, path, now))
+    }
+
     /// The next band of the last lossy picture's lossless refresh, sized for
     /// the path: a delta against the lossless picture the viewer kept, of
     /// which the viewer shows the band's rows. None if nothing is due.
-    pub fn refresh<C: Compressor>(&mut self, compressor: &mut C, path: &PathNow, now: u64) -> Option<Update> {
+    pub fn refresh_in<C: Compressor>(&mut self, s: &mut EncodeScratch, compressor: &mut C, path: &PathNow, now: u64) -> Option<Update> {
         if self.policy.refresh_at().is_none_or(|at| at > now) {
             return None;
         }
@@ -370,6 +483,7 @@ impl<V: VideoEncoder> WindowEncoder<V> {
             self.policy.sent_lossless();
             return None;
         };
+        self.lossy.last = now;
         let (width, height) = (target.width(), target.height() as usize);
         if !self.reference.as_ref().is_some_and(|(p, _)| (p.width(), p.height()) == (width, target.height())) {
             // The viewer has no lossless picture of this size: send it whole.
@@ -377,15 +491,18 @@ impl<V: VideoEncoder> WindowEncoder<V> {
                 self.hashes.clone_from(target_hashes);
             }
             self.reference = None;
-            let candidate = self.lossless(&target, compressor, None);
-            return Some(self.commit_lossless(&target, candidate, compressor, None));
+            let candidate = self.lossless(s, &target, compressor, None);
+            return Some(self.commit_lossless(s, &target, candidate, compressor, None));
         }
         // Band pictures share the reference's unchanged bands; the changed
-        // ones, a picture's worth by the end (and a few: bands two
-        // refresh bands share are made twice), come from the pool.
-        self.pool.keep_spares(height.div_ceil(pw_frame::BAND_ROWS) + 8);
-        self.last_band = Some(now);
-        let Self { seen, reference, refresh_plan: plan, delta: scratch, pool, band_hashes, raw, packed, arena, bands, policy, .. } = self;
+        // ones, a picture's worth by the end (and a few: bands two refresh
+        // bands share are made twice), come from the pool, which keeps that
+        // many for the largest window refreshing lately.
+        s.spares = s.spares.max(height.div_ceil(pw_frame::BAND_ROWS) + 8);
+        s.pool.keep_spares(s.spares);
+        s.last_band = Some(now);
+        let EncodeScratch { refresh_plan: plan, delta: scratch, pool, band_hashes, raw, packed, arena, .. } = s;
+        let Self { seen, reference, bands, policy, .. } = self;
         let (Some((_, target_hashes)), Some((reference, ref_hashes))) = (seen.as_ref(), reference.as_mut()) else {
             unreachable!("both checked above")
         };
@@ -431,6 +548,13 @@ impl<V: VideoEncoder> WindowEncoder<V> {
     /// Whether the window is lossy now.
     pub fn is_lossy(&self) -> bool {
         self.policy.lossy()
+    }
+
+    /// Bytes it keeps between frames beyond the pictures (whose bands it
+    /// shares): its row hashes, and its own scratch if it was used.
+    pub fn kept_bytes(&self) -> usize {
+        let hashes = |h: &Option<(Pixels, Vec<u64>)>| h.as_ref().map_or(0, |(_, h)| h.capacity() * 8);
+        self.hashes.capacity() * 8 + hashes(&self.reference) + hashes(&self.seen) + self.own.as_ref().map_or(0, |s| s.buffer_bytes())
     }
 }
 
@@ -502,6 +626,30 @@ mod tests {
 
     fn picture(width: u32, rows: &[u8]) -> Pixels {
         Pixels::update(None, width, rows.len() as u32, |_, _| true, |y, row| row.fill(rows[y]))
+    }
+
+    #[test]
+    fn encoders_sharing_scratch_keep_only_their_row_hashes() {
+        // Eight windows' encoders (a session's), one scratch.
+        let (w, h) = (256u32, 256usize);
+        let rows: Vec<u8> = (0..h).map(|y| (y * 7 % 251) as u8).collect();
+        let p = picture(w, &rows);
+        let picture_bytes = p.stride() * h;
+        let mut scratch = EncodeScratch::default();
+        let mut encoders: Vec<WindowEncoder> = (0..8).map(|_| WindowEncoder::default()).collect();
+        let (mode, path) = (CodecMode::Lossless, PathNow::default());
+        for e in &mut encoders {
+            e.encode_for_in(&mut scratch, &p, &mut Uncompressed, &pw_frame::NoVideo, mode, &path, 0, None);
+        }
+        for e in &encoders {
+            assert!(e.kept_bytes() <= 3 * 2 * h * 8, "hashes only: {} bytes", e.kept_bytes());
+        }
+        // The keyframe's buffers are held once (raw rows and their copy), not per encoder.
+        assert!((picture_bytes..=3 * picture_bytes).contains(&scratch.buffer_bytes()), "{}", scratch.buffer_bytes());
+        // An encoder with scratch of its own keeps a picture's worth.
+        let mut alone = WindowEncoder::default();
+        alone.encode(&p, &mut Uncompressed);
+        assert!(alone.kept_bytes() >= picture_bytes);
     }
 
     #[test]
