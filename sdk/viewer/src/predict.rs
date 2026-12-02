@@ -126,6 +126,12 @@ pub struct TextOverlay {
     pub color: u32,
 }
 
+/// The most input events either predictor holds unconfirmed. Past it the
+/// host has stalled (at 150 ms typing leaves a handful pending), so the
+/// predictor gives up its guesses as for an unpredictable key, and starts
+/// again once the host catches up.
+pub const MAX_PENDING: usize = 256;
+
 /// Predicts typing at one window's caret.
 #[derive(Debug, Default)]
 pub struct TextPredictor {
@@ -148,8 +154,10 @@ impl TextPredictor {
     pub fn input(&mut self, seq: u64, effect: TextEffect) {
         match effect {
             TextEffect::None => {}
-            TextEffect::Edits(edits) => self.pending.extend(edits.into_iter().map(|e| (seq, e))),
-            TextEffect::Unpredictable => {
+            TextEffect::Edits(edits) if self.pending.len() + edits.len() <= MAX_PENDING => {
+                self.pending.extend(edits.into_iter().map(|e| (seq, e)))
+            }
+            TextEffect::Edits(_) | TextEffect::Unpredictable => {
                 self.pending.clear();
                 self.barrier = seq;
             }
@@ -298,6 +306,11 @@ pub struct ScrollPredictor {
 
 impl ScrollPredictor {
     pub fn wheel(&mut self, seq: u64, dy: f64) {
+        if self.pending.len() >= MAX_PENDING {
+            // Stalled: stop showing guesses until frames confirm again.
+            self.pending.clear();
+            self.trusted = false;
+        }
         if dy != 0.0 {
             self.pending.push_back((seq, dy));
         }
@@ -523,6 +536,35 @@ mod tests {
         let o = p.overlay(1000.0, &CaretCells).unwrap();
         assert_eq!((o.from_x, o.cursor_x), (10.0, 20.0));
         assert_eq!(o.cells, [Cell { x: 10.0, w: 10.0, ch: Some('b') }]);
+    }
+
+    #[test]
+    fn a_host_that_confirms_nothing_stops_predictions_at_the_limit() {
+        let mut p = TextPredictor::default();
+        p.caret(caret(0.0, 0), &CaretCells);
+        p.input(1, typed("a"));
+        p.caret(caret(10.0, 1), &CaretCells);
+        // The host stalls: no caret comes back while typing goes on.
+        for seq in 2..=(MAX_PENDING as u64 + 1) {
+            p.input(seq, typed("x"));
+        }
+        assert_eq!(p.pending.len(), MAX_PENDING);
+        assert!(p.overlay(1e9, &CaretCells).is_some(), "still guessing at the limit");
+        p.input(MAX_PENDING as u64 + 2, typed("y"));
+        assert!(p.pending.is_empty());
+        assert_eq!(p.overlay(1e9, &CaretCells), None, "nothing shown past the limit");
+        // Typing on waits for the host to catch up, then predicts again.
+        p.input(MAX_PENDING as u64 + 3, typed("z"));
+        assert_eq!(p.overlay(1e9, &CaretCells), None);
+        p.caret(caret(30.0, MAX_PENDING as u64 + 2), &CaretCells);
+        assert!(p.overlay(1e9, &CaretCells).is_some());
+
+        let mut s = ScrollPredictor::default();
+        for seq in 1..=(MAX_PENDING as u64 + 1) {
+            s.wheel(seq, 1.0);
+        }
+        assert_eq!(s.pending.len(), 1, "cleared at the limit, then the newest kept");
+        assert!(!s.trusted);
     }
 
     #[test]

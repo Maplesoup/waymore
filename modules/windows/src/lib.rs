@@ -16,8 +16,9 @@ use pw_proto::{
     vp::WindowId,
 };
 
-/// The largest width or height of a window's buffer, in pixels.
-pub const MAX_DIMENSION: u32 = 16384;
+/// The largest width or height of a window's buffer, in pixels (the
+/// protocol's).
+pub use pw_proto::MAX_DIMENSION;
 
 /// An app connection, numbered by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

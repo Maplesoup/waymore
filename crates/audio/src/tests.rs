@@ -138,3 +138,27 @@ proptest! {
         prop_assert!(stats.played <= delays.iter().flatten().count() as u64);
     }
 }
+
+#[test]
+fn a_long_steady_stream_wraps_its_delay_ring_without_slipping() {
+    // 600 packets: the 256-entry delay ring wraps twice. Rendering stops
+    // before the stream's end (past it, missing packets are concealed).
+    let delays = vec![Some(30_000); 600];
+    let (out, stats) = play(&delays, PTS0 + 5_900_000);
+    assert_eq!((stats.concealed, stats.slips), (0, 0), "{stats:?}");
+    let start = out.iter().position(|&s| s != 0.0).unwrap() - 2;
+    for (i, s) in out[start..start + 580 * FRAME_SAMPLES].iter().enumerate() {
+        assert!((s - value(0, i)).abs() < 1e-4, "sample {i}");
+    }
+}
+
+#[test]
+fn streams_past_the_limit_are_refused() {
+    let mut p = Playout::with_max_streams(Raw, 2);
+    p.start(1, 48_000, 2).unwrap();
+    p.start(2, 48_000, 2).unwrap();
+    assert!(p.start(3, 48_000, 2).is_err());
+    p.start(2, 48_000, 2).expect("restarting a stream it has is fine");
+    p.end(1);
+    p.start(3, 48_000, 2).expect("room again");
+}

@@ -559,7 +559,8 @@ message WindowTitle {
   string title = 2;
 }
 
-// A window's picture: `width` x `height` buffer pixels at `scale`. `seq`
+// A window's picture: `width` x `height` buffer pixels at `scale`, each 1
+// to 16384 (MAX_DIMENSION, the limit for every window buffer). `seq`
 // counts each window's frames from 1 for each viewer connection; a viewer
 // must decode them in order.
 message Frame {

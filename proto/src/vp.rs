@@ -860,6 +860,9 @@ impl Frame {
         if f.seq == 0 {
             return Err(DecodeError::Invalid("frame seq 0"));
         }
+        if !(1..=crate::MAX_DIMENSION).contains(&f.width) || !(1..=crate::MAX_DIMENSION).contains(&f.height) {
+            return Err(DecodeError::Invalid("frame size"));
+        }
         let update = match required(f.update, "frame update")? {
             U::Keyframe(k) => Update::Keyframe { compression: Compression::from_wire(k.compression)?, pixels: k.pixels },
             U::Delta(d) => Update::Delta(Delta::from_wire(d)?),
@@ -1248,9 +1251,13 @@ mod tests {
     fn invalid_values_are_refused() {
         let bad = w::ViewerMessage { msg: Some(w::viewer_message::Msg::Input(w::Input { seq: 0, window: 1, event: None })) };
         assert!(ViewerMessage::decode(bad.encode_to_vec().into()).is_err());
-        let no_update =
-            w::HostMessage { msg: Some(w::host_message::Msg::Frame(w::Frame { seq: 1, scale: 1.0, format: 1, ..Default::default() })) };
+        let frame = |width, height| w::Frame { seq: 1, width, height, scale: 1.0, format: 1, ..Default::default() };
+        let no_update = w::HostMessage { msg: Some(w::host_message::Msg::Frame(frame(1, 1))) };
         assert!(matches!(HostMessage::decode(no_update.encode_to_vec().into()), Err(DecodeError::Missing("frame update"))));
+        for (width, height) in [(0, 1), (1, 0), (crate::MAX_DIMENSION + 1, 1), (1, u32::MAX)] {
+            let big = w::HostMessage { msg: Some(w::host_message::Msg::Frame(frame(width, height))) };
+            assert!(matches!(HostMessage::decode(big.encode_to_vec().into()), Err(DecodeError::Invalid("frame size"))), "{width}x{height}");
+        }
         assert!(ViewerMessage::decode(Bytes::new()).is_err(), "an empty message has no variant");
     }
 }

@@ -34,6 +34,11 @@ use bytes::{Buf, Bytes, BytesMut};
 /// cache offered in its Hello).
 pub const VERSION: u32 = 8;
 
+/// The largest width or height of any window buffer or frame, in pixels: a
+/// limit of the protocol, enforced where frames are decoded and where apps'
+/// buffers and viewers' sizes come in.
+pub const MAX_DIMENSION: u32 = 16384;
+
 /// The schema's descriptor set (`google.protobuf.FileDescriptorSet`), for
 /// tools that enumerate every message, such as the conformance suite.
 pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.bin"));

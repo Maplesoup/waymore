@@ -44,6 +44,28 @@ use pw_proto::{
 /// stream than the announcement, so they can arrive first).
 pub const MAX_EARLY_FRAMES: usize = 64;
 
+/// What a [`Viewer`] holds for the host at most (bounded state). A host that
+/// goes past one is broken: the viewer stops with [`ViewerError::Limit`]
+/// (and a reconnecting shell starts again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewerLimits {
+    /// Windows at once.
+    pub windows: usize,
+    /// Audio streams at once.
+    pub streams: usize,
+    /// Windows not yet announced that frames may be held for.
+    pub early_windows: usize,
+    /// Frames held for each of them.
+    pub early_frames: usize,
+}
+
+impl Default for ViewerLimits {
+    fn default() -> Self {
+        // The host's own limits are lower (per app and in all).
+        Self { windows: 4096, streams: 256, early_windows: 16, early_frames: MAX_EARLY_FRAMES }
+    }
+}
+
 /// A window of the session, as this viewer has it.
 #[derive(Debug)]
 pub struct RemoteWindow {
@@ -297,6 +319,8 @@ pub enum ViewerError {
     A11y { window: WindowId, error: TreeError },
     #[error("frame {seq} of window {window}: {error}")]
     Video { window: WindowId, seq: u64, error: VideoError },
+    #[error("the host went past this viewer's limit of {limit} {what}")]
+    Limit { what: &'static str, limit: usize },
 }
 
 /// Something the user did, for the shell to pass on (sent by a platform adapter).
@@ -429,6 +453,7 @@ impl<Dec> Default for WindowVideo<Dec> {
 }
 
 pub struct Viewer<D, V: VideoCodec = NoVideo> {
+    limits: ViewerLimits,
     video_codec: V,
     video: BTreeMap<WindowId, WindowVideo<V::Decoder>>,
     welcomed: bool,
@@ -537,6 +562,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// A viewer that also decodes lossy frames with `video`.
     pub fn with_video(decompressor: D, video: V) -> Self {
         Self {
+            limits: ViewerLimits::default(),
             video_codec: video,
             video: BTreeMap::new(),
             welcomed: false,
@@ -584,6 +610,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// connection's state, but keep the windows on screen until the host
     /// announces them again. Any it doesn't announce are removed once it
     /// has announced the rest (it sends every window, then the theme).
+    /// The same viewer with other limits.
+    pub fn with_limits(mut self, limits: ViewerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn reattaching(&mut self) {
         self.stale.extend(self.windows.keys().copied());
         self.windows.clear();
@@ -621,6 +653,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::Welcome { .. } => {}
             HostMessage::WindowAdded(added) => {
                 let window = added.window;
+                if !self.windows.contains_key(&window) && self.windows.len() >= self.limits.windows {
+                    return Err(ViewerError::Limit { what: "windows", limit: self.limits.windows });
+                }
                 self.stale.remove(&window);
                 self.max_announced = self.max_announced.max(window);
                 self.windows.insert(window, RemoteWindow::new(added));
@@ -671,6 +706,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 }
             }
             HostMessage::AudioStart(start) => {
+                if !self.streams.contains_key(&start.stream) && self.streams.len() >= self.limits.streams {
+                    return Err(ViewerError::Limit { what: "audio streams", limit: self.limits.streams });
+                }
                 self.streams.insert(start.stream, start.clone());
                 out.push(Effect::AudioStarted(start));
             }
@@ -934,8 +972,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
 
     /// Keeps a frame of a window not yet announced.
     fn hold(&mut self, frame: vp::Frame) -> Result<(), ViewerError> {
+        let limits = self.limits;
+        if !self.early.contains_key(&frame.window) && self.early.len() >= limits.early_windows {
+            return Err(ViewerError::Limit { what: "windows with frames ahead of their announcement", limit: limits.early_windows });
+        }
         let early = self.early.entry(frame.window).or_default();
-        if early.len() == MAX_EARLY_FRAMES {
+        if early.len() >= limits.early_frames {
             return Err(ViewerError::TooEarly(frame.window));
         }
         early.push(frame);
@@ -1551,6 +1593,36 @@ mod tests {
         let a = v.input(1, InputEvent::PointerLeave);
         let b = v.input(2, InputEvent::Text(pw_proto::common::TextEdit::commit(0, "x")));
         assert!(matches!((a, b), (ViewerMessage::Input(a), ViewerMessage::Input(b)) if (a.seq, b.seq) == (1, 2)));
+    }
+
+    #[test]
+    fn a_host_past_the_viewers_limits_is_an_error() {
+        let limits = ViewerLimits { windows: 2, streams: 1, early_windows: 1, early_frames: 2 };
+        let mut v = Viewer::new(Uncompressed).with_limits(limits);
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        let add = |window| HostMessage::WindowAdded(vp::AddedWindow { window, width: 1, height: 2, ..Default::default() });
+        v.handle(add(1)).unwrap();
+        v.handle(add(2)).unwrap();
+        assert_eq!(v.handle(add(3)), Err(ViewerError::Limit { what: "windows", limit: 2 }));
+        v.handle(HostMessage::WindowRemoved { window: 2 }).unwrap();
+        v.handle(add(3)).expect("room again");
+
+        let start = |stream| vp::AudioStart { stream, window: 0, rate: 48_000, channels: 2, codec: vp::AudioCodec::Opus, name: String::new() };
+        v.handle(HostMessage::AudioStart(start(1))).unwrap();
+        assert!(matches!(v.handle(HostMessage::AudioStart(start(2))), Err(ViewerError::Limit { what: "audio streams", .. })));
+
+        // Frames ahead of their window: one window's worth, two frames each.
+        let key = || Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 8]) };
+        let early = |window, seq| HostMessage::Frame(vp::Frame { window, seq, width: 1, height: 2, scale: 1.0, update: key(), ..frame_fields() });
+        v.handle(early(10, 1)).unwrap();
+        v.handle(early(10, 2)).unwrap();
+        assert_eq!(v.handle(early(10, 3)), Err(ViewerError::TooEarly(10)));
+        assert!(matches!(v.handle(early(11, 1)), Err(ViewerError::Limit { limit: 1, .. })));
+    }
+
+    fn frame_fields() -> vp::Frame {
+        let HostMessage::Frame(f) = frame(1, Update::Keyframe { compression: Compression::None, pixels: Bytes::new() }) else { unreachable!() };
+        f
     }
 
     #[test]

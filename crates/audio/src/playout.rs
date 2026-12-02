@@ -9,6 +9,9 @@ use crate::{AudioCodec, AudioDecoder, CodecError, FRAME_SAMPLES, FRAME_US, JUMP_
 
 /// Packets a stream holds (640 ms).
 const SLOTS: usize = 64;
+/// Streams a [`Playout`] plays at once by default (a stream costs its
+/// decoder, 64 packet slots and a frame buffer).
+pub const MAX_STREAMS: usize = 256;
 /// Arrival delays remembered, and how far back the largest counts.
 const DELAYS: usize = 256;
 const WINDOW_US: u64 = 2_000_000;
@@ -41,6 +44,8 @@ pub struct PlayoutStats {
 /// Every stream a viewer plays, mixed to 48 kHz stereo.
 pub struct Playout<C: AudioCodec> {
     codec: C,
+    /// At most this many (a start past it is refused).
+    max_streams: usize,
     streams: BTreeMap<u64, Stream<C::Decoder>>,
     stats: PlayoutStats,
 }
@@ -75,11 +80,19 @@ struct Stream<D> {
 
 impl<C: AudioCodec> Playout<C> {
     pub fn new(codec: C) -> Self {
-        Self { codec, streams: BTreeMap::new(), stats: PlayoutStats::default() }
+        Self::with_max_streams(codec, MAX_STREAMS)
+    }
+
+    pub fn with_max_streams(codec: C, max_streams: usize) -> Self {
+        Self { codec, max_streams, streams: BTreeMap::new(), stats: PlayoutStats::default() }
     }
 
     /// A stream started (its rate and channels as the app sends them).
+    /// Refused past the most streams at once.
     pub fn start(&mut self, stream: u64, rate: u32, channels: u32) -> Result<(), CodecError> {
+        if !self.streams.contains_key(&stream) && self.streams.len() >= self.max_streams {
+            return Err(CodecError(format!("already playing {} streams", self.max_streams)));
+        }
         let decoder = self.codec.decoder(rate, channels)?;
         self.streams.insert(
             stream,
