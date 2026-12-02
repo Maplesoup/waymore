@@ -191,6 +191,10 @@ impl InputEvent {
                 })
             }
             Event::Text(t) => InputEvent::Text(match required(t.edit, "text edit")? {
+                w::text_edit::Edit::Commit(c) if c.text.len() > MAX_INPUT_TEXT => return Err(DecodeError::Invalid("input text")),
+                w::text_edit::Edit::Preedit(p) if p.text.len() > MAX_INPUT_TEXT || p.segments.len() > MAX_PREEDIT_SEGMENTS => {
+                    return Err(DecodeError::Invalid("input text"));
+                }
                 w::text_edit::Edit::Commit(c) => {
                     TextEdit::Commit { revision: t.revision, text: c.text, delete_before: c.delete_before, delete_after: c.delete_after }
                 }
@@ -206,6 +210,11 @@ impl InputEvent {
         })
     }
 }
+
+/// The longest text one input-method edit carries, in bytes (pastes go
+/// through the clipboard), and the most segments a preedit has.
+pub const MAX_INPUT_TEXT: usize = 4_096;
+pub const MAX_PREEDIT_SEGMENTS: usize = 64;
 
 /// A coordinate or delta, which must be a real number.
 fn finite(v: f64) -> Result<f64, DecodeError> {

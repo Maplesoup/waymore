@@ -1265,5 +1265,10 @@ mod tests {
             assert!(matches!(HostMessage::decode(big.encode_to_vec().into()), Err(DecodeError::Invalid("frame size"))), "{width}x{height}");
         }
         assert!(ViewerMessage::decode(Bytes::new()).is_err(), "an empty message has no variant");
+        let typed = |n| {
+            let event = InputEvent::Text(common::TextEdit::commit(1, "a".repeat(n)));
+            ViewerMessage::decode(Bytes::from(ViewerMessage::Input(Input { seq: 1, window: 1, event }).encode())).is_ok()
+        };
+        assert!(typed(common::MAX_INPUT_TEXT) && !typed(common::MAX_INPUT_TEXT + 1), "input text has a limit");
     }
 }

@@ -539,6 +539,31 @@ mod tests {
     }
 
     #[test]
+    fn the_row_cache_keeps_a_few_screens_either_side() {
+        const W: usize = 2;
+        const H: u32 = 10;
+        let doc_row = |r: i64| -> Vec<u8> { (0..W * 4).map(|i| (r * 31 + i as i64).rem_euclid(251) as u8).collect() };
+        let picture = |top: i64| -> Vec<u8> { (0..H as i64).flat_map(|y| doc_row(top + y)).collect() };
+        let mut cache = RowCache::default();
+        let mut top = 0i64;
+        let mut current = picture(top);
+        // Scroll a long document down, 4 rows a frame, 500 frames.
+        for _ in 0..500 {
+            let zones = [Zone { first: 0, last: H - 5, shift: 4 }, Zone { first: H - 4, last: H - 1, shift: 0 }];
+            cache.before_delta(&current, W * 4, H, &zones, &[RowRun { first: H - 4, last: H - 1 }]);
+            top += 4;
+            current = picture(top);
+            cache.after_delta(&current);
+        }
+        // Rows above and below the region, up to SCREENS screens each side.
+        let len = i64::from(H);
+        assert!(cache.rows.len() as i64 <= 2 * RowCache::SCREENS * len, "{} rows kept", cache.rows.len());
+        assert!(cache.rows.len() as i64 >= RowCache::SCREENS * len - 4, "the screens above are kept");
+        assert!(cache.spare.len() <= 64);
+        assert_eq!(cache.mismatched, 0);
+    }
+
+    #[test]
     fn a_host_that_confirms_nothing_stops_predictions_at_the_limit() {
         let mut p = TextPredictor::default();
         p.caret(caret(0.0, 0), &CaretCells);

@@ -179,15 +179,15 @@ impl Assembler {
         let p = self.partial.entry(s.seq).or_insert_with(|| {
             *bytes += k * size;
             Partial {
-            len: s.len as usize,
-            k,
-            r,
-            size,
-            last_seen: now,
-            sources: vec![0; k * size],
-            present: vec![false; k],
-            have: 0,
-            repairs: Vec::new(),
+                len: s.len as usize,
+                k,
+                r,
+                size,
+                last_seen: now,
+                sources: vec![0; k * size],
+                present: vec![false; k],
+                have: 0,
+                repairs: Vec::new(),
             }
         });
         if (p.k, p.r, p.size, p.len) != (k, r, size, s.len as usize) {

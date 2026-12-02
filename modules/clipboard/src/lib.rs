@@ -294,7 +294,13 @@ mod tests {
         // the next offer), offer another, and so on, never answering.
         for i in 0..10u32 {
             let mime = format!("x/{i}");
-            c.offer(Party::App(1), Offer { selection: Selection::Clipboard, types: vec![mime.clone()], sensitive: false }, &[1, 2], None, &mut out);
+            c.offer(
+                Party::App(1),
+                Offer { selection: Selection::Clipboard, types: vec![mime.clone()], sensitive: false },
+                &[1, 2],
+                None,
+                &mut out,
+            );
             c.read(Party::App(2), i, Selection::Clipboard, mime, &mut out);
         }
         assert!(c.fetches.len() <= 3, "{} fetches", c.fetches.len());

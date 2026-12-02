@@ -555,7 +555,11 @@ mod tests {
         let label = A11yNode { id: 2, role: "Label".into(), ..Default::default() };
         t.apply(&update(vec![window, label], &[], 1, 0, true)).unwrap();
         let grow = A11yUpdate {
-            nodes: vec![A11yNodeChange { id: 2, set: vec![A11yProperty::ValueSplice { start: 0, delete: 0, insert: "x".repeat(100) }], cleared: vec![] }],
+            nodes: vec![A11yNodeChange {
+                id: 2,
+                set: vec![A11yProperty::ValueSplice { start: 0, delete: 0, insert: "x".repeat(100) }],
+                cleared: vec![],
+            }],
             root: 1,
             ..Default::default()
         };

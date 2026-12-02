@@ -466,6 +466,36 @@ mod tests {
     }
 
     #[test]
+    fn one_frame_stores_at_most_max_stores_tiles() {
+        // 2048x1024: 512 tiles of 64 px, each made unique by its position.
+        let (w, h) = (2048u32, 1024u32);
+        let tiled = |salt: u8| {
+            Pixels::update(
+                None,
+                w,
+                h,
+                |_, _| true,
+                |y, row| {
+                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let tile = (y / 64) * 32 + x / 64;
+                        px.copy_from_slice(&[tile as u8, (tile >> 8) as u8, salt, (x + y) as u8 & 1]);
+                    }
+                },
+            )
+        };
+        let mut enc = WindowEncoder::default();
+        let mut index = TileIndex::new(2048);
+        let path = PathNow::default();
+        enc.encode_for(&tiled(0), &mut Uncompressed, &pw_frame::NoVideo, CodecMode::Lossless, &path, 0, Some(&mut index));
+        let Update::Delta(d) =
+            enc.encode_for(&tiled(1), &mut Uncompressed, &pw_frame::NoVideo, CodecMode::Lossless, &path, 1, Some(&mut index))
+        else {
+            panic!("not a delta")
+        };
+        assert_eq!(d.store.len(), MAX_STORES, "every tile is new and worth keeping; only MAX_STORES are asked for");
+    }
+
+    #[test]
     fn keyframe_first_then_deltas_then_keyframe_on_resize() {
         let mut enc = WindowEncoder::default();
         let rows: Vec<u8> = (0..40).collect();

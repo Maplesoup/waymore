@@ -688,7 +688,8 @@ mod tests {
         assert!(decodes(hello(MAX_NAME)) && !decodes(hello(MAX_NAME + 1)));
         let title = |n| AppMessage::SetTitle { window: 1, title: "t".repeat(n) };
         assert!(decodes(title(MAX_TITLE)) && !decodes(title(MAX_TITLE + 1)));
-        let offer = |n| AppMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into(); n], sensitive: false };
+        let offer =
+            |n| AppMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into(); n], sensitive: false };
         assert!(decodes(offer(MAX_CLIPBOARD_TYPES)) && !decodes(offer(MAX_CLIPBOARD_TYPES + 1)));
         let read = |n| AppMessage::ClipboardRead { request: 1, selection: Selection::Clipboard, mime: "m".repeat(n) };
         assert!(decodes(read(MAX_NAME)) && !decodes(read(MAX_NAME + 1)));

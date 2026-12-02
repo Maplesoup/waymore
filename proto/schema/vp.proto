@@ -7,7 +7,8 @@
 //
 // Limits (decision 31). A message past one is a protocol error:
 // - names (viewer, MIME types, stream names, fonts): 256 bytes; window
-//   titles: 4096 bytes; MIME types per clipboard offer: 64;
+//   titles: 4096 bytes; MIME types per clipboard offer: 64; text in one
+//   input-method edit: 4096 bytes, and 64 preedit segments;
 // - frames: 1 to 16384 pixels a side; frames sent as datagrams at most
 //   256 KiB, cut into symbols the smallest even size that holds them, with
 //   at most as many repair symbols as source symbols (at least one), and

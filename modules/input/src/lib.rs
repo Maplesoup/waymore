@@ -179,6 +179,17 @@ mod tests {
     }
 
     #[test]
+    fn the_log_keeps_its_last_entries() {
+        let mut log = InputLog::default();
+        for i in 1..=(LOG_LEN as u64 + 10) {
+            log.record(i * 2, i);
+        }
+        assert_eq!(log.entries.len(), LOG_LEN);
+        assert_eq!(log.seq_at(20), 0, "forgotten: older than the log");
+        assert_eq!(log.seq_at(2 * (LOG_LEN as u64 + 10)), LOG_LEN as u64 + 10);
+    }
+
+    #[test]
     fn the_log_finds_the_last_event_a_picture_reflects() {
         let mut log = InputLog::default();
         assert_eq!(log.seq_at(5), 0);

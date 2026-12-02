@@ -1596,6 +1596,22 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_pool_tracks_and_keeps_at_most_its_limits() {
+        let mut pictures = Pictures::default();
+        // A presenter holding every picture: only the last few are tracked.
+        let held: Vec<Arc<Vec<u8>>> = (0..MAX_RETIRED + 4).map(|i| Arc::new(vec![i as u8; 4])).collect();
+        for p in &held {
+            pictures.retire(p.clone());
+        }
+        assert_eq!(pictures.retired.len(), MAX_RETIRED);
+        drop(held);
+        // All let go: at most MAX_SPARES are kept, one handed out.
+        let buf = pictures.reuse(None);
+        assert_eq!((buf.len(), pictures.spares.len()), (4, MAX_SPARES - 1));
+        assert!(pictures.retired.is_empty());
+    }
+
+    #[test]
     fn a_host_past_the_viewers_limits_is_an_error() {
         let limits = ViewerLimits { windows: 2, streams: 1, early_windows: 1, early_frames: 2 };
         let mut v = Viewer::new(Uncompressed).with_limits(limits);
@@ -1607,13 +1623,15 @@ mod tests {
         v.handle(HostMessage::WindowRemoved { window: 2 }).unwrap();
         v.handle(add(3)).expect("room again");
 
-        let start = |stream| vp::AudioStart { stream, window: 0, rate: 48_000, channels: 2, codec: vp::AudioCodec::Opus, name: String::new() };
+        let start =
+            |stream| vp::AudioStart { stream, window: 0, rate: 48_000, channels: 2, codec: vp::AudioCodec::Opus, name: String::new() };
         v.handle(HostMessage::AudioStart(start(1))).unwrap();
         assert!(matches!(v.handle(HostMessage::AudioStart(start(2))), Err(ViewerError::Limit { what: "audio streams", .. })));
 
         // Frames ahead of their window: one window's worth, two frames each.
         let key = || Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[0; 8]) };
-        let early = |window, seq| HostMessage::Frame(vp::Frame { window, seq, width: 1, height: 2, scale: 1.0, update: key(), ..frame_fields() });
+        let early =
+            |window, seq| HostMessage::Frame(vp::Frame { window, seq, width: 1, height: 2, scale: 1.0, update: key(), ..frame_fields() });
         v.handle(early(10, 1)).unwrap();
         v.handle(early(10, 2)).unwrap();
         assert_eq!(v.handle(early(10, 3)), Err(ViewerError::TooEarly(10)));
@@ -1621,7 +1639,9 @@ mod tests {
     }
 
     fn frame_fields() -> vp::Frame {
-        let HostMessage::Frame(f) = frame(1, Update::Keyframe { compression: Compression::None, pixels: Bytes::new() }) else { unreachable!() };
+        let HostMessage::Frame(f) = frame(1, Update::Keyframe { compression: Compression::None, pixels: Bytes::new() }) else {
+            unreachable!()
+        };
         f
     }
 

@@ -545,6 +545,18 @@ mod v0 {
     }
 
     #[test]
+    fn recent_input_keeps_its_last_entries() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        for seq in 1..=(crate::v0::RECENT_INPUTS as u64 + 50) {
+            input(&mut s, V1, seq, seq * 1_000);
+        }
+        assert_eq!(s.recent_input.len(), crate::v0::RECENT_INPUTS);
+        assert_eq!(s.recent_input.back().map(|r| r.0), Some(crate::v0::RECENT_INPUTS as u64 + 50), "the newest kept");
+    }
+
+    #[test]
     fn menus_and_tokens_have_limits_per_window_and_per_app() {
         let limits = Limits { menus_per_window: 2, tokens_per_app: 2, ..Limits::default() };
         let mut s = session().with_token_seed(7).with_limits(limits);
@@ -563,7 +575,10 @@ mod v0 {
         input(&mut s, V1, 1, 1_000_000);
         let mut tokens = Vec::new();
         for request in 1..=3 {
-            let out = s.handle_at(Event::FromApp(APP, AppMessage::RequestActivationToken { request, input_serial: 1 }), 1_000_000 + u64::from(request));
+            let out = s.handle_at(
+                Event::FromApp(APP, AppMessage::RequestActivationToken { request, input_serial: 1 }),
+                1_000_000 + u64::from(request),
+            );
             let [ap::HostMessage::ActivationToken { token: Some(t), .. }] = to_app(&out)[..] else { panic!("{out:?}") };
             tokens.push(t.clone());
         }
