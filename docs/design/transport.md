@@ -4,7 +4,7 @@
 
 ## Shape
 
-- **Congestion control.** BBR, with the spike's patched quinn-proto (`patches/quinn-proto`, docs/upstream.md): it skips ProbeRTT when restarting from idle. Under random loss quinn's default NewReno shrank towards its minimum window and starved audio datagrams; with BBR, audio packets at 2% loss and 150 ms arrive at most 77 ms after their timestamp (168 ms before) with no restarts. UDP sockets ask for 4 MB buffers.
+- **Congestion control.** BBR, with the spike's patched quinn-proto (now our fork, docs/upstream.md): it skips ProbeRTT when restarting from idle. Under random loss quinn's default NewReno shrank towards its minimum window and starved audio datagrams; with BBR, audio packets at 2% loss and 150 ms arrive at most 77 ms after their timestamp (168 ms before) with no restarts. UDP sockets ask for 4 MB buffers.
 - **Input fast path.** Input goes on the control stream and also as datagrams, at 0, 8 and 24 ms (`ViewerDatagram`). The session's reorder buffer applies each event once. The host forwards datagram input only after the viewer's Hello, which datagrams can overtake.
 - **Frames as datagrams** (`modules/transport`, pure and sans-IO; schema `FrameSymbol`, `TransportFeedback`).
   - **Sending.** Frames up to 256 KB are cut into k source symbols plus r repair symbols, Reed-Solomon (Leopard, GF(2^16)). r is sized so that, at the measured loss, a frame needs a resend at most once in 1,000 (keyframes once in 10,000). Repairs follow their sources by 4 ms.

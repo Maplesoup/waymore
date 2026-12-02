@@ -1,6 +1,6 @@
-# post-wayland
+# waymore
 
-Working name for a persistent, reattachable GUI session system written in Rust: tmux/Rex for graphical apps, with a staged path to a Linux desktop that has no Wayland in its core.
+Waymore (a working name; the code and crates still say post-wayland and `pw-`) is a persistent, reattachable GUI session system written in Rust: tmux/Rex for graphical apps, with a staged path to a Linux desktop that has no Wayland in its core.
 
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`

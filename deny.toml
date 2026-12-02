@@ -37,3 +37,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Our forks (Cargo.toml's [patch.crates-io]), pinned to commits there.
+allow-git = ["https://github.com/Maplesoup/smithay", "https://github.com/Maplesoup/quinn"]

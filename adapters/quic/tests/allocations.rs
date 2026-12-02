@@ -114,7 +114,7 @@ fn datagrams_through_quinn() {
         let per = n as f64 / (batches * 32) as f64;
         println!("quinn: {per:.2} allocations, {:.0} bytes per datagram sent and received", b as f64 / (batches * 32) as f64);
         // Received datagrams are copied into reused chunks, and sent packets
-        // tracked in a ring (patches/quinn, patches/quinn-proto): was 0.45.
+        // tracked in a ring (our quinn fork, docs/upstream.md): was 0.45.
         assert!(per < 0.02, "{per} allocations per datagram");
     });
 }
