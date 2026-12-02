@@ -591,6 +591,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         self.early.clear();
         self.streams.clear();
         (self.max_announced, self.listening, self.welcomed) = (0, false, false);
+        // A new connection's input is numbered from 1 again.
+        self.last_input = 0;
     }
 
     pub fn window(&self, id: WindowId) -> Option<&RemoteWindow> {
@@ -1549,5 +1551,18 @@ mod tests {
         let a = v.input(1, InputEvent::PointerLeave);
         let b = v.input(2, InputEvent::Text(pw_proto::common::TextEdit::commit(0, "x")));
         assert!(matches!((a, b), (ViewerMessage::Input(a), ViewerMessage::Input(b)) if (a.seq, b.seq) == (1, 2)));
+    }
+
+    #[test]
+    fn input_numbering_starts_again_on_each_connection() {
+        // The host numbers each connection's input from 1, so a viewer
+        // that kept counting would have its input held for a gap that
+        // never fills.
+        let mut v = welcomed();
+        for _ in 0..5 {
+            v.input(1, InputEvent::PointerLeave);
+        }
+        v.reattaching();
+        assert!(matches!(v.input(1, InputEvent::PointerLeave), ViewerMessage::Input(i) if i.seq == 1));
     }
 }

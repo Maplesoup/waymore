@@ -12,7 +12,7 @@ cargo build --release --locked -p pw-testkit --example perf
 runs=${PW_PERF_RUNS:-3}
 out=$(mktemp)
 for _ in $(seq "$runs"); do
-    target/release/examples/perf
+    scripts/capped.sh "${PW_PERF_MEMORY:-4G}" target/release/examples/perf
 done | awk '{ if (!($1 in best) || $3 < best[$1]) best[$1] = $3 } END { for (m in best) printf "%s %.2f\n", m, best[m] }' | sort > "$out"
 
 if [ "${1:-}" = --update ]; then

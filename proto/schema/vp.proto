@@ -246,8 +246,11 @@ message Hello {
   TileCache tile_cache = 3;
 }
 
-// Numbered by the viewer from 1 in the order events happened. The host
-// applies each exactly once, in order, whatever order they arrive in.
+// Numbered by the viewer from 1 on each connection, in the order events
+// happened, with no gaps. The host applies each exactly once, in order,
+// whatever order they arrive in. Events copied as datagrams may run ahead
+// of the stream; a copy more than the host's reorder window ahead of the
+// next expected number is dropped (its stream copy comes in order).
 message Input {
   uint64 seq = 1;
   uint64 window = 2;

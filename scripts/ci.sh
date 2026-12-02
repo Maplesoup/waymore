@@ -32,13 +32,17 @@ fi
 # same bodies run on stable in testkit/tests/fuzz_smoke.rs above.
 if cargo +nightly fuzz --version >/dev/null 2>&1; then
     for target in messages deframer a11y frames; do
-        (cd fuzz && cargo +nightly fuzz run "$target" -- -max_total_time="${PW_FUZZ_SECONDS:-30}")
+        (cd fuzz && ../scripts/capped.sh "${PW_FUZZ_MEMORY:-4G}" \
+            cargo +nightly fuzz run "$target" -- -max_total_time="${PW_FUZZ_SECONDS:-30}" -rss_limit_mb=2048)
     done
 else
     echo "ci: no nightly cargo-fuzz, skipping fuzzing runs (the smoke test ran the targets on stable)" >&2
 fi
 if cargo kani --version >/dev/null 2>&1; then
-    cargo kani -p pw-input
+    # Proofs run capped (memory and time): a harness CBMC can't handle
+    # small should fail here, not take the machine. Keep harnesses small
+    # (the "bounded state" rule in docs/plan.md, "Code structure").
+    timeout "${PW_KANI_SECONDS:-600}" scripts/capped.sh "${PW_KANI_MEMORY:-6G}" cargo kani -p pw-input
 else
     echo "ci: Kani isn't installed, skipping proofs (cargo install --locked kani-verifier && cargo kani setup)" >&2
 fi

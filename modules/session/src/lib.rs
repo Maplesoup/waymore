@@ -544,8 +544,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.route_audio(out);
                 }
                 let Some(state) = self.viewers.get_mut(&viewer) else { return };
-                for (_, input) in state.input.push(input.seq, input) {
-                    let Some(window) = self.windows.get(input.window) else { continue };
+                // A copy too far ahead is dropped (Pushed::TooFarAhead): its
+                // stream copy comes in order.
+                state.input.push(input.seq, input, |_, input| {
+                    let Some(window) = self.windows.get(input.window) else { return };
                     self.last_serial += 1;
                     state.log.record(self.last_serial, input.seq);
                     if self.recent_input.len() == v0::RECENT_INPUTS {
@@ -554,7 +556,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.recent_input.push_back((self.last_serial, viewer, self.now));
                     let msg = ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event };
                     out.push(Effect::ToApp(window.app, msg));
-                }
+                });
             }
             vp::ViewerMessage::FrameAck { window, seq } => {
                 let Some(vw) = state.windows.get_mut(&window) else { return };
