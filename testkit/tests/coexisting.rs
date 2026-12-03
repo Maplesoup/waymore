@@ -580,3 +580,52 @@ fn x11_apps_get_windows_of_their_own() {
     };
     finish(outcome, &dir, &["bridge-app.log"]);
 }
+
+#[test]
+fn killing_a_bridge_takes_only_its_windows() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwk");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    // A native app beside the bridge's.
+    let mut native = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Native").unwrap();
+    let window = native.create_window("Native", 4, 4).unwrap();
+    native.commit(window, 4, 4, 1.0, &[7; 64], &[], 0).unwrap();
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--x11", "off", "--wayland-socket", "k-0", "--"]);
+    cmd.arg("python3").arg(root().join("testkit/apps/gpu.py"));
+    cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
+    let mut bridge = Some(spawn(cmd, &dir.join("bridge-app.log")));
+    // Both windows; then the bridge dies without a word (SIGKILL): its window goes, the native one stays.
+    let (mut both, mut killed, mut after) = (false, false, false);
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, _, _| {
+        let ids: Vec<&str> = viewer.windows().map(|w| w.app_id.as_str()).collect();
+        let (gtk, native) = (ids.contains(&"org.waymore.GpuTest"), ids.contains(&"org.waymore.Native"));
+        if !both && gtk && native {
+            both = true;
+            if let Some(mut b) = bridge.take() {
+                let _ = b.0.kill();
+                let _ = b.0.wait();
+                killed = true;
+            }
+        }
+        after = killed && native && !gtk;
+        after
+    }));
+    // The host still takes the native app's pictures.
+    let still =
+        native.commit(window, 4, 4, 1.0, &[9; 64], &[], 0).is_ok() && !matches!(native.poll_event(), Some(pw_libap::Event::Disconnected));
+    let outcome = match outcome {
+        Err(e) => Err(e),
+        Ok(_) if !both => Err("the two windows didn't both show".into()),
+        Ok(_) if !after => Err("the bridge's window stayed, or the native one went".into()),
+        Ok(_) if !still => Err("the native app lost the host".into()),
+        Ok(_) => Ok(()),
+    };
+    finish(outcome, &dir, &["bridge-app.log"]);
+}

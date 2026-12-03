@@ -32,3 +32,17 @@ Not yet:
 - **Scripted input** (`ScriptedInput`) needs the input-injection capability, which waits for the permission broker.
 - **Minting activation tokens** from hostctl (decision 28).
 - **Device identity.** Anyone holding the certificate can connect as a control client until devices are paired.
+
+## Chaos (2026-12-03)
+
+Stage 2's chaos tests, through the real adapters: a libap app on the Unix socket, the session on its shell, and viewers over QUIC through a UDP proxy that can drop everything or give the viewer a new address (`testkit/tests/chaos.rs`). In each case the app must survive, never seeing the host go away, and a viewer must end up with the app's latest picture and working input.
+
+| Case | What happens | Result |
+| --- | --- | --- |
+| The network drops for 5 s, with a click sent into the outage | QUIC rides it out (idle timeout 10 s, keepalives every 2 s). The click lands when the network returns, and the app's answer reaches the same connection. | passes |
+| The network drops for 12 s (CI) or 60 s (by hand, `--ignored`) | The connection times out on both sides. The viewer attaches again, gets the window and its latest picture, and input works. The app never notices. | passes; 1 hour is the same path |
+| The viewer's address changes three times (a NAT rebinding, or Wi-Fi to mobile, as the host sees it) | QUIC migrates the connection. Input and pictures carry on with no reconnect. | passes |
+| A viewer dies mid-frame (it clicks, then the network to it goes silent; no close reaches the host) | Another viewer attaches straight away, while the host still holds the dead one's connection. It gets the latest picture, and its input is answered within 5 s. The dead viewer holds nothing up. | passes |
+| A bridge is killed (SIGKILL) beside a native app (`coexisting.rs`) | The host removes the bridge's windows, and the native app keeps its window and keeps committing. Wayland apps die with their compositor; a restarted bridge can't adopt them. | passes |
+
+Repeated three times in a row without a failure. Still to do from the chaos list: the viewer's own process killed mid-frame (the proxy stands in for it), an IP change while frames are in flight at volume, and a 72-hour soak.
