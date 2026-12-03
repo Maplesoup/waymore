@@ -6,9 +6,9 @@ cd "$(dirname "$0")/.."
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-# The bridge, viewer and hostctl binaries first: the golden-image,
-# coexisting and hostctl tests drive them (a stale one speaks an older protocol draft).
-cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl
+# The binaries the end-to-end tests drive, first (golden images,
+# coexisting, hostctl, devices, remote) (a stale one speaks an older protocol draft).
+cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs: their headers compile as C11 and C++17 with every warning an

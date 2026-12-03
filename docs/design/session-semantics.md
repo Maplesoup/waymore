@@ -144,3 +144,17 @@ Checked:
 - **Conformance case:** pending, granted, remembered, revoked.
 - **Contract test** for the host store, the fake and the file adapter.
 - **End to end with the real hostctl:** an app asks, `permissions` shows it waiting with its reason, `grant` answers it, and an unknown capability is refused.
+
+## One-command remote: `hostrun --ssh` (2026-12-03)
+
+`hostrun --ssh me@box -- foot` runs foot on box's host and attaches a viewer here.
+
+1. **SSH runs hostrun on box** (`--remote-hostrun`, default `hostrun` on its PATH). That half starts box's host if it isn't running, listening on the network (`--remote-port`, default 4433), along with the bridge. It starts the app detached, so it outlives the SSH session. It prints one line back with the host's port, its certificate and its local proof.
+2. **This half** keeps the certificate and proof in `$XDG_RUNTIME_DIR/post-wayland/remote/` (private) and starts the viewer with `--connect box:port --cert … --proof-file …`.
+3. **No pairing step.** SSH has already authenticated you as box's user, the same trust the local proof stands for. So the viewer's device pairs itself there as control, and QUIC carries the session from then on.
+
+The host now writes where it listens (`host-listen`, beside its certificate). If box's host is already running but only listens on loopback, hostrun says so and how to restart it, rather than exposing it.
+
+Checked (`testkit/tests/remote.rs`): a stand-in `ssh` runs the other half locally, with its own runtime and state directories. The real hostrun starts a host on a free port, a bridge and a GTK app there. A device with its own certificate attaches with what came back, is paired there by the proof (it appears in that host's devices file), and sees the app's colour. Nothing is left running afterwards.
+
+Not checked: real SSH to another machine (no sshd here), and NAT. The host must be reachable on its UDP port, since SSH doesn't carry the QUIC session.

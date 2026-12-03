@@ -19,6 +19,16 @@
 //! command runs on that display:
 //!
 //!     hostrun --x11-desktop -- startxfce4
+//!
+//! With `--ssh [user@]box`, the app runs on another machine's host and a
+//! viewer here attaches to it: SSH runs hostrun there (which starts that
+//! host listening on the network if it isn't running, and the bridge, and
+//! the app, detached), and brings back the host's port, certificate and
+//! local proof; the viewer then connects over QUIC with them. SSH has
+//! authenticated you as that machine's user, so the proof pairs this device
+//! there as control: no pairing step.
+//!
+//!     hostrun --ssh me@box -- foot
 
 use std::{
     ffi::OsString,
@@ -53,6 +63,25 @@ struct Args {
     /// The X screen's size, in pixels.
     #[arg(long, default_value = "1920x1080", requires = "x11_desktop")]
     x11_size: String,
+    /// Run the app on another machine's host (`[user@]host`, as ssh takes it)
+    /// and attach a viewer here.
+    #[arg(long)]
+    ssh: Option<String>,
+    /// The ssh program, and hostrun on the other machine.
+    #[arg(long, default_value = "ssh")]
+    ssh_program: String,
+    #[arg(long, default_value = "hostrun")]
+    remote_hostrun: String,
+    /// The port a host started on the other machine listens on for viewers.
+    #[arg(long, default_value_t = 4433)]
+    remote_port: u16,
+    /// With --ssh: print where the host is (address, certificate and proof
+    /// files) instead of starting a viewer.
+    #[arg(long)]
+    print_endpoint: bool,
+    /// The other machine's half of --ssh (run by it, over SSH).
+    #[arg(long, hide = true)]
+    serve_ssh: bool,
     /// The app and its arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<OsString>,
@@ -61,16 +90,29 @@ struct Args {
 /// How long a started host or bridge has to come up.
 const READY: Duration = Duration::from_secs(10);
 
+/// The line the other machine's half prints: port, certificate and proof (hex).
+const ENDPOINT: &str = "waymore-endpoint";
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR isn't set")?);
     let state = runtime.join("post-wayland");
     std::fs::create_dir_all(&state).with_context(|| format!("making {}", state.display()))?;
+    if let Some(target) = &args.ssh {
+        return over_ssh(&args, target, &state);
+    }
 
     let host_socket = std::env::var_os("POST_WAYLAND_SOCKET").map_or_else(|| state.join("host.sock"), PathBuf::from);
     if !answers(&host_socket) {
-        start("pw-host", &[], &state)?;
+        // Over SSH, the host must be reachable from the network.
+        let listen: Vec<OsString> =
+            if args.serve_ssh { vec!["--listen".into(), format!("0.0.0.0:{}", args.remote_port).into()] } else { Vec::new() };
+        let _ = std::fs::remove_file(state.join("host-listen"));
+        start("pw-host", &listen, &state)?;
         wait_for(&host_socket, "the host")?;
+    }
+    if args.serve_ssh {
+        print_endpoint(&state)?;
     }
     let wayland = runtime.join(&args.wayland_socket);
     let started_bridge = !answers(&wayland);
@@ -85,30 +127,112 @@ fn main() -> Result<()> {
         start("pw-bridge-wayland", &bridge, &state)?;
         wait_for(&wayland, "the Wayland bridge")?;
     }
-    if !args.no_viewer && !viewer_running(&state.join("viewer.lock")) {
+    if !args.no_viewer && !args.serve_ssh && !viewer_running(&state.join("viewer.lock")) {
         start("pw-viewer", &[], &state)?;
     }
 
     let (program, rest) = args.command.split_first().context("no command")?;
+    let mut app = Command::new(program);
+    app.args(rest);
     if args.x11_desktop {
         let display = free_display(Path::new("/tmp/.X11-unix"), Path::new("/tmp")).context("no free X display")?;
         let xwayland = [format!(":{display}"), "-geometry".into(), args.x11_size.clone(), "-noreset".into()].map(OsString::from);
         start_with("Xwayland", &xwayland, &state, &[("WAYLAND_DISPLAY", args.wayland_socket.as_str())])?;
         wait_for(&Path::new("/tmp/.X11-unix").join(format!("X{display}")), "Xwayland")?;
         // Inside the X desktop, apps use X (and its window manager).
-        let error = Command::new(program).args(rest).env("DISPLAY", format!(":{display}")).env_remove("WAYLAND_DISPLAY").exec();
-        bail!("running {}: {error}", program.to_string_lossy());
+        app.env("DISPLAY", format!(":{display}")).env_remove("WAYLAND_DISPLAY");
+    } else {
+        // X11 apps go to the bridge's Xwayland; without one they'd bypass the
+        // host, so without DISPLAY they fail visibly instead.
+        app.env("WAYLAND_DISPLAY", &args.wayland_socket);
+        match bridge_x11_display(&runtime.join(format!("{}.x11", args.wayland_socket)), started_bridge) {
+            Some(display) => app.env("DISPLAY", display),
+            None => app.env_remove("DISPLAY"),
+        };
     }
-    // X11 apps go to the bridge's Xwayland; without one they'd bypass the
-    // host, so without DISPLAY they fail visibly instead.
-    let mut app = Command::new(program);
-    app.args(rest).env("WAYLAND_DISPLAY", &args.wayland_socket);
-    match bridge_x11_display(&runtime.join(format!("{}.x11", args.wayland_socket)), started_bridge) {
-        Some(display) => app.env("DISPLAY", display),
-        None => app.env_remove("DISPLAY"),
-    };
+    if args.serve_ssh {
+        // Detached, so it outlives the SSH session that started it.
+        let log = File::create(state.join("app.log"))?;
+        let child = app.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).process_group(0).spawn()?;
+        eprintln!("hostrun: {} runs there (pid {})", program.to_string_lossy(), child.id());
+        return Ok(());
+    }
     let error = app.exec();
     bail!("running {}: {error}", program.to_string_lossy())
+}
+
+/// The other machine's half of --ssh: where its host listens (it must be
+/// reachable: not loopback), its certificate and its local proof, on one line.
+fn print_endpoint(state: &Path) -> Result<()> {
+    let start = Instant::now();
+    let listen = loop {
+        if let Some(addr) =
+            std::fs::read_to_string(state.join("host-listen")).ok().and_then(|a| a.trim().parse::<std::net::SocketAddr>().ok())
+        {
+            break addr;
+        }
+        if start.elapsed() > READY {
+            bail!("the host here didn't say where it listens (an older host?)");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if listen.ip().is_loopback() {
+        bail!("the host here only listens on {listen}: restart it with --listen 0.0.0.0:{}", listen.port());
+    }
+    let cert = std::fs::read(state.join("host-cert.der")).context("the host's certificate")?;
+    let proof = std::fs::read(state.join("local-proof")).context("the host's local proof (is it checking devices?)")?;
+    println!("{ENDPOINT} {} {} {}", listen.port(), hex(&cert), hex(&proof));
+    use std::io::Write;
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+/// This machine's half of --ssh: run hostrun there, keep what it says,
+/// and attach a viewer (or print where).
+fn over_ssh(args: &Args, target: &str, state: &Path) -> Result<()> {
+    let mut remote = Command::new(&args.ssh_program);
+    remote.arg(target).arg("--").arg(&args.remote_hostrun).arg("--serve-ssh");
+    remote.args(["--wayland-socket", &args.wayland_socket, "--remote-port", &args.remote_port.to_string()]);
+    if args.x11_desktop {
+        remote.args(["--x11-desktop", "--x11-size", &args.x11_size]);
+    }
+    remote.arg("--").args(&args.command);
+    let out = remote.stdin(Stdio::null()).stderr(Stdio::inherit()).output().with_context(|| format!("running {}", args.ssh_program))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = text.lines().find(|l| l.starts_with(ENDPOINT)) else {
+        bail!("{target} didn't say where its host is (exit {}); is hostrun installed there?", out.status);
+    };
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [_, port, cert, proof] = fields[..] else { bail!("{target} said something unexpected: {line}") };
+    let (port, cert, proof) = (port.parse::<u16>()?, unhex(cert).context("its certificate")?, unhex(proof).context("its proof")?);
+    let host = target.rsplit('@').next().unwrap_or(target);
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))?.next().with_context(|| format!("no address for {host}"))?;
+    let dir = state.join("remote");
+    std::fs::create_dir_all(&dir)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let (cert_path, proof_path) = (dir.join(format!("{host}.der")), dir.join(format!("{host}.proof")));
+    std::fs::write(&cert_path, cert)?;
+    std::fs::write(&proof_path, proof)?;
+    std::fs::set_permissions(&proof_path, std::fs::Permissions::from_mode(0o600))?;
+    if args.print_endpoint || args.no_viewer {
+        println!("{addr} {} {}", cert_path.display(), proof_path.display());
+        return Ok(());
+    }
+    let mut viewer = Command::new(find("pw-viewer"));
+    viewer.arg("--connect").arg(addr.to_string()).arg("--cert").arg(&cert_path).arg("--proof-file").arg(&proof_path);
+    viewer.args(["--name", host]);
+    let error = viewer.exec();
+    bail!("running the viewer: {error}")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    s.len().is_multiple_of(2).then_some(())?;
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
 /// The bridge's X11 display (`:N`), which it writes beside its Wayland

@@ -28,6 +28,10 @@ struct Args {
     /// controls the session (needed once, from another machine).
     #[arg(long)]
     pair: Option<String>,
+    /// The host's local proof [default: $XDG_RUNTIME_DIR/post-wayland/local-proof]
+    /// (hostrun --ssh brings a remote host's over SSH).
+    #[arg(long)]
+    proof_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -60,7 +64,12 @@ fn main() -> anyhow::Result<()> {
     // proof if it runs here as this user.
     let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
     let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
-    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
+    let proof = args
+        .proof_file
+        .clone()
+        .or_else(pw_quic::device::default_local_proof_path)
+        .map(|p| pw_quic::device::read_local_proof(&p))
+        .unwrap_or_default();
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     if args.audio == Audio::Always {
         ui_tx.send(pw_viewer_sdk::UiEvent::AudioPreference { always: true })?;

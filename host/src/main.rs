@@ -98,6 +98,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let viewers = pw_quic::server::listen(args.listen, &cert, sink, options).context("listening for viewers")?;
     tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), "host ready");
+    // Where viewers reach it, beside the certificate, for launchers (hostrun --ssh).
+    if let Some(dir) = cert.parent() {
+        let _ = std::fs::write(dir.join("host-listen"), viewers.local_addr.to_string());
+    }
     tokio::spawn(accept_apps);
     tokio::spawn(viewers.accept);
     let mode = match args.codec.as_str() {
