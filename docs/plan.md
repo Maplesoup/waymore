@@ -447,6 +447,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: desktop mode (2026-12-03).** `pw-viewer --desktop` shows the whole session in one full-screen window laid out by the session layout (a pure scene in the viewer SDK; a composing presenter and an input translator over the existing backends), and is the layout's authority while you drive it, tiling new windows. Checked end to end on the stand-in desktop. Left: moving and resizing from the viewer, the keyboard grab, the canvas's accessibility, damage-limited composing. Details in `docs/design/session-semantics.md`.
 
+**Progress: a soak harness (2026-12-03).** `testkit/tests/soak.rs` (by hand): an app redrawing at 60 fps, a viewer attaching, typing and detaching again and again, memory sampled. Ten minutes and 150 attaches: the only growth is the tile cache filling to its bound and glibc's per-thread arenas (with one arena, flat after the first minute). The 72-hour run is for a dedicated runner. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

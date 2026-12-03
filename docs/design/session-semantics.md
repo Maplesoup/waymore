@@ -201,3 +201,25 @@ Not yet:
 - **Accessibility.** The canvas has no accessibility tree; screen readers want per-window mode for now.
 - **Speed.** Composing redraws the whole canvas on the CPU for every picture. Damage-limited composing comes next.
 - **On a real full-screen desktop:** not tried here, since that means taking over your screen.
+
+## The soak (2026-12-03)
+
+`testkit/tests/soak.rs` is an ignored test, run by hand. Everything runs in one process, through the real adapters:
+- **The app:** a libap app redraws a band of a 640×400 window on every frame callback (at most 60 a second) and answers each key.
+- **The host:** the session on its shell.
+- **The viewer:** over QUIC, it attaches, types a key every 100 ms, and detaches, again and again.
+
+The process's resident memory is sampled every 10 s. `PW_SOAK_SECS`, `PW_SOAK_ATTACHED_MS`, `PW_SOAK_DETACHED_MS` and `PW_SOAK_TILES` set the run.
+
+| Run (release) | Attaches | Resident memory |
+| --- | --- | --- |
+| 10 min, 3 s attached / 1 s detached | 150 | 30.7 MB at 4 s, 72 MB at 60 s, then 72.5 → 77.1 MB by 600 s, rising ever more slowly |
+| 3 min, 0.3 s / 0.1 s | 442 | 76.2 → 78.2 MB from 60 s to 180 s |
+| the same, tile cache off | 443 | 40.9 → 43.1 MB |
+| the same, tile cache off, `MALLOC_ARENA_MAX=1` | 442 | 32.9 → 33.4 → 33.5 MB: flat after the first minute |
+
+The viewer's tile cache fills towards its bound as new content arrives: 2048 slots of 16 KB, the 35 MB between the second and third runs. The rest of the creep is glibc spreading allocations from tokio's threads over per-thread arenas: with one arena, memory is flat. Neither grows without bound.
+
+Left:
+- **The plan's 72-hour soak** on a dedicated runner, with the host, bridge and viewer as separate processes and real apps.
+- **Whether the host should cap malloc arenas** (or use another allocator) to keep its memory lower and steadier.
