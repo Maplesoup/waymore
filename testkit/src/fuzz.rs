@@ -65,4 +65,42 @@ pub fn frames(data: &[u8]) {
 pub type Target = fn(&[u8]);
 
 /// Every target, by name.
-pub const TARGETS: &[(&str, Target)] = &[("messages", messages), ("deframer", deframer), ("a11y", a11y), ("frames", frames)];
+pub const TARGETS: &[(&str, Target)] =
+    &[("messages", messages), ("deframer", deframer), ("a11y", a11y), ("frames", frames), ("handshake", handshake)];
+
+/// The auth handshake (draft 14): a device (its key from the first bytes,
+/// or none) sends whatever the rest decodes to, first, to a session that
+/// admits only paired devices. Never a panic, and nothing is let in that
+/// didn't bring the local proof or the one pending pairing code.
+pub fn handshake(data: &[u8]) {
+    use pw_session::{Effect, Event, Identity, Role, Session, ViewerId};
+    const PROOF: [u8; 32] = [0x42; 32];
+    let mut identity = Identity::new(Vec::new(), [9; 32], PROOF);
+    let code = identity.new_code(Role::View, "", 0);
+    let mut session = Session::new(pw_frame::Uncompressed).with_identity(identity);
+    let viewer = ViewerId(1);
+    let (key, rest) = match data.split_first() {
+        Some((&flag, rest)) if flag % 2 == 1 && rest.len() >= 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&rest[..32]);
+            (Some(key), &rest[32..])
+        }
+        Some((_, rest)) => (None, rest),
+        None => (None, data),
+    };
+    session.handle(Event::ViewerConnected(viewer));
+    session.handle(Event::ViewerDevice { viewer, key });
+    let Ok(msg) = vp::ViewerMessage::decode(Bytes::copy_from_slice(rest)) else { return };
+    let credentials = match &msg {
+        vp::ViewerMessage::Hello { proof, code, .. } => Some((proof.clone(), code.clone())),
+        _ => None,
+    };
+    let out = session.handle(Event::FromViewer(viewer, msg));
+    let welcomed = out.iter().any(|e| matches!(e, Effect::ToViewer(v, vp::HostMessage::Welcome { .. }) if *v == viewer));
+    if welcomed {
+        let (proof, typed) = credentials.expect("only a Hello is welcomed");
+        let normal = |c: &str| c.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect::<String>();
+        assert!(key.is_some(), "a device with no certificate was let in");
+        assert!(proof == PROOF || normal(&typed) == normal(&code), "let in without the proof or the code");
+    }
+}

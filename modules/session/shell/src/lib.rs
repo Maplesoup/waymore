@@ -6,7 +6,7 @@ use pw_audio::AudioCodec;
 use pw_frame::{Compressor, VideoCodec};
 use pw_session::{
     Effect, Event, Session, SharedMemory,
-    ports::{AppPort, EventSink, ViewerPort},
+    ports::{AppPort, DeviceStore, EventSink, NoDeviceStore, ViewerPort},
 };
 use tokio::sync::mpsc;
 
@@ -27,12 +27,26 @@ pub fn channel() -> (Sink, mpsc::UnboundedReceiver<Event>) {
 }
 
 /// Runs until every sink is dropped. Needs tokio's multi-threaded runtime:
-/// encoding runs in place on this task's thread.
-pub async fn run<C, S, Au, Vc, A, V>(
+/// encoding runs in place on this task's thread. Pairings aren't kept.
+pub async fn run<C, S, Au, Vc, A, V>(session: Session<C, S, Au, Vc>, events: mpsc::UnboundedReceiver<Event>, apps: A, viewers: V)
+where
+    C: Compressor,
+    S: SharedMemory,
+    Au: AudioCodec,
+    Vc: VideoCodec,
+    A: AppPort,
+    V: ViewerPort,
+{
+    run_with_store(session, events, apps, viewers, NoDeviceStore).await
+}
+
+/// As [`run`], keeping paired devices in `store`.
+pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
     mut session: Session<C, S, Au, Vc>,
     mut events: mpsc::UnboundedReceiver<Event>,
     mut apps: A,
     mut viewers: V,
+    mut store: D,
 ) where
     C: Compressor,
     S: SharedMemory,
@@ -40,6 +54,7 @@ pub async fn run<C, S, Au, Vc, A, V>(
     Vc: VideoCodec,
     A: AppPort,
     V: ViewerPort,
+    D: DeviceStore,
 {
     // The session's clock: microseconds since the shell started.
     let epoch = tokio::time::Instant::now();
@@ -75,6 +90,7 @@ pub async fn run<C, S, Au, Vc, A, V>(
                     tracing::warn!(viewer = viewer.0, %reason, "closing viewer");
                     viewers.close(viewer, &reason);
                 }
+                Effect::StoreDevices(devices) => store.store(&devices),
             }
         }
     }

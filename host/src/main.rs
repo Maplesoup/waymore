@@ -42,6 +42,19 @@ struct Args {
     /// for comparison).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     gpu_buffers: String,
+    /// Admit only paired viewer devices (this user's own on this machine pair
+    /// themselves; others with a code from `hostctl pair`). Off: anyone with
+    /// the certificate, as before draft 14.
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    devices: String,
+}
+
+/// 32 bytes from the operating system's random source.
+fn random_bytes() -> anyhow::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut bytes = [0; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// A random value for activation tokens (std's per-process hasher keys,
@@ -60,6 +73,19 @@ async fn main() -> anyhow::Result<()> {
     let socket = args.socket.or_else(pw_ap_socket::default_socket_path).context("no socket path: pass --socket or set XDG_RUNTIME_DIR")?;
     let cert = args.cert.or_else(pw_quic::default_cert_path).context("no certificate path: pass --cert or set XDG_RUNTIME_DIR")?;
 
+    // Device identity first: the local proof must be in place before anything
+    // can connect (hostrun starts a viewer as soon as the app socket answers).
+    let identity = if args.devices == "on" {
+        let devices_path = pw_device_file::default_path().context("no place for paired devices: set HOME or XDG_STATE_HOME")?;
+        let proof = random_bytes()?;
+        let proof_path = pw_quic::device::default_local_proof_path().context("no XDG_RUNTIME_DIR for the local proof")?;
+        pw_quic::device::write_local_proof(&proof_path, &proof)?;
+        let identity = pw_session::Identity::new(pw_device_file::load(&devices_path), random_bytes()?, proof);
+        tracing::info!(paired = identity.devices().len(), devices = %devices_path.display(), "admitting paired devices");
+        Some((identity, pw_device_file::DeviceFile::new(devices_path)))
+    } else {
+        None
+    };
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")
         .with_context(|| format!("listening on {}", socket.display()))?;
@@ -82,6 +108,11 @@ async fn main() -> anyhow::Result<()> {
         .with_audio(pw_codec_opus::Opus)
         .with_token_seed(random_seed())
         .with_gpu_formats(apps.gpu_formats());
-    pw_session_shell::run(session, events, apps, viewers.server).await;
+    match identity {
+        Some((identity, store)) => {
+            pw_session_shell::run_with_store(session.with_identity(identity), events, apps, viewers.server, store).await
+        }
+        None => pw_session_shell::run(session, events, apps, viewers.server).await,
+    }
     Ok(())
 }

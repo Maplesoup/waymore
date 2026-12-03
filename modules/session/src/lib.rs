@@ -31,6 +31,7 @@ use pw_audio::{AudioCodec, AudioEncoder, NoAudio, Packetizer};
 pub use pw_encode::{CodecMode, PathNow};
 use pw_encode::{EncodeScratch, WindowEncoder};
 use pw_frame::{Compressor, NoVideo, VideoCodec};
+pub use pw_identity::{Device, DeviceKey, Identity, Role};
 use pw_input::{InputLog, Reorder};
 use pw_proto::{
     VERSION, ap,
@@ -66,6 +67,13 @@ pub enum Event {
     FromApp(AppId, ap::AppMessage),
     AppGone(AppId),
     ViewerConnected(ViewerId),
+    /// The device behind a viewer connection: its certificate's key (None:
+    /// it presented none). Reported after `ViewerConnected` and before any of
+    /// its messages; a session with an [`Identity`] admits only known devices.
+    ViewerDevice {
+        viewer: ViewerId,
+        key: Option<DeviceKey>,
+    },
     FromViewer(ViewerId, vp::ViewerMessage),
     ViewerGone(ViewerId),
     /// The transport can take more of this viewer's frames (`open`), or has
@@ -100,6 +108,8 @@ pub enum Effect {
     /// Send unreliably (a QUIC datagram): late is worse than lost.
     DatagramToViewer(ViewerId, vp::HostDatagram),
     CloseViewer(ViewerId, String),
+    /// The paired devices changed: keep them (the device store port).
+    StoreDevices(Vec<Device>),
 }
 
 /// After a tree is refused for its size, the app is asked for it whole
@@ -191,6 +201,10 @@ struct Viewer<E> {
     hidden: std::collections::BTreeSet<WindowId>,
     /// It can't show any window (its attachment is throttled).
     all_hidden: bool,
+    /// Its device, as the transport reported it, and whether that device may
+    /// only watch (draft 14: no input, sizes, closing, clipboard or control).
+    device: Option<DeviceKey>,
+    view_only: bool,
 }
 
 /// A key or button a viewer holds down.
@@ -377,6 +391,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Bound: one entry per pixel format, each within MAX_GPU_LAYOUTS (truncated in `set_gpu_formats`).
     /// The GPU buffers the host reads, offered in apps' Welcome.
     gpu_formats: Vec<ap::GpuFormat>,
+    /// Which devices may attach, and as what (None: any, as control; for
+    /// tests and hosts that leave it to the transport).
+    identity: Option<Identity>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -428,6 +445,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             recent_input: Default::default(),
             last_driver: None,
             gpu_formats: Vec::new(),
+            identity: None,
         }
     }
 }
@@ -476,6 +494,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             recent_input: Default::default(),
             last_driver: None,
             gpu_formats: self.gpu_formats,
+            identity: self.identity,
         }
     }
 }
@@ -522,6 +541,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             recent_input: Default::default(),
             last_driver: None,
             gpu_formats: self.gpu_formats,
+            identity: self.identity,
         }
     }
 }
@@ -553,6 +573,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.gpu_formats.push(f);
             }
         }
+        self
+    }
+
+    /// The session admitting only the devices `identity` knows (or pairs).
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
         self
     }
 
@@ -629,6 +655,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         sizes: BTreeMap::new(),
                         hidden: Default::default(),
                         all_hidden: false,
+                        device: None,
+                        view_only: false,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -644,6 +672,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 );
             }
             Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, out),
+            Event::ViewerDevice { viewer, key } => {
+                if let Some(v) = self.viewers.get_mut(&viewer) {
+                    v.device = key;
+                }
+            }
             Event::ViewerGone(viewer) => self.remove_viewer(viewer, out),
             Event::ViewerFlow { viewer, open } => {
                 if let Some(v) = self.viewers.get_mut(&viewer) {
@@ -748,6 +781,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             return;
         }
         if !state.greeted {
+            // Device identity: only known devices (or ones pairing now) get in.
+            if let (vp::ViewerMessage::Hello { version: VERSION, name, proof, code, .. }, Some(identity)) = (&msg, self.identity.as_mut()) {
+                match identity.admit(state.device.as_ref(), proof, code, name, self.now) {
+                    Ok(admitted) => {
+                        state.view_only = admitted.role == Role::View;
+                        if admitted.paired {
+                            out.push(Effect::StoreDevices(identity.devices().to_vec()));
+                        }
+                    }
+                    Err(refusal) => return self.close_viewer(viewer, refusal.to_string(), out),
+                }
+            }
+            let Some(state) = self.viewers.get_mut(&viewer) else { return };
             match msg {
                 vp::ViewerMessage::Hello { version: VERSION, control: true, .. } => {
                     state.control = true;
@@ -781,6 +827,24 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 _ => self.close_viewer(viewer, "the first message must be Hello".into(), out),
             }
+            return;
+        }
+        // A device that may only watch acts on nothing: its input, sizes,
+        // closes, clipboard, records and layout are dropped, and its control
+        // requests refused.
+        if state.view_only
+            && !matches!(
+                msg,
+                vp::ViewerMessage::Hello { .. }
+                    | vp::ViewerMessage::FrameAck { .. }
+                    | vp::ViewerMessage::ScreenReader { .. }
+                    | vp::ViewerMessage::AudioPreference { .. }
+                    | vp::ViewerMessage::A11yGeometry { .. }
+                    | vp::ViewerMessage::WindowShown { .. }
+                    // Answered with an error (control_request).
+                    | vp::ViewerMessage::Control(_)
+            )
+        {
             return;
         }
         match msg {

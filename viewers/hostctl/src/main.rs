@@ -9,6 +9,11 @@
 //!     hostctl screenshot 3 shot.png
 //!
 //! Window numbers are the host's, as `list` prints them.
+//!
+//! Devices (draft 14): hostctl presents this device's certificate and, on
+//! the host's machine, the host's local proof; elsewhere pair it once with
+//! `--pair CODE`. `hostctl pair` makes a code for another device, `devices`
+//! lists the paired ones and `revoke` unpairs one, ending its connections.
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -29,6 +34,10 @@ struct Args {
     /// The host's certificate [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
     #[arg(long)]
     cert: Option<PathBuf>,
+    /// Pair this device first, with a code from `hostctl pair` on a device
+    /// that controls the session.
+    #[arg(long)]
+    pair: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -53,6 +62,19 @@ enum Command {
     Screenshot { window: u64, file: PathBuf },
     /// A pixel's colour, as RRGGBBAA.
     Pick { window: u64, x: u32, y: u32 },
+    /// A one-time code (good for five minutes) to pair another device.
+    Pair {
+        /// The device may only watch: no input, resizing, closing, clipboard or control.
+        #[arg(long)]
+        view_only: bool,
+        /// What to call it.
+        #[arg(long, default_value = "")]
+        name: String,
+    },
+    /// The paired devices.
+    Devices,
+    /// Unpair a device (by its id, as `devices` prints it); its connections end.
+    Revoke { device: String },
 }
 
 /// How long the host has to answer.
@@ -69,6 +91,9 @@ fn request(command: &Command) -> Request {
         Command::Workspace { id } => Request::SwitchWorkspace(id),
         Command::Screenshot { window, .. } => Request::Screenshot(vp::WindowCommand { window }),
         Command::Pick { window, x, y } => Request::PickColor(vp::PickColor { window, x, y }),
+        Command::Pair { view_only, ref name } => Request::PairDevice(vp::PairDevice { view_only, name: name.clone() }),
+        Command::Devices => Request::ListDevices(vp::ListDevices {}),
+        Command::Revoke { ref device } => Request::RevokeDevice(device.clone()),
     }
 }
 
@@ -77,10 +102,22 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert or set XDG_RUNTIME_DIR")?;
     let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
-    let mut host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default)
+    let device = pw_quic::device::DeviceCert::load_or_create(
+        &pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?,
+    )?;
+    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
+    let mut host = pw_quic::client::connect_as(args.connect, &cert, &device, pw_fec_rs::ReedSolomon::default)
         .await
         .with_context(|| format!("connecting to the host at {}", args.connect))?;
-    host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "hostctl".into(), tiles: None, control: true })?;
+    let hello = vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: "hostctl".into(),
+        tiles: None,
+        control: true,
+        proof,
+        code: args.pair.clone().unwrap_or_default(),
+    };
+    host.outgoing.send(hello)?;
     host.outgoing.send(vp::ViewerMessage::Control(vp::ControlRequest { id: 1, command: Some(request(&args.command)) }))?;
     let reply = tokio::time::timeout(ANSWER, async {
         while let Some(msg) = host.incoming.recv().await {
@@ -90,7 +127,7 @@ async fn main() -> Result<()> {
                 _ => {}
             }
         }
-        bail!("the host closed the connection (an older host may not take control clients)")
+        bail!("the host closed the connection (this device may not be paired: pair it with --pair CODE; or an older host)")
     })
     .await
     .context("the host didn't answer")??;
@@ -111,6 +148,17 @@ async fn main() -> Result<()> {
             println!("{}x{} saved to {}", shot.width, shot.height, file.display());
         }
         Some(Reply::Color(c)) => println!("{c:08x}"),
+        Some(Reply::PairingCode(code)) => {
+            println!("{}", code.code);
+            eprintln!("good for {} s: on the new device, run its viewer (or hostctl) with --pair {}", code.expires_in_s, code.code);
+        }
+        Some(Reply::Devices(list)) => {
+            for d in list.devices {
+                let role = if d.view_only { "view" } else { "control" };
+                let this = if d.this_device { "  (this device)" } else { "" };
+                println!("{}  {role:<8} {}{this}", d.id, d.name);
+            }
+        }
         None => bail!("an empty reply"),
     }
     Ok(())

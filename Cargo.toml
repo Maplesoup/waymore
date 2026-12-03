@@ -16,6 +16,7 @@ members = [
     "modules/encode",
     "modules/transport",
     "modules/clipboard",
+    "modules/identity",
     "modules/session",
     "modules/session/shell",
     "adapters/ap-socket",
@@ -26,6 +27,7 @@ members = [
     "adapters/codec-ffmpeg",
     "adapters/audio-cpal",
     "adapters/desktop-window",
+    "adapters/device-file",
     "lib/ap",
     "sdk/viewer",
     "sdk/viewer/shell",
@@ -94,6 +96,8 @@ pw-clipboard = { path = "modules/clipboard" }
 pw-session = { path = "modules/session" }
 pw-session-shell = { path = "modules/session/shell" }
 pw-ap-socket = { path = "adapters/ap-socket" }
+pw-identity = { path = "modules/identity" }
+pw-device-file = { path = "adapters/device-file" }
 pw-quic = { path = "adapters/quic" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
 pw-codec-opus = { path = "adapters/codec-opus" }

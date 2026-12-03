@@ -558,6 +558,9 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     /// show none (the whole viewer hidden): told to the host again on reattaching.
     hidden: std::collections::BTreeSet<WindowId>,
     all_hidden: bool,
+    /// Bound: 64 bytes each (the protocol's).
+    /// What it brings to be paired (draft 14): the local proof, a pairing code.
+    credentials: (Vec<u8>, String),
     /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
@@ -671,6 +674,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             audio_always: false,
             hidden: Default::default(),
             all_hidden: false,
+            credentials: (Vec::new(), String::new()),
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
@@ -687,7 +691,16 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// The first message to send.
     pub fn hello(&self, name: &str) -> ViewerMessage {
         let tiles = (self.tiles.capacity() > 0).then(|| vp::TileCacheOffer { slots: self.tiles.capacity(), held: self.tiles.held() });
-        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles, control: false }
+        let (proof, code) = self.credentials.clone();
+        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles, control: false, proof, code }
+    }
+
+    /// What this device brings to be paired, if it isn't yet (draft 14): the
+    /// host's local proof (a device of the same user on its machine) and a
+    /// pairing code (`hostctl pair`). Sent in every Hello; a paired device's
+    /// are ignored. Each at most 64 bytes (longer: dropped).
+    pub fn set_credentials(&mut self, proof: Vec<u8>, code: String) {
+        self.credentials = (if proof.len() <= 64 { proof } else { Vec::new() }, if code.len() <= 64 { code } else { String::new() });
     }
 
     /// What to send on (re)connecting: the Hello, and what the host keeps per

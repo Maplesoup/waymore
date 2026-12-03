@@ -11,6 +11,7 @@ name = "pw-host"
 path = "src/main.rs"
 
 [dependencies]
+pw-device-file.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 pw-ap-socket.workspace = true

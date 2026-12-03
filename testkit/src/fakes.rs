@@ -67,3 +67,13 @@ impl ViewerPort for RecordingViewerPort {
         self.closed.push((viewer, reason.to_string()));
     }
 }
+
+/// The device store port in memory: what was stored last.
+#[derive(Clone, Default)]
+pub struct MemoryDevices(pub std::sync::Arc<std::sync::Mutex<Vec<pw_session::Device>>>);
+
+impl pw_session::ports::DeviceStore for MemoryDevices {
+    fn store(&mut self, devices: &[pw_session::Device]) {
+        *self.0.lock().unwrap() = devices.to_vec();
+    }
+}

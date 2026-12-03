@@ -1,0 +1,187 @@
+//! Device identity end to end (draft 14, Stage 2's security tests): a host
+//! that admits only paired devices, the real `hostctl` (paired by the local
+//! proof), and viewer devices over QUIC with certificates of their own.
+//! Needs hostctl built (`cargo build -p pw-hostctl`); skipped otherwise.
+//! Every process gets its own config and runtime directories: nothing here
+//! touches the user's.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use pw_libap::{Connection, Event as AppEvent, InputEvent};
+use pw_session::{Device, ports::DeviceStore};
+use pw_viewer_sdk::{Effect, Viewer};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn hostctl() -> Option<PathBuf> {
+    ["debug", "release"].iter().map(|p| root().join("target").join(p).join("hostctl")).find(|p| p.exists())
+}
+
+/// The devices the host stored, as a file would keep them.
+#[derive(Clone, Default)]
+struct Kept(Arc<Mutex<Vec<Device>>>);
+
+impl DeviceStore for Kept {
+    fn store(&mut self, devices: &[Device]) {
+        *self.0.lock().unwrap() = devices.to_vec();
+    }
+}
+
+/// A viewer device: its own certificate (in `dir`) and the SDK core.
+struct Device_ {
+    host: pw_quic::client::HostConnection,
+    viewer: Viewer<pw_codec_zstd::Zstd>,
+}
+
+async fn attach(addr: SocketAddr, cert: &Path, dir: &Path, code: &str) -> Device_ {
+    let device = pw_quic::device::DeviceCert::load_or_create(dir).unwrap();
+    let host = pw_quic::client::connect_as(addr, &std::fs::read(cert).unwrap(), &device, pw_fec_rs::ReedSolomon::default).await.unwrap();
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    viewer.set_credentials(Vec::new(), code.into());
+    host.outgoing.send(viewer.hello("test device")).unwrap();
+    Device_ { host, viewer }
+}
+
+impl Device_ {
+    /// Handles messages until a picture shows (Ok(true)) or the host closes
+    /// the connection (Ok(false)).
+    async fn shown(&mut self) -> Result<bool, String> {
+        loop {
+            let msg = match tokio::time::timeout(WAIT, self.host.incoming.recv()).await {
+                Err(_) => return Err("nothing in time".into()),
+                Ok(None) => return Ok(false),
+                Ok(Some(m)) => m,
+            };
+            for effect in self.viewer.handle(msg).map_err(|e| e.to_string())? {
+                match effect {
+                    Effect::Send(m) => {
+                        let _ = self.host.outgoing.send(m);
+                    }
+                    Effect::Present(_) => return Ok(true),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Until the host closes the connection.
+    async fn closed(&mut self) -> bool {
+        tokio::time::timeout(WAIT, async {
+            while let Some(msg) = self.host.incoming.recv().await {
+                let _ = self.viewer.handle(msg);
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+#[test]
+fn only_paired_devices_attach_watchers_cannot_act_and_revoked_ones_are_cut_off() {
+    let Some(hostctl) = hostctl() else { return println!("devices: hostctl isn't built (cargo build -p pw-hostctl): skipped") };
+    let dir = std::env::temp_dir().join(format!("pwd{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    // The host, with identity as host/src/main.rs wires it.
+    let proof = [0x5a; 32];
+    pw_quic::device::write_local_proof(&dir.join("post-wayland").join("local-proof"), &proof).unwrap();
+    let kept = Kept::default();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let store = kept.clone();
+    let addr = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let identity = pw_session::Identity::new(Vec::new(), [3; 32], proof);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run_with_store(session, events, apps, viewers.server, store));
+        viewers.local_addr
+    });
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    // An app with a window; it reports any input it gets.
+    let (inputs, got_input) = std::sync::mpsc::channel();
+    let app_socket = socket.clone();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.DevicesTest").unwrap();
+        let window = conn.create_window("Secured", 4, 4).unwrap();
+        conn.commit(window, 4, 4, 1.0, &[9; 64], &[], 0).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event, .. }) => {
+                    let _ = inputs.send(event);
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let ctl = |args: &[&str], home: &Path| {
+        let out = Command::new(&hostctl)
+            .arg("--connect")
+            .arg(addr.to_string())
+            .arg("--cert")
+            .arg(&cert)
+            .args(args)
+            .env("XDG_CONFIG_HOME", home)
+            .env("XDG_RUNTIME_DIR", home)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // hostctl on the host's machine pairs itself with the local proof.
+    let (ok, _, err) = ctl(&["list"], &dir);
+    assert!(ok, "hostctl with the local proof: {err}");
+    assert_eq!(kept.0.lock().unwrap().len(), 1, "hostctl's device was paired and stored");
+    // hostctl elsewhere (no proof) is refused.
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let (ok, _, _) = ctl(&["list"], &elsewhere);
+    assert!(!ok, "an unpaired hostctl got in");
+    let (ok, code, err) = ctl(&["pair", "--view-only", "--name", "phone"], &dir);
+    assert!(ok, "pair: {err}");
+    let code = code.trim().to_string();
+    runtime.block_on(async {
+        // A device without pairing, and one with a wrong code: refused.
+        let mut stranger = attach(addr, &cert, &dir.join("stranger"), "").await;
+        assert!(!stranger.shown().await.unwrap(), "an unpaired device saw the session");
+        let mut guesser = attach(addr, &cert, &dir.join("guesser"), "AAAA-BBBB-CCCC-DDDD").await;
+        assert!(!guesser.shown().await.unwrap(), "a wrong code got in");
+        // The phone pairs with the code to watch: it sees the window...
+        let mut phone = attach(addr, &cert, &dir.join("phone"), &code).await;
+        assert!(phone.shown().await.unwrap(), "the paired phone sees the session");
+        // ...but its clicks never reach the app.
+        let window = phone.viewer.windows().next().map(|w| w.id).unwrap();
+        phone.host.outgoing.send(phone.viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(got_input.try_recv().is_err(), "a watching device's input reached the app");
+        // Unpairing it ends its connection now.
+        let (_, list, _) = ctl(&["devices"], &dir);
+        let phone_id =
+            list.lines().find(|l| l.contains("phone")).and_then(|l| l.split_whitespace().next()).expect("the phone listed").to_string();
+        let (ok, _, err) = ctl(&["revoke", &phone_id], &dir);
+        assert!(ok, "revoke: {err}");
+        assert!(phone.closed().await, "the revoked phone's connection ended");
+        // And it can't come back with the spent code.
+        let mut again = attach(addr, &cert, &dir.join("phone"), &code).await;
+        assert!(!again.shown().await.unwrap(), "a revoked device came back");
+    });
+    let kept = kept.0.lock().unwrap();
+    assert_eq!(kept.len(), 1, "only hostctl's device is left: {:?}", kept.iter().map(|d| &d.name).collect::<Vec<_>>());
+    drop(kept);
+    let _ = std::fs::remove_dir_all(&dir);
+}

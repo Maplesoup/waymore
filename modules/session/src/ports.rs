@@ -24,6 +24,19 @@ pub trait AppPort {
     fn forget_buffer(&mut self, app: AppId, buffer: ap::BufferId);
 }
 
+/// Keeps the paired devices (implemented by a storage adapter), so pairings
+/// outlive the host. Called when they change; may block briefly (a small file).
+pub trait DeviceStore {
+    fn store(&mut self, devices: &[pw_identity::Device]);
+}
+
+/// For hosts that don't keep pairings.
+pub struct NoDeviceStore;
+
+impl DeviceStore for NoDeviceStore {
+    fn store(&mut self, _: &[pw_identity::Device]) {}
+}
+
 /// Sends to viewers (implemented by the VP server adapter). Never blocks.
 pub trait ViewerPort {
     fn send(&mut self, viewer: ViewerId, msg: vp::HostMessage);

@@ -520,7 +520,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Runs a control-channel command (decision 15).
     /// Carries out a control request (from a viewer or a control client) and replies.
     pub(crate) fn control_request(&mut self, viewer: ViewerId, request: vp::ControlRequest, out: &mut Vec<Effect>) {
-        let result = self.control(viewer, request.command, out);
+        let result = if self.viewers.get(&viewer).is_some_and(|v| v.view_only) {
+            vp::control_reply::Result::Error("this device may only watch the session".into())
+        } else {
+            self.control(viewer, request.command, out)
+        };
         out.push(Effect::ToViewer(viewer, vp::HostMessage::ControlReply(vp::ControlReply { id: request.id, result: Some(result) })));
     }
 
@@ -535,6 +539,43 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let Some(command) = command else { return err("no command") };
         let window = |s: &Self, id: WindowId| s.windows.get(id).cloned();
         match command {
+            Command::PairDevice(p) => match self.identity.as_mut() {
+                None => err("this host doesn't pair devices"),
+                Some(identity) => {
+                    let role = if p.view_only { Role::View } else { Role::Control };
+                    let code = identity.new_code(role, &p.name, self.now);
+                    R::PairingCode(vp::PairingCode { code, expires_in_s: (pw_identity::CODE_LIFETIME_US / 1_000_000) as u32 })
+                }
+            },
+            Command::ListDevices(_) => match &self.identity {
+                None => err("this host doesn't pair devices"),
+                Some(identity) => {
+                    let asking = self.viewers.get(&viewer).and_then(|v| v.device);
+                    R::Devices(vp::DeviceList {
+                        devices: identity
+                            .devices()
+                            .iter()
+                            .map(|d| vp::DeviceInfo {
+                                id: d.id(),
+                                name: d.name.clone(),
+                                view_only: d.role == Role::View,
+                                this_device: asking == Some(d.key),
+                            })
+                            .collect(),
+                    })
+                }
+            },
+            Command::RevokeDevice(id) => {
+                let Some(identity) = self.identity.as_mut() else { return err("this host doesn't pair devices") };
+                let Some(key) = identity.revoke(&id) else { return err("no single paired device has that id") };
+                out.push(Effect::StoreDevices(identity.devices().to_vec()));
+                // Its live connections end now.
+                let live: Vec<ViewerId> = self.viewers.iter().filter(|(_, v)| v.device == Some(key)).map(|(&id, _)| id).collect();
+                for id in live {
+                    self.close_viewer(id, "this device was unpaired".into(), out);
+                }
+                R::Ok(true)
+            }
             Command::ListWindows(_) => R::Windows(vp::WindowList {
                 windows: self
                     .windows

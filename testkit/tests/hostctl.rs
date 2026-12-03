@@ -44,7 +44,16 @@ fn hostctl_lists_screenshots_and_resizes_windows() {
     }
     app.commit(window, 4, 2, 1.0, &pixels, &[], 0).unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(&hostctl).arg("--connect").arg(addr.to_string()).arg("--cert").arg(&cert).args(args).output().unwrap();
+        let out = Command::new(&hostctl)
+            .arg("--connect")
+            .arg(addr.to_string())
+            .arg("--cert")
+            .arg(&cert)
+            .args(args)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .output()
+            .unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     // The commit reaches the host asynchronously: list until the window shows.

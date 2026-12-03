@@ -42,11 +42,31 @@ pub struct Client<E> {
 
 impl<E: ErasureCoder + Send + 'static> Client<E> {
     /// Trusts only the certificate `cert_der` (the one the host wrote at
-    /// startup); `new_coder` makes each connection's erasure coder.
+    /// startup); `new_coder` makes each connection's erasure coder. Presents
+    /// no device certificate (a host that checks devices refuses it).
     pub fn new(cert_der: &[u8], new_coder: fn() -> E) -> Result<Self, QuicError> {
+        Self::with_device(cert_der, None, new_coder)
+    }
+
+    /// As [`Client::new`], presenting `device`'s certificate (draft 14).
+    pub fn with_device(cert_der: &[u8], device: Option<&crate::device::DeviceCert>, new_coder: fn() -> E) -> Result<Self, QuicError> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(cert_der.to_vec()))?;
-        let mut config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).map_err(|e| QuicError::Certificate(e.to_string()))?;
+        let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
+        let builder = quinn::rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
+            .with_root_certificates(roots);
+        let mut tls = match device {
+            Some(device) => {
+                let (chain, key) = device.chain_and_key();
+                builder.with_client_auth_cert(chain, key)?
+            }
+            None => builder.with_no_client_auth(),
+        };
+        // 0-RTT reattach (quinn's default does the same).
+        tls.enable_early_data = true;
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         config.transport_config(crate::transport());
         Ok(Self { config, new_coder })
     }
@@ -70,6 +90,16 @@ pub async fn connect<E: ErasureCoder + Send + 'static>(
     new_coder: fn() -> E,
 ) -> Result<HostConnection, QuicError> {
     Client::new(cert_der, new_coder)?.connect(addr).await
+}
+
+/// Connects once as `device`.
+pub async fn connect_as<E: ErasureCoder + Send + 'static>(
+    addr: SocketAddr,
+    cert_der: &[u8],
+    device: &crate::device::DeviceCert,
+    new_coder: fn() -> E,
+) -> Result<HostConnection, QuicError> {
+    Client::with_device(cert_der, Some(device), new_coder)?.connect(addr).await
 }
 
 /// What the frames task takes.

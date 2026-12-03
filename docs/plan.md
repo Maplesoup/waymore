@@ -437,6 +437,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: attachment states (2026-12-03, VP draft 13).** Detached sessions encode nothing and their apps go idle (no frame callbacks): host, bridge and an animating app all at 0 CPU, against 74% of a core for the host while attached. A viewer can say it can't show some or all windows (`WindowShown`; the reference viewer reports xdg-shell's suspended state and winit's occlusion), and those get no frames until shown. Details in `docs/design/session-semantics.md`.
 
+**Progress: device identity (2026-12-03, VP draft 14).** Viewer devices present certificates of their own; only paired ones attach. This user's own devices on the host's machine pair themselves with a local proof (so `hostrun` needs no step); others pair once with a one-time code from `hostctl pair` (80 bits, 5 minutes, voided by guessing), as control or view-only. View-only devices see everything and can do nothing; `hostctl revoke` ends a device's connections at once; pairings persist through a device-store port. 0-RTT reattach is unaffected. The auth handshake is a fuzz target. The design is written up for the external review. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

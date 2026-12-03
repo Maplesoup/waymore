@@ -279,7 +279,14 @@ fn the_tile_cache_round_trips() {
     };
     rt(vp::HostMessage::Frame(frame));
     let tiles = Some(vp::TileCacheOffer { slots: 2048, held: vec![(3, 0xdead_beef_0123_4567)] });
-    rt(vp::ViewerMessage::Hello { version: crate::VERSION, name: "v".into(), tiles, control: false });
+    rt(vp::ViewerMessage::Hello {
+        version: crate::VERSION,
+        name: "v".into(),
+        tiles,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+    });
     // Holding a slot it doesn't have is refused.
     use crate::wire::vp::v0 as w;
     use prost::Message as _;
@@ -290,6 +297,7 @@ fn the_tile_cache_round_trips() {
             name: String::new(),
             tile_cache: Some(cache),
             control_only: false,
+            ..Default::default()
         })),
     };
     assert!(vp::ViewerMessage::decode(bad.encode_to_vec().into()).is_err());

@@ -34,6 +34,8 @@ fn seeds() -> Vec<Vec<u8>> {
             name: "v".into(),
             tiles: Some(vp::TileCacheOffer { slots: 4, held: vec![(1, 9)] }),
             control: false,
+            proof: Vec::new(),
+            code: String::new(),
         }
         .encode(),
     );
@@ -59,6 +61,14 @@ fn seeds() -> Vec<Vec<u8>> {
     };
     out.push(vp::HostMessage::Frame(frame).encode());
     out.push(vp::HostMessage::Layout { record: vp::LayoutRecord::default(), authority: true }.encode());
+    // Handshakes: a device key flag and key, then Hellos with credentials.
+    for (proof, code) in [(vec![0x42; 32], ""), (vec![], "AAAA-BBBB-CCCC-DDDD"), (vec![1; 31], "")] {
+        let hello = vp::ViewerMessage::Hello { version: VERSION, name: "d".into(), tiles: None, control: false, proof, code: code.into() };
+        let mut seed = vec![1u8];
+        seed.extend([7u8; 32]);
+        seed.extend(hello.encode());
+        out.push(seed);
+    }
     out
 }
 

@@ -79,3 +79,46 @@ Checked:
 - **Conformance case** for hidden windows.
 
 Not checked here: a real desktop sending `suspended` (Hyprland on another workspace) to the reference viewer, since that would mean driving your desktop.
+
+## Device identity (VP draft 14, 2026-12-03)
+
+Before this, anyone who could reach the host's port and had its certificate (which isn't secret) could attach with full control. Now only paired devices attach, each as control or view.
+
+### Design (for the external review the plan requires before Stage 2 exits)
+
+- **Channel.** QUIC with TLS 1.3, end to end between viewer and host (no relay). The host has a self-signed certificate per run, which viewers pin (`host-cert.der`), so they know they reach the right host.
+- **Devices.** Each viewer device makes its own key pair and self-signed certificate on first use (`$XDG_CONFIG_HOME/post-wayland/device.{der,key}`, the key readable only by the user). It presents the certificate as a TLS client certificate. The host accepts any certificate the handshake proves the client holds the key for (there's nothing to chain to). It knows the device by the certificate's SHA-256 (`adapters/quic/src/device.rs`).
+- **Admission** (`modules/identity`, pure). A session with an identity admits a device at its Hello only if its key is paired, or it brings one of these:
+  - **The local proof:** 32 random bytes the host writes at startup to `$XDG_RUNTIME_DIR/post-wayland/local-proof` (0600, in a 0700 directory). A device that can read it runs as the same user on this machine, so it's paired as control. That keeps `hostrun` and local hostctl free of any pairing step.
+  - **A pairing code** from `hostctl pair` on a device that may control the session. It's 80 bits from SHA-256 over a secret seed (from `/dev/urandom` at startup) and a counter, shown as four groups of four base32 letters. It works once, for one device, for 5 minutes, with the role it was made with.
+  
+  A device with no certificate, an unknown key and no credential, a wrong or expired code, or past 256 paired devices is refused, and its connection closed with the reason.
+  - **Guessing:** after 5 wrong codes, every pending code is void.
+  - **Timing:** codes and proofs are compared in constant time.
+- **Before admission, nothing leaks.** The transport reports the device's key to the session before passing on any of its messages. That's at once for a resumed TLS session, which carries the client certificate, so 0-RTT reattach keeps working (10 of 10 reattaches with 0-RTT, 4.0 ms to the first picture with checks on against 4.3 ms off, on loopback). Otherwise it's once the handshake has proved the certificate. The session sends nothing but a refusal until the Hello is admitted. Replayed 0-RTT data is a Hello, which admits nothing a replay couldn't already.
+- **Roles.**
+  - **View:** the device gets windows, frames, audio and trees. Its input, sizes, closes, clipboard, records and layout claims are dropped. Its control requests are refused with an error, and it never drives the session.
+  - **Control:** everything.
+- **Revocation.** `hostctl revoke <id>` unpairs a device and closes its live connections at once. Pairings persist in `$XDG_STATE_HOME/post-wayland/devices` (0600, written whole and renamed), through the session's new device-store port and its file adapter.
+- **Control clients** (hostctl) are devices too. Locally they pair by the proof; elsewhere, `hostctl --pair CODE`.
+- `pw-host --devices off` turns all this off, as before draft 14. In-process test hosts leave the identity out.
+
+### Threats this doesn't cover yet
+
+- **A local process of the same user** can read the proof and pair itself. Same-user processes are trusted, as everywhere on Linux desktops.
+- **Host keys aren't stable.** A per-run host certificate means a remote device must fetch the new one after a host restart. A stable host key, and showing its fingerprint while pairing, are left.
+- **Stolen devices.** No passphrase protects a device's key.
+- **Rate limits per address** for connection attempts.
+- **The C viewer SDK** doesn't present device certificates yet.
+
+### Checked
+
+- **Identity core:** unit tests and a property test (only the pending code pairs, whatever is typed; names stay short). Codes are used once, expire, and are voided by guessing; devices are bounded; revocation is by short id.
+- **Session tests:** admission, local self-pairing, a watching device that can't act, revocation ending the connection, control clients needing a device, and a session without identity behaving as before.
+- **End to end** (`testkit/tests/devices.rs`, the real hostctl and QUIC devices with their own certificates):
+  - hostctl pairs itself by the proof; elsewhere it's refused.
+  - An unpaired device and a wrong code are refused.
+  - A view-only phone paired with a code sees the window, but its click never reaches the app.
+  - Revoking the phone ends its connection, and the spent code can't bring it back.
+- **The auth handshake is a fuzz target** (`handshake`): a session with an identity, a device key or none, and any bytes as the first message. Nothing may panic or be admitted without the proof or the code. It runs in CI's smoke test and under cargo-fuzz.
+- **Device store:** a contract test for the fake and the file adapter.

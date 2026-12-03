@@ -447,7 +447,16 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
         .block_on(pw_quic::client::connect(listening.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default))
         .unwrap();
     // The host sees a viewer once it speaks.
-    host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "contract".into(), tiles: None, control: false }).unwrap();
+    host.outgoing
+        .send(vp::ViewerMessage::Hello {
+            version: VERSION,
+            name: "contract".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+        })
+        .unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
     viewer_port_contract(&mut QuicViewers { port: listening.server, viewer, host, sink, runtime });
 }
@@ -530,4 +539,28 @@ fn the_socket_adapter_takes_a_descriptor_per_gpu_plane() {
     assert!(shared.read(app, 1, 0, &mut dst).is_err(), "a GPU buffer isn't read as memory");
     let staged = shared.stage_gpu(app, 1, pw_proto::common::PixelFormat::Bgrx8888, [0, 0, 1, 1], 0);
     assert!(staged.is_err(), "this host reads no GPU buffers");
+}
+
+/// DeviceStore: what's stored is what the host finds at its next start,
+/// replaced whole each time (the fake, and the file adapter).
+fn device_store_contract(store: &mut dyn pw_session::ports::DeviceStore, read: &dyn Fn() -> Vec<pw_session::Device>) {
+    use pw_session::{Device, Role};
+    let laptop = Device { key: [1; 32], name: "laptop".into(), role: Role::Control, paired_at: 1 };
+    let phone = Device { key: [2; 32], name: "phone".into(), role: Role::View, paired_at: 2 };
+    store.store(&[laptop.clone(), phone.clone()]);
+    assert_eq!(read(), [laptop.clone(), phone]);
+    store.store(std::slice::from_ref(&laptop));
+    assert_eq!(read(), [laptop], "replaced whole: a revoked device is gone");
+    store.store(&[]);
+    assert!(read().is_empty());
+}
+
+#[test]
+fn device_stores_meet_the_contract() {
+    let memory = pw_testkit::fakes::MemoryDevices::default();
+    let kept = memory.clone();
+    device_store_contract(&mut memory.clone(), &move || kept.0.lock().unwrap().clone());
+    let path = temp_dir("devices").join("devices");
+    let read_path = path.clone();
+    device_store_contract(&mut pw_device_file::DeviceFile::new(path), &move || pw_device_file::load(&read_path));
 }

@@ -1,0 +1,16 @@
+[package]
+name = "pw-identity"
+description = "Device identity (Stage 2): paired devices and their roles, one-time pairing codes, the local proof, revocation. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

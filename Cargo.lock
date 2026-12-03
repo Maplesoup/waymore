@@ -2926,6 +2926,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-device-file"
+version = "0.0.0"
+dependencies = [
+ "pw-identity",
+ "pw-session",
+ "tracing",
+]
+
+[[package]]
 name = "pw-encode"
 version = "0.0.0"
 dependencies = [
@@ -2963,6 +2972,7 @@ dependencies = [
  "pw-codec-ffmpeg",
  "pw-codec-opus",
  "pw-codec-zstd",
+ "pw-device-file",
  "pw-fec-rs",
  "pw-quic",
  "pw-session",
@@ -2992,6 +3002,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+]
+
+[[package]]
+name = "pw-identity"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "sha2",
 ]
 
 [[package]]
@@ -3061,6 +3079,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustix 1.1.6",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3078,6 +3097,7 @@ dependencies = [
  "pw-clipboard",
  "pw-encode",
  "pw-frame",
+ "pw-identity",
  "pw-input",
  "pw-proto",
  "pw-windows",
@@ -3110,6 +3130,7 @@ dependencies = [
  "pw-codec-ffmpeg",
  "pw-codec-opus",
  "pw-codec-zstd",
+ "pw-device-file",
  "pw-encode",
  "pw-fec-rs",
  "pw-frame",

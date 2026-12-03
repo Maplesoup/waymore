@@ -20,6 +20,7 @@ pw-session.workspace = true
 pw-viewer-sdk.workspace = true
 
 [dev-dependencies]
+pw-device-file.workspace = true
 proptest.workspace = true
 png = "0.17"
 pw-ap-socket.workspace = true

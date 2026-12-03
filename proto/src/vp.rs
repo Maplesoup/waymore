@@ -26,6 +26,10 @@ pub enum ViewerMessage {
         tiles: Option<TileCacheOffer>,
         /// A control client: control requests only (draft 12).
         control: bool,
+        /// What an unpaired device brings to be paired: the local proof or a
+        /// pairing code (draft 14; empty: none).
+        proof: Vec<u8>,
+        code: String,
     },
     Input(Input),
     FrameAck {
@@ -246,8 +250,9 @@ pub struct AddedWindow {
 // types (checked on decode).
 pub use w::LayoutRecord;
 pub use w::{
-    ControlReply, ControlRequest, FloatingWindow, LayoutNode, ListWindows, MoveWindow, PickColor, ResizeWindowCommand, Screenshot,
-    ScriptedInput, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply, control_request, layout_node,
+    ControlReply, ControlRequest, DeviceInfo, DeviceList, FloatingWindow, LayoutNode, ListDevices, ListWindows, MoveWindow, PairDevice,
+    PairingCode, PickColor, ResizeWindowCommand, Screenshot, ScriptedInput, Split, WindowCommand, WindowInfo, WindowList, Workspace,
+    control_reply, control_request, layout_node,
 };
 
 fn selection(v: i32) -> Result<Selection, DecodeError> {
@@ -580,7 +585,17 @@ impl Message for ViewerMessage {
                         Ok(TileCacheOffer { slots: t.slots, held: t.held.into_iter().map(|h| (h.slot, h.hash)).collect() })
                     })
                     .transpose()?;
-                ViewerMessage::Hello { version: h.version, name: records::name(h.name, "viewer name")?, tiles, control: h.control_only }
+                if h.local_proof.len() > 64 || h.pairing_code.len() > 64 {
+                    return Err(DecodeError::Invalid("credentials"));
+                }
+                ViewerMessage::Hello {
+                    version: h.version,
+                    name: records::name(h.name, "viewer name")?,
+                    tiles,
+                    control: h.control_only,
+                    proof: h.local_proof.to_vec(),
+                    code: h.pairing_code,
+                }
             }
             Msg::Input(i) => {
                 if i.seq == 0 {
@@ -650,10 +665,12 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name, tiles, control } => Msg::Hello(w::Hello {
+            ViewerMessage::Hello { version, name, tiles, control, proof, code } => Msg::Hello(w::Hello {
                 version: *version,
                 name: name.clone(),
                 control_only: *control,
+                local_proof: proof.clone().into(),
+                pairing_code: code.clone(),
                 tile_cache: tiles.as_ref().map(|t| w::TileCache {
                     slots: t.slots,
                     held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
@@ -1176,8 +1193,22 @@ mod tests {
 
     #[test]
     fn every_message_round_trips() {
-        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "laptop".into(), tiles: None, control: false });
-        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "hostctl".into(), tiles: None, control: true });
+        round_trip(ViewerMessage::Hello {
+            version: crate::VERSION,
+            name: "laptop".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+        });
+        round_trip(ViewerMessage::Hello {
+            version: crate::VERSION,
+            name: "hostctl".into(),
+            tiles: None,
+            control: true,
+            proof: Vec::new(),
+            code: String::new(),
+        });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {
             seq: 8,

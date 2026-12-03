@@ -165,8 +165,22 @@ message ControlRequest {
     WindowCommand screenshot = 9;
     PickColor pick_color = 10;
     ScriptedInput input = 11;
+    // Device identity (draft 14): only from a device that controls the session.
+    PairDevice pair_device = 12;
+    ListDevices list_devices = 13;
+    // A device's short id (as listed), or a prefix of its key in hex.
+    string revoke_device = 14;
   }
 }
+
+// A one-time code for pairing a new device, good for five minutes.
+message PairDevice {
+  bool view_only = 1;
+  // The device's name (else what it calls itself).
+  string name = 2;
+}
+
+message ListDevices {}
 
 message ListWindows {}
 
@@ -208,7 +222,27 @@ message ControlReply {
     Screenshot screenshot = 5;
     // 0xRRGGBBAA.
     uint32 color = 6;
+    PairingCode pairing_code = 7;
+    DeviceList devices = 8;
   }
+}
+
+message PairingCode {
+  string code = 1;
+  uint32 expires_in_s = 2;
+}
+
+message DeviceList {
+  repeated DeviceInfo devices = 1;
+}
+
+message DeviceInfo {
+  // The short id `revoke_device` takes.
+  string id = 1;
+  string name = 2;
+  bool view_only = 3;
+  // The device asking.
+  bool this_device = 4;
 }
 
 message WindowList {
@@ -274,6 +308,14 @@ message Hello {
   // audio and never drives the session, so it doesn't disturb the viewers
   // the user is using.
   bool control_only = 4;
+  // Device identity (draft 14). The device itself is known by the
+  // certificate it presents in the TLS handshake. An unpaired device brings
+  // one of these to be paired: the secret the host keeps in the user's
+  // private runtime directory (a device of the same user on this machine;
+  // paired as control), or a one-time pairing code (`hostctl pair`). At most
+  // 64 bytes each.
+  bytes local_proof = 5;
+  string pairing_code = 6;
 }
 
 // Numbered by the viewer from 1 on each connection, in the order events

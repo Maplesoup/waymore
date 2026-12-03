@@ -35,8 +35,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// draft 10 popups that move (new placement rules for an open popup); draft
 /// 11 GPU buffers (apps share GPU memory, read by the host on the GPU);
 /// draft 12 control-only viewers (hostctl); draft 13 windows a viewer
-/// can't show (throttled attachments).
-pub const VERSION: u32 = 13;
+/// can't show (throttled attachments); draft 14 device identity (pairing
+/// codes, the local proof, device control requests).
+pub const VERSION: u32 = 14;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

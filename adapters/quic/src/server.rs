@@ -143,7 +143,16 @@ where
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(cert_path, &cert)?;
-    let mut config = quinn::ServerConfig::with_single_cert(vec![cert], key.into())?;
+    // TLS 1.3 with early data (as quinn's own default), asking every client
+    // for its device certificate (optional: the session refuses the unknown).
+    let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
+    let mut tls = quinn::rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
+        .with_client_cert_verifier(crate::device::AnyDevice::new(&provider))
+        .with_single_cert(vec![cert], key.into())?;
+    tls.max_early_data_size = u32::MAX;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(crate::transport());
     let endpoint = crate::endpoint(addr, Some(config.clone()))?;
     let local_addr = endpoint.local_addr()?;
@@ -210,19 +219,28 @@ where
     // Serve as soon as the Hello arrives, without waiting for the handshake: a
     // viewer resuming a TLS session sends it as 0-RTT data, and its windows go
     // back as 0.5-RTT data, a round trip sooner. Only the resumed session's
-    // holder can read them. (No device authentication until Stage 2; then the
-    // resumed session carries it, and replayed early data must stay harmless:
-    // a Hello is.)
-    let conn = match connecting.into_0rtt() {
-        Ok((conn, _accepted)) => conn,
-        Err(connecting) => connecting.await?,
+    // holder can read them, and the resumed session carries the device's
+    // certificate. Replayed early data must stay harmless: a Hello is.
+    let (conn, handshake) = match connecting.into_0rtt() {
+        Ok((conn, accepted)) => (conn, Some(accepted)),
+        Err(connecting) => (connecting.await?, None),
     };
+    // The device, before anything of its reaches the session: from the
+    // resumed session at once, else once the handshake has proved it.
+    let mut device = crate::device::peer_key(&conn);
+    if device.is_none()
+        && let Some(handshake) = handshake
+    {
+        handshake.await;
+        device = crate::device::peer_key(&conn);
+    }
     let (control, mut recv) = conn.accept_bi().await?;
     tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), resumed = ?memory, "viewer connected");
     let (tx, rx) = mpsc::unbounded_channel();
     let repeater = crate::Repeater::new(conn.clone());
     connections.lock().unwrap().insert(viewer, Peer { tx: tx.clone(), conn: conn.clone(), repeater });
     sink.push(Event::ViewerConnected(viewer));
+    sink.push(Event::ViewerDevice { viewer, key: device });
     let writer = tokio::spawn(write_loop(conn.clone(), control, rx, sender, viewer, sink.clone()));
     let feedback = tokio::spawn(read_feedback(conn.clone(), tx.clone()));
     // Input datagrams go to the session only after the Hello has (they can

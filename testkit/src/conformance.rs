@@ -221,8 +221,17 @@ impl Harness {
     pub fn viewer(&mut self, id: u64) -> Result<ViewerId, String> {
         let viewer = ViewerId(id);
         self.event(Event::ViewerConnected(viewer));
-        let out = self
-            .viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None, control: false });
+        let out = self.viewer_msg(
+            viewer,
+            vp::ViewerMessage::Hello {
+                version: VERSION,
+                name: format!("viewer {id}"),
+                tiles: None,
+                control: false,
+                proof: Vec::new(),
+                code: String::new(),
+            },
+        );
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
         Ok(viewer)
     }
@@ -231,8 +240,17 @@ impl Harness {
     pub fn attach(&mut self, id: u64) -> (ViewerId, Vec<Effect>) {
         let viewer = ViewerId(id);
         self.event(Event::ViewerConnected(viewer));
-        let out = self
-            .viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None, control: false });
+        let out = self.viewer_msg(
+            viewer,
+            vp::ViewerMessage::Hello {
+                version: VERSION,
+                name: format!("viewer {id}"),
+                tiles: None,
+                control: false,
+                proof: Vec::new(),
+                code: String::new(),
+            },
+        );
         (viewer, out)
     }
 
@@ -397,16 +415,46 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
     let w = h.window(app, 1, v)?;
     let late = ViewerId(2);
     h.event(Event::ViewerConnected(late));
-    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "late".into(), tiles: None, control: false });
+    let out = h.viewer_msg(
+        late,
+        vp::ViewerMessage::Hello {
+            version: VERSION,
+            name: "late".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+        },
+    );
     check!(
         to_viewer(&out, late).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if a.window == w)),
         "the window announced to a late viewer"
     );
-    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "again".into(), tiles: None, control: false });
+    let out = h.viewer_msg(
+        late,
+        vp::ViewerMessage::Hello {
+            version: VERSION,
+            name: "again".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+        },
+    );
     check!(closed_viewer(&out, late), "a second hello accepted");
     let wrong = ViewerId(3);
     h.event(Event::ViewerConnected(wrong));
-    let out = h.viewer_msg(wrong, vp::ViewerMessage::Hello { version: VERSION + 1, name: "future".into(), tiles: None, control: false });
+    let out = h.viewer_msg(
+        wrong,
+        vp::ViewerMessage::Hello {
+            version: VERSION + 1,
+            name: "future".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+        },
+    );
     check!(closed_viewer(&out, wrong), "a future draft accepted");
     let early = ViewerId(4);
     h.event(Event::ViewerConnected(early));
@@ -580,7 +628,14 @@ fn control_clients(h: &mut Harness) -> Verdict {
     h.window(app, 1, v)?;
     let control = ViewerId(50);
     h.event(Event::ViewerConnected(control));
-    let hello = vp::ViewerMessage::Hello { version: VERSION, name: "hostctl".into(), tiles: None, control: true };
+    let hello = vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: "hostctl".into(),
+        tiles: None,
+        control: true,
+        proof: Vec::new(),
+        code: String::new(),
+    };
     let out = h.viewer_msg(control, hello);
     check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
     let out = h.app_msg(app, commit(1, 9, 0));

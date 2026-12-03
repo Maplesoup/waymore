@@ -76,20 +76,31 @@ struct Args {
     tile_slots: u32,
 }
 
+/// This device's certificate and the host's local proof, so the probe gets
+/// in where the host checks devices (draft 14) as the reference viewer does.
+fn device() -> anyhow::Result<(pw_quic::device::DeviceCert, Vec<u8>)> {
+    let dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
+    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
+    Ok((pw_quic::device::DeviceCert::load_or_create(&dir)?, proof))
+}
+
 /// Attaches `n` times; reports connect-to-first-picture (from the second
 /// attach on, so warm runs all resume a session).
 async fn reattach(args: &Args, cert: &[u8], n: u32) -> anyhow::Result<()> {
-    let mut client = pw_quic::client::Client::new(cert, pw_fec_rs::ReedSolomon::default)?;
+    let (device, proof) = device()?;
+    let mut client = pw_quic::client::Client::with_device(cert, Some(&device), pw_fec_rs::ReedSolomon::default)?;
     let (mut samples, mut early, mut first_bytes) = (Vec::new(), 0, Vec::new());
     // One viewer throughout, as a real one that reconnects: its tile cache
     // carries over (a cold run starts each attach afresh).
     let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
     viewer.set_tile_slots(args.tile_slots);
+    viewer.set_credentials(proof.clone(), String::new());
     for i in 0..n {
         if args.cold {
-            client = pw_quic::client::Client::new(cert, pw_fec_rs::ReedSolomon::default)?;
+            client = pw_quic::client::Client::with_device(cert, Some(&device), pw_fec_rs::ReedSolomon::default)?;
             viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
             viewer.set_tile_slots(args.tile_slots);
+            viewer.set_credentials(proof.clone(), String::new());
         } else if i > 0 {
             viewer.reattaching();
         }
@@ -210,9 +221,11 @@ async fn main() -> anyhow::Result<()> {
     if let Some(n) = args.reattach {
         return reattach(&args, &cert, n).await;
     }
-    let mut host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default).await?;
+    let (device, proof) = device()?;
+    let mut host = pw_quic::client::connect_as(args.connect, &cert, &device, pw_fec_rs::ReedSolomon::default).await?;
     let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
     viewer.set_tile_slots(args.tile_slots);
+    viewer.set_credentials(proof, String::new());
     for msg in viewer.greeting("pw-probe") {
         host.outgoing.send(msg)?;
     }

@@ -34,7 +34,7 @@ use std::{
 use serde_json::Value;
 
 /// External crates pure crates may use (normal dependencies).
-const PURE_EXTERNAL: &[&str] = &["bytes", "prost", "thiserror", "xxhash-rust"];
+const PURE_EXTERNAL: &[&str] = &["bytes", "prost", "sha2", "thiserror", "xxhash-rust"];
 /// ... in build scripts (code generation from the schema).
 const PURE_BUILD: &[&str] = &["prost", "prost-build", "protox"];
 /// ... in tests.

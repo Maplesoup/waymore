@@ -24,7 +24,7 @@ cargo build --release && target/release/hostrun foot   # logs in $XDG_RUNTIME_DI
 target/release/hostrun --x11-desktop -- startxfce4     # a whole X11 desktop as one window
 ```
 
-`hostctl` controls the session's windows from a terminal (`hostctl list`, `focus`, `close`, `kill`, `move`, `resize`, `workspace`, `screenshot`, `pick`; see `docs/design/session-semantics.md`).
+`hostctl` controls the session's windows from a terminal (`hostctl list`, `focus`, `close`, `kill`, `move`, `resize`, `workspace`, `screenshot`, `pick`; see `docs/design/session-semantics.md`). Only paired devices attach: your own on the host's machine pair themselves; for another machine, run `hostctl pair` (add `--view-only` for a device that only watches) and start that machine's viewer with `--pair CODE`. `hostctl devices` lists them and `hostctl revoke ID` unpairs one.
 
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. Where the host can read GPU buffers (a render node with EGL dmabuf import), the bridge offers linux-dmabuf and GPU-rendered apps (Chromium, GTK 4) keep the GPU on; `pw-host --gpu-buffers off` makes them share memory instead.
 

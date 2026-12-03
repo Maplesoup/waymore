@@ -24,6 +24,10 @@ struct Args {
     /// or never (decision 20).
     #[arg(long, value_enum, default_value_t = Audio::Driving)]
     audio: Audio,
+    /// Pair this device with a code from `hostctl pair` on a device that
+    /// controls the session (needed once, from another machine).
+    #[arg(long)]
+    pair: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -52,6 +56,11 @@ fn main() -> anyhow::Result<()> {
     let _running = viewer_lock();
     let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
     let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+    // This device's own certificate (made on first use), and the host's local
+    // proof if it runs here as this user.
+    let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
+    let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
+    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     if args.audio == Audio::Always {
         ui_tx.send(pw_viewer_sdk::UiEvent::AudioPreference { always: true })?;
@@ -66,7 +75,8 @@ fn main() -> anyhow::Result<()> {
             let quit = presenter.clone();
             let result: anyhow::Result<()> = runtime.block_on(async {
                 // One client for every connection: reconnects resume with 0-RTT.
-                let client = std::sync::Arc::new(pw_quic::client::Client::new(&cert, pw_fec_rs::ReedSolomon::default)?);
+                let client =
+                    std::sync::Arc::new(pw_quic::client::Client::with_device(&cert, Some(&device), pw_fec_rs::ReedSolomon::default)?);
                 let addr = args.connect;
                 let connect = move || {
                     let client = client.clone();
@@ -81,6 +91,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
                 viewer.set_text_measure(Box::new(presenter.fonts()));
+                viewer.set_credentials(proof, args.pair.unwrap_or_default());
                 pw_viewer_shell::run_reconnecting(viewer, &args.name, connect, ui_rx, presenter, speaker).await?;
                 Ok(())
             });

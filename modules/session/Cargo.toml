@@ -16,6 +16,7 @@ pw-encode.workspace = true
 pw-a11y.workspace = true
 pw-audio.workspace = true
 pw-clipboard.workspace = true
+pw-identity.workspace = true
 xxhash-rust.workspace = true
 bytes.workspace = true
 

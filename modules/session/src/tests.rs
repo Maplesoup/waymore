@@ -41,7 +41,10 @@ fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, 
 
 fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewer: ViewerId) -> Vec<Effect> {
     s.handle(Event::ViewerConnected(viewer));
-    s.handle(Event::FromViewer(viewer, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false }))
+    s.handle(Event::FromViewer(
+        viewer,
+        ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false, proof: Vec::new(), code: String::new() },
+    ))
 }
 
 fn frames(effects: &[Effect]) -> Vec<&vp::Frame> {
@@ -801,7 +804,10 @@ fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_au
         drop(out);
     }
     s.handle(Event::ViewerConnected(VIEWER));
-    s.handle(Event::FromViewer(VIEWER, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false }));
+    s.handle(Event::FromViewer(
+        VIEWER,
+        ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false, proof: Vec::new(), code: String::new() },
+    ));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
     s.handle(Event::ViewerPath { viewer: VIEWER, path: slow });
     (s, ids)
@@ -1112,8 +1118,17 @@ fn control_clients_get_only_their_replies_and_never_drive() {
     s.handle(Event::FromApp(APP, full_commit(0x40, 0)));
     let control = ViewerId(9);
     s.handle(Event::ViewerConnected(control));
-    let out =
-        s.handle(Event::FromViewer(control, ViewerMessage::Hello { version: VERSION, name: "hostctl".into(), tiles: None, control: true }));
+    let out = s.handle(Event::FromViewer(
+        control,
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: "hostctl".into(),
+            tiles: None,
+            control: true,
+            proof: Vec::new(),
+            code: String::new(),
+        },
+    ));
     assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
     // A new picture goes to the viewer, not the control client.
     let out = s.handle(Event::FromApp(APP, full_commit(0x50, 0)));
@@ -1304,5 +1319,150 @@ mod attachment_states {
         assert!(frames(&out).is_empty(), "a window added while throttled: {out:?}");
         let out = shown(&mut s, 0, true);
         assert_eq!(frames(&out).len(), 2, "both windows' latest pictures");
+    }
+}
+
+mod devices {
+    use super::*;
+
+    fn to_app(out: &[Effect]) -> Vec<&ap::HostMessage> {
+        out.iter().filter_map(|e| if let Effect::ToApp(_, m) = e { Some(m) } else { None }).collect()
+    }
+
+    const PROOF: [u8; 32] = [7; 32];
+    const LAPTOP: ViewerId = ViewerId(1);
+    const PHONE: ViewerId = ViewerId(2);
+    const STRANGER: ViewerId = ViewerId(3);
+
+    fn secured() -> Session<Uncompressed> {
+        session().with_identity(Identity::new(Vec::new(), [1; 32], PROOF))
+    }
+
+    fn hello(
+        s: &mut Session<Uncompressed>,
+        viewer: ViewerId,
+        key: Option<DeviceKey>,
+        proof: &[u8],
+        code: &str,
+        control: bool,
+    ) -> Vec<Effect> {
+        s.handle(Event::ViewerConnected(viewer));
+        s.handle(Event::ViewerDevice { viewer, key });
+        let hello = ViewerMessage::Hello {
+            version: VERSION,
+            name: format!("device {}", viewer.0),
+            tiles: None,
+            control,
+            proof: proof.to_vec(),
+            code: code.into(),
+        };
+        s.handle(Event::FromViewer(viewer, hello))
+    }
+
+    fn closed(out: &[Effect], viewer: ViewerId) -> Option<&str> {
+        out.iter().find_map(|e| match e {
+            Effect::CloseViewer(v, reason) if *v == viewer => Some(reason.as_str()),
+            _ => None,
+        })
+    }
+
+    fn control(
+        s: &mut Session<Uncompressed>,
+        viewer: ViewerId,
+        command: vp::control_request::Command,
+    ) -> Option<vp::control_reply::Result> {
+        let out = s.handle(Event::FromViewer(viewer, ViewerMessage::Control(vp::ControlRequest { id: 1, command: Some(command) })));
+        out.into_iter().find_map(|e| match e {
+            Effect::ToViewer(v, V::ControlReply(r)) if v == viewer => r.result,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn only_known_devices_get_in_and_local_ones_pair_themselves() {
+        let mut s = secured();
+        app_with_window(&mut s);
+        let out = hello(&mut s, STRANGER, Some([3; 32]), b"", "", false);
+        assert!(closed(&out, STRANGER).is_some_and(|r| r.contains("isn't paired")), "{out:?}");
+        let out = hello(&mut s, ViewerId(4), None, &PROOF, "", false);
+        assert!(closed(&out, ViewerId(4)).is_some_and(|r| r.contains("no certificate")), "{out:?}");
+        let out = hello(&mut s, LAPTOP, Some([1; 32]), &PROOF, "", false);
+        assert!(closed(&out, LAPTOP).is_none());
+        assert!(
+            out.iter().any(|e| matches!(e, Effect::StoreDevices(d) if d.len() == 1 && d[0].role == Role::Control)),
+            "paired and stored: {out:?}"
+        );
+        assert!(to_viewer(&out, LAPTOP).iter().any(|m| matches!(m, V::WindowAdded(_))), "it sees the session");
+    }
+
+    #[test]
+    fn a_device_paired_to_watch_sees_but_cannot_act_and_revoking_it_ends_its_connection() {
+        let mut s = secured();
+        app_with_window(&mut s);
+        s.handle(Event::FromApp(APP, full_commit(0x40, 0)));
+        hello(&mut s, LAPTOP, Some([1; 32]), &PROOF, "", false);
+        // hostctl on the laptop (the same device) makes a code to watch.
+        let Some(vp::control_reply::Result::PairingCode(code)) =
+            control(&mut s, LAPTOP, vp::control_request::Command::PairDevice(vp::PairDevice { view_only: true, name: "phone".into() }))
+        else {
+            panic!("a code")
+        };
+        let out = hello(&mut s, PHONE, Some([2; 32]), b"", &code.code, false);
+        assert!(closed(&out, PHONE).is_none(), "{out:?}");
+        assert!(!frames(&out).is_empty(), "it sees the windows");
+        // Its input, sizes, closes and control requests do nothing.
+        let input = vp::Input { seq: 1, window: 1, event: InputEvent::PointerButton { button: 0, pressed: true } };
+        for msg in [
+            ViewerMessage::Input(input),
+            ViewerMessage::ResizeWindow { window: 1, width: 10, height: 10 },
+            ViewerMessage::CloseWindow { window: 1 },
+        ] {
+            let out = s.handle(Event::FromViewer(PHONE, msg));
+            assert!(to_app(&out).is_empty(), "a watching device reached the app: {out:?}");
+        }
+        assert!(matches!(
+            control(&mut s, PHONE, vp::control_request::Command::ListWindows(vp::ListWindows {})),
+            Some(vp::control_reply::Result::Error(_))
+        ));
+        // The laptop lists the devices and unpairs the phone, whose connection ends.
+        let Some(vp::control_reply::Result::Devices(list)) =
+            control(&mut s, LAPTOP, vp::control_request::Command::ListDevices(vp::ListDevices {}))
+        else {
+            panic!()
+        };
+        assert_eq!(list.devices.len(), 2);
+        let phone = list.devices.iter().find(|d| d.view_only).unwrap();
+        assert!(list.devices.iter().any(|d| d.this_device && !d.view_only));
+        let out = s.handle(Event::FromViewer(
+            LAPTOP,
+            ViewerMessage::Control(vp::ControlRequest {
+                id: 2,
+                command: Some(vp::control_request::Command::RevokeDevice(phone.id.clone())),
+            }),
+        ));
+        assert!(closed(&out, PHONE).is_some_and(|r| r.contains("unpaired")), "{out:?}");
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreDevices(d) if d.len() == 1)));
+        let out = hello(&mut s, ViewerId(5), Some([2; 32]), b"", "", false);
+        assert!(closed(&out, ViewerId(5)).is_some(), "it can't come back without pairing again");
+    }
+
+    #[test]
+    fn control_clients_need_a_device_too() {
+        let mut s = secured();
+        let out = hello(&mut s, STRANGER, Some([9; 32]), b"", "", true);
+        assert!(closed(&out, STRANGER).is_some(), "an unpaired hostctl: {out:?}");
+        let out = hello(&mut s, LAPTOP, Some([1; 32]), &PROOF, "", true);
+        assert_eq!(to_viewer(&out, LAPTOP), [&V::Welcome { version: VERSION }]);
+    }
+
+    #[test]
+    fn without_an_identity_everyone_controls() {
+        let mut s = session();
+        let out = hello(&mut s, STRANGER, None, b"", "", false);
+        assert!(closed(&out, STRANGER).is_none());
+        assert!(matches!(
+            control(&mut s, STRANGER, vp::control_request::Command::PairDevice(vp::PairDevice::default())),
+            Some(vp::control_reply::Result::Error(e)) if e.contains("doesn't pair")
+        ));
     }
 }
