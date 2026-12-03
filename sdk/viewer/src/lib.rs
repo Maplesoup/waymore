@@ -674,7 +674,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// The first message to send.
     pub fn hello(&self, name: &str) -> ViewerMessage {
         let tiles = (self.tiles.capacity() > 0).then(|| vp::TileCacheOffer { slots: self.tiles.capacity(), held: self.tiles.held() });
-        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles }
+        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles, control: false }
     }
 
     /// What to send on (re)connecting: the Hello, and what the host keeps per

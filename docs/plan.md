@@ -429,6 +429,8 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 
 Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
+**Progress: hostctl (2026-12-03, VP draft 12).** Decision 15's CLI: a Hello may say `control_only`, and such a client gets only replies to control requests (no windows, frames or audio, never driving). `hostctl` lists, focuses, closes, kills, moves and resizes windows, switches workspaces, takes screenshots and picks colours. Checked by a session test, a conformance case and end to end with the real binary. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

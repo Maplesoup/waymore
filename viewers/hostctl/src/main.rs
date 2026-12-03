@@ -1,0 +1,143 @@
+//! hostctl: the session's control channel (decision 15) from the command
+//! line, the same commands on every host. It connects as a control-only
+//! client (VP draft 12), so it gets no windows, frames or audio and never
+//! becomes the viewer the user drives.
+//!
+//!     hostctl list
+//!     hostctl focus 3
+//!     hostctl resize 3 1280 800
+//!     hostctl screenshot 3 shot.png
+//!
+//! Window numbers are the host's, as `list` prints them.
+
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use pw_proto::{
+    VERSION,
+    common::PixelFormat,
+    vp::{self, control_reply::Result as Reply, control_request::Command as Request},
+};
+
+#[derive(Parser)]
+#[command(name = "hostctl", about = "Control the session host's windows")]
+struct Args {
+    /// The host's viewer address.
+    #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
+    connect: SocketAddr,
+    /// The host's certificate [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// The session's windows: number, role, app id, size and title.
+    List,
+    /// Focus a window on the viewer the user is driving.
+    Focus { window: u64 },
+    /// Ask a window's app to close it.
+    Close { window: u64 },
+    /// Close a window's app at once.
+    Kill { window: u64 },
+    /// Move a window in the session layout (logical pixels).
+    Move { window: u64, x: f64, y: f64 },
+    /// Resize a window (logical pixels).
+    Resize { window: u64, width: u32, height: u32 },
+    /// Switch the session layout's workspace.
+    Workspace { id: u32 },
+    /// Save a window's picture as a PNG.
+    Screenshot { window: u64, file: PathBuf },
+    /// A pixel's colour, as RRGGBBAA.
+    Pick { window: u64, x: u32, y: u32 },
+}
+
+/// How long the host has to answer.
+const ANSWER: Duration = Duration::from_secs(5);
+
+fn request(command: &Command) -> Request {
+    match *command {
+        Command::List => Request::ListWindows(vp::ListWindows {}),
+        Command::Focus { window } => Request::Focus(vp::WindowCommand { window }),
+        Command::Close { window } => Request::Close(vp::WindowCommand { window }),
+        Command::Kill { window } => Request::ForceQuit(vp::WindowCommand { window }),
+        Command::Move { window, x, y } => Request::Move(vp::MoveWindow { window, x, y }),
+        Command::Resize { window, width, height } => Request::Resize(vp::ResizeWindowCommand { window, width, height }),
+        Command::Workspace { id } => Request::SwitchWorkspace(id),
+        Command::Screenshot { window, .. } => Request::Screenshot(vp::WindowCommand { window }),
+        Command::Pick { window, x, y } => Request::PickColor(vp::PickColor { window, x, y }),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert or set XDG_RUNTIME_DIR")?;
+    let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+    let mut host = pw_quic::client::connect(args.connect, &cert, pw_fec_rs::ReedSolomon::default)
+        .await
+        .with_context(|| format!("connecting to the host at {}", args.connect))?;
+    host.outgoing.send(vp::ViewerMessage::Hello { version: VERSION, name: "hostctl".into(), tiles: None, control: true })?;
+    host.outgoing.send(vp::ViewerMessage::Control(vp::ControlRequest { id: 1, command: Some(request(&args.command)) }))?;
+    let reply = tokio::time::timeout(ANSWER, async {
+        while let Some(msg) = host.incoming.recv().await {
+            match msg {
+                vp::HostMessage::ControlReply(r) if r.id == 1 => return Ok(r.result),
+                vp::HostMessage::Welcome { version } if version != VERSION => bail!("the host speaks draft {version}, hostctl {VERSION}"),
+                _ => {}
+            }
+        }
+        bail!("the host closed the connection (an older host may not take control clients)")
+    })
+    .await
+    .context("the host didn't answer")??;
+    host.close();
+    match reply {
+        Some(Reply::Ok(_)) => {}
+        Some(Reply::Error(e)) => bail!("{e}"),
+        Some(Reply::Windows(list)) => {
+            for w in list.windows {
+                let role = vp_role(w.role);
+                let parent = if w.parent != 0 { format!(" (of {})", w.parent) } else { String::new() };
+                println!("{:>4}  {role:<8} {:<32} {:>5}x{:<5} {}{parent}", w.window, w.app_id, w.width, w.height, w.title);
+            }
+        }
+        Some(Reply::Screenshot(shot)) => {
+            let Command::Screenshot { file, .. } = &args.command else { bail!("a screenshot nobody asked for") };
+            save_png(&shot, file)?;
+            println!("{}x{} saved to {}", shot.width, shot.height, file.display());
+        }
+        Some(Reply::Color(c)) => println!("{c:08x}"),
+        None => bail!("an empty reply"),
+    }
+    Ok(())
+}
+
+fn vp_role(role: i32) -> &'static str {
+    use pw_proto::common::WindowRole;
+    match WindowRole::try_from(role) {
+        Ok(WindowRole::Dialog) => "dialog",
+        Ok(WindowRole::Utility) => "utility",
+        Ok(WindowRole::Popup) => "popup",
+        Ok(WindowRole::Tooltip) => "tooltip",
+        _ => "window",
+    }
+}
+
+/// A screenshot (BGRX or premultiplied BGRA) as an RGBA PNG.
+fn save_png(shot: &vp::Screenshot, file: &PathBuf) -> Result<()> {
+    let (w, h) = (shot.width as usize, shot.height as usize);
+    if shot.pixels.len() != w * h * 4 {
+        bail!("a screenshot of {} bytes for {w}x{h}", shot.pixels.len());
+    }
+    let opaque = shot.format != PixelFormat::Bgra8888Premultiplied.to_wire_value();
+    let rgba: Vec<u8> = shot.pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], if opaque { 255 } else { p[3] }]).collect();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(file)?), shot.width, shot.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&rgba)?;
+    Ok(())
+}

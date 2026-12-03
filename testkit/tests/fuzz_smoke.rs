@@ -29,8 +29,13 @@ fn seeds() -> Vec<Vec<u8>> {
     };
     out.push(ap::AppMessage::A11yUpdate { window: 1, update, input_serial: 1 }.encode());
     out.push(
-        vp::ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: Some(vp::TileCacheOffer { slots: 4, held: vec![(1, 9)] }) }
-            .encode(),
+        vp::ViewerMessage::Hello {
+            version: VERSION,
+            name: "v".into(),
+            tiles: Some(vp::TileCacheOffer { slots: 4, held: vec![(1, 9)] }),
+            control: false,
+        }
+        .encode(),
     );
     let delta = vp::Delta {
         zones: vec![vp::Zone { first: 0, last: 63, shift: 3 }],

@@ -256,6 +256,11 @@ message Hello {
   string name = 2;
   // Its tile cache, if it keeps one: absent, frames use no tiles.
   TileCache tile_cache = 3;
+  // A control client (draft 12; hostctl, scripts): it sends only control
+  // requests and gets only their replies. It's sent no windows, frames or
+  // audio and never drives the session, so it doesn't disturb the viewers
+  // the user is using.
+  bool control_only = 4;
 }
 
 // Numbered by the viewer from 1 on each connection, in the order events

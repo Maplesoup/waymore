@@ -133,7 +133,7 @@ fn session_with_window<A: pw_audio::AudioCodec>(s: &mut Session<pw_codec_zstd::Z
         AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "T".into(), width: w, height: h, ..Default::default() }),
     ));
     s.handle(Event::ViewerConnected(VIEWER));
-    s.handle(Event::FromViewer(VIEWER, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None }));
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false }));
 }
 
 fn commit(w: u32, h: u32, region: (u32, u32, u32, u32), data: Bytes) -> AppMessage {

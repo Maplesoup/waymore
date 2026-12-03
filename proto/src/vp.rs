@@ -24,6 +24,8 @@ pub enum ViewerMessage {
         name: String,
         /// Its tile cache, if it keeps one (VP draft 8).
         tiles: Option<TileCacheOffer>,
+        /// A control client: control requests only (draft 12).
+        control: bool,
     },
     Input(Input),
     FrameAck {
@@ -573,7 +575,7 @@ impl Message for ViewerMessage {
                         Ok(TileCacheOffer { slots: t.slots, held: t.held.into_iter().map(|h| (h.slot, h.hash)).collect() })
                     })
                     .transpose()?;
-                ViewerMessage::Hello { version: h.version, name: records::name(h.name, "viewer name")?, tiles }
+                ViewerMessage::Hello { version: h.version, name: records::name(h.name, "viewer name")?, tiles, control: h.control_only }
             }
             Msg::Input(i) => {
                 if i.seq == 0 {
@@ -642,9 +644,10 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name, tiles } => Msg::Hello(w::Hello {
+            ViewerMessage::Hello { version, name, tiles, control } => Msg::Hello(w::Hello {
                 version: *version,
                 name: name.clone(),
+                control_only: *control,
                 tile_cache: tiles.as_ref().map(|t| w::TileCache {
                     slots: t.slots,
                     held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
@@ -1166,7 +1169,8 @@ mod tests {
 
     #[test]
     fn every_message_round_trips() {
-        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "laptop".into(), tiles: None });
+        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "laptop".into(), tiles: None, control: false });
+        round_trip(ViewerMessage::Hello { version: crate::VERSION, name: "hostctl".into(), tiles: None, control: true });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {
             seq: 8,

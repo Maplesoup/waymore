@@ -1,0 +1,23 @@
+[package]
+name = "pw-hostctl"
+description = "hostctl (decision 15): the session's control channel from the command line, as a control-only VP client. Composition root: QUIC plus the schema."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hostctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+png = "0.17"
+pw-fec-rs.workspace = true
+pw-proto.workspace = true
+pw-quic.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

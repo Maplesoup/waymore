@@ -2974,6 +2974,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-hostctl"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "png",
+ "pw-fec-rs",
+ "pw-proto",
+ "pw-quic",
+ "tokio",
+]
+
+[[package]]
 name = "pw-hostrun"
 version = "0.0.0"
 dependencies = [

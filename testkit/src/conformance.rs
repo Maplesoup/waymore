@@ -221,7 +221,8 @@ impl Harness {
     pub fn viewer(&mut self, id: u64) -> Result<ViewerId, String> {
         let viewer = ViewerId(id);
         self.event(Event::ViewerConnected(viewer));
-        let out = self.viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None });
+        let out = self
+            .viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None, control: false });
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
         Ok(viewer)
     }
@@ -230,7 +231,8 @@ impl Harness {
     pub fn attach(&mut self, id: u64) -> (ViewerId, Vec<Effect>) {
         let viewer = ViewerId(id);
         self.event(Event::ViewerConnected(viewer));
-        let out = self.viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None });
+        let out = self
+            .viewer_msg(viewer, vp::ViewerMessage::Hello { version: VERSION, name: format!("viewer {id}"), tiles: None, control: false });
         (viewer, out)
     }
 
@@ -349,6 +351,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
         Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
+        Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
         Case { name: "system windows: marked, and apps can't claim it", run: system_windows },
         Case { name: "an app or viewer going away", run: going_away },
     ]
@@ -393,16 +396,16 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
     let w = h.window(app, 1, v)?;
     let late = ViewerId(2);
     h.event(Event::ViewerConnected(late));
-    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "late".into(), tiles: None });
+    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "late".into(), tiles: None, control: false });
     check!(
         to_viewer(&out, late).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if a.window == w)),
         "the window announced to a late viewer"
     );
-    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "again".into(), tiles: None });
+    let out = h.viewer_msg(late, vp::ViewerMessage::Hello { version: VERSION, name: "again".into(), tiles: None, control: false });
     check!(closed_viewer(&out, late), "a second hello accepted");
     let wrong = ViewerId(3);
     h.event(Event::ViewerConnected(wrong));
-    let out = h.viewer_msg(wrong, vp::ViewerMessage::Hello { version: VERSION + 1, name: "future".into(), tiles: None });
+    let out = h.viewer_msg(wrong, vp::ViewerMessage::Hello { version: VERSION + 1, name: "future".into(), tiles: None, control: false });
     check!(closed_viewer(&out, wrong), "a future draft accepted");
     let early = ViewerId(4);
     h.event(Event::ViewerConnected(early));
@@ -554,6 +557,31 @@ fn gpu_buffers(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
     let out = h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 7, gpu: Some(gpu(5)) });
     check!(closed_app(&out, app), "a GPU buffer in a layout the host didn't offer accepted: {out:?}");
+    Ok(())
+}
+
+fn control_clients(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.window(app, 1, v)?;
+    let control = ViewerId(50);
+    h.event(Event::ViewerConnected(control));
+    let hello = vp::ViewerMessage::Hello { version: VERSION, name: "hostctl".into(), tiles: None, control: true };
+    let out = h.viewer_msg(control, hello);
+    check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
+    let out = h.app_msg(app, commit(1, 9, 0));
+    check!(to_viewer(&out, control).is_empty(), "frames reached a control client: {out:?}");
+    let list = vp::ControlRequest { id: 3, command: Some(vp::control_request::Command::ListWindows(vp::ListWindows {})) };
+    let out = h.viewer_msg(control, vp::ViewerMessage::Control(list));
+    check!(
+        matches!(
+            to_viewer(&out, control)[..],
+            [vp::HostMessage::ControlReply(vp::ControlReply { id: 3, result: Some(vp::control_reply::Result::Windows(_)) })]
+        ),
+        "the window list: {out:?}"
+    );
+    let out = h.viewer_msg(control, vp::ViewerMessage::ScreenReader { active: true });
+    check!(out.iter().any(|e| matches!(e, Effect::CloseViewer(c, _) if *c == control)), "only control requests: {out:?}");
     Ok(())
 }
 

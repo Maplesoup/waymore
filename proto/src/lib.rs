@@ -33,8 +33,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// refer to and keep content-addressed tiles, blank deltas, the viewer's
 /// cache offered in its Hello); draft 9 windows' own app ids and cursors;
 /// draft 10 popups that move (new placement rules for an open popup); draft
-/// 11 GPU buffers (apps share GPU memory, read by the host on the GPU).
-pub const VERSION: u32 = 11;
+/// 11 GPU buffers (apps share GPU memory, read by the host on the GPU);
+/// draft 12 control-only viewers (hostctl).
+pub const VERSION: u32 = 12;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

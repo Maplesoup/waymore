@@ -32,6 +32,7 @@ members = [
     "sdk/viewer/capi",
     "host",
     "viewers/reference-linux",
+    "viewers/hostctl",
     "testkit",
     "testkit/probe",
     "tools/hostrun",

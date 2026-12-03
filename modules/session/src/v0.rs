@@ -502,13 +502,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 self.broadcast_layout(out);
             }
-            vp::ViewerMessage::Control(request) => {
-                let result = self.control(viewer, request.command, out);
-                out.push(Effect::ToViewer(
-                    viewer,
-                    vp::HostMessage::ControlReply(vp::ControlReply { id: request.id, result: Some(result) }),
-                ));
-            }
+            vp::ViewerMessage::Control(request) => self.control_request(viewer, request, out),
             // The geometry tier: only for a running screen reader, only text
             // runs the tree has (the app needn't trust viewers' ids).
             vp::ViewerMessage::A11yGeometry { window, nodes } => {
@@ -524,6 +518,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     }
 
     /// Runs a control-channel command (decision 15).
+    /// Carries out a control request (from a viewer or a control client) and replies.
+    pub(crate) fn control_request(&mut self, viewer: ViewerId, request: vp::ControlRequest, out: &mut Vec<Effect>) {
+        let result = self.control(viewer, request.command, out);
+        out.push(Effect::ToViewer(viewer, vp::HostMessage::ControlReply(vp::ControlReply { id: request.id, result: Some(result) })));
+    }
+
     fn control(
         &mut self,
         viewer: ViewerId,

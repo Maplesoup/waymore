@@ -24,6 +24,8 @@ cargo build --release && target/release/hostrun foot   # logs in $XDG_RUNTIME_DI
 target/release/hostrun --x11-desktop -- startxfce4     # a whole X11 desktop as one window
 ```
 
+`hostctl` controls the session's windows from a terminal (`hostctl list`, `focus`, `close`, `kill`, `move`, `resize`, `workspace`, `screenshot`, `pick`; see `docs/design/session-semantics.md`).
+
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. Where the host can read GPU buffers (a render node with EGL dmabuf import), the bridge offers linux-dmabuf and GPU-rendered apps (Chromium, GTK 4) keep the GPU on; `pw-host --gpu-buffers off` makes them share memory instead.
 
 Quit the viewer and start it again: the app keeps running and the window comes back. If the connection drops, the viewer keeps its windows and reconnects by itself. Typing and wheel scrolling show at once where the app's caret and scrolling allow (predictive echo, decisions 21 and 22). Several viewers can attach at once. Audio plays on the viewer last attached or used; `pw-viewer --audio always` plays it regardless, `--audio off` never. For comparisons, `pw-host --fec off` sends every frame on its stream, `--rate-control off` leaves bytes in flight to the congestion window alone, and `--codec zstd` or `--codec h264` forces lossless or lossy (the default, `auto`, switches by the path; lossy needs a VA-API device on the host).

@@ -155,7 +155,11 @@ struct App {
 
 #[derive(Debug)]
 struct Viewer<E> {
+    /// It said Hello as a viewer of the session (windows, frames, audio, input).
     greeted: bool,
+    /// It said Hello as a control client (draft 12): control requests only,
+    /// never greeted, so nothing else reaches it and it never drives.
+    control: bool,
     /// Its own screen reader runs: it gets accessibility trees.
     screen_reader: bool,
     /// It asked to play audio even when not driving; whether it plays now;
@@ -598,6 +602,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     viewer,
                     Viewer {
                         greeted: false,
+                        control: false,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -713,8 +718,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     fn on_viewer(&mut self, viewer: ViewerId, msg: vp::ViewerMessage, out: &mut Vec<Effect>) {
         let Some(state) = self.viewers.get_mut(&viewer) else { return };
+        if state.control {
+            match msg {
+                vp::ViewerMessage::Control(request) => self.control_request(viewer, request, out),
+                _ => self.close_viewer(viewer, "a control client sends only control requests".into(), out),
+            }
+            return;
+        }
         if !state.greeted {
             match msg {
+                vp::ViewerMessage::Hello { version: VERSION, control: true, .. } => {
+                    state.control = true;
+                    out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
+                }
                 vp::ViewerMessage::Hello { version: VERSION, tiles, .. } => {
                     state.greeted = true;
                     // Its tile cache: frames may refer to what it holds from the first.

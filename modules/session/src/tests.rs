@@ -41,7 +41,7 @@ fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, 
 
 fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewer: ViewerId) -> Vec<Effect> {
     s.handle(Event::ViewerConnected(viewer));
-    s.handle(Event::FromViewer(viewer, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None }))
+    s.handle(Event::FromViewer(viewer, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false }))
 }
 
 fn frames(effects: &[Effect]) -> Vec<&vp::Frame> {
@@ -801,7 +801,7 @@ fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_au
         drop(out);
     }
     s.handle(Event::ViewerConnected(VIEWER));
-    s.handle(Event::FromViewer(VIEWER, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None }));
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false }));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
     s.handle(Event::ViewerPath { viewer: VIEWER, path: slow });
     (s, ids)
@@ -1102,4 +1102,29 @@ fn apps_are_offered_the_gpu_buffers_the_host_reads_and_share_only_those() {
     assert!(s.handle(Event::FromApp(APP, add(1, PixelFormat::Bgrx8888, 7))).is_empty());
     let out = s.handle(Event::FromApp(APP, add(2, PixelFormat::Bgrx8888, 9)));
     assert!(matches!(out[..], [Effect::CloseApp(APP, _)]), "a layout not offered: {out:?}");
+}
+
+#[test]
+fn control_clients_get_only_their_replies_and_never_drive() {
+    let mut s = session();
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    s.handle(Event::FromApp(APP, full_commit(0x40, 0)));
+    let control = ViewerId(9);
+    s.handle(Event::ViewerConnected(control));
+    let out =
+        s.handle(Event::FromViewer(control, ViewerMessage::Hello { version: VERSION, name: "hostctl".into(), tiles: None, control: true }));
+    assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
+    // A new picture goes to the viewer, not the control client.
+    let out = s.handle(Event::FromApp(APP, full_commit(0x50, 0)));
+    assert!(to_viewer(&out, control).is_empty(), "{out:?}");
+    let list = vp::ControlRequest { id: 7, command: Some(vp::control_request::Command::ListWindows(vp::ListWindows {})) };
+    let out = s.handle(Event::FromViewer(control, ViewerMessage::Control(list)));
+    assert!(matches!(to_viewer(&out, control)[..], [V::ControlReply(vp::ControlReply { id: 7, .. })]), "{out:?}");
+    // Focus goes to the viewer the user drives, not to the control client.
+    let focus = vp::ControlRequest { id: 8, command: Some(vp::control_request::Command::Focus(vp::WindowCommand { window: 1 })) };
+    let out = s.handle(Event::FromViewer(control, ViewerMessage::Control(focus)));
+    assert!(to_viewer(&out, VIEWER).iter().any(|m| matches!(m, V::FocusWindow { window: 1 })), "{out:?}");
+    let out = s.handle(Event::FromViewer(control, ViewerMessage::ScreenReader { active: true }));
+    assert!(out.iter().any(|e| matches!(e, Effect::CloseViewer(v, _) if *v == control)), "anything else closes it: {out:?}");
 }
