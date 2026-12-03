@@ -113,6 +113,8 @@ pub enum Effect {
     StoreDevices(Vec<Device>),
     /// The capability grants changed: keep them.
     StoreGrants(Vec<(String, Capability)>),
+    /// The session's theme or accessibility settings changed: keep them.
+    StoreRecords(Box<pw_proto::common::Theme>, pw_proto::common::AccessibilitySettings),
 }
 
 /// After a tree is refused for its size, the app is asked for it whole
@@ -208,6 +210,8 @@ struct Viewer<E> {
     /// only watch (draft 14: no input, sizes, closing, clipboard or control).
     device: Option<DeviceKey>,
     view_only: bool,
+    /// Its device's own light or dark preference, if it said (draft 16).
+    dark: Option<bool>,
 }
 
 /// A key or button a viewer holds down.
@@ -584,6 +588,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self
     }
 
+    /// The session with its theme and accessibility settings kept from before.
+    pub fn with_records(mut self, theme: pw_proto::common::Theme, settings: pw_proto::common::AccessibilitySettings) -> Self {
+        self.theme = theme;
+        self.settings = settings;
+        self
+    }
+
     /// The session with the capability grants kept from before.
     pub fn with_permissions(mut self, permissions: Permissions) -> Self {
         self.permissions = permissions;
@@ -671,6 +682,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         all_hidden: false,
                         device: None,
                         view_only: false,
+                        dark: None,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -904,6 +916,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if self.driver() == Some(viewer) {
                     self.apply_size(window, width, height, out);
                 }
+            }
+            vp::ViewerMessage::DeviceAppearance { dark } => {
+                state.dark = Some(dark);
+                self.follow_device(viewer, out);
             }
             vp::ViewerMessage::WindowShown { window: 0, shown } => {
                 state.all_hidden = !shown;
@@ -1317,7 +1333,30 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.release_held(before, out);
             }
             self.apply_sizes(viewer, out);
+            self.follow_device(viewer, out);
         }
+    }
+
+    /// A theme that follows the device takes `viewer`'s light or dark, if it's driving and said.
+    fn follow_device(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let Some(dark) = self.viewers.get(&viewer).and_then(|v| v.dark) else { return };
+        if self.theme.follow_device && self.theme.dark != dark && self.driver() == Some(viewer) {
+            self.theme.dark = dark;
+            self.records_changed(true, out);
+        }
+    }
+
+    /// The theme (or, if not `theme`, the accessibility settings) changed:
+    /// apps and viewers hear of it, and it's kept.
+    pub(crate) fn records_changed(&mut self, theme: bool, out: &mut Vec<Effect>) {
+        if theme {
+            self.to_greeted_apps(out, ap::HostMessage::Theme(Box::new(self.theme.clone())));
+            self.to_greeted_viewers(out, |_| vp::HostMessage::Theme(Box::new(self.theme.clone())));
+        } else {
+            self.to_greeted_apps(out, ap::HostMessage::AccessibilitySettings(self.settings));
+            self.to_greeted_viewers(out, |_| vp::HostMessage::AccessibilitySettings(self.settings));
+        }
+        out.push(Effect::StoreRecords(Box::new(self.theme.clone()), self.settings));
     }
 
     /// Releases at the apps the keys and buttons `viewer` holds down.

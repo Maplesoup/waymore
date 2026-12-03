@@ -563,6 +563,31 @@ fn host_store_contract(
     assert_eq!(read().1, &grants[1..], "replaced whole: a revoked grant is gone");
 }
 
+/// HostStore's records: the theme and settings stored come back whole.
+fn records_contract(
+    store: &mut dyn pw_session::ports::HostStore,
+    read: &dyn Fn() -> Option<(pw_proto::common::Theme, pw_proto::common::AccessibilitySettings)>,
+) {
+    let theme =
+        pw_proto::common::Theme { dark: true, follow_device: true, text_scale: 1.5, icon_theme: "Adwaita".into(), ..Default::default() };
+    let settings = pw_proto::common::AccessibilitySettings { sticky_keys: true, magnifier: 2.0, ..Default::default() };
+    store.store_records(&theme, &settings);
+    assert_eq!(read(), Some((theme.clone(), settings)));
+    let lighter = pw_proto::common::Theme { dark: false, ..theme };
+    store.store_records(&lighter, &settings);
+    assert_eq!(read().map(|r| r.0.dark), Some(false), "replaced");
+}
+
+#[test]
+fn host_stores_keep_the_records() {
+    let memory = pw_testkit::fakes::MemoryStore::default();
+    let kept = memory.clone();
+    records_contract(&mut memory.clone(), &move || kept.records.lock().unwrap().clone());
+    let dir = temp_dir("host-records");
+    let read_dir = dir.clone();
+    records_contract(&mut pw_device_file::StateFiles::new(dir), &move || pw_device_file::load_records(&read_dir.join("records")));
+}
+
 #[test]
 fn host_stores_meet_the_contract() {
     let memory = pw_testkit::fakes::MemoryStore::default();

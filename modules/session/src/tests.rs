@@ -1477,3 +1477,57 @@ mod devices {
         ));
     }
 }
+
+mod records {
+    use super::*;
+    use pw_proto::common::{AccessibilitySettings, Theme};
+
+    const V1: ViewerId = ViewerId(1);
+    const V2: ViewerId = ViewerId(2);
+
+    fn theme_sent(out: &[Effect], viewer: ViewerId) -> Option<bool> {
+        out.iter().find_map(|e| match e {
+            Effect::ToViewer(v, V::Theme(t)) if *v == viewer => Some(t.dark),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_theme_and_settings_are_kept_and_come_back() {
+        let mut s = session();
+        attach(&mut s, V1);
+        let theme = Theme { dark: true, text_scale: 1.25, ..Default::default() };
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetTheme(Box::new(theme.clone()))));
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(t, _) if **t == theme)), "kept: {out:?}");
+        let settings = AccessibilitySettings { sticky_keys: true, ..Default::default() };
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetAccessibilitySettings(settings)));
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(_, a) if *a == settings)));
+        // A restarted host with them: a viewer attaching gets them.
+        let mut again = session().with_records(theme.clone(), settings);
+        let out = attach(&mut again, V2);
+        assert_eq!(theme_sent(&out, V2), Some(true));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToViewer(_, V::AccessibilitySettings(a)) if *a == settings)));
+    }
+
+    #[test]
+    fn a_theme_that_follows_the_device_takes_the_driving_viewers_light_or_dark() {
+        let mut s = session();
+        attach(&mut s, V1);
+        s.handle(Event::FromViewer(V1, ViewerMessage::DeviceAppearance { dark: true }));
+        assert!(!s.theme.dark, "not following yet");
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetTheme(Box::new(Theme { follow_device: true, ..Default::default() }))));
+        assert_eq!(theme_sent(&out, V1), Some(true), "following: the driving device is dark");
+        attach(&mut s, V2);
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::DeviceAppearance { dark: false }));
+        assert_eq!(theme_sent(&out, V1), Some(false), "the new driver is light");
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(t, _) if !t.dark)));
+        let out = s.handle(Event::FromViewer(
+            V1,
+            ViewerMessage::Input(vp::Input { seq: 1, window: 1, event: InputEvent::PointerMotion { x: 0.0, y: 0.0 } }),
+        ));
+        assert_eq!(theme_sent(&out, V2), Some(true), "V1 drives again: dark");
+        // A device that isn't driving doesn't change it.
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::DeviceAppearance { dark: false }));
+        assert_eq!(theme_sent(&out, V1), None);
+    }
+}

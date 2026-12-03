@@ -158,3 +158,15 @@ The host now writes where it listens (`host-listen`, beside its certificate). If
 Checked (`testkit/tests/remote.rs`): a stand-in `ssh` runs the other half locally, with its own runtime and state directories. The real hostrun starts a host on a free port, a bridge and a GTK app there. A device with its own certificate attaches with what came back, is paired there by the proof (it appears in that host's devices file), and sees the app's colour. Nothing is left running afterwards.
 
 Not checked: real SSH to another machine (no sshd here), and NAT. The host must be reachable on its UDP port, since SSH doesn't carry the QUIC session.
+
+## The theme and accessibility settings as session state (VP draft 16, 2026-12-03)
+
+- **Kept.** The theme record and the accessibility settings now outlive the host. Whenever either changes, the session says so (`Effect::StoreRecords`), and the host store writes both to `$XDG_STATE_HOME/post-wayland/records` as their protobuf encodings. The host loads them at startup, so apps and viewers get them from the first Welcome.
+- **Follow this device.** The theme record gains `follow_device`. Viewers report their device's light or dark preference (`DeviceAppearance`, sent after Hello, again on reattaching, and on every change). While the theme follows the device, its `dark` is the driving viewer's: set when the theme is set, when the driving viewer's preference changes, and when another viewer takes over. A device that isn't driving changes nothing.
+- **The reference viewer** reads the preference from the XDG desktop portal (`org.freedesktop.appearance` `color-scheme`) and follows its `SettingChanged`. On this machine it reads dark.
+
+Checked:
+- **Session tests:** the records are kept on change and come back after a restart. A following theme takes the driving device's light or dark, follows a handoff, and ignores a device that isn't driving.
+- **SDK test:** the preference is re-sent on reattaching.
+- **Conformance case**, and the host-store records contract for the fake and the file adapter.
+- **The portal's values** (dark, light, none, wrapped by older portals); one read-only read of this desktop's preference by hand.

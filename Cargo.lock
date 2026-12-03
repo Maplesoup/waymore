@@ -2913,6 +2913,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "fontdue",
+ "futures-util",
  "pw-a11y",
  "pw-keymap",
  "pw-proto",
@@ -2923,14 +2924,17 @@ dependencies = [
  "tokio",
  "tracing",
  "winit",
+ "zbus",
 ]
 
 [[package]]
 name = "pw-device-file"
 version = "0.0.0"
 dependencies = [
+ "prost",
  "pw-identity",
  "pw-permissions",
+ "pw-proto",
  "pw-session",
  "tracing",
 ]

@@ -5,6 +5,8 @@
 //!   then) and its name, separated by tabs.
 //! - `grants`: capability grants, one per line: the app id and the
 //!   capability's name (`screen-capture`), separated by a tab.
+//! - `records`: the session's theme and accessibility settings, as their
+//!   protobuf encodings, each after its length (4 bytes, little-endian).
 //!
 //! Each written whole to a temporary file and renamed over the old one,
 //! readable only by the user.
@@ -26,6 +28,22 @@ pub fn default_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local").join("state")))
         .map(|d| d.join("post-wayland"))
+}
+
+/// The theme and accessibility settings in `path`, if it holds both whole.
+pub fn load_records(path: &Path) -> Option<(pw_proto::common::Theme, pw_proto::common::AccessibilitySettings)> {
+    use prost::Message;
+    let bytes = std::fs::read(path).ok()?;
+    let mut rest = bytes.as_slice();
+    let mut next = || -> Option<&[u8]> {
+        let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let part = rest.get(4..4 + len)?;
+        rest = &rest[4 + len..];
+        Some(part)
+    };
+    let theme = pw_proto::common::Theme::decode(next()?).ok()?;
+    let settings = pw_proto::common::AccessibilitySettings::decode(next()?).ok()?;
+    Some((theme, settings))
 }
 
 /// The grants in `path` (none if it doesn't exist; lines that don't parse are skipped).
@@ -83,12 +101,14 @@ impl StateFiles {
     }
 
     fn write(&self, name: &str, lines: impl Iterator<Item = String>) -> std::io::Result<()> {
+        self.write_bytes(name, lines.flat_map(String::into_bytes).collect::<Vec<u8>>().as_slice())
+    }
+
+    fn write_bytes(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let (path, temporary) = (self.dir.join(name), self.dir.join(format!("{name}.new")));
         let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temporary)?;
-        for l in lines {
-            file.write_all(l.as_bytes())?;
-        }
+        file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temporary, &path)
     }
@@ -105,6 +125,18 @@ impl HostStore for StateFiles {
         let lines = grants.iter().map(|(app, c)| format!("{}\t{}\n", app.replace(['\t', '\n'], " "), pw_permissions::name(*c)));
         if let Err(e) = self.write("grants", lines) {
             tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the capability grants");
+        }
+    }
+
+    fn store_records(&mut self, theme: &pw_proto::common::Theme, settings: &pw_proto::common::AccessibilitySettings) {
+        use prost::Message;
+        let mut bytes = Vec::new();
+        for part in [theme.encode_to_vec(), settings.encode_to_vec()] {
+            bytes.extend((part.len() as u32).to_le_bytes());
+            bytes.extend(part);
+        }
+        if let Err(e) = self.write_bytes("records", &bytes) {
+            tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the theme and accessibility settings");
         }
     }
 }

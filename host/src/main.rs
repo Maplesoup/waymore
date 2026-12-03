@@ -88,6 +88,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let records = pw_device_file::load_records(&state.join("records"));
     let store = pw_device_file::StateFiles::new(state);
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")
@@ -116,6 +117,10 @@ async fn main() -> anyhow::Result<()> {
         .with_token_seed(random_seed())
         .with_gpu_formats(apps.gpu_formats())
         .with_permissions(permissions);
+    let session = match records {
+        Some((theme, settings)) => session.with_records(theme, settings),
+        None => session,
+    };
     let session = match identity {
         Some(identity) => session.with_identity(identity),
         None => session,

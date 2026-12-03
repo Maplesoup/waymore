@@ -388,3 +388,10 @@ fn draft_13_windows_a_viewer_cant_show() {
     rt(vp::ViewerMessage::WindowShown { window: 4, shown: false });
     rt(vp::ViewerMessage::WindowShown { window: 0, shown: true });
 }
+
+#[test]
+fn draft_16_the_theme_follows_the_device() {
+    rt(vp::ViewerMessage::DeviceAppearance { dark: true });
+    let theme = crate::common::Theme { follow_device: true, dark: false, ..Default::default() };
+    rt(vp::HostMessage::Theme(Box::new(theme)));
+}

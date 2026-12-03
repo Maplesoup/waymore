@@ -78,10 +78,13 @@ fn main() -> anyhow::Result<()> {
         Audio::Off => None,
         _ => pw_audio_cpal::CpalSpeaker::open(pw_codec_opus::Opus).inspect_err(|e| tracing::warn!(error = %e, "no audio")).ok(),
     };
+    let appearance = ui_tx.clone();
     pw_desktop_window::run(ui_tx, move |presenter| {
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();
+            // The desktop's light or dark, for a theme that follows the device.
+            runtime.spawn(pw_desktop_window::appearance::watch(appearance));
             let result: anyhow::Result<()> = runtime.block_on(async {
                 // One client for every connection: reconnects resume with 0-RTT.
                 let client =

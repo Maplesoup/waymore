@@ -7,6 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 pw-proto.workspace = true
 pw-viewer-sdk.workspace = true
 pw-a11y.workspace = true

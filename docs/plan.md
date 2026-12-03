@@ -443,6 +443,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: one-command remote (2026-12-03).** `hostrun --ssh me@box -- app`: SSH runs hostrun on box (its host started listening on the network, the bridge, the app detached) and brings back the host's port, certificate and local proof; the viewer here attaches with them, its device paired there as control by the proof, with no pairing step. Checked end to end with a stand-in ssh. Details in `docs/design/session-semantics.md`.
 
+**Progress: records as session state (2026-12-03, VP draft 16).** The theme record and accessibility settings are kept across host restarts (the host store). A theme can follow the device: viewers report their light or dark preference (the reference viewer from the desktop portal), and the driving viewer's wins. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

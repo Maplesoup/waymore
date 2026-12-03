@@ -37,6 +37,7 @@ impl HostStore for Kept {
     }
 
     fn store_grants(&mut self, _: &[(String, pw_session::Capability)]) {}
+    fn store_records(&mut self, _: &pw_proto::common::Theme, _: &pw_proto::common::AccessibilitySettings) {}
 }
 
 /// A viewer device: its own certificate (in `dir`) and the SDK core.

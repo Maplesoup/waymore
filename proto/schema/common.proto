@@ -363,6 +363,9 @@ message Theme {
   string cursor_theme = 11;
   // An asset name the host resolves, never a path.
   string background = 12;
+  // Light or dark follows the device of the viewer the user is driving
+  // (draft 16; its DeviceAppearance), instead of `dark` staying as set.
+  bool follow_device = 13;
 }
 
 message ThemeColors {

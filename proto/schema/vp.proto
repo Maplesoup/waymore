@@ -47,7 +47,15 @@ message ViewerMessage {
     ControlRequest control = 20;
     A11yGeometry a11y_geometry = 21;
     WindowShown window_shown = 22;
+    DeviceAppearance device_appearance = 23;
   }
+}
+
+// The device's own light or dark preference (draft 16): sent after Hello
+// and whenever it changes. A session whose theme follows the device takes
+// the driving viewer's.
+message DeviceAppearance {
+  bool dark = 1;
 }
 
 // Whether the viewer can show a window now (draft 13). A window it can't

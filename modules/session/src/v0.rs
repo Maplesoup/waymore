@@ -113,7 +113,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.apps.iter().filter(|(_, a)| a.greeted).map(|(&id, _)| id).collect()
     }
 
-    fn to_greeted_apps(&self, out: &mut Vec<Effect>, msg: ap::HostMessage) {
+    /// The driving viewer's light or dark into a theme that follows the device (no broadcast).
+    fn follow_device_quietly(&mut self, driver: ViewerId) {
+        if self.theme.follow_device
+            && let Some(dark) = self.viewers.get(&driver).and_then(|v| v.dark)
+        {
+            self.theme.dark = dark;
+        }
+    }
+
+    pub(crate) fn to_greeted_apps(&self, out: &mut Vec<Effect>, msg: ap::HostMessage) {
         for app in self.greeted_apps() {
             out.push(Effect::ToApp(app, msg.clone()));
         }
@@ -483,13 +492,15 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             vp::ViewerMessage::ClipboardOffer { .. } => {}
             vp::ViewerMessage::SetTheme(theme) => {
                 self.theme = *theme;
-                self.to_greeted_apps(out, ap::HostMessage::Theme(Box::new(self.theme.clone())));
-                self.to_greeted_viewers(out, |_| vp::HostMessage::Theme(Box::new(self.theme.clone())));
+                // Following the device: the driving one's light or dark wins.
+                if let Some(driver) = self.driver() {
+                    self.follow_device_quietly(driver);
+                }
+                self.records_changed(true, out);
             }
             vp::ViewerMessage::SetAccessibilitySettings(settings) => {
                 self.settings = settings;
-                self.to_greeted_apps(out, ap::HostMessage::AccessibilitySettings(self.settings));
-                self.to_greeted_viewers(out, |_| vp::HostMessage::AccessibilitySettings(self.settings));
+                self.records_changed(false, out);
             }
             vp::ViewerMessage::SetLayout(record) => {
                 // Only the authority writes it, naming windows that exist (one

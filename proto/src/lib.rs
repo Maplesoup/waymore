@@ -37,8 +37,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// draft 12 control-only viewers (hostctl); draft 13 windows a viewer
 /// can't show (throttled attachments); draft 14 device identity (pairing
 /// codes, the local proof, device control requests); draft 15 the
-/// capability broker on the control channel (grants, pending requests).
-pub const VERSION: u32 = 15;
+/// capability broker on the control channel (grants, pending requests);
+/// draft 16 a theme that follows the driving viewer's device (light or dark).
+pub const VERSION: u32 = 16;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

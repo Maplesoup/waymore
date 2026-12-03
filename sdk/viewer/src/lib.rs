@@ -396,6 +396,10 @@ pub enum UiEvent {
         window: WindowId,
         geometry: Rect,
     },
+    /// The device's light or dark preference (now, or changed).
+    Appearance {
+        dark: bool,
+    },
     /// The platform can (or can't) show the window now: minimized, on
     /// another workspace, the screen locked (0: every window).
     WindowShown {
@@ -561,6 +565,8 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     /// Bound: 64 bytes each (the protocol's).
     /// What it brings to be paired (draft 14): the local proof, a pairing code.
     credentials: (Vec<u8>, String),
+    /// Its device's light or dark preference, if known (draft 16).
+    dark: Option<bool>,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
@@ -675,6 +681,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             hidden: Default::default(),
             all_hidden: false,
             credentials: (Vec::new(), String::new()),
+            dark: None,
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
@@ -717,7 +724,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             out.push(ViewerMessage::WindowShown { window: 0, shown: false });
         }
         out.extend(self.hidden.iter().map(|&window| ViewerMessage::WindowShown { window, shown: false }));
+        if let Some(dark) = self.dark {
+            out.push(ViewerMessage::DeviceAppearance { dark });
+        }
         out
+    }
+
+    /// The device's own light or dark preference (draft 16): a session whose
+    /// theme follows the device takes the driving viewer's.
+    pub fn device_appearance(&mut self, dark: bool) -> ViewerMessage {
+        self.dark = Some(dark);
+        ViewerMessage::DeviceAppearance { dark }
     }
 
     /// Whether the platform can show a window now (minimized, another
@@ -1422,6 +1439,8 @@ mod tests {
         v.window_shown(7, false);
         v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
         assert!(!v.greeting("v").iter().any(|m| matches!(m, ViewerMessage::WindowShown { .. })), "a window gone is forgotten");
+        v.device_appearance(true);
+        assert!(v.greeting("v").contains(&ViewerMessage::DeviceAppearance { dark: true }), "its appearance too");
     }
 
     fn welcomed() -> Viewer<Uncompressed> {

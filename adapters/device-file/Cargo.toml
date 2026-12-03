@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 pw-identity.workspace = true
 pw-permissions.workspace = true
+pw-proto.workspace = true
+prost.workspace = true
 pw-session.workspace = true
 tracing.workspace = true
 

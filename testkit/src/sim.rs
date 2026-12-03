@@ -147,7 +147,8 @@ impl Sim {
                 | Effect::DatagramToViewer(..)
                 | Effect::WakeAt(_)
                 | Effect::StoreDevices(_)
-                | Effect::StoreGrants(_) => {}
+                | Effect::StoreGrants(_)
+                | Effect::StoreRecords(..) => {}
                 Effect::CloseViewer(v, reason) => panic!("the session closed viewer {v:?}: {reason}"),
             }
         }

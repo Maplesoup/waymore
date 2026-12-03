@@ -30,6 +30,8 @@ pub trait AppPort {
 pub trait HostStore {
     fn store_devices(&mut self, devices: &[pw_identity::Device]);
     fn store_grants(&mut self, grants: &[(String, pw_permissions::Capability)]);
+    /// The session's records: its theme and accessibility settings.
+    fn store_records(&mut self, theme: &pw_proto::common::Theme, settings: &pw_proto::common::AccessibilitySettings);
 }
 
 /// For hosts that keep nothing.
@@ -38,6 +40,7 @@ pub struct NoStore;
 impl HostStore for NoStore {
     fn store_devices(&mut self, _: &[pw_identity::Device]) {}
     fn store_grants(&mut self, _: &[(String, pw_permissions::Capability)]) {}
+    fn store_records(&mut self, _: &pw_proto::common::Theme, _: &pw_proto::common::AccessibilitySettings) {}
 }
 
 /// Sends to viewers (implemented by the VP server adapter). Never blocks.

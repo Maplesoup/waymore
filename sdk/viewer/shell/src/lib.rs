@@ -176,6 +176,7 @@ where
                     UiEvent::PopupPlaced { window, geometry } => viewer.popup_placed(window, geometry),
                     UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
                     UiEvent::WindowShown { window, shown } => viewer.window_shown(window, shown),
+                    UiEvent::Appearance { dark } => viewer.device_appearance(dark),
                     UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
                     UiEvent::ClipboardData { request, data } => viewer.clipboard_data(request, data),
                     UiEvent::ClipboardRead { request, selection, mime } => viewer.clipboard_read(request, selection, mime),

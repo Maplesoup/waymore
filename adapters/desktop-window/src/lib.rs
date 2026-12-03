@@ -25,6 +25,7 @@
 //! the picture's.
 
 mod a11y;
+pub mod appearance;
 mod cursor;
 pub mod echo;
 mod keys;

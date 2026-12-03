@@ -95,6 +95,10 @@ pub enum ViewerMessage {
         window: WindowId,
         shown: bool,
     },
+    /// The device's own light or dark preference (draft 16).
+    DeviceAppearance {
+        dark: bool,
+    },
     Control(ControlRequest),
     /// Per-character geometry wanted for these text runs (the geometry tier).
     A11yGeometry {
@@ -630,6 +634,7 @@ impl Message for ViewerMessage {
             }
             Msg::ClaimLayout(_) => ViewerMessage::ClaimLayout,
             Msg::WindowShown(w) => ViewerMessage::WindowShown { window: w.window, shown: w.shown },
+            Msg::DeviceAppearance(a) => ViewerMessage::DeviceAppearance { dark: a.dark },
             Msg::Control(c) => {
                 records::control(&c)?;
                 ViewerMessage::Control(c)
@@ -711,6 +716,7 @@ impl ViewerMessage {
             ViewerMessage::SetLayout(l) => Msg::SetLayout(l.clone()),
             ViewerMessage::ClaimLayout => Msg::ClaimLayout(w::ClaimLayout {}),
             ViewerMessage::WindowShown { window, shown } => Msg::WindowShown(w::WindowShown { window: *window, shown: *shown }),
+            ViewerMessage::DeviceAppearance { dark } => Msg::DeviceAppearance(w::DeviceAppearance { dark: *dark }),
             ViewerMessage::Control(c) => Msg::Control(c.clone()),
             ViewerMessage::A11yGeometry { window, nodes } => Msg::A11yGeometry(w::A11yGeometry { window: *window, nodes: nodes.clone() }),
         };

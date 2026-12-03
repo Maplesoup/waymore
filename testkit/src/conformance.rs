@@ -371,6 +371,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
         Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
+        Case { name: "records: a theme that follows the device takes the driving viewer's light or dark", run: theme_follows_device },
         Case { name: "system windows: marked, and apps can't claim it", run: system_windows },
         Case { name: "an app or viewer going away", run: going_away },
     ]
@@ -606,6 +607,21 @@ fn gpu_buffers(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
     let out = h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 7, gpu: Some(gpu(5)) });
     check!(closed_app(&out, app), "a GPU buffer in a layout the host didn't offer accepted: {out:?}");
+    Ok(())
+}
+
+fn theme_follows_device(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.viewer_msg(v, vp::ViewerMessage::DeviceAppearance { dark: true });
+    let follow = Theme { follow_device: true, ..Default::default() };
+    let out = h.viewer_msg(v, vp::ViewerMessage::SetTheme(Box::new(follow)));
+    check!(
+        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Theme(t) if t.dark && t.follow_device)),
+        "the app's theme follows the dark device: {out:?}"
+    );
+    let out = h.viewer_msg(v, vp::ViewerMessage::DeviceAppearance { dark: false });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Theme(t) if !t.dark)), "and its change to light: {out:?}");
     Ok(())
 }
 

@@ -73,6 +73,7 @@ impl ViewerPort for RecordingViewerPort {
 pub struct MemoryStore {
     pub devices: std::sync::Arc<std::sync::Mutex<Vec<pw_session::Device>>>,
     pub grants: std::sync::Arc<std::sync::Mutex<Vec<(String, pw_session::Capability)>>>,
+    pub records: std::sync::Arc<std::sync::Mutex<Option<(pw_proto::common::Theme, pw_proto::common::AccessibilitySettings)>>>,
 }
 
 impl pw_session::ports::HostStore for MemoryStore {
@@ -82,5 +83,9 @@ impl pw_session::ports::HostStore for MemoryStore {
 
     fn store_grants(&mut self, grants: &[(String, pw_session::Capability)]) {
         *self.grants.lock().unwrap() = grants.to_vec();
+    }
+
+    fn store_records(&mut self, theme: &pw_proto::common::Theme, settings: &pw_proto::common::AccessibilitySettings) {
+        *self.records.lock().unwrap() = Some((theme.clone(), *settings));
     }
 }
