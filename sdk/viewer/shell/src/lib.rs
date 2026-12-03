@@ -129,7 +129,11 @@ where
                         Effect::WarpPointer { window, x, y } => if let Some(w) = viewer.window(window) { presenter.warp_pointer(w, x, y) },
                         Effect::FocusWindow(id) => if let Some(w) = viewer.window(id) { presenter.focus(w) },
                         Effect::DemandsAttention(id) => if let Some(w) = viewer.window(id) { presenter.demand_attention(w) },
-                        Effect::ThemeChanged | Effect::SettingsChanged | Effect::LayoutChanged => tracing::debug!(?effect_name, "session record changed"),
+                        Effect::LayoutChanged => {
+                            let (record, authority) = viewer.layout();
+                            presenter.layout_changed(record, authority);
+                        }
+                        Effect::ThemeChanged | Effect::SettingsChanged => tracing::debug!(?effect_name, "session record changed"),
                         // The device's clipboard is the presenter's (a presenter without one has nothing).
                         Effect::ClipboardOffered { selection, types } => presenter.clipboard_offered(selection, &types),
                         Effect::ClipboardRequest { request, selection, mime } => {
@@ -177,6 +181,7 @@ where
                     UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
                     UiEvent::WindowShown { window, shown } => viewer.window_shown(window, shown),
                     UiEvent::Appearance { dark } => viewer.device_appearance(dark),
+                    UiEvent::SetLayout(record) => viewer.set_layout(record),
                     UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
                     UiEvent::ClipboardData { request, data } => viewer.clipboard_data(request, data),
                     UiEvent::ClipboardRead { request, selection, mime } => viewer.clipboard_read(request, selection, mime),

@@ -511,7 +511,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
             }
             vp::ViewerMessage::ClaimLayout => {
-                if self.layout_authority.is_none_or(|a| !self.viewers.contains_key(&a)) {
+                // A desktop-mode viewer: authority while it drives (and now if nobody holds it).
+                if let Some(v) = self.viewers.get_mut(&viewer) {
+                    v.desktop = true;
+                }
+                if self.layout_authority.is_none_or(|a| !self.viewers.contains_key(&a)) || self.driver() == Some(viewer) {
                     self.layout_authority = Some(viewer);
                 }
                 self.broadcast_layout(out);

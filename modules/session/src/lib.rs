@@ -212,6 +212,9 @@ struct Viewer<E> {
     view_only: bool,
     /// Its device's own light or dark preference, if it said (draft 16).
     dark: Option<bool>,
+    /// It shows the session as one desktop (it claimed the layout): while
+    /// it drives, it's the layout's authority.
+    desktop: bool,
 }
 
 /// A key or button a viewer holds down.
@@ -683,6 +686,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         device: None,
                         view_only: false,
                         dark: None,
+                        desktop: false,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -1334,6 +1338,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             self.apply_sizes(viewer, out);
             self.follow_device(viewer, out);
+            // The layout's authority is the desktop the user is driving.
+            if self.viewers.get(&viewer).is_some_and(|v| v.desktop) && self.layout_authority != Some(viewer) {
+                self.layout_authority = Some(viewer);
+                self.broadcast_layout(out);
+            }
         }
     }
 

@@ -1,8 +1,11 @@
 //! The reference windowed viewer: each remote window as a native window on
-//! the local desktop. Composition root only: configuration and wiring.
+//! the local desktop, or (`--desktop`) the whole session as one full-screen
+//! desktop laid out by the session layout. Composition root only:
+//! configuration and wiring.
 //!
 //!     pw-viewer                                    # the host on this machine
 //!     pw-viewer --connect 192.0.2.5:4433 --cert host-cert.der
+//!     pw-viewer --desktop
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -32,6 +35,10 @@ struct Args {
     /// (hostrun --ssh brings a remote host's over SSH).
     #[arg(long)]
     proof_file: Option<std::path::PathBuf>,
+    /// Desktop mode: the whole session in one full-screen window, laid out
+    /// by the session layout (this viewer its authority while you use it).
+    #[arg(long)]
+    desktop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -79,7 +86,12 @@ fn main() -> anyhow::Result<()> {
         _ => pw_audio_cpal::CpalSpeaker::open(pw_codec_opus::Opus).inspect_err(|e| tracing::warn!(error = %e, "no audio")).ok(),
     };
     let appearance = ui_tx.clone();
-    pw_desktop_window::run(ui_tx, move |presenter| {
+    // Desktop mode: the native window's events pass through the canvas's
+    // translator on their way to the shell.
+    let (backend_tx, mut backend_rx) = tokio::sync::mpsc::unbounded_channel();
+    let canvas = pw_desktop_window::desktop_mode::canvas(ui_tx.clone());
+    let to_backend = if args.desktop { backend_tx } else { ui_tx };
+    pw_desktop_window::run(to_backend, move |presenter| {
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();
@@ -104,7 +116,21 @@ fn main() -> anyhow::Result<()> {
                 let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
                 viewer.set_text_measure(Box::new(presenter.fonts()));
                 viewer.set_credentials(proof, args.pair.unwrap_or_default());
-                pw_viewer_shell::run_reconnecting(viewer, &args.name, connect, ui_rx, presenter, speaker).await?;
+                if args.desktop {
+                    viewer.set_desktop_mode(true);
+                    let (shell_tx, translated) = (canvas.lock().unwrap().shell(), canvas.clone());
+                    tokio::spawn(async move {
+                        while let Some(event) = backend_rx.recv().await {
+                            for e in translated.lock().unwrap().translate(event) {
+                                let _ = shell_tx.send(e);
+                            }
+                        }
+                    });
+                    let desktop = pw_desktop_window::desktop_mode::DesktopMode::new(presenter, canvas);
+                    pw_viewer_shell::run_reconnecting(viewer, &args.name, connect, ui_rx, desktop, speaker).await?;
+                } else {
+                    pw_viewer_shell::run_reconnecting(viewer, &args.name, connect, ui_rx, presenter, speaker).await?;
+                }
                 Ok(())
             });
             if let Err(e) = result {

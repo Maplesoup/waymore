@@ -445,6 +445,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: records as session state (2026-12-03, VP draft 16).** The theme record and accessibility settings are kept across host restarts (the host store). A theme can follow the device: viewers report their light or dark preference (the reference viewer from the desktop portal), and the driving viewer's wins. Details in `docs/design/session-semantics.md`.
 
+**Progress: desktop mode (2026-12-03).** `pw-viewer --desktop` shows the whole session in one full-screen window laid out by the session layout (a pure scene in the viewer SDK; a composing presenter and an input translator over the existing backends), and is the layout's authority while you drive it, tiling new windows. Checked end to end on the stand-in desktop. Left: moving and resizing from the viewer, the keyboard grab, the canvas's accessibility, damage-limited composing. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

@@ -338,6 +338,11 @@ impl ApplicationHandler<Command> for App {
                     self.windows.remove(&native);
                 }
             }
+            Command::Fullscreen(id) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
+                    native.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                }
+            }
             Command::Title(id, title) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.window.set_title(&title);

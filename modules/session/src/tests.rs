@@ -1531,3 +1531,35 @@ mod records {
         assert_eq!(theme_sent(&out, V1), None);
     }
 }
+
+mod desktops {
+    use super::*;
+
+    const DESK: ViewerId = ViewerId(1);
+    const LAPTOP: ViewerId = ViewerId(2);
+
+    fn authority(out: &[Effect], viewer: ViewerId) -> Option<bool> {
+        out.iter().find_map(|e| match e {
+            Effect::ToViewer(v, V::Layout { authority, .. }) if *v == viewer => Some(*authority),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_layout_authority_is_the_desktop_the_user_is_driving() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, DESK);
+        let out = s.handle(Event::FromViewer(DESK, ViewerMessage::ClaimLayout));
+        assert_eq!(authority(&out, DESK), Some(true));
+        attach(&mut s, LAPTOP);
+        let out = s.handle(Event::FromViewer(LAPTOP, ViewerMessage::ClaimLayout));
+        assert_eq!(authority(&out, LAPTOP), Some(true), "the laptop drives (it attached last): it takes the layout");
+        let motion = |seq| ViewerMessage::Input(vp::Input { seq, window: 1, event: InputEvent::PointerMotion { x: 0.0, y: 0.0 } });
+        let out = s.handle(Event::FromViewer(DESK, motion(1)));
+        assert_eq!(authority(&out, DESK), Some(true), "the desk is used again: authority goes back");
+        assert_eq!(authority(&out, LAPTOP), Some(false));
+        let out = s.handle(Event::FromViewer(DESK, motion(2)));
+        assert_eq!(authority(&out, DESK), None, "no change, no broadcast");
+    }
+}

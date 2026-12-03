@@ -350,6 +350,11 @@ impl State {
             Command::ClipboardRequest(request, selection, mime) => self.read_desktop_selection(request, selection, mime),
             Command::ClipboardContents(request, data) => self.paste_contents(request, data),
             Command::Remove(id) => self.remove(id),
+            Command::Fullscreen(id) => {
+                if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {
+                    w.set_fullscreen(None);
+                }
+            }
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
                     if let Shell::Window(w) = &n.shell {

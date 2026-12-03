@@ -27,6 +27,7 @@
 mod a11y;
 pub mod appearance;
 mod cursor;
+pub mod desktop_mode;
 pub mod echo;
 mod keys;
 mod paint;
@@ -104,6 +105,8 @@ enum Command {
     /// The answer to the device's paste.
     ClipboardContents(u32, Option<Vec<u8>>),
     Remove(WindowId),
+    /// Desktop mode's canvas covers the screen.
+    Fullscreen(WindowId),
     Title(WindowId, String),
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),

@@ -22,6 +22,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub mod desktop;
 pub mod place;
 pub mod predict;
 
@@ -400,6 +401,8 @@ pub enum UiEvent {
     Appearance {
         dark: bool,
     },
+    /// The layout's authority writes the layout (desktop mode).
+    SetLayout(vp::LayoutRecord),
     /// The platform can (or can't) show the window now: minimized, on
     /// another workspace, the screen locked (0: every window).
     WindowShown {
@@ -462,6 +465,9 @@ pub trait Presenter {
     /// A popup's placement rules changed ([`RemoteWindow::positioner`]):
     /// place it again and answer through [`UiEvent::PopupPlaced`].
     fn repositioned(&mut self, _window: &RemoteWindow) {}
+    /// The session layout record changed (and whether this viewer is its
+    /// authority): desktop mode lays the windows out by it.
+    fn layout_changed(&mut self, _record: &vp::LayoutRecord, _authority: bool) {}
     /// The session's selection changed: make it the device's (the types are
     /// read when something on the device pastes, through
     /// [`UiEvent::ClipboardRead`]).
@@ -567,6 +573,8 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     credentials: (Vec<u8>, String),
     /// Its device's light or dark preference, if known (draft 16).
     dark: Option<bool>,
+    /// It shows the session as one desktop: it claims the layout on every connection.
+    desktop: bool,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
@@ -682,6 +690,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             all_hidden: false,
             credentials: (Vec::new(), String::new()),
             dark: None,
+            desktop: false,
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
@@ -727,7 +736,16 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         if let Some(dark) = self.dark {
             out.push(ViewerMessage::DeviceAppearance { dark });
         }
+        if self.desktop {
+            out.push(ViewerMessage::ClaimLayout);
+        }
         out
+    }
+
+    /// Shows the session as one desktop (desktop mode): claims the layout on
+    /// every connection, so it's the layout's authority while it drives.
+    pub fn set_desktop_mode(&mut self, desktop: bool) {
+        self.desktop = desktop;
     }
 
     /// The device's own light or dark preference (draft 16): a session whose

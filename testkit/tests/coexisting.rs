@@ -629,3 +629,74 @@ fn killing_a_bridge_takes_only_its_windows() {
     };
     finish(outcome, &dir, &["bridge-app.log"]);
 }
+
+#[test]
+fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built: skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwm");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_addr = host(&runtime, &dir, "app");
+    let desk_addr = host(&runtime, &dir, "desk");
+    // Two apps in the session, a stand-in desktop, and the viewer on it in desktop mode.
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--x11", "off", "--wayland-socket", "m-0", "--"]);
+    cmd.arg("python3").arg(root().join("testkit/apps/gpu.py"));
+    cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
+    let mut running = vec![spawn(cmd, &dir.join("bridge-app.log"))];
+    let started = Instant::now();
+    while !dir.join("m-0").exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut other = Command::new("python3");
+    other.arg(root().join("testkit/apps/clipboard.py"));
+    other.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("WAYLAND_DISPLAY", "m-0")]).env("XDG_RUNTIME_DIR", &dir);
+    running.push(spawn(other, &dir.join("other.log")));
+    let mut desk = Command::new(&bridge);
+    desk.arg("--socket").arg(dir.join("desk.sock")).args(["--x11", "off", "--wayland-socket", "desk-0"]).env("XDG_RUNTIME_DIR", &dir);
+    running.push(spawn(desk, &dir.join("bridge-desk.log")));
+    let started = Instant::now();
+    while !dir.join("desk-0").exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut cmd = Command::new(&viewer);
+    cmd.arg("--connect").arg(app_addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--desktop"]);
+    cmd.env("WAYLAND_DISPLAY", "desk-0").env("XDG_RUNTIME_DIR", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    running.push(spawn(cmd, &dir.join("viewer.log")));
+    // On the desktop: one window, the session's canvas, with the GPU app's colour in it.
+    let (mut windows, mut coloured) = (0, false);
+    let desk_seen = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, _, _| {
+        windows = viewer.windows().count();
+        coloured = viewer.windows().any(|w| {
+            w.app_id == "org.post-wayland.Desktop"
+                && w.picture.as_ref().is_some_and(|p| p.pixels.as_chunks::<4>().0.iter().any(|px| px[..3] == [90, 30, 200]))
+        });
+        coloured
+    }));
+    // In the session: the layout tiles both apps, and they were resized to their tiles.
+    let mut tiled = None;
+    let app_seen = runtime.block_on(watch(app_addr, &dir.join("app.der"), |viewer, _, _| {
+        let (record, _) = viewer.layout();
+        let tiles = record.workspaces.first().and_then(|w| w.tiles.as_ref()).map_or(0, |t| match &t.node {
+            Some(pw_proto::vp::layout_node::Node::Split(s)) => s.children.len(),
+            Some(_) => 1,
+            None => 0,
+        });
+        let widths: Vec<u32> = viewer.windows().map(|w| w.width).collect();
+        tiled = Some((tiles, widths.clone()));
+        tiles == 2 && widths.len() == 2 && widths.iter().all(|&w| w == widths[0] && w < 1280)
+    }));
+    let outcome = match (desk_seen, app_seen) {
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ if !coloured => Err(format!("the canvas didn't show the app ({windows} windows on the desktop)")),
+        _ if windows != 1 => Err(format!("{windows} windows on the desktop, not one canvas")),
+        _ if !matches!(&tiled, Some((2, w)) if w.len() == 2 && w[0] == w[1]) => Err(format!("not tiled side by side: {tiled:?}")),
+        _ => Ok(()),
+    };
+    drop(running);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}

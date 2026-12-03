@@ -170,3 +170,34 @@ Checked:
 - **SDK test:** the preference is re-sent on reattaching.
 - **Conformance case**, and the host-store records contract for the fake and the file adapter.
 - **The portal's values** (dark, light, none, wrapped by older portals); one read-only read of this desktop's preference by hand.
+
+## Desktop mode (2026-12-03)
+
+The plan's desktop mode: the whole session as one desktop, full screen, mirroring the session layout record. Layout authority passes to whichever desktop-mode viewer the user is driving.
+
+- **The scene** (`sdk/viewer/src/desktop.rs`, pure) places every window on one screen from the layout record, listed bottom to top:
+  - The active workspace's tile tree fills the screen by its relative sizes. A missing window leaves its tile empty.
+  - Floating windows go where the record says, kept on screen, the focused one on top.
+  - Toplevels the layout doesn't mention float at their own size, cascading.
+  - Other workspaces aren't shown.
+  - Dialogs are centred over their parent, and popups go where their positioner puts them.
+
+  `hit` finds the window under a point, in its own coordinates.
+- **Authority.** A desktop-mode viewer claims the layout on every connection. While the user drives it, the session makes it the authority, and the authority follows the user from one desktop to another. Viewers that show windows natively never become it that way.
+- **The reference viewer's `pw-viewer --desktop`** (`adapters/desktop-window/src/desktop_mode.rs`) works with both backends unchanged:
+  - **One canvas window.** A presenter keeps each window's latest picture, composes them into one canvas by the scene, and shows it as one native window, made full screen (xdg-shell or winit).
+  - **Input.** A translator in front of the shell sends pointer events to the window under the pointer and keys to the window last clicked.
+  - **Sizes and hiding.** The canvas's size gives tiled windows their tiles' sizes. Hiding the canvas hides every window.
+  - **Window manager.** While it's the authority, new toplevels join the active workspace's tile row, a first window-manager policy. Popups are placed by their rules and told to the host.
+
+Checked:
+- **The scene:** unit tests (splits, nested splits, floating, unplaced, dialogs, popups, workspaces, hit testing) and a property test: tiles cover the screen exactly once, whatever the sizes.
+- **Session test:** authority follows the driving desktop.
+- **Translator test:** tiling new windows, the canvas's halves, pointer and key routing, hiding.
+- **End to end** (`testkit/tests/coexisting.rs`): two GTK apps through the bridge, and the viewer in desktop mode on the stand-in desktop. The stand-in desktop has one window, the canvas, showing the app's colour. The session's layout holds both apps as tiles side by side, and the apps were resized to their tiles.
+
+Not yet:
+- **Window management.** No moving, resizing or workspace switching from the viewer itself (hostctl's move and workspace commands work), and no keyboard grab (`zwp_keyboard_shortcuts_inhibit`), so the desktop's own shortcuts still go to the desktop.
+- **Accessibility.** The canvas has no accessibility tree; screen readers want per-window mode for now.
+- **Speed.** Composing redraws the whole canvas on the CPU for every picture. Damage-limited composing comes next.
+- **On a real full-screen desktop:** not tried here, since that means taking over your screen.
