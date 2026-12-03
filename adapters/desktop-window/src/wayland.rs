@@ -76,6 +76,8 @@ use smithay_client_toolkit::{
 use tokio::sync::mpsc;
 use winit::window::CursorIcon;
 
+mod clipboard;
+
 use crate::{A11yRequest, Command, DesktopPresenter, Error, LINE_PIXELS, NewNative, Shown, Sink, a11y, cursor, echo, keys, paint};
 
 /// The presenter's way into this loop.
@@ -124,6 +126,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let viewporter = globals.bind::<WpViewporter, State, ()>(&qh, 1..=1, ()).ok();
     let fractional = globals.bind::<WpFractionalScaleManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let shapes = CursorShapeManager::bind(&globals, &qh).ok();
+    let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
     start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone() });
     let mut state = State {
@@ -155,6 +158,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         enter_serial: 0,
         input_serial: 0,
         reposition_token: 0,
+        clipboard,
         screen_reader: false,
         exit: false,
     };
@@ -310,6 +314,8 @@ pub struct State {
     input_serial: u32,
     /// The last xdg_popup.reposition token used.
     reposition_token: u32,
+    /// The desktop's clipboard and primary selection.
+    clipboard: clipboard::Clipboard,
     screen_reader: bool,
     exit: bool,
 }
@@ -337,6 +343,9 @@ impl State {
                 }
             }
             Command::Reposition(id, rules) => self.reposition(id, rules),
+            Command::ClipboardOffered(selection, types) => self.session_selection(selection, types),
+            Command::ClipboardRequest(request, selection, mime) => self.read_desktop_selection(request, selection, mime),
+            Command::ClipboardContents(request, data) => self.paste_contents(request, data),
             Command::Remove(id) => self.remove(id),
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
@@ -858,6 +867,7 @@ impl SeatHandler for State {
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
         self.seat = Some(seat.clone());
+        self.clipboard.seat(qh, &seat);
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             match self.seats.get_keyboard(qh, &seat, None) {
                 Ok(k) => self.keyboard = Some(k),
@@ -895,8 +905,13 @@ impl SeatHandler for State {
 }
 
 impl KeyboardHandler for State {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
         self.keyboard_focus = self.by_surface(surface);
+        // The enter's serial lets the viewer set the selection: the session's, if it changed meanwhile.
+        self.input_serial = serial;
+        if self.keyboard_focus.is_some() {
+            self.set_waiting_selections();
+        }
         if let Some(adapter) = self.keyboard_focus.and_then(|id| self.natives.get_mut(&id)).and_then(|n| n.accesskit.as_mut()) {
             adapter.update_window_focus_state(true);
         }

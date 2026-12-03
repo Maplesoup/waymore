@@ -130,9 +130,14 @@ where
                         Effect::FocusWindow(id) => if let Some(w) = viewer.window(id) { presenter.focus(w) },
                         Effect::DemandsAttention(id) => if let Some(w) = viewer.window(id) { presenter.demand_attention(w) },
                         Effect::ThemeChanged | Effect::SettingsChanged | Effect::LayoutChanged => tracing::debug!(?effect_name, "session record changed"),
-                        // No device clipboard adapter yet: nothing offered, requests answered empty.
-                        Effect::ClipboardRequest { request, .. } => send(viewer.clipboard_data(request, None))?,
-                        Effect::ClipboardOffered { .. } | Effect::ClipboardContents { .. } => {}
+                        // The device's clipboard is the presenter's (a presenter without one has nothing).
+                        Effect::ClipboardOffered { selection, types } => presenter.clipboard_offered(selection, &types),
+                        Effect::ClipboardRequest { request, selection, mime } => {
+                            if !presenter.clipboard_request(request, selection, &mime) {
+                                send(viewer.clipboard_data(request, None))?
+                            }
+                        }
+                        Effect::ClipboardContents { request, data } => presenter.clipboard_contents(request, data.as_deref()),
                         Effect::ControlReply(reply) => tracing::info!(?reply, "control reply"),
                         Effect::AppIdChanged(id) => if let Some(w) = viewer.window(id) { presenter.app_id_changed(w) },
                         Effect::Cursor { window, cursor } => if let Some(w) = viewer.window(window) { presenter.cursor(w, &cursor) },
@@ -170,6 +175,9 @@ where
                     UiEvent::MenuChoice { window, menu, item } => viewer.menu_choice(window, menu, item),
                     UiEvent::PopupPlaced { window, geometry } => viewer.popup_placed(window, geometry),
                     UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
+                    UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
+                    UiEvent::ClipboardData { request, data } => viewer.clipboard_data(request, data),
+                    UiEvent::ClipboardRead { request, selection, mime } => viewer.clipboard_read(request, selection, mime),
                 })?;
             }
         }

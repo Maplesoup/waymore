@@ -35,8 +35,8 @@ use pw_libap::{
 use crate::text_input::{CaretChange, TextInputs};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat,
-    delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale, delegate_output,
+    delegate_primary_selection, delegate_seat, delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, utils::send_frames_surface_tree},
     input::{
         Seat, SeatHandler, SeatState,
@@ -75,8 +75,15 @@ use smithay::{
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
         output::{OutputHandler, OutputManagerState},
         selection::{
-            SelectionHandler,
-            data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, set_data_device_focus},
+            SelectionHandler, SelectionSource, SelectionTarget,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, clear_data_device_selection,
+                request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
+            },
+            primary_selection::{
+                PrimarySelectionHandler, PrimarySelectionState, clear_primary_selection, request_primary_client_selection,
+                set_primary_focus, set_primary_selection,
+            },
         },
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
@@ -92,7 +99,7 @@ use tracing::{debug, info, warn};
 use crate::{
     a11y,
     capture::{self, Crop, Layout, Rect},
-    cursor,
+    clipboard, cursor,
 };
 
 /// Cursor surfaces' pictures kept (most apps use a handful).
@@ -221,6 +228,13 @@ pub struct Bridge {
     shm_state: ShmState,
     seat_state: SeatState<Bridge>,
     data_device_state: DataDeviceState,
+    primary_selection_state: PrimarySelectionState,
+    /// Clients' pastes of the session's selection waiting on the host, by
+    /// request (Bound: clipboard::MAX_PASTES; past it, a paste gets nothing).
+    pastes: BTreeMap<u32, std::os::fd::OwnedFd>,
+    last_paste: u32,
+    /// Reads of a client's selection for the host finish here.
+    clipboard_reads: smithay::reexports::calloop::channel::Sender<(u32, Option<Vec<u8>>)>,
     seat: Seat<Bridge>,
 }
 
@@ -315,12 +329,28 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         })
         .map_err(|e| e.error)?;
 
+    // Reads of clients' selections for the host, done on threads.
+    let (clipboard_reads, read_done) = smithay::reexports::calloop::channel::channel::<(u32, Option<Vec<u8>>)>();
+    handle
+        .insert_source(read_done, |event, _, bridge| {
+            if let ChannelEvent::Msg((request, data)) = event
+                && let Err(e) = bridge.conn.clipboard_data(request, data)
+            {
+                bridge.host_failed(e);
+            }
+        })
+        .map_err(|e| e.error)?;
+
     let mut bridge = Bridge {
         start: Instant::now(),
         compositor_state: CompositorState::new::<Bridge>(&dh),
         xdg_shell_state: XdgShellState::new::<Bridge>(&dh),
         shm_state: ShmState::new::<Bridge>(&dh, vec![]),
         data_device_state: DataDeviceState::new::<Bridge>(&dh),
+        primary_selection_state: PrimarySelectionState::new::<Bridge>(&dh),
+        pastes: BTreeMap::new(),
+        last_paste: 0,
+        clipboard_reads,
         display_handle: dh,
         handle: handle.clone(),
         signal: event_loop.get_signal(),
@@ -468,24 +498,31 @@ impl Bridge {
                 warn!(window, "the host dropped this window's accessibility tree; sending it whole");
                 let _ = self.a11y.send(a11y::Request::Resync { window });
             }
-            // The bridge doesn't map these to Wayland yet (wl_data_device for
-            // the clipboard, xdg-activation, the session theme as settings
-            // portals): it offers nothing, so requests for its clipboard are
-            // answered empty.
+            // The bridge doesn't map these to Wayland yet (xdg-activation,
+            // the session theme as settings portals).
             ApEvent::A11yGeometryRequest { window, nodes } => {
                 let _ = self.a11y.send(a11y::Request::Geometry { window, nodes });
             }
-            ApEvent::ClipboardRequest { request, .. } => {
-                let _ = self.conn.clipboard_data(request, None);
+            ApEvent::ClipboardRequest { request, selection, mime } => self.read_client_selection(request, selection, mime),
+            ApEvent::ClipboardOffered { selection, types } => {
+                let seat = self.seat.clone();
+                match (selection, types.is_empty()) {
+                    (pw_libap::Selection::Clipboard, false) => set_data_device_selection(&self.display_handle, &seat, types, ()),
+                    (pw_libap::Selection::Clipboard, true) => clear_data_device_selection(&self.display_handle, &seat),
+                    (pw_libap::Selection::Primary, false) => set_primary_selection(&self.display_handle, &seat, types, ()),
+                    (pw_libap::Selection::Primary, true) => clear_primary_selection(&self.display_handle, &seat),
+                }
             }
+            ApEvent::ClipboardContents { request, data } => match self.pastes.remove(&request) {
+                Some(fd) => clipboard::write_in_background(fd, data),
+                None => debug!(request, "a paste's contents for no paste"),
+            },
             ApEvent::Theme(_)
             | ApEvent::AccessibilitySettings(_)
             | ApEvent::KeyboardLayout(_)
             | ApEvent::MenuChosen { .. }
             | ApEvent::MenuClosed { .. }
             | ApEvent::PointerConstraintChanged { .. }
-            | ApEvent::ClipboardOffered { .. }
-            | ApEvent::ClipboardContents { .. }
             | ApEvent::ActivationToken { .. }
             | ApEvent::CapabilityResult { .. } => {}
             // For a popup: the viewer dismissed it (a click outside, Escape).
@@ -1105,7 +1142,8 @@ impl SeatHandler for Bridge {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
-        set_data_device_focus(&self.display_handle, seat, client);
+        set_data_device_focus(&self.display_handle, seat, client.clone());
+        set_primary_focus(&self.display_handle, seat, client);
         // Text input follows the keyboard (not its own focus getter: the
         // keyboard is locked while it calls us).
         if let Some(old) = self.text_inputs.focus().cloned()
@@ -1136,8 +1174,77 @@ impl SeatHandler for Bridge {
 
 impl smithay::wayland::tablet_manager::TabletSeatHandler for Bridge {}
 
+/// Clients' selections go to the host's broker; the session's, set as the
+/// bridge's own, are read from the host when a client pastes.
 impl SelectionHandler for Bridge {
     type SelectionUserData = ();
+
+    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        // Cleared (the client went): the session keeps its copy.
+        let Some(source) = source else { return };
+        let all = source.mime_types();
+        let sensitive = clipboard::sensitive(&all);
+        let types = clipboard::offerable(all);
+        if types.is_empty() {
+            return;
+        }
+        debug!(?target, ?types, sensitive, "a client copied");
+        if let Err(e) = self.conn.clipboard_offer(clipboard::selection(target), types, sensitive) {
+            self.host_failed(e);
+        }
+    }
+
+    fn send_selection(&mut self, target: SelectionTarget, mime: String, fd: std::os::fd::OwnedFd, _seat: Seat<Self>, _: &()) {
+        if self.pastes.len() >= clipboard::MAX_PASTES {
+            return warn!("too many pastes waiting on the host; this one gets nothing");
+        }
+        self.last_paste = self.last_paste.wrapping_add(1);
+        self.pastes.insert(self.last_paste, fd);
+        if let Err(e) = self.conn.clipboard_read(self.last_paste, clipboard::selection(target), &mime) {
+            self.host_failed(e);
+        }
+    }
+}
+
+impl PrimarySelectionHandler for Bridge {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
+    }
+}
+
+impl Bridge {
+    /// The host wants a type a client offered: read it through a pipe on a
+    /// thread, and answer when the client closes it.
+    fn read_client_selection(&mut self, request: u32, selection: pw_libap::Selection, mime: String) {
+        let pipe = std::io::pipe();
+        let sent = pipe.as_ref().ok().and_then(|(_, writer)| writer.try_clone().ok()).map(|writer| {
+            let fd = std::os::fd::OwnedFd::from(writer);
+            match selection {
+                pw_libap::Selection::Clipboard => request_data_device_client_selection(&self.seat, mime.clone(), fd).is_ok(),
+                pw_libap::Selection::Primary => request_primary_client_selection(&self.seat, mime.clone(), fd).is_ok(),
+            }
+        });
+        let Ok((reader, writer)) = pipe else { return self.answer_clipboard(request, None) };
+        // Only the client keeps the write end: its closing it ends the read.
+        drop(writer);
+        if sent != Some(true) {
+            debug!(request, %mime, "no client selection of that type to read");
+            return self.answer_clipboard(request, None);
+        }
+        let done = self.clipboard_reads.clone();
+        let spawned = std::thread::Builder::new().name("copy".into()).spawn(move || {
+            let _ = done.send((request, clipboard::read_all(reader)));
+        });
+        if spawned.is_err() {
+            self.answer_clipboard(request, None);
+        }
+    }
+
+    fn answer_clipboard(&mut self, request: u32, data: Option<Vec<u8>>) {
+        if let Err(e) = self.conn.clipboard_data(request, data) {
+            self.host_failed(e);
+        }
+    }
 }
 
 impl DataDeviceHandler for Bridge {
@@ -1163,6 +1270,7 @@ delegate_xdg_shell!(Bridge);
 delegate_xdg_decoration!(Bridge);
 delegate_seat!(Bridge);
 delegate_data_device!(Bridge);
+delegate_primary_selection!(Bridge);
 delegate_output!(Bridge);
 delegate_viewporter!(Bridge);
 delegate_cursor_shape!(Bridge);

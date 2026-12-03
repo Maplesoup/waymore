@@ -401,6 +401,26 @@ pub enum UiEvent {
         window: WindowId,
         active: bool,
     },
+    /// The device's clipboard (or primary selection) changed: these types can
+    /// be read from it (another program on the device copied).
+    ClipboardOffer {
+        selection: Selection,
+        types: Vec<String>,
+    },
+    /// The device's answer to [`Presenter::clipboard_request`] (None: it
+    /// couldn't give that type).
+    ClipboardData {
+        request: u32,
+        data: Option<bytes::Bytes>,
+    },
+    /// A program on the device pastes the session's selection in this type
+    /// (`request` is the presenter's; the answer comes to
+    /// [`Presenter::clipboard_contents`]).
+    ClipboardRead {
+        request: u32,
+        selection: Selection,
+        mime: String,
+    },
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -432,6 +452,18 @@ pub trait Presenter {
     /// A popup's placement rules changed ([`RemoteWindow::positioner`]):
     /// place it again and answer through [`UiEvent::PopupPlaced`].
     fn repositioned(&mut self, _window: &RemoteWindow) {}
+    /// The session's selection changed: make it the device's (the types are
+    /// read when something on the device pastes, through
+    /// [`UiEvent::ClipboardRead`]).
+    fn clipboard_offered(&mut self, _selection: Selection, _types: &[String]) {}
+    /// The host wants a type the device offered. True: the presenter will
+    /// answer with [`UiEvent::ClipboardData`]; false (no device clipboard),
+    /// the shell answers that it has nothing.
+    fn clipboard_request(&mut self, _request: u32, _selection: Selection, _mime: &str) -> bool {
+        false
+    }
+    /// The answer to the presenter's [`UiEvent::ClipboardRead`].
+    fn clipboard_contents(&mut self, _request: u32, _data: Option<&[u8]>) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -962,9 +994,21 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         ViewerMessage::KeyboardLayout(layout)
     }
 
-    /// The device's clipboard changed.
+    /// The device's clipboard changed. Types the protocol can't carry are
+    /// left out (empty or longer than 256 bytes, repeats, past the first 64:
+    /// programs list their best first).
     pub fn clipboard_offer(&self, selection: Selection, types: Vec<String>) -> ViewerMessage {
-        ViewerMessage::ClipboardOffer { selection, types }
+        let mut kept: Vec<String> = Vec::with_capacity(types.len().min(pw_proto::records::MAX_CLIPBOARD_TYPES));
+        for t in types {
+            if kept.len() < pw_proto::records::MAX_CLIPBOARD_TYPES
+                && !t.is_empty()
+                && t.len() <= pw_proto::records::MAX_NAME
+                && !kept.contains(&t)
+            {
+                kept.push(t);
+            }
+        }
+        ViewerMessage::ClipboardOffer { selection, types: kept }
     }
 
     /// Answers [`Effect::ClipboardRequest`].
@@ -1507,6 +1551,16 @@ mod tests {
         v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
         assert!(v.handle(HostMessage::WindowCursor { window: 7, cursor: text }).unwrap().is_empty());
         assert!(v.handle(HostMessage::WindowAppId { window: 7, app_id: "x".into() }).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_devices_offer_keeps_within_the_protocol() {
+        let v = welcomed();
+        let mut types: Vec<String> = (0..80).map(|i| format!("t/{i}")).collect();
+        types.insert(1, "t/0".into());
+        types.insert(2, "x".repeat(257));
+        let ViewerMessage::ClipboardOffer { types, .. } = v.clipboard_offer(Selection::Clipboard, types) else { panic!() };
+        assert_eq!((types.len(), types[1].as_str()), (64, "t/1"));
     }
 
     #[test]

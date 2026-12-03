@@ -9,6 +9,7 @@
 mod a11y;
 mod bridge;
 mod capture;
+mod clipboard;
 mod cursor;
 mod text_input;
 

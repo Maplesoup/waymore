@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""A GTK 4 window for testkit/tests/coexisting.rs: once it's active (it has
+the keyboard), it copies "copied in the session"; whenever the clipboard
+changes to something else, it reads it and prints "pasted: <text>"."""
+
+import sys
+
+import gi
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+OURS = "copied in the session"
+# Not unique on the session bus: tests run several at once.
+app = Gtk.Application(application_id="org.waymore.ClipboardTest", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+
+def activate(app):
+    window = Gtk.ApplicationWindow(application=app, title="Clipboard")
+    window.set_default_size(320, 200)
+    window.set_child(Gtk.Label(label="Clipboard"))
+    clipboard = window.get_display().get_clipboard()
+    copied = []
+
+    def on_active(window, _):
+        if window.is_active() and not copied:
+            copied.append(True)
+            clipboard.set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(OURS.encode())))
+            print("copied", flush=True)
+
+    def on_read(clipboard, result):
+        try:
+            text = clipboard.read_text_finish(result)
+        except GLib.Error as e:
+            print(f"paste failed: {e.message}", flush=True)
+            return
+        if text and text != OURS:
+            print(f"pasted: {text}", flush=True)
+
+    def on_changed(clipboard):
+        if not clipboard.is_local():
+            clipboard.read_text_async(None, on_read)
+
+    window.connect("notify::is-active", on_active)
+    clipboard.connect("changed", on_changed)
+    window.present()
+
+
+app.connect("activate", activate)
+app.run([sys.argv[0]])

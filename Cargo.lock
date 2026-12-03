@@ -2816,6 +2816,7 @@ dependencies = [
  "pw-a11y",
  "pw-keymap",
  "pw-libap",
+ "pw-proto",
  "smithay",
  "tokio",
  "tracing",

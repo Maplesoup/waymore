@@ -73,12 +73,36 @@ GTK moves a popover after it's shown, with `xdg_popup.reposition`: when its wind
 
 Checked: proto round trips and refusals, a session test (the latest rules for late viewers, refused for a window that isn't a popup), the SDK, a conformance case (the suite now covers 104 messages), and both end-to-end tests. In those, the GTK app widens its popover from 133 to 302 px after showing it. The new rules reach the watcher through the bridge, and through bridge, viewer (its own `xdg_popup.reposition`) and the stand-in desktop.
 
+## The clipboard across the boundary (2026-12-03)
+
+The host's broker (decision 27) has had the clipboard and the primary selection since draft 6, but nothing on either side was connected to it: the bridge offered nothing, and the viewer answered the host's requests empty.
+
+- **Bridge** (`bridges/wayland/src/clipboard.rs`): wl_data_device and the primary selection (zwp_primary_selection) both connect to the broker.
+  - **A client copies:** its types go to the host. At most the protocol's 64 are sent, each name at most 256 bytes. A copy carrying KDE's password-manager hint is marked sensitive, so it never leaves the session or outlives its app.
+  - **The broker asks for a type:** it's read from the client through a pipe on its own thread, up to the broker's 16 MiB limit. Past that the answer is empty, since a cut copy would paste wrong.
+  - **The session's selection changes:** it becomes the bridge's own selection on the seat. A client pasting asks the host, and the answer is written to the client's pipe on a thread. At most 64 pastes wait at once.
+  - **Cleared selections:** when a client's selection is cleared (it quit), the session keeps its copy.
+- **SDK.** `UiEvent::ClipboardOffer`, `ClipboardData` and `ClipboardRead` carry the device's side. `Presenter::clipboard_offered`, `clipboard_request` and `clipboard_contents` carry the session's. `Viewer::clipboard_offer` keeps a device's offer within the protocol (browsers offer many types). A presenter without a clipboard says so and the shell answers empty, as before.
+- **Reference viewer, Wayland** (`adapters/desktop-window/src/wayland/clipboard.rs`): the session's selection becomes the viewer's own on the desktop, and the desktop's is offered to the session.
+  - **Keyboard focus:** Wayland lets a client set the selection only while it has the keyboard. A change made while another program has it waits for the viewer's next focus; copying in a remote app happens in the viewer anyway.
+  - **No echo:** the viewer's own selection coming back as an offer is ignored.
+  - **Transfers:** reads from the desktop and writes to it run on threads, with the same limits as the bridge.
+  - **Drag and drop** isn't carried yet.
+- **winit backend:** no clipboard (winit has none). The shell answers the host empty, as before.
+
+Checked (`testkit/tests/coexisting.rs`, with `testkit/apps/clipboard.py`, a GTK 4 window that copies once it has the keyboard and prints what it pastes):
+- **Through the bridge:** the watcher clicks the window and the app copies. The watcher reads "copied in the session", then copies "from the device", which the app pastes.
+- **Through the reference viewer onto the stand-in desktop**, both ways. The watcher on the desktop's host clicks the viewer's window. The click reaches the app and the app copies. The viewer, which now has the desktop's keyboard, makes that its own selection there, and the watcher reads it. Then the watcher's copy on the desktop is offered to the session by the viewer and read from the desktop when the broker asks, and the app pastes it.
+- Five runs in a row; unit tests for the bridge's offer limits and read cap, and the SDK's offer limits.
+
+Not yet checked: the primary selection end to end (wired the same way on both sides); the real desktop's clipboard (checking it would overwrite yours).
+
 ## What's left for coexisting
 
 In order:
-1. **The clipboard across the boundary.** The host's broker exists. The bridge doesn't connect it to Wayland's data device yet, nor the viewer to the desktop's clipboard.
-2. **GPU buffers (linux-dmabuf) in the bridge**, so browsers and games run without turning the GPU off.
-3. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
-4. **XWayland**, for X11-only apps.
-5. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
-6. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+1. **GPU buffers (linux-dmabuf) in the bridge**, so browsers and games run without turning the GPU off.
+2. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
+3. **XWayland**, for X11-only apps.
+4. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+5. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+6. **The clipboard under winit** (X11), and drag and drop on both sides.

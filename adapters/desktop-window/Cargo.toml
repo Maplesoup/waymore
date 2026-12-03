@@ -14,6 +14,7 @@ accesskit.workspace = true
 accesskit_winit.workspace = true
 accesskit_unix.workspace = true
 bytemuck.workspace = true
+bytes.workspace = true
 pw-keymap.workspace = true
 smithay-client-toolkit.workspace = true
 thiserror.workspace = true
@@ -26,5 +27,3 @@ winit.workspace = true
 [lints]
 workspace = true
 
-[dev-dependencies]
-bytes.workspace = true

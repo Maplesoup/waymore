@@ -1,4 +1,7 @@
-//! Popups and dialogs as windows of their own (Stage 2, coexisting). A GTK 4
+//! Coexisting with a desktop (Stage 2), with real GTK 4 apps, through the
+//! bridge alone and through the reference viewer onto a desktop.
+//!
+//! **Popups and dialogs** as windows of their own. A GTK 4
 //! window opens a popover menu and a dialog by itself, then widens the
 //! popover (`testkit/apps/popups.py`), which GTK does by giving it new
 //! placement rules (xdg_popup.reposition, AP's SetPositioner).
@@ -16,6 +19,12 @@
 //!   move the popup on the desktop when its rules change; and
 //!   the desktop dismissing the popup must close it in the app.
 //!
+//! **The clipboard**, both ways (`testkit/apps/clipboard.py` copies once it
+//! has the keyboard, and prints what it pastes). The watcher clicks the
+//! window, reads what the app copied, then copies from its device and the
+//! app must paste it: through the bridge, and through bridge, viewer and the
+//! stand-in desktop (whose clipboard the watcher's device then stands for).
+//!
 //! Needs the bridge and the viewer built (`cargo build -p pw-bridge-wayland
 //! -p pw-viewer-linux`) and GTK 4's Python bindings; without them each test
 //! says so and passes.
@@ -28,7 +37,7 @@ use std::{
 };
 
 use pw_proto::{
-    common::{Rect, WindowRole},
+    common::{InputEvent, Rect, Selection, WindowRole},
     vp::{ViewerMessage, WindowId},
 };
 use pw_viewer_sdk::{Effect, Viewer as Core};
@@ -93,10 +102,11 @@ fn host(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str) -> SocketAddr
     })
 }
 
-/// The bridge running the GTK app, connected to the host `name` in `dir`.
-fn bridged_app(bridge: &Path, dir: &Path, name: &str) -> Running {
+/// The bridge running a GTK app (`testkit/apps/<app>.py`), connected to the
+/// host `name` in `dir`.
+fn bridged_app(bridge: &Path, dir: &Path, name: &str, app: &str) -> Running {
     let mut cmd = Command::new(bridge);
-    cmd.arg("--socket").arg(dir.join(format!("{name}.sock"))).arg("--").arg("python3").arg(root().join("testkit/apps/popups.py"));
+    cmd.arg("--socket").arg(dir.join(format!("{name}.sock"))).arg("--").arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
     cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug")]).env("XDG_RUNTIME_DIR", dir);
     spawn(cmd, &dir.join(format!("bridge-{name}.log")))
 }
@@ -113,6 +123,11 @@ struct Seen {
     /// New placement rules for the popup arrived.
     repositioned: bool,
     popup_closed: bool,
+    /// The session's clipboard: the types offered, the broker's requests
+    /// for the watcher's own offer, and the answers to its reads.
+    offered: Vec<String>,
+    requests: Vec<u32>,
+    contents: Vec<(u32, Option<Vec<u8>>)>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -120,7 +135,7 @@ struct Seen {
 async fn watch(
     addr: SocketAddr,
     cert: &Path,
-    mut step: impl FnMut(&Viewer, &Seen, &mut Vec<ViewerMessage>) -> bool,
+    mut step: impl FnMut(&mut Viewer, &Seen, &mut Vec<ViewerMessage>) -> bool,
 ) -> Result<Seen, String> {
     let mut host =
         pw_quic::client::connect(addr, &std::fs::read(cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.map_err(|e| e.to_string())?;
@@ -147,6 +162,9 @@ async fn watch(
                         }
                     }
                     Effect::WindowRemoved(id) if seen.popup.is_some_and(|p| p.0 == id) => seen.popup_closed = true,
+                    Effect::ClipboardOffered { selection: Selection::Clipboard, types } => seen.offered = types,
+                    Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
+                    Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
                         println!("popups: popup {id} has new rules: {:?}", viewer.window(id).and_then(|w| w.positioner));
                         seen.repositioned = true;
@@ -155,7 +173,7 @@ async fn watch(
                 }
             }
         }
-        let done = step(&viewer, &seen, &mut out);
+        let done = step(&mut viewer, &seen, &mut out);
         for m in out.drain(..) {
             host.outgoing.send(m).map_err(|e| e.to_string())?;
         }
@@ -200,18 +218,114 @@ fn finish(outcome: Result<(), String>, dir: &Path, logs: &[&str]) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The session (the GTK app `app` through a bridge), the reference viewer
+/// showing it on a stand-in desktop (a second bridge with its own host,
+/// "desk"), and that host's viewer address, for watching the desktop.
+fn on_a_desktop(runtime: &tokio::runtime::Runtime, dir: &Path, bridge: &Path, viewer: &Path, app: &str) -> (Vec<Running>, SocketAddr) {
+    let app_addr = host(runtime, dir, "app");
+    let desk_addr = host(runtime, dir, "desk");
+    let mut running = vec![bridged_app(bridge, dir, "app", app)];
+    let mut desk = Command::new(bridge);
+    desk.arg("--socket")
+        .arg(dir.join("desk.sock"))
+        .args(["--wayland-socket", "desk-0"])
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("RUST_LOG", "debug");
+    running.push(spawn(desk, &dir.join("bridge-desk.log")));
+    let started = Instant::now();
+    while !dir.join("desk-0").exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut cmd = Command::new(viewer);
+    cmd.arg("--connect").arg(app_addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off"]);
+    cmd.env("WAYLAND_DISPLAY", "desk-0").env("XDG_RUNTIME_DIR", dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    running.push(spawn(cmd, &dir.join("viewer.log")));
+    (running, desk_addr)
+}
+
+/// The clipboard both ways, watched at `addr`: click the window, read what
+/// the app copied, copy from the watcher's device, until the app's log
+/// (`log`) says it pasted that.
+fn clipboard_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &Path, log: &Path) -> Result<(), String> {
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let (mut clicked, mut read, mut offered, mut answered) = (false, false, false, 0);
+    let mut pasted = false;
+    let seen = runtime.block_on(watch(addr, cert, |viewer, seen, out| {
+        let Some(window) = seen.toplevel.filter(|&w| viewer.window(w).is_some_and(|w| w.picture.is_some())) else { return false };
+        if !clicked {
+            out.push(viewer.input(window, InputEvent::PointerMotion { x: 10.0, y: 10.0 }));
+            out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true }));
+            out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: false }));
+            clicked = true;
+        }
+        if !read && seen.offered.iter().any(|t| t == TEXT) {
+            out.push(viewer.clipboard_read(1, Selection::Clipboard, TEXT.into()));
+            read = true;
+        }
+        let copied = seen.contents.iter().any(|(r, d)| *r == 1 && d.as_deref() == Some(b"copied in the session".as_slice()));
+        if copied && !offered {
+            out.push(viewer.clipboard_offer(Selection::Clipboard, vec![TEXT.into()]));
+            offered = true;
+        }
+        for &request in &seen.requests[answered..] {
+            out.push(viewer.clipboard_data(request, Some(bytes::Bytes::from_static(b"from the device"))));
+        }
+        answered = seen.requests.len();
+        pasted = std::fs::read_to_string(log).is_ok_and(|l| l.contains("pasted: from the device"));
+        pasted
+    }))?;
+    if !seen.contents.iter().any(|(r, d)| *r == 1 && d.as_deref() == Some(b"copied in the session".as_slice())) {
+        return Err(format!("the app's copy didn't arrive: offered {:?}, read {:?}", seen.offered, seen.contents));
+    }
+    if !pasted {
+        return Err("the app didn't paste the device's copy".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_clipboard_crosses_the_bridge_both_ways() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwc");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let _bridge = bridged_app(&bridge, &dir, "app", "clipboard");
+    let outcome = clipboard_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+#[test]
+fn the_clipboard_crosses_the_viewer_onto_the_desktop_both_ways() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwv");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "clipboard");
+    let outcome = clipboard_round_trip(&runtime, desk_addr, &dir.join("desk.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
 #[test]
 fn popups_and_dialogs_are_windows_of_their_parent() {
     let Some(bridge) = binary("pw-bridge-wayland") else {
-        return println!("popups: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
     };
     if !gtk4_python() {
-        return println!("popups: GTK 4's Python bindings aren't installed: skipped");
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwp");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
-    let _bridge = bridged_app(&bridge, &dir, "app");
+    let _bridge = bridged_app(&bridge, &dir, "app", "popups");
     let mut placed = false;
     let outcome = runtime
         .block_on(watch(addr, &dir.join("app.der"), |viewer, seen, out| {
@@ -235,30 +349,14 @@ fn popups_and_dialogs_are_windows_of_their_parent() {
 #[test]
 fn the_viewer_shows_them_as_the_desktops_own_popups_and_dialogs() {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
-        return println!("popups: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
     if !gtk4_python() {
-        return println!("popups: GTK 4's Python bindings aren't installed: skipped");
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwd");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    // The session with the app, and the stand-in desktop with its own host.
-    let app_addr = host(&runtime, &dir, "app");
-    let desk_addr = host(&runtime, &dir, "desk");
-    let _app = bridged_app(&bridge, &dir, "app");
-    let mut desk = Command::new(&bridge);
-    desk.arg("--socket").arg(dir.join("desk.sock")).args(["--wayland-socket", "desk-0"]).env("XDG_RUNTIME_DIR", &dir);
-    let _desk = spawn(desk, &dir.join("bridge-desk.log"));
-    let started = Instant::now();
-    while !dir.join("desk-0").exists() && started.elapsed() < GIVE_UP {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // The reference viewer, on the stand-in desktop.
-    let mut cmd = Command::new(&viewer);
-    cmd.arg("--connect").arg(app_addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off"]);
-    cmd.env("WAYLAND_DISPLAY", "desk-0").env("XDG_RUNTIME_DIR", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
-    let _viewer = spawn(cmd, &dir.join("viewer.log"));
-
+    let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "popups");
     let mut dismissed = false;
     let outcome = runtime
         .block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, seen, out| {

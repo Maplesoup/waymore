@@ -369,7 +369,9 @@ impl ApplicationHandler<Command> for App {
                 };
                 self.accessibility(event.window_id, request);
             }
-            Command::Accessibility(..) => {}
+            // winit has no clipboard: the session's isn't carried to the device.
+            Command::Accessibility(..) | Command::ClipboardOffered(..) | Command::ClipboardRequest(..) | Command::ClipboardContents(..) => {
+            }
             Command::Present(id, shown) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.shown = Some(shown);

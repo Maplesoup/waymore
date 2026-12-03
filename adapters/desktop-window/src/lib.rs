@@ -35,7 +35,7 @@ mod winit_app;
 use std::{collections::HashMap, sync::Arc};
 
 use pw_proto::{
-    common::{A11yUpdate, Positioner, WindowRole},
+    common::{A11yUpdate, Positioner, Selection, WindowRole},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
@@ -96,6 +96,12 @@ enum Command {
     Cursor(WindowId, pw_proto::common::Cursor),
     /// A popup's new placement rules.
     Reposition(WindowId, Positioner),
+    /// The session's selection changed (its types).
+    ClipboardOffered(Selection, Vec<String>),
+    /// The host wants a type the device offered.
+    ClipboardRequest(u32, Selection, String),
+    /// The answer to the device's paste.
+    ClipboardContents(u32, Option<Vec<u8>>),
     Remove(WindowId),
     Title(WindowId, String),
     Present(WindowId, Shown),
@@ -214,6 +220,23 @@ impl Presenter for DesktopPresenter {
 
     fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
         self.sink.send(Command::Cursor(w.id, cursor.clone()));
+    }
+
+    fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
+        self.sink.send(Command::ClipboardOffered(selection, types.to_vec()));
+    }
+
+    /// The Wayland backend has the desktop's clipboard; winit has none.
+    fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
+        let wayland = matches!(self.sink, Sink::Wayland(_));
+        if wayland {
+            self.sink.send(Command::ClipboardRequest(request, selection, mime.to_string()));
+        }
+        wayland
+    }
+
+    fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
+        self.sink.send(Command::ClipboardContents(request, data.map(<[u8]>::to_vec)));
     }
 
     fn repositioned(&mut self, w: &RemoteWindow) {
