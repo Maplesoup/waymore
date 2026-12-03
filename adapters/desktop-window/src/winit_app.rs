@@ -1,0 +1,424 @@
+//! The winit backend (X11; Windows and macOS later): one winit window per
+//! remote window, drawn with softbuffer, AccessKit through accesskit_winit.
+//!
+//! Popups are borderless windows placed here ([`pw_viewer_sdk::place::place`]
+//! against the parent's monitor), override-redirect on X11 so the window
+//! manager leaves them alone, which also means they never take the
+//! keyboard: keys go from their toplevel to its newest menu. A menu (a
+//! popup with a grab) is dismissed as a desktop would: by a press in
+//! another of the session's windows, or its toplevel losing focus (a click
+//! anywhere else).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU32,
+    rc::Rc,
+};
+
+use pw_proto::{
+    common::{InputEvent, Rect},
+    vp::WindowId,
+};
+use pw_viewer_sdk::UiEvent;
+use tokio::sync::mpsc;
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
+    event::{ElementState, KeyEvent as WinitKey, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    keyboard::{Key, ModifiersState, PhysicalKey},
+    window::{Window, WindowId as NativeId},
+};
+
+use crate::{A11yRequest, Command, DesktopPresenter, Error, LINE_PIXELS, NewNative, Shown, Sink, a11y, cursor, echo, keys, paint};
+
+pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresenter)) -> Result<(), Error> {
+    let event_loop = EventLoop::<Command>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let fonts = echo::Fonts::default();
+    start(DesktopPresenter { sink: Sink::Winit(proxy.clone()), fonts: fonts.clone() });
+    let mut app = App {
+        fonts,
+        ui,
+        proxy,
+        screen_reader: false,
+        context: None,
+        windows: HashMap::new(),
+        by_remote: BTreeMap::new(),
+        menus: Vec::new(),
+        modifiers: ModifiersState::empty(),
+        columns: Vec::new(),
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+struct Native {
+    remote: WindowId,
+    window: Rc<Window>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    /// The window it belongs to (0: none), and whether it's a popup of it.
+    parent: WindowId,
+    popup: bool,
+    /// The picture waiting to be drawn.
+    shown: Option<Shown>,
+    /// Something has been drawn (else a redraw paints the background).
+    drawn: bool,
+    title: String,
+    /// AccessKit's view of the window, and the tree it serves.
+    accesskit: accesskit_winit::Adapter,
+    tree: pw_a11y::Tree,
+    announcer: a11y::Announcer,
+}
+
+struct App {
+    /// Predictive echo's fonts.
+    fonts: echo::Fonts,
+    ui: mpsc::UnboundedSender<UiEvent>,
+    proxy: EventLoopProxy<Command>,
+    /// The platform's screen reader is on (AccessKit asked for a tree): the
+    /// host sends trees only while it is.
+    screen_reader: bool,
+    context: Option<softbuffer::Context<Rc<Window>>>,
+    windows: HashMap<NativeId, Native>,
+    by_remote: BTreeMap<WindowId, NativeId>,
+    /// Open menus (popups with a grab), oldest first.
+    menus: Vec<WindowId>,
+    modifiers: ModifiersState,
+    /// Painting's scratch.
+    columns: Vec<Option<usize>>,
+}
+
+impl App {
+    fn send(&self, event: UiEvent) {
+        let _ = self.ui.send(event);
+    }
+
+    fn native(&self, id: WindowId) -> Option<&Native> {
+        self.by_remote.get(&id).and_then(|n| self.windows.get(n))
+    }
+
+    /// The toplevel a window belongs to, through its popups' parents.
+    fn root(&self, mut id: WindowId) -> WindowId {
+        while let Some(n) = self.native(id).filter(|n| n.popup) {
+            id = n.parent;
+        }
+        id
+    }
+
+    /// Where a popup goes: placed against its parent's monitor, in its
+    /// parent's logical pixels, and the screen position that is (None when
+    /// the platform won't say where windows are: winit on Wayland).
+    fn place(&self, new: &NewNative) -> Option<(Rect, LogicalPosition<f64>)> {
+        let parent = self.native(new.parent)?;
+        let scale = parent.window.scale_factor();
+        let size = parent.window.inner_size().to_logical::<f64>(scale);
+        let origin = parent.window.inner_position().ok().map(|p| p.to_logical::<f64>(scale));
+        let space = match (origin, parent.window.current_monitor()) {
+            (Some(o), Some(m)) => {
+                let (at, size) = (m.position().to_logical::<f64>(scale), m.size().to_logical::<f64>(scale));
+                Rect { x: at.x - o.x, y: at.y - o.y, width: size.width, height: size.height }
+            }
+            _ => Rect { x: 0.0, y: 0.0, width: size.width, height: size.height },
+        };
+        let rect = pw_viewer_sdk::place::place(new.positioner.as_ref()?, space);
+        let o = origin.unwrap_or_default();
+        Some((rect, LogicalPosition::new(o.x + rect.x, o.y + rect.y)))
+    }
+
+    fn add(&mut self, event_loop: &ActiveEventLoop, new: NewNative) {
+        // Announced again after a reconnect: the window it was stays.
+        if let Some(native) = self.by_remote.get(&new.id).and_then(|n| self.windows.get_mut(n)) {
+            native.window.set_title(&new.title);
+            native.title = new.title;
+            native.tree = pw_a11y::Tree::default();
+            let _ = native.window.request_inner_size(LogicalSize::new(new.width, new.height));
+            return;
+        }
+        // Invisible until AccessKit's adapter is attached (it must come first).
+        let mut attrs = Window::default_attributes()
+            .with_title(new.title.clone())
+            .with_inner_size(LogicalSize::new(new.width, new.height))
+            .with_visible(false);
+        let placed = new.is_popup().then(|| self.place(&new)).flatten();
+        if let Some((rect, at)) = placed {
+            attrs = attrs.with_decorations(false).with_position(at).with_inner_size(LogicalSize::new(rect.width, rect.height));
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            {
+                use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+                let kind = if new.grab { WindowType::PopupMenu } else { WindowType::Tooltip };
+                attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![kind]);
+            }
+        }
+        // The app's id, so the local window manager's rules match it as if it ran here.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if !new.app_id.is_empty() {
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtX11::with_name(attrs, new.app_id.clone(), new.app_id.clone());
+            attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, new.app_id.clone(), new.app_id.clone());
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Rc::new(w),
+            Err(e) => return tracing::error!(error = %e, "creating a window"),
+        };
+        let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
+        window.set_visible(true);
+        let context = match &self.context {
+            Some(c) => c,
+            None => match softbuffer::Context::new(window.clone()) {
+                Ok(c) => self.context.insert(c),
+                Err(e) => return tracing::error!(error = %e, "starting softbuffer"),
+            },
+        };
+        let surface = match softbuffer::Surface::new(context, window.clone()) {
+            Ok(s) => s,
+            Err(e) => return tracing::error!(error = %e, "making a surface"),
+        };
+        if let Some((rect, _)) = placed {
+            self.send(UiEvent::PopupPlaced { window: new.id, geometry: rect });
+            if new.grab {
+                self.menus.push(new.id);
+            }
+        }
+        self.by_remote.insert(new.id, window.id());
+        self.windows.insert(
+            window.id(),
+            Native {
+                remote: new.id,
+                window,
+                surface,
+                parent: new.parent,
+                popup: placed.is_some(),
+                shown: None,
+                drawn: false,
+                title: new.title,
+                accesskit,
+                tree: pw_a11y::Tree::default(),
+                announcer: Default::default(),
+            },
+        );
+    }
+
+    /// Dismisses the menus that aren't `keep` or one of its parents (all of
+    /// them for `keep` 0) and belong to `root` (any for 0).
+    fn dismiss_menus(&self, keep: WindowId, root: WindowId) {
+        let mut kept = Vec::new();
+        let mut id = keep;
+        while id != 0 {
+            kept.push(id);
+            id = self.native(id).filter(|n| n.popup).map_or(0, |n| n.parent);
+        }
+        for &menu in self.menus.iter().rev() {
+            if !kept.contains(&menu) && (root == 0 || self.root(menu) == root) {
+                self.send(UiEvent::Close { window: menu });
+            }
+        }
+    }
+
+    fn redraw(native: &mut Native, fonts: &echo::Fonts, columns: &mut Vec<Option<usize>>) {
+        // Nothing new: the compositor still shows the last buffer.
+        if native.drawn && native.shown.is_none() {
+            return;
+        }
+        let size = native.window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        if native.surface.resize(w, h).is_err() {
+            return;
+        }
+        let Ok(mut buffer) = native.surface.buffer_mut() else { return };
+        let (bw, bh) = (size.width as usize, size.height as usize);
+        paint::paint(&mut buffer, bw, bh, native.window.scale_factor(), native.shown.as_ref(), fonts, columns);
+        match buffer.present() {
+            Ok(()) => {
+                native.drawn = true;
+                // Let the SDK have the picture back.
+                native.shown = None;
+            }
+            Err(e) => tracing::warn!(error = %e, "presenting"),
+        }
+    }
+
+    fn modifiers(&self) -> pw_proto::common::Modifiers {
+        let m = self.modifiers;
+        keys::modifiers(m.shift_key(), m.control_key(), m.alt_key(), m.super_key())
+    }
+
+    fn key(&self, window: WindowId, key: WinitKey) {
+        let PhysicalKey::Code(code) = key.physical_key else { return };
+        let logical = match &key.logical_key {
+            Key::Character(s) => s.to_string(),
+            Key::Named(n) => format!("{n:?}"),
+            _ => "Unidentified".to_string(),
+        };
+        // winit names its key codes after W3C KeyboardEvent.code, except Super for Meta.
+        let code = match format!("{code:?}").as_str() {
+            "SuperLeft" => "MetaLeft".to_string(),
+            "SuperRight" => "MetaRight".to_string(),
+            other => other.to_string(),
+        };
+        // A toplevel's keys go to its newest menu (override-redirect popups never have the keyboard).
+        let root = self.root(window);
+        let window = self.menus.iter().rev().copied().find(|&m| self.root(m) == root).unwrap_or(window);
+        let pressed = key.state == ElementState::Pressed;
+        for event in keys::events(code, logical, pressed, key.repeat, self.modifiers(), key.text.as_deref()) {
+            self.send(UiEvent::Input { window, event });
+        }
+    }
+
+    fn accessibility(&mut self, id: NativeId, request: A11yRequest) {
+        let Some(native) = self.windows.get_mut(&id) else { return };
+        match request {
+            A11yRequest::InitialTree => {
+                let scale = native.window.scale_factor();
+                let (tree, title, announcer) = (&native.tree, &native.title, &native.announcer);
+                native.accesskit.update_if_active(|| a11y::full(tree, title, announcer, scale));
+                if !self.screen_reader {
+                    self.screen_reader = true;
+                    self.send(UiEvent::ScreenReader { active: true });
+                }
+            }
+            A11yRequest::Action(request) => {
+                if let Some(action) = a11y::action(&request) {
+                    let window = native.remote;
+                    self.send(UiEvent::A11yAction { window, action });
+                }
+            }
+            A11yRequest::Deactivated => {
+                if self.screen_reader {
+                    self.screen_reader = false;
+                    self.send(UiEvent::ScreenReader { active: false });
+                }
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<Command> for App {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
+        match command {
+            Command::Add(new) => self.add(event_loop, new),
+            Command::Cursor(id, cursor) => {
+                let Some(native) = self.native(id) else { return };
+                let look = cursor::look(&cursor);
+                match &look {
+                    cursor::Look::Picture { width, height, .. } => tracing::debug!(window = id, width, height, "cursor picture"),
+                    other => tracing::debug!(window = id, look = ?other, "cursor"),
+                }
+                match look {
+                    cursor::Look::Hidden => native.window.set_cursor_visible(false),
+                    cursor::Look::Shape(icon) => {
+                        native.window.set_cursor_visible(true);
+                        native.window.set_cursor(icon);
+                    }
+                    cursor::Look::Picture { rgba, width, height, hotspot } => {
+                        match winit::window::CustomCursor::from_rgba(rgba, width, height, hotspot.0, hotspot.1) {
+                            Ok(source) => {
+                                native.window.set_cursor_visible(true);
+                                native.window.set_cursor(event_loop.create_custom_cursor(source));
+                            }
+                            Err(e) => tracing::debug!(error = %e, "a cursor picture winit refused"),
+                        }
+                    }
+                }
+            }
+            Command::Remove(id) => {
+                self.menus.retain(|&m| m != id);
+                if let Some(native) = self.by_remote.remove(&id) {
+                    self.windows.remove(&native);
+                }
+            }
+            Command::Title(id, title) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    native.window.set_title(&title);
+                    native.title = title;
+                }
+            }
+            Command::A11y(id, update) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    // The core checked it; apply to the copy AccessKit is served from.
+                    if native.tree.apply(&update).is_ok() {
+                        let scale = native.window.scale_factor();
+                        let (tree, title, announcer) = (&native.tree, &native.title, &native.announcer);
+                        native.accesskit.update_if_active(|| a11y::incremental(tree, &update, title, announcer, scale));
+                    }
+                }
+            }
+            Command::Announce(id, text, assertive) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    native.announcer.say(&text, assertive);
+                    let (tree, announcer) = (&native.tree, &native.announcer);
+                    native.accesskit.update_if_active(|| a11y::announcement(tree, announcer));
+                }
+            }
+            Command::AccessKit(event) => {
+                let request = match event.window_event {
+                    accesskit_winit::WindowEvent::InitialTreeRequested => A11yRequest::InitialTree,
+                    accesskit_winit::WindowEvent::ActionRequested(request) => A11yRequest::Action(request),
+                    accesskit_winit::WindowEvent::AccessibilityDeactivated => A11yRequest::Deactivated,
+                };
+                self.accessibility(event.window_id, request);
+            }
+            Command::Accessibility(..) => {}
+            Command::Present(id, shown) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    native.shown = Some(shown);
+                    native.window.request_redraw();
+                }
+            }
+            Command::Quit => event_loop.exit(),
+        }
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: NativeId, event: WindowEvent) {
+        let Some(native) = self.windows.get_mut(&id) else { return };
+        native.accesskit.process_event(&native.window, &event);
+        let (remote, scale, popup) = (native.remote, native.window.scale_factor(), native.popup);
+        let logical = |p: PhysicalPosition<f64>| (p.x / scale, p.y / scale);
+        match event {
+            WindowEvent::RedrawRequested => Self::redraw(native, &self.fonts, &mut self.columns),
+            WindowEvent::CloseRequested => self.send(UiEvent::Close { window: remote }),
+            // A popup's size is its positioner's (placed above).
+            WindowEvent::Resized(size) if !popup => {
+                let (w, h) = ((f64::from(size.width) / scale).round() as u32, (f64::from(size.height) / scale).round() as u32);
+                if w > 0 && h > 0 {
+                    self.send(UiEvent::Resize { window: remote, width: w, height: h });
+                }
+            }
+            // Focus went to another program: its menus close.
+            WindowEvent::Focused(false) if !popup => self.dismiss_menus(0, remote),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput { event, .. } => self.key(remote, event),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = logical(position);
+                self.send(UiEvent::Input { window: remote, event: InputEvent::PointerMotion { x, y } });
+            }
+            WindowEvent::CursorLeft { .. } => self.send(UiEvent::Input { window: remote, event: InputEvent::PointerLeave }),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Back => 3,
+                    MouseButton::Forward => 4,
+                    MouseButton::Other(n) => u32::from(n),
+                };
+                let pressed = state == ElementState::Pressed;
+                if pressed {
+                    self.dismiss_menus(remote, 0);
+                }
+                self.send(UiEvent::Input { window: remote, event: InputEvent::PointerButton { button, pressed } });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // winit: positive is up/left; W3C: positive scrolls down/right.
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * LINE_PIXELS, -f64::from(y) * LINE_PIXELS),
+                    MouseScrollDelta::PixelDelta(p) => (-p.x / scale, -p.y / scale),
+                };
+                self.send(UiEvent::Input { window: remote, event: InputEvent::Scroll { dx, dy } });
+            }
+            _ => {}
+        }
+    }
+}

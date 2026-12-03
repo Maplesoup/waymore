@@ -25,7 +25,7 @@ members = [
     "adapters/fec-rs",
     "adapters/codec-ffmpeg",
     "adapters/audio-cpal",
-    "adapters/winit-window",
+    "adapters/desktop-window",
     "lib/ap",
     "sdk/viewer",
     "sdk/viewer/shell",
@@ -49,6 +49,7 @@ rust-version = "1.99"
 [workspace.dependencies]
 accesskit = "0.25"
 accesskit_winit = "0.34"
+accesskit_unix = "0.24"
 atspi = { version = "0.30", default-features = false, features = ["proxies", "connection", "wrappers", "tokio"] }
 anyhow = "1"
 bytes = "1"
@@ -65,6 +66,7 @@ rustix = { version = "1.1", features = ["net", "fs", "mm", "std", "time"] }
 serde_json = "1"
 cbindgen = { version = "0.29", default-features = false }
 fontdue = "0.9"
+smithay-client-toolkit = "0.19"
 softbuffer = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
@@ -95,7 +97,7 @@ pw-codec-opus = { path = "adapters/codec-opus" }
 pw-fec-rs = { path = "adapters/fec-rs" }
 pw-codec-ffmpeg = { path = "adapters/codec-ffmpeg" }
 pw-audio-cpal = { path = "adapters/audio-cpal" }
-pw-winit-window = { path = "adapters/winit-window" }
+pw-desktop-window = { path = "adapters/desktop-window" }
 pw-libap = { path = "lib/ap" }
 pw-viewer-sdk = { path = "sdk/viewer" }
 pw-viewer-shell = { path = "sdk/viewer/shell" }

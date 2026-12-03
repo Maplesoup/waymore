@@ -42,7 +42,7 @@ const PURE_DEV: &[&str] = &["bytes", "proptest"];
 /// External crates shells may use.
 const SHELL_EXTERNAL: &[&str] = &["tokio", "tracing", "thiserror"];
 /// Crates allowed to reach Wayland: the Linux guest viewer and its window adapter.
-const WAYLAND_EXCEPTIONS: &[&str] = &["pw-bridge-wayland", "pw-viewer-linux", "pw-winit-window"];
+const WAYLAND_EXCEPTIONS: &[&str] = &["pw-bridge-wayland", "pw-viewer-linux", "pw-desktop-window"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Layer {

@@ -85,7 +85,7 @@ LD_LIBRARY_PATH=target/debug ./tour 127.0.0.1:4433 $XDG_RUNTIME_DIR/post-wayland
 | `modules/session/shell` | shell | Runs the session core on tokio |
 | `sdk/viewer` | pure | Viewer SDK core: the session mirror and decoding |
 | `sdk/viewer/shell` | shell | Runs the viewer core on tokio |
-| `adapters/ap-socket`, `quic`, `codec-zstd`, `winit-window` | adapter | Unix-socket AP server, VP over quinn, zstd, native windows with winit and softbuffer |
+| `adapters/ap-socket`, `quic`, `codec-zstd`, `desktop-window` | adapter | Unix-socket AP server, VP over quinn, zstd, native windows on a desktop (directly on Wayland: popups and dialogs as the desktop's own; winit and softbuffer elsewhere) |
 | `adapters/codec-opus`, `audio-cpal` | adapter | Opus through the system's libopus; audio output through cpal (ALSA, so PipeWire) |
 | `adapters/fec-rs` | adapter | The transport's erasure code on reed-solomon-simd |
 | `adapters/codec-ffmpeg` | adapter | H.264 through the system's FFmpeg: VA-API encoding, VA-API or software decoding |

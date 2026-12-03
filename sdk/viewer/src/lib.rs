@@ -22,6 +22,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub mod place;
 pub mod predict;
 
 pub use pw_a11y::{Tree as A11yTree, TreeError};

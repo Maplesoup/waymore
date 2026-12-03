@@ -14,7 +14,7 @@
   - **Feeding the predictors.** Each window's predictors are fed by `input()`, by text-field carets (applied when a picture reflects their input), and by deltas: rows leaving are copied before the delta is applied in place.
   - **Output.** The core gives `text_prediction` and `scroll_prediction` per window, plus `remembered_row`. A scroll area that declares `none` switches scroll prediction off; no declaration means remember (decision 22).
 - **Bridge.** A minimal text-input-v3 server, ported from the spike, learns each app's cursor rectangle and sends it as the window's text field (caret only: no surrounding text or font yet).
-- **Reference viewer** (`adapters/winit-window/src/echo.rs`).
+- **Reference viewer** (`adapters/desktop-window/src/echo.rs`).
   - **Glyphs.** Fonts are found through fontconfig by the caret's font name, or monospace sized to the caret for terminals, and rasterised with fontdue. The same cache is the core's `TextMeasure`.
   - **Colours** are read from the drawn picture at the caret: a block caret is in the text colour, the background beside it.
   - **Scroll.** A predicted scroll shifts the region's rows and fills uncovered ones from the remembered rows sent with the present.

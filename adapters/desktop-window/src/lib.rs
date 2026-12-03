@@ -1,0 +1,244 @@
+//! Remote windows as native windows on a desktop, drawn on the CPU, with
+//! their accessibility trees served to the platform's screen reader through
+//! AccessKit from a mirror here, so no query crosses the network: per-window
+//! mode, one native window per remote window, popups included.
+//!
+//! Two backends behind one presenter ([`DesktopPresenter`]):
+//! - **Wayland** (`wayland.rs`, smithay-client-toolkit), on a Wayland
+//!   desktop: popups are the desktop's own popups (xdg_popup, placed by the
+//!   compositor from the app's rules, with its grab) and dialogs are
+//!   children of their window (xdg_toplevel.set_parent), which winit can't
+//!   do. Fractional scales are drawn at the exact scale (viewporter).
+//! - **winit** (`winit_app.rs`, softbuffer) elsewhere (X11; Windows and
+//!   macOS later): popups are borderless windows this viewer places itself
+//!   ([`pw_viewer_sdk::place`]), override-redirect on X11.
+//!
+//! `PW_VIEWER_BACKEND=winit` picks winit on Wayland too.
+//!
+//! The presenter half runs on the viewer shell's thread and posts to the
+//! event loop, which owns the main thread; the loop keeps only the newest
+//! picture per window and draws it when the window can take one, so a slow
+//! display skips pictures instead of queueing them. A picture is dropped as
+//! soon as it's drawn (the compositor keeps showing the last buffer), so the
+//! SDK can change the next one in place instead of copying it. Pictures are
+//! scaled to the window by nearest neighbour when the window's scale isn't
+//! the picture's.
+
+mod a11y;
+mod cursor;
+pub mod echo;
+mod keys;
+mod paint;
+mod wayland;
+mod winit_app;
+
+use std::{collections::HashMap, sync::Arc};
+
+use pw_proto::{
+    common::{A11yUpdate, Positioner, WindowRole},
+    vp::WindowId,
+};
+use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
+use tokio::sync::mpsc;
+
+/// Logical pixels per wheel line.
+const LINE_PIXELS: f64 = 40.0;
+
+/// A picture to show: packed BGRX at `scale` buffer pixels per logical
+/// pixel, with what's predicted over it.
+struct Shown {
+    width: u32,
+    height: u32,
+    scale: f64,
+    pixels: Arc<Vec<u8>>,
+    text: Option<pw_viewer_sdk::predict::TextOverlay>,
+    scroll: Option<Scroll>,
+}
+
+/// A predicted scroll: the region's rows shifted up `offset` picture rows
+/// (negative: down), the rows it uncovers from those remembered (by row
+/// relative to the region's top).
+struct Scroll {
+    offset: i64,
+    region: (u32, u32),
+    rows: HashMap<i64, Vec<u8>>,
+}
+
+/// A remote window to show.
+struct NewNative {
+    id: WindowId,
+    title: String,
+    app_id: String,
+    width: u32,
+    height: u32,
+    role: WindowRole,
+    parent: WindowId,
+    positioner: Option<Positioner>,
+    grab: bool,
+}
+
+impl NewNative {
+    /// A popup or tooltip shown beside its parent (else a window of its own).
+    fn is_popup(&self) -> bool {
+        self.parent != 0 && self.positioner.is_some() && matches!(self.role, WindowRole::Popup | WindowRole::Tooltip)
+    }
+}
+
+/// What a platform's accessibility layer asked of a window.
+enum A11yRequest {
+    InitialTree,
+    Action(accesskit::ActionRequest),
+    Deactivated,
+}
+
+enum Command {
+    Add(NewNative),
+    Cursor(WindowId, pw_proto::common::Cursor),
+    Remove(WindowId),
+    Title(WindowId, String),
+    Present(WindowId, Shown),
+    A11y(WindowId, A11yUpdate),
+    Announce(WindowId, String, bool),
+    /// winit's AccessKit adapter (it names windows by winit's ids).
+    AccessKit(accesskit_winit::Event),
+    /// The Wayland backend's AccessKit adapters.
+    Accessibility(WindowId, A11yRequest),
+    Quit,
+}
+
+impl From<accesskit_winit::Event> for Command {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Command::AccessKit(event)
+    }
+}
+
+/// Where the presenter posts: the running backend's event loop.
+#[derive(Clone)]
+enum Sink {
+    Winit(winit::event_loop::EventLoopProxy<Command>),
+    Wayland(wayland::Sender),
+}
+
+impl Sink {
+    fn send(&self, command: Command) {
+        match self {
+            Sink::Winit(proxy) => {
+                let _ = proxy.send_event(command);
+            }
+            Sink::Wayland(sender) => {
+                let _ = sender.send(command);
+            }
+        }
+    }
+}
+
+/// The presenter: posts to the event loop. Cheap to clone.
+#[derive(Clone)]
+pub struct DesktopPresenter {
+    sink: Sink,
+    fonts: echo::Fonts,
+}
+
+impl DesktopPresenter {
+    /// The fonts predictive echo measures and draws with: give them to the
+    /// viewer core (`Viewer::set_text_measure`).
+    pub fn fonts(&self) -> echo::Fonts {
+        self.fonts.clone()
+    }
+
+    /// Ends the event loop (the connection ended).
+    pub fn quit(&self) {
+        self.sink.send(Command::Quit);
+    }
+}
+
+impl Presenter for DesktopPresenter {
+    fn window_added(&mut self, w: &RemoteWindow) {
+        self.sink.send(Command::Add(NewNative {
+            id: w.id,
+            title: shown_title(w),
+            app_id: w.app_id.clone(),
+            width: w.width,
+            height: w.height,
+            role: w.role,
+            parent: w.parent,
+            positioner: w.positioner,
+            grab: w.grab,
+        }));
+        self.present(w);
+    }
+
+    fn window_removed(&mut self, id: WindowId) {
+        self.sink.send(Command::Remove(id));
+    }
+
+    fn title_changed(&mut self, w: &RemoteWindow) {
+        self.sink.send(Command::Title(w.id, shown_title(w)));
+    }
+
+    fn present(&mut self, w: &RemoteWindow) {
+        if let Some(p) = &w.picture {
+            // A predicted scroll takes the rows it uncovers along (a few).
+            let scroll = w.scroll_prediction.zip(w.scroll_region()).map(|(offset, region)| {
+                let len = i64::from(region.1 - region.0);
+                let uncovered = if offset > 0 { len..len + offset } else { offset..0 };
+                let rows = uncovered.filter_map(|r| w.remembered_row(r).map(|row| (r, row.to_vec()))).collect();
+                Scroll { offset, region, rows }
+            });
+            let shown = Shown {
+                width: p.width,
+                height: p.height,
+                scale: p.scale,
+                pixels: p.pixels.clone(),
+                text: w.text_prediction.clone(),
+                scroll,
+            };
+            self.sink.send(Command::Present(w.id, shown));
+        }
+    }
+
+    fn accessibility_changed(&mut self, w: &RemoteWindow, update: &A11yUpdate) {
+        self.sink.send(Command::A11y(w.id, update.clone()));
+    }
+
+    fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {
+        self.sink.send(Command::Announce(w.id, text.to_string(), assertive));
+    }
+
+    fn app_id_changed(&mut self, w: &RemoteWindow) {
+        // Both backends set a window's app id only as it's made.
+        tracing::debug!(window = w.id, app_id = %w.app_id, "app id changed; the native window keeps its first");
+    }
+
+    fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
+        self.sink.send(Command::Cursor(w.id, cursor.clone()));
+    }
+}
+
+/// A host-made window's title says so, in the title bar and to screen readers
+/// (decision 18: apps can't pass for a system prompt).
+fn shown_title(w: &RemoteWindow) -> String {
+    if w.system { format!("System: {}", w.title) } else { w.title.clone() }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("winit: {0}")]
+    Winit(#[from] winit::error::EventLoopError),
+    #[error("wayland: {0}")]
+    Wayland(String),
+}
+
+/// Runs the event loop on this (the main) thread. `start` gets the presenter
+/// and should start the connection on another thread; user input goes to
+/// `ui`. On a Wayland desktop the Wayland backend runs, else winit.
+pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresenter)) -> Result<(), Error> {
+    let forced_winit = std::env::var("PW_VIEWER_BACKEND").is_ok_and(|b| b == "winit");
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && !forced_winit {
+        match wayland::connect() {
+            Ok(connected) => return wayland::run(connected, ui, start),
+            Err(e) => tracing::warn!(error = %e, "the Wayland backend can't start here; using winit"),
+        }
+    }
+    winit_app::run(ui, start)
+}

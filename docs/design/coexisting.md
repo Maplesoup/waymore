@@ -34,12 +34,40 @@ Checked:
 
 The C ABIs carry both. libap has `pw_ap_set_app_id`, `pw_ap_set_cursor_shape` and `pw_ap_set_cursor_image`. The viewer's events have an `app_id`, and a cursor event with its shape, or a picture read with `pw_viewer_cursor_picture`.
 
+## Second slice: popups and dialogs as windows (2026-12-03)
+
+The bridge used to paint popups into their toplevel's picture, so a menu was clipped at its window's edge, and a dialog was a window like any other. The protocol has had parents, positioners and `PopupPlaced` since draft 6, so this slice is the bridge and the viewer.
+
+- **Bridge.** A popup is an AP window of its own: role popup, its parent's window (a popup's parent may be a popup), xdg-positioner's rules as AP's positioner (the same edges, gravity and adjustment bits, in the parent's window geometry), the grab it asked for, and its toplevel's app id. Until a viewer says where it put it, the popup is configured where its rules alone put it; `PopupConfigured` becomes `xdg_popup.configure`. A viewer closing it (the desktop dismissed it) is `popup_done`. A toplevel with a parent is a dialog of it.
+  - The host removes a window's children with it, so when a window goes, the bridge forgets its children's AP windows. A dialog still open in Wayland is made again at once on its own; popups can't outlive their parent there.
+  - Keys and clicks go to the popup's own surface. A menu takes the keyboard; other popups leave it with their toplevel, which stays active.
+- **Placement in the SDK** (`pw_viewer_sdk::place`): for viewers that place popups themselves, the xdg-positioner algorithm, pure. It finds the anchor point, applies gravity and offset, and then per axis flips (only if the flipped place fits), else slides (keeping the start edge in view), else resizes. Property tests check that a sliding popup that can fit ends inside, and that resizing only shrinks.
+- **Reference viewer.** The window adapter (now `adapters/desktop-window`, `pw-desktop-window`) has two backends behind one presenter, sharing painting, keys, cursors and accessibility:
+  - **Wayland** (smithay-client-toolkit), whenever `WAYLAND_DISPLAY` is set (`PW_VIEWER_BACKEND=winit` overrides). winit 0.30 can't make an `xdg_popup` or set a toplevel's parent, and patching that into winit means reworking its Wayland window type; the Linux guest viewer is the one viewer allowed Wayland anyway (CLAUDE.md).
+    - Popups are the desktop's `xdg_popup`s, placed by the compositor from the app's rules, so they flip and slide at the screen's edges rather than the window's. A menu takes the desktop's popup grab with the latest input's serial, and the desktop dismissing it closes it in the app. A popup waits for its parent to be mapped (xdg-shell requires it, and a viewer attaching to a session learns of a window and its open menu at once).
+    - Dialogs are children of their window (`xdg_toplevel.set_parent`), so the desktop floats them over it.
+    - Pictures are drawn into shared memory at the compositor's preferred scale, fractional ones exactly (`wp_fractional_scale` with `wp_viewporter`).
+    - Cursors use cursor-shape-v1, and an app's picture is a cursor surface (its premultiplied BGRA is `wl_shm`'s ARGB8888 as is).
+    - Keys are W3C codes from evdev and names from XKB keysyms. There's an AccessKit (AT-SPI) adapter per toplevel.
+  - **winit** elsewhere (X11; Windows and macOS later). Popups are borderless windows placed with `place` against the parent's monitor, override-redirect on X11. Their toplevel passes keys to its newest menu, and a press in another window or the toplevel losing focus dismisses menus.
+
+Checked:
+- **Bridge, end to end** (`testkit/tests/popups.rs`): a GTK 4 window opens a popover menu and a dialog by itself (`testkit/apps/popups.py`). A viewer core sees the popover as a popup of the window, with its rules (anchored under the button, gravity down, may slide and flip), its grab and the app's id, and sees the dialog as a dialog of the window. Its placement reaches GTK, and closing it closes the popover.
+- **The reference viewer, end to end, without a desktop:** a second bridge stands in for the desktop (a real xdg-shell compositor) with its own host and a viewer core watching it. The viewer shows the popover as an `xdg_popup` of its window with a grab, and the dialog as a child toplevel, with the app's id. When the stand-in desktop dismisses the popup, GTK closes it, through both bridges and the viewer.
+- **On the real Hyprland 0.56**, the viewer on a hidden special workspace, a popover without a grab, no input sent:
+  - Hyprland placed the popup exactly where its rules put it (under the button).
+  - The dialog floated as a child.
+  - It also showed that the parent must be mapped before its popup (fixed above).
+  - Hyprland put the dialog on a normal workspace although the viewer was on the special one.
+- **Unit tests:** placement, painting, key names, buttons and cursor shapes.
+
 ## What's left for coexisting
 
 In order:
-1. **Popups and dialogs as real windows.** The bridge paints popups into their toplevel's picture, so menus are clipped at its edge, and dialogs aren't tied to their parent. The protocol has had parents, positioners and `PopupPlaced` since draft 6; the bridge and viewer don't use them yet.
+1. **Popups that move.** GTK moves a popover after it's shown (`xdg_popup.reposition`): when its window is resized, or its content changes size. AP can't change a popup's rules once it's made, so viewers keep it where they first put it.
 2. **The clipboard across the boundary.** The host's broker exists. The bridge doesn't connect it to Wayland's data device yet, nor the viewer to the desktop's clipboard.
 3. **GPU buffers (linux-dmabuf) in the bridge**, so browsers and games run without turning the GPU off.
 4. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
 5. **XWayland**, for X11-only apps.
-6. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors.
+6. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+7. **The winit backend's popups on a real X11 desktop**: written, not yet run there.

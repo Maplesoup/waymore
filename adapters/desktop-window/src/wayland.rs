@@ -1,0 +1,1039 @@
+//! The Wayland backend (smithay-client-toolkit): each remote window as the
+//! desktop's own kind of window.
+//!
+//! - Toplevels are xdg_toplevels with the window's app id; dialogs (any
+//!   non-popup window with a parent) are children of their parent
+//!   (xdg_toplevel.set_parent), so the desktop floats them over it.
+//! - Popups are xdg_popups of their parent, placed by the compositor from
+//!   the app's own rules (AP's positioner is xdg-positioner's), so a menu is
+//!   never clipped at its window's edge and flips or slides at the screen's.
+//!   Where it went goes back as `PopupPlaced`. A popup waits for its parent
+//!   to be mapped (xdg-shell asks that; a viewer attaching to a session
+//!   learns of a window and its open menu at once). A menu (a popup with a grab)
+//!   takes the desktop's popup grab with the latest input's serial; when the
+//!   desktop dismisses it (a click outside) the app is asked to close it.
+//! - Pictures are drawn into shared memory at the compositor's preferred
+//!   scale, fractional ones exactly (wp_fractional_scale + wp_viewporter).
+//! - Cursors: shapes through cursor-shape-v1 (the desktop's theme), an
+//!   app's pictures as cursor surfaces.
+//! - Accessibility: an AccessKit (AT-SPI) adapter per toplevel, as winit's.
+//!
+//! Commands from the presenter arrive on a calloop channel beside the
+//! Wayland connection, on this thread.
+
+use std::collections::BTreeMap;
+
+use pw_proto::{
+    common::{CursorKind, InputEvent, Rect},
+    vp::WindowId,
+};
+use pw_viewer_sdk::UiEvent;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, Surface},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
+    delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{EventLoop, channel},
+        calloop_wayland_source::WaylandSource,
+        client::{
+            Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+            globals::{GlobalList, registry_queue_init},
+            protocol::{wl_keyboard::WlKeyboard, wl_output, wl_pointer::WlPointer, wl_seat::WlSeat, wl_shm, wl_surface::WlSurface},
+        },
+        protocols::{
+            wp::{
+                cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+                fractional_scale::v1::client::{
+                    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+                    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+                },
+                viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+            },
+            xdg::shell::client::{xdg_positioner, xdg_surface},
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
+    },
+    shell::{
+        WaylandSurface,
+        xdg::{
+            XdgPositioner, XdgShell, XdgSurface,
+            popup::{Popup, PopupConfigure, PopupHandler},
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+        },
+    },
+    shm::{
+        Shm, ShmHandler,
+        slot::{Buffer, SlotPool},
+    },
+};
+use tokio::sync::mpsc;
+use winit::window::CursorIcon;
+
+use crate::{A11yRequest, Command, DesktopPresenter, Error, LINE_PIXELS, NewNative, Shown, Sink, a11y, cursor, echo, keys, paint};
+
+/// The presenter's way into this loop.
+pub type Sender = channel::Sender<Command>;
+
+/// A Wayland desktop that has what this backend needs.
+pub struct Connected {
+    conn: Connection,
+    globals: GlobalList,
+    queue: EventQueue<State>,
+}
+
+/// Connects to the desktop and checks it has xdg-shell and shared memory
+/// (else the caller falls back to winit, before anything has started).
+pub fn connect() -> Result<Connected, String> {
+    let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
+    let (globals, queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
+    let names: Vec<String> = globals.contents().clone_list().into_iter().map(|g| g.interface).collect();
+    for needed in ["wl_compositor", "xdg_wm_base", "wl_shm"] {
+        if !names.iter().any(|n| n == needed) {
+            return Err(format!("the compositor has no {needed}"));
+        }
+    }
+    Ok(Connected { conn, globals, queue })
+}
+
+pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresenter)) -> Result<(), Error> {
+    let Connected { conn, globals, queue } = connected;
+    let qh = queue.handle();
+    let wayland = |e: &dyn std::fmt::Display| Error::Wayland(e.to_string());
+    let mut event_loop: EventLoop<State> = EventLoop::try_new().map_err(|e| wayland(&e))?;
+    WaylandSource::new(conn, queue).insert(event_loop.handle()).map_err(|e| wayland(&e))?;
+    let (tx, rx) = channel::channel::<Command>();
+    event_loop
+        .handle()
+        .insert_source(rx, |event, _, state: &mut State| match event {
+            channel::Event::Msg(command) => state.command(command),
+            channel::Event::Closed => state.exit = true,
+        })
+        .map_err(|e| wayland(&e.error))?;
+
+    let compositor = CompositorState::bind(&globals, &qh).map_err(|e| wayland(&e))?;
+    let xdg = XdgShell::bind(&globals, &qh).map_err(|e| wayland(&e))?;
+    let shm = Shm::bind(&globals, &qh).map_err(|e| wayland(&e))?;
+    let pool = SlotPool::new(1 << 22, &shm).map_err(|e| wayland(&e))?;
+    let viewporter = globals.bind::<WpViewporter, State, ()>(&qh, 1..=1, ()).ok();
+    let fractional = globals.bind::<WpFractionalScaleManagerV1, State, ()>(&qh, 1..=1, ()).ok();
+    let shapes = CursorShapeManager::bind(&globals, &qh).ok();
+    let fonts = echo::Fonts::default();
+    start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone() });
+    let mut state = State {
+        registry: RegistryState::new(&globals),
+        seats: SeatState::new(&globals, &qh),
+        outputs: OutputState::new(&globals, &qh),
+        compositor,
+        xdg,
+        shm,
+        pool,
+        viewporter: viewporter.zip(fractional),
+        shapes,
+        qh,
+        tx,
+        ui,
+        fonts,
+        columns: Vec::new(),
+        natives: BTreeMap::new(),
+        pending: Vec::new(),
+        seat: None,
+        keyboard: None,
+        pointer: None,
+        shape_device: None,
+        cursor_surface: None,
+        cursor_buffer: None,
+        modifiers: Modifiers::default(),
+        keyboard_focus: None,
+        pointer_focus: None,
+        enter_serial: 0,
+        input_serial: 0,
+        screen_reader: false,
+        exit: false,
+    };
+    tracing::info!(
+        fractional = state.viewporter.is_some(),
+        cursor_shapes = state.shapes.is_some(),
+        "showing windows on the Wayland desktop"
+    );
+    while !state.exit {
+        event_loop.dispatch(None, &mut state).map_err(|e| wayland(&e))?;
+    }
+    Ok(())
+}
+
+enum Shell {
+    Window(Window),
+    Popup(Popup),
+}
+
+struct Native {
+    remote: WindowId,
+    /// The scale's objects come first: destroyed before the surface.
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
+    shell: Shell,
+    /// The window it belongs to (0: none).
+    parent: WindowId,
+    /// Logical size: the desktop's, else the one asked for.
+    size: (u32, u32),
+    /// Buffer pixels per logical pixel, and whether the desktop has said.
+    scale: f64,
+    scale_known: bool,
+    configured: bool,
+    /// Its first picture is committed: popups of it may be made.
+    mapped: bool,
+    /// A frame callback is outstanding: draw when it fires.
+    waiting: bool,
+    /// Needs drawing (a picture, size or scale), once it can be.
+    dirty: bool,
+    /// The picture to draw (kept after drawing until the scale is known,
+    /// to redraw it sharp then).
+    shown: Option<Shown>,
+    buffer: Option<Buffer>,
+    title: String,
+    cursor: Option<pw_proto::common::Cursor>,
+    /// Toplevels only.
+    accesskit: Option<accesskit_unix::Adapter>,
+    tree: pw_a11y::Tree,
+    announcer: a11y::Announcer,
+}
+
+impl Native {
+    fn surface(&self) -> &WlSurface {
+        match &self.shell {
+            Shell::Window(w) => w.wl_surface(),
+            Shell::Popup(p) => p.wl_surface(),
+        }
+    }
+
+    fn xdg_surface(&self) -> &xdg_surface::XdgSurface {
+        match &self.shell {
+            Shell::Window(w) => w.xdg_surface(),
+            Shell::Popup(p) => p.xdg_surface(),
+        }
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
+        }
+    }
+}
+
+/// AccessKit's handlers for one window: they run on AccessKit's thread and
+/// post here.
+#[derive(Clone)]
+struct A11yHandler {
+    tx: Sender,
+    window: WindowId,
+}
+
+impl A11yHandler {
+    fn post(&self, request: A11yRequest) {
+        let _ = self.tx.send(Command::Accessibility(self.window, request));
+    }
+}
+
+impl accesskit::ActivationHandler for A11yHandler {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        // Built on this loop's thread, from the mirror, and given through update_if_active.
+        self.post(A11yRequest::InitialTree);
+        None
+    }
+}
+
+impl accesskit::ActionHandler for A11yHandler {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        self.post(A11yRequest::Action(request));
+    }
+}
+
+impl accesskit::DeactivationHandler for A11yHandler {
+    fn deactivate_accessibility(&mut self) {
+        self.post(A11yRequest::Deactivated);
+    }
+}
+
+struct Pending {
+    new: NewNative,
+    shown: Option<Shown>,
+    cursor: Option<pw_proto::common::Cursor>,
+}
+
+pub struct State {
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    xdg: XdgShell,
+    shm: Shm,
+    pool: SlotPool,
+    /// Both, for exact fractional scales.
+    viewporter: Option<(WpViewporter, WpFractionalScaleManagerV1)>,
+    shapes: Option<CursorShapeManager>,
+    qh: QueueHandle<State>,
+    tx: Sender,
+    ui: mpsc::UnboundedSender<UiEvent>,
+    fonts: echo::Fonts,
+    /// Painting's scratch.
+    columns: Vec<Option<usize>>,
+    natives: BTreeMap<WindowId, Native>,
+    /// Popups waiting for their parent to be mapped, with what arrived for
+    /// them meanwhile (a picture, a cursor).
+    pending: Vec<Pending>,
+    seat: Option<WlSeat>,
+    keyboard: Option<WlKeyboard>,
+    pointer: Option<WlPointer>,
+    shape_device: Option<WpCursorShapeDeviceV1>,
+    /// An app's cursor picture, and its scale's viewport.
+    cursor_surface: Option<(WlSurface, Option<WpViewport>)>,
+    cursor_buffer: Option<Buffer>,
+    modifiers: Modifiers,
+    keyboard_focus: Option<WindowId>,
+    pointer_focus: Option<WindowId>,
+    /// The pointer's enter serial (for its cursor), and the latest input's
+    /// (for a menu's grab).
+    enter_serial: u32,
+    input_serial: u32,
+    screen_reader: bool,
+    exit: bool,
+}
+
+impl State {
+    fn send(&self, event: UiEvent) {
+        let _ = self.ui.send(event);
+    }
+
+    fn by_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+        self.natives.values().find(|n| n.surface() == surface).map(|n| n.remote)
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Add(new) => self.add(new),
+            Command::Cursor(id, cursor) => {
+                if let Some(n) = self.natives.get_mut(&id) {
+                    n.cursor = Some(cursor);
+                } else if let Some(p) = self.pending.iter_mut().find(|p| p.new.id == id) {
+                    p.cursor = Some(cursor);
+                }
+                if self.pointer_focus == Some(id) {
+                    self.apply_cursor(id);
+                }
+            }
+            Command::Remove(id) => self.remove(id),
+            Command::Title(id, title) => {
+                if let Some(n) = self.natives.get_mut(&id) {
+                    if let Shell::Window(w) = &n.shell {
+                        w.set_title(title.clone());
+                    }
+                    n.title = title;
+                }
+            }
+            Command::Present(id, shown) => {
+                if let Some(n) = self.natives.get_mut(&id) {
+                    n.shown = Some(shown);
+                    n.dirty = true;
+                    self.draw(id);
+                } else if let Some(p) = self.pending.iter_mut().find(|p| p.new.id == id) {
+                    p.shown = Some(shown);
+                }
+            }
+            Command::A11y(id, update) => {
+                let Some(n) = self.natives.get_mut(&id) else { return };
+                // The core checked it; apply to the copy AccessKit is served from.
+                if n.tree.apply(&update).is_ok()
+                    && let Some(adapter) = &mut n.accesskit
+                {
+                    let (tree, title, announcer, scale) = (&n.tree, &n.title, &n.announcer, n.scale);
+                    adapter.update_if_active(|| a11y::incremental(tree, &update, title, announcer, scale));
+                }
+            }
+            Command::Announce(id, text, assertive) => {
+                let Some(n) = self.natives.get_mut(&id) else { return };
+                n.announcer.say(&text, assertive);
+                if let Some(adapter) = &mut n.accesskit {
+                    let (tree, announcer) = (&n.tree, &n.announcer);
+                    adapter.update_if_active(|| a11y::announcement(tree, announcer));
+                }
+            }
+            Command::Accessibility(id, request) => self.accessibility(id, request),
+            Command::AccessKit(_) => {}
+            Command::Quit => self.exit = true,
+        }
+    }
+
+    fn add(&mut self, new: NewNative) {
+        // Announced again after a reconnect: the window it was stays.
+        if let Some(n) = self.natives.get_mut(&new.id) {
+            if let Shell::Window(w) = &n.shell {
+                w.set_title(new.title.clone());
+            }
+            n.title = new.title;
+            n.tree = pw_a11y::Tree::default();
+            return;
+        }
+        // A popup of a window not mapped yet (or itself waiting) waits for it.
+        let parent_waits = self.pending.iter().any(|p| p.new.id == new.parent);
+        if new.is_popup() && (parent_waits || self.natives.get(&new.parent).is_some_and(|n| !n.mapped)) {
+            self.pending.push(Pending { new, shown: None, cursor: None });
+            return;
+        }
+        let surface = match Surface::new(&self.compositor, &self.qh) {
+            Ok(s) => s,
+            Err(e) => return tracing::error!(error = %e, "making a surface"),
+        };
+        let wl_surface = surface.wl_surface().clone();
+        let (viewport, fractional) = match &self.viewporter {
+            Some((viewporter, fractional)) => (
+                Some(viewporter.get_viewport(&wl_surface, &self.qh, ())),
+                Some(fractional.get_fractional_scale(&wl_surface, &self.qh, wl_surface.clone())),
+            ),
+            None => (None, None),
+        };
+        let mut accesskit = None;
+        let shell = match self.natives.get(&new.parent).filter(|_| new.is_popup()) {
+            Some(parent) => {
+                let Some(positioner) = self.positioner(&new) else { return };
+                let popup = match Popup::from_surface(Some(parent.xdg_surface()), &positioner, &self.qh, surface, &self.xdg) {
+                    Ok(p) => p,
+                    Err(e) => return tracing::error!(error = %e, "making a popup"),
+                };
+                // A menu takes the desktop's popup grab (before its first commit).
+                if new.grab
+                    && let Some(seat) = &self.seat
+                {
+                    popup.xdg_popup().grab(seat, self.input_serial);
+                }
+                popup.wl_surface().commit();
+                Shell::Popup(popup)
+            }
+            None => {
+                if new.is_popup() {
+                    tracing::warn!(window = new.id, parent = new.parent, "a popup whose parent isn't shown: shown as a window");
+                }
+                let window = self.xdg.create_window(surface, WindowDecorations::RequestServer, &self.qh);
+                window.set_title(new.title.clone());
+                if !new.app_id.is_empty() {
+                    window.set_app_id(new.app_id.clone());
+                }
+                if let Some(Shell::Window(parent)) = self.natives.get(&new.parent).map(|n| &n.shell) {
+                    window.set_parent(Some(parent));
+                }
+                window.commit();
+                let handler = A11yHandler { tx: self.tx.clone(), window: new.id };
+                accesskit = Some(accesskit_unix::Adapter::new(handler.clone(), handler.clone(), handler));
+                Shell::Window(window)
+            }
+        };
+        let scale = self.outputs.outputs().filter_map(|o| self.outputs.info(&o)).map(|i| i.scale_factor).max().unwrap_or(1);
+        self.natives.insert(
+            new.id,
+            Native {
+                remote: new.id,
+                viewport,
+                fractional,
+                shell,
+                parent: new.parent,
+                size: (new.width.max(1), new.height.max(1)),
+                scale: f64::from(scale),
+                scale_known: false,
+                configured: false,
+                mapped: false,
+                waiting: false,
+                dirty: true,
+                shown: None,
+                buffer: None,
+                title: new.title,
+                cursor: None,
+                accesskit,
+                tree: pw_a11y::Tree::default(),
+                announcer: Default::default(),
+            },
+        );
+    }
+
+    /// xdg-positioner's rules from AP's (the same rules, as integers).
+    fn positioner(&self, new: &NewNative) -> Option<XdgPositioner> {
+        use xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
+        let p = new.positioner.as_ref()?;
+        let positioner = match XdgPositioner::new(&self.xdg) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, "making a positioner");
+                return None;
+            }
+        };
+        let px = |v: f64| v.round() as i32;
+        positioner.set_size(px(p.width).max(1), px(p.height).max(1));
+        let a = p.anchor.unwrap_or_default();
+        positioner.set_anchor_rect(px(a.x), px(a.y), px(a.width).max(0), px(a.height).max(0));
+        let edges = |bits: u32| match (bits & 3, bits & 12) {
+            (1, 0) => 1,
+            (2, 0) => 2,
+            (0, 4) => 3,
+            (0, 8) => 4,
+            (1, 4) => 5,
+            (2, 4) => 6,
+            (1, 8) => 7,
+            (2, 8) => 8,
+            _ => 0,
+        };
+        positioner.set_anchor(Anchor::try_from(edges(p.anchor_edge)).unwrap_or(Anchor::None));
+        positioner.set_gravity(Gravity::try_from(edges(p.gravity)).unwrap_or(Gravity::None));
+        positioner.set_offset(px(p.offset_x), px(p.offset_y));
+        positioner.set_constraint_adjustment(ConstraintAdjustment::from_bits_truncate(p.adjust & 0x3f));
+        Some(positioner)
+    }
+
+    /// Makes the popups that were waiting for `parent` to be mapped.
+    fn add_waiting(&mut self, parent: WindowId) {
+        let (ready, waiting): (Vec<Pending>, Vec<Pending>) =
+            std::mem::take(&mut self.pending).into_iter().partition(|p| p.new.parent == parent);
+        self.pending = waiting;
+        for Pending { new, shown, cursor } in ready {
+            let id = new.id;
+            self.add(new);
+            if let Some(cursor) = cursor {
+                self.command(Command::Cursor(id, cursor));
+            }
+            if let Some(shown) = shown {
+                self.command(Command::Present(id, shown));
+            }
+        }
+    }
+
+    /// Removes a window, its popups first (Wayland wants the topmost gone first).
+    fn remove(&mut self, id: WindowId) {
+        self.pending.retain(|p| p.new.id != id);
+        let children: Vec<WindowId> =
+            self.natives.values().filter(|n| n.parent == id && matches!(n.shell, Shell::Popup(_))).map(|n| n.remote).collect();
+        for child in children {
+            self.remove(child);
+        }
+        if self.natives.remove(&id).is_some() {
+            if self.keyboard_focus == Some(id) {
+                self.keyboard_focus = None;
+            }
+            if self.pointer_focus == Some(id) {
+                self.pointer_focus = None;
+            }
+        }
+    }
+
+    /// Draws a window's picture if it has one to draw and the desktop can take it.
+    fn draw(&mut self, id: WindowId) {
+        let Some(n) = self.natives.get_mut(&id) else { return };
+        if !n.configured || n.waiting || !n.dirty {
+            return;
+        }
+        // Nothing to draw yet but the window must show something to be mapped.
+        if n.shown.is_none() && n.buffer.is_some() {
+            n.dirty = false;
+            return;
+        }
+        let (lw, lh) = n.size;
+        let (bw, bh, scale) = match n.viewport {
+            Some(_) => ((f64::from(lw) * n.scale).round() as u32, (f64::from(lh) * n.scale).round() as u32, n.scale),
+            None => {
+                let s = n.scale.round().max(1.0);
+                (lw * s as u32, lh * s as u32, s)
+            }
+        };
+        let (bw, bh, stride) = (bw.max(1) as i32, bh.max(1) as i32, bw.max(1) as i32 * 4);
+        let pool = &mut self.pool;
+        if n.buffer.as_ref().is_some_and(|b| (b.height(), b.stride()) != (bh, stride) || b.canvas(pool).is_none()) {
+            n.buffer = None;
+        }
+        if n.buffer.is_none() {
+            match pool.create_buffer(bw, bh, stride, wl_shm::Format::Xrgb8888) {
+                Ok((b, _)) => n.buffer = Some(b),
+                Err(e) => return tracing::warn!(error = %e, "a window buffer"),
+            }
+        }
+        let buffer = n.buffer.as_ref().expect("made above");
+        let Some(canvas) = buffer.canvas(pool) else { return };
+        let Ok(pixels) = bytemuck::try_cast_slice_mut::<u8, u32>(canvas) else {
+            return tracing::warn!("a misaligned shared-memory buffer");
+        };
+        paint::paint(pixels, bw as usize, bh as usize, scale, n.shown.as_ref(), &self.fonts, &mut self.columns);
+        let surface = n.surface().clone();
+        surface.damage_buffer(0, 0, bw, bh);
+        match &n.viewport {
+            Some(v) => v.set_destination(lw as i32, lh as i32),
+            None => surface.set_buffer_scale(scale as i32),
+        }
+        surface.frame(&self.qh, surface.clone());
+        if let Err(e) = buffer.attach_to(&surface) {
+            return tracing::warn!(error = ?e, "attaching a buffer");
+        }
+        surface.commit();
+        n.waiting = true;
+        n.dirty = false;
+        if n.scale_known {
+            // Let the SDK have the picture back.
+            n.shown = None;
+        }
+        if !std::mem::replace(&mut n.mapped, true) {
+            self.add_waiting(id);
+        }
+    }
+
+    fn scale_changed(&mut self, surface: &WlSurface, scale: f64) {
+        let Some(id) = self.by_surface(surface) else { return };
+        let n = self.natives.get_mut(&id).expect("found");
+        let changed = n.scale != scale;
+        (n.scale, n.scale_known) = (scale, true);
+        if changed && n.shown.is_some() {
+            n.dirty = true;
+            self.draw(id);
+        } else if !n.dirty {
+            // Drawn at this scale already: let the SDK have the picture back.
+            n.shown = None;
+        }
+    }
+
+    fn accessibility(&mut self, id: WindowId, request: A11yRequest) {
+        let Some(n) = self.natives.get_mut(&id) else { return };
+        match request {
+            A11yRequest::InitialTree => {
+                if let Some(adapter) = &mut n.accesskit {
+                    let (tree, title, announcer, scale) = (&n.tree, &n.title, &n.announcer, n.scale);
+                    adapter.update_if_active(|| a11y::full(tree, title, announcer, scale));
+                }
+                if !self.screen_reader {
+                    self.screen_reader = true;
+                    self.send(UiEvent::ScreenReader { active: true });
+                }
+            }
+            A11yRequest::Action(request) => {
+                if let Some(action) = a11y::action(&request) {
+                    self.send(UiEvent::A11yAction { window: id, action });
+                }
+            }
+            A11yRequest::Deactivated => {
+                if self.screen_reader {
+                    self.screen_reader = false;
+                    self.send(UiEvent::ScreenReader { active: false });
+                }
+            }
+        }
+    }
+
+    /// Shows the window's cursor while the pointer is over it.
+    fn apply_cursor(&mut self, id: WindowId) {
+        let Some(pointer) = &self.pointer else { return };
+        let serial = self.enter_serial;
+        let cursor = self.natives.get(&id).and_then(|n| n.cursor.clone()).unwrap_or_default();
+        if let Some(CursorKind::Image(image)) = &cursor.cursor {
+            return self.picture_cursor(image);
+        }
+        match cursor::look(&cursor) {
+            cursor::Look::Hidden => pointer.set_cursor(serial, None, 0, 0),
+            cursor::Look::Shape(icon) => match &self.shape_device {
+                Some(device) => device.set_shape(serial, shape(icon)),
+                None => tracing::debug!("no cursor-shape-v1: the desktop's cursor stays"),
+            },
+            cursor::Look::Picture { .. } => unreachable!("handled above"),
+        }
+    }
+
+    /// An app's own cursor: its premultiplied BGRA is wl_shm's ARGB8888 as is.
+    fn picture_cursor(&mut self, image: &pw_proto::common::CursorImage) {
+        let Some(pointer) = self.pointer.clone() else { return };
+        if self.cursor_surface.is_none() {
+            let surface = self.compositor.create_surface(&self.qh);
+            let viewport = self.viewporter.as_ref().map(|(v, _)| v.get_viewport(&surface, &self.qh, ()));
+            self.cursor_surface = Some((surface, viewport));
+        }
+        let (surface, viewport) = self.cursor_surface.as_ref().expect("made above");
+        let (w, h) = (image.width as i32, image.height as i32);
+        let Ok((buffer, canvas)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return };
+        canvas.copy_from_slice(&image.pixels);
+        let logical = |v: u32| ((f64::from(v) / image.scale).round() as i32).max(1);
+        match viewport {
+            Some(v) => v.set_destination(logical(image.width), logical(image.height)),
+            None => surface.set_buffer_scale(1),
+        }
+        let at = |v: u32| if viewport.is_some() { (f64::from(v) / image.scale).round() as i32 } else { v as i32 };
+        pointer.set_cursor(self.enter_serial, Some(surface), at(image.hotspot_x), at(image.hotspot_y));
+        surface.damage_buffer(0, 0, w, h);
+        if buffer.attach_to(surface).is_ok() {
+            surface.commit();
+        }
+        self.cursor_buffer = Some(buffer);
+    }
+
+    fn key(&mut self, event: &KeyEvent, pressed: bool) {
+        let Some(window) = self.keyboard_focus else { return };
+        let Some(code) = pw_keymap::code_from_evdev(event.raw_code) else {
+            return tracing::debug!(evdev = event.raw_code, "a key with no W3C code");
+        };
+        let key = key_name(event.keysym, event.utf8.as_deref());
+        let m = self.modifiers;
+        let modifiers = keys::modifiers(m.shift, m.ctrl, m.alt, m.logo);
+        // No repeats: apps repeat held keys themselves.
+        for event in keys::events(code.to_string(), key, pressed, false, modifiers, event.utf8.as_deref()) {
+            self.send(UiEvent::Input { window, event });
+        }
+    }
+}
+
+/// W3C's `key`: a named key's name, else the character the layout makes.
+fn key_name(keysym: Keysym, utf8: Option<&str>) -> String {
+    if let Some(name) = keysym.name().and_then(|n| keys::named_key(n.trim_start_matches("XK_"))) {
+        return name.to_string();
+    }
+    match keysym.key_char().filter(|c| !c.is_control()) {
+        Some(c) => c.to_string(),
+        None => utf8.filter(|t| !t.chars().any(char::is_control)).map_or_else(|| "Unidentified".to_string(), str::to_string),
+    }
+}
+
+/// A CSS cursor as cursor-shape-v1's (the same names).
+fn shape(icon: CursorIcon) -> Shape {
+    match icon {
+        CursorIcon::ContextMenu => Shape::ContextMenu,
+        CursorIcon::Help => Shape::Help,
+        CursorIcon::Pointer => Shape::Pointer,
+        CursorIcon::Progress => Shape::Progress,
+        CursorIcon::Wait => Shape::Wait,
+        CursorIcon::Cell => Shape::Cell,
+        CursorIcon::Crosshair => Shape::Crosshair,
+        CursorIcon::Text => Shape::Text,
+        CursorIcon::VerticalText => Shape::VerticalText,
+        CursorIcon::Alias => Shape::Alias,
+        CursorIcon::Copy => Shape::Copy,
+        CursorIcon::Move => Shape::Move,
+        CursorIcon::NoDrop => Shape::NoDrop,
+        CursorIcon::NotAllowed => Shape::NotAllowed,
+        CursorIcon::Grab => Shape::Grab,
+        CursorIcon::Grabbing => Shape::Grabbing,
+        CursorIcon::EResize => Shape::EResize,
+        CursorIcon::NResize => Shape::NResize,
+        CursorIcon::NeResize => Shape::NeResize,
+        CursorIcon::NwResize => Shape::NwResize,
+        CursorIcon::SResize => Shape::SResize,
+        CursorIcon::SeResize => Shape::SeResize,
+        CursorIcon::SwResize => Shape::SwResize,
+        CursorIcon::WResize => Shape::WResize,
+        CursorIcon::EwResize => Shape::EwResize,
+        CursorIcon::NsResize => Shape::NsResize,
+        CursorIcon::NeswResize => Shape::NeswResize,
+        CursorIcon::NwseResize => Shape::NwseResize,
+        CursorIcon::ColResize => Shape::ColResize,
+        CursorIcon::RowResize => Shape::RowResize,
+        CursorIcon::AllScroll => Shape::AllScroll,
+        CursorIcon::ZoomIn => Shape::ZoomIn,
+        CursorIcon::ZoomOut => Shape::ZoomOut,
+        _ => Shape::Default,
+    }
+}
+
+/// Linux's button codes (BTN_LEFT, 0x110, on) as the protocol's numbers.
+fn button(code: u32) -> u32 {
+    match code {
+        0x110 => 0,
+        0x112 => 1,
+        0x111 => 2,
+        0x113 => 3,
+        0x114 => 4,
+        other => other.saturating_sub(0x110),
+    }
+}
+
+impl CompositorHandler for State {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, factor: i32) {
+        // Whole scales only without fractional scaling.
+        if self.viewporter.is_none() {
+            self.scale_changed(surface, f64::from(factor));
+        }
+    }
+
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: wl_output::Transform) {}
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _time: u32) {
+        let Some(id) = self.by_surface(surface) else { return };
+        let n = self.natives.get_mut(&id).expect("found");
+        n.waiting = false;
+        self.draw(id);
+    }
+
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl WindowHandler for State {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        if let Some(id) = self.natives.values().find(|n| matches!(&n.shell, Shell::Window(w) if w == window)).map(|n| n.remote) {
+            self.send(UiEvent::Close { window: id });
+        }
+    }
+
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _serial: u32) {
+        let Some(id) = self.natives.values().find(|n| matches!(&n.shell, Shell::Window(w) if w == window)).map(|n| n.remote) else {
+            return;
+        };
+        let n = self.natives.get_mut(&id).expect("found");
+        let size = match configure.new_size {
+            (Some(w), Some(h)) => (w.get(), h.get()),
+            _ => n.size,
+        };
+        if size != n.size {
+            n.size = size;
+            let _ = self.ui.send(UiEvent::Resize { window: id, width: size.0, height: size.1 });
+        }
+        n.configured = true;
+        n.dirty = true;
+        self.draw(id);
+    }
+}
+
+impl PopupHandler for State {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, config: PopupConfigure) {
+        let Some(id) = self.natives.values().find(|n| matches!(&n.shell, Shell::Popup(p) if p == popup)).map(|n| n.remote) else {
+            return;
+        };
+        let n = self.natives.get_mut(&id).expect("found");
+        n.size = (config.width.max(1) as u32, config.height.max(1) as u32);
+        n.configured = true;
+        n.dirty = true;
+        let geometry = Rect {
+            x: f64::from(config.position.0),
+            y: f64::from(config.position.1),
+            width: f64::from(n.size.0),
+            height: f64::from(n.size.1),
+        };
+        tracing::debug!(window = id, ?geometry, "popup placed by the desktop");
+        self.send(UiEvent::PopupPlaced { window: id, geometry });
+        self.draw(id);
+    }
+
+    /// The desktop dismissed it (a click outside): the app closes it.
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if let Some(id) = self.natives.values().find(|n| matches!(&n.shell, Shell::Popup(p) if p == popup)).map(|n| n.remote) {
+            tracing::debug!(window = id, "popup dismissed by the desktop");
+            self.send(UiEvent::Close { window: id });
+        }
+    }
+}
+
+impl SeatHandler for State {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
+        self.seat = Some(seat.clone());
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            match self.seats.get_keyboard(qh, &seat, None) {
+                Ok(k) => self.keyboard = Some(k),
+                Err(e) => tracing::warn!(error = %e, "no keyboard"),
+            }
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            match self.seats.get_pointer(qh, &seat) {
+                Ok(p) => {
+                    self.shape_device = self.shapes.as_ref().map(|s| s.get_shape_device(&p, qh));
+                    self.pointer = Some(p);
+                }
+                Err(e) => tracing::warn!(error = %e, "no pointer"),
+            }
+        }
+    }
+
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
+        }
+        if capability == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            if let Some(d) = self.shape_device.take() {
+                d.destroy();
+            }
+            p.release();
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+}
+
+impl KeyboardHandler for State {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.keyboard_focus = self.by_surface(surface);
+        if let Some(adapter) = self.keyboard_focus.and_then(|id| self.natives.get_mut(&id)).and_then(|n| n.accesskit.as_mut()) {
+            adapter.update_window_focus_state(true);
+        }
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, _: u32) {
+        if let Some(id) = self.by_surface(surface) {
+            if let Some(adapter) = self.natives.get_mut(&id).and_then(|n| n.accesskit.as_mut()) {
+                adapter.update_window_focus_state(false);
+            }
+            if self.keyboard_focus == Some(id) {
+                self.keyboard_focus = None;
+            }
+        }
+    }
+
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, serial: u32, event: KeyEvent) {
+        self.input_serial = serial;
+        self.key(&event, true);
+    }
+
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, event: KeyEvent) {
+        self.key(&event, false);
+    }
+
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+        self.modifiers = modifiers;
+    }
+}
+
+impl PointerHandler for State {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlPointer, events: &[PointerEvent]) {
+        for e in events {
+            let Some(window) = self.by_surface(&e.surface) else { continue };
+            let (x, y) = e.position;
+            let event = match e.kind {
+                PointerEventKind::Enter { serial } => {
+                    (self.pointer_focus, self.enter_serial) = (Some(window), serial);
+                    self.apply_cursor(window);
+                    InputEvent::PointerMotion { x, y }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if self.pointer_focus == Some(window) {
+                        self.pointer_focus = None;
+                    }
+                    InputEvent::PointerLeave
+                }
+                PointerEventKind::Motion { .. } => InputEvent::PointerMotion { x, y },
+                PointerEventKind::Press { button: code, serial, .. } => {
+                    self.input_serial = serial;
+                    InputEvent::PointerButton { button: button(code), pressed: true }
+                }
+                PointerEventKind::Release { button: code, .. } => InputEvent::PointerButton { button: button(code), pressed: false },
+                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                    // Wheels in lines (notches), touchpads in pixels; both positive down/right, as W3C's.
+                    let delta = |a: smithay_client_toolkit::seat::pointer::AxisScroll| {
+                        if a.discrete != 0 { f64::from(a.discrete) * LINE_PIXELS } else { a.absolute }
+                    };
+                    let (dx, dy) = (delta(horizontal), delta(vertical));
+                    if dx == 0.0 && dy == 0.0 {
+                        continue;
+                    }
+                    InputEvent::Scroll { dx, dy }
+                }
+            };
+            self.send(UiEvent::Input { window, event });
+        }
+    }
+}
+
+impl OutputHandler for State {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ShmHandler for State {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for State {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<WpViewporter, ()> for State {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpViewport, ()> for State {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, WlSurface> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            // In 120ths.
+            state.scale_changed(surface, f64::from(scale) / 120.0);
+        }
+    }
+}
+
+delegate_compositor!(State);
+delegate_output!(State);
+delegate_shm!(State);
+delegate_seat!(State);
+delegate_keyboard!(State);
+delegate_pointer!(State);
+delegate_xdg_shell!(State);
+delegate_xdg_window!(State);
+delegate_xdg_popup!(State);
+delegate_registry!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_get_w3c_names_or_their_characters() {
+        assert_eq!(key_name(Keysym::BackSpace, None), "Backspace");
+        assert_eq!(key_name(Keysym::Return, Some("\r")), "Enter");
+        assert_eq!(key_name(Keysym::y, Some("y")), "y");
+        // Released keys have no text; their character still names them.
+        assert_eq!(key_name(Keysym::y, None), "y");
+    }
+
+    #[test]
+    fn buttons_and_cursors_map_one_to_one() {
+        assert_eq!([0x110, 0x111, 0x112, 0x113, 0x114].map(button), [0, 2, 1, 3, 4]);
+        assert_eq!(shape(CursorIcon::Text), Shape::Text);
+        assert_eq!(shape(CursorIcon::NwseResize), Shape::NwseResize);
+    }
+}

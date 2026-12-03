@@ -1,6 +1,6 @@
 [package]
-name = "pw-winit-window"
-description = "Adapter: shows remote windows as native windows with winit and softbuffer (pw_viewer_sdk::Presenter), and turns user input into UI events."
+name = "pw-desktop-window"
+description = "Adapter: shows remote windows as native windows on a desktop (pw_viewer_sdk::Presenter): directly on Wayland (smithay-client-toolkit: popups as xdg_popups, dialogs as children), with winit and softbuffer elsewhere; turns user input into UI events."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -12,6 +12,11 @@ pw-viewer-sdk.workspace = true
 pw-a11y.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true
+accesskit_unix.workspace = true
+bytemuck.workspace = true
+pw-keymap.workspace = true
+smithay-client-toolkit.workspace = true
+thiserror.workspace = true
 softbuffer.workspace = true
 fontdue.workspace = true
 tokio.workspace = true

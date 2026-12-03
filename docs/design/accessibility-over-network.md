@@ -83,7 +83,7 @@ A stateful serializer per viewer (like Chromium's `AXTreeSerializer`) knows what
 
 ## Spike results (2026-12-01)
 
-Built in the Stage 1 workspace as a draft of the schema (AP/VP draft 3: `A11yTreeUpdate`, `A11yActionRequest`, nodes in AccessKit's vocabulary). The Wayland bridge reads each app's AT-SPI tree (`bridges/wayland/src/a11y.rs`); the host keeps a mirror per window and relays updates and actions; the viewer SDK keeps its own mirror and the reference viewer serves it to the platform through AccessKit (`adapters/winit-window/src/a11y.rs`). Both mirrors check every update (`crates/a11y`). Measured with Nautilus (GTK 4, ~170 nodes) in the bridge, the probe typing into it, and a scripted screen reader (`scripts/a11y-reader.py`, an AT-SPI walk timing each query, then a click) against the viewer.
+Built in the Stage 1 workspace as a draft of the schema (AP/VP draft 3: `A11yTreeUpdate`, `A11yActionRequest`, nodes in AccessKit's vocabulary). The Wayland bridge reads each app's AT-SPI tree (`bridges/wayland/src/a11y.rs`); the host keeps a mirror per window and relays updates and actions; the viewer SDK keeps its own mirror and the reference viewer serves it to the platform through AccessKit (`adapters/desktop-window/src/a11y.rs`). Both mirrors check every update (`crates/a11y`). Measured with Nautilus (GTK 4, ~170 nodes) in the bridge, the probe typing into it, and a scripted screen reader (`scripts/a11y-reader.py`, an AT-SPI walk timing each query, then a click) against the viewer.
 
 | Measure | Loopback | 150 ms RTT |
 |---|---|---|

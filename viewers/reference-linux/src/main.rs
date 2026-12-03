@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
         Audio::Off => None,
         _ => pw_audio_cpal::CpalSpeaker::open(pw_codec_opus::Opus).inspect_err(|e| tracing::warn!(error = %e, "no audio")).ok(),
     };
-    pw_winit_window::run(ui_tx, move |presenter| {
+    pw_desktop_window::run(ui_tx, move |presenter| {
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();

@@ -1,6 +1,6 @@
 [package]
 name = "pw-viewer-linux"
-description = "Reference windowed viewer for Linux: composition root wiring the viewer SDK to QUIC, zstd and winit. No logic."
+description = "Reference windowed viewer for Linux: composition root wiring the viewer SDK to QUIC, zstd and the desktop window adapter. No logic."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -21,7 +21,7 @@ pw-codec-ffmpeg.workspace = true
 pw-audio-cpal.workspace = true
 pw-viewer-sdk.workspace = true
 pw-viewer-shell.workspace = true
-pw-winit-window.workspace = true
+pw-desktop-window.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
