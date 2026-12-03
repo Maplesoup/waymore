@@ -259,7 +259,11 @@ fn on_a_desktop(runtime: &tokio::runtime::Runtime, dir: &Path, bridge: &Path, vi
     }
     let mut cmd = Command::new(viewer);
     cmd.arg("--connect").arg(app_addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off"]);
-    cmd.env("WAYLAND_DISPLAY", "desk-0").env("XDG_RUNTIME_DIR", dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    cmd.env("WAYLAND_DISPLAY", "desk-0")
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("RUST_LOG", "debug")
+        .env_remove("PW_VIEWER_BACKEND");
     running.push(spawn(cmd, &dir.join("viewer.log")));
     (running, desk_addr)
 }
@@ -665,7 +669,11 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
     }
     let mut cmd = Command::new(&viewer);
     cmd.arg("--connect").arg(app_addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--desktop"]);
-    cmd.env("WAYLAND_DISPLAY", "desk-0").env("XDG_RUNTIME_DIR", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    cmd.env("WAYLAND_DISPLAY", "desk-0")
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("RUST_LOG", "debug")
+        .env_remove("PW_VIEWER_BACKEND");
     running.push(spawn(cmd, &dir.join("viewer.log")));
     // On the desktop: one window, the session's canvas, with the GPU app's colour in it.
     let (mut windows, mut coloured) = (0, false);
