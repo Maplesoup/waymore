@@ -16,14 +16,20 @@
 //! host says its last commit was taken (FrameDone), so apps draw at the pace
 //! viewers consume and go idle when none is attached. Input from the host
 //! goes to the Wayland seat, and each commit reports the last input applied.
+//!
+//! Each Wayland client is an app of its own to the host: its own AP
+//! connection, opened when its first window shows, named by its app id
+//! (else its process's name), and closed when it disconnects. So legacy apps
+//! get their own identity, limits and grants, and the host closing one (a
+//! protocol error) disconnects only that client. The clipboard and primary
+//! selection stay on the bridge's own connection: the seat has one selection
+//! for all its clients.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    path::PathBuf,
+    sync::Arc,
     time::Instant,
 };
 
@@ -68,7 +74,7 @@ use smithay::{
         },
         wayland_server::{
             Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
-            backend::{ClientData, ObjectId},
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::{wl_buffer::WlBuffer, wl_seat, wl_shm, wl_surface::WlSurface},
         },
     },
@@ -162,8 +168,13 @@ enum Shell {
 
 struct Window {
     shell: Shell,
-    /// The AP window, once the surface has shown a buffer.
+    /// Its Wayland client: the app it belongs to.
+    client: ClientId,
+    /// The AP window (numbered by its app's connection), once the surface
+    /// has shown a buffer, and the bridge's own handle for it (what the
+    /// accessibility reader names it by).
     ap: Option<ApWindow>,
+    handle: u32,
     /// The AP window it was made a child of: the host removes it with that one.
     parent: Option<ApWindow>,
     /// A popup that asked for a grab (a menu): it takes the keyboard.
@@ -178,8 +189,8 @@ struct Window {
 }
 
 impl Window {
-    fn new(shell: Shell, ratio: f64) -> Window {
-        Window { shell, ap: None, parent: None, grab: false, origin: (0, 0), ratio, shown: None, sent: None }
+    fn new(shell: Shell, client: ClientId, ratio: f64) -> Window {
+        Window { shell, client, ap: None, handle: 0, parent: None, grab: false, origin: (0, 0), ratio, shown: None, sent: None }
     }
 
     fn surface(&self) -> &WlSurface {
@@ -195,6 +206,26 @@ impl Window {
             Shell::Popup(_) => None,
         }
     }
+}
+
+/// A Wayland client as an app of the host's.
+struct App {
+    conn: Connection,
+    /// The last host input applied to it, reported with its commits.
+    input_serial: u64,
+    /// Its buffers shared with the host, by wl_buffer and by AP id.
+    buffer_ids: HashMap<ObjectId, BufferId>,
+    shared: BTreeMap<BufferId, Shared>,
+    /// Commits sent, oldest first, with the buffers each named.
+    in_flight: VecDeque<(ApWindow, Vec<BufferId>)>,
+}
+
+/// Which connection a host event came on.
+#[derive(Clone)]
+enum From {
+    /// The bridge's own (the clipboard).
+    Bridge,
+    App(ClientId),
 }
 
 /// A client buffer shared with the host.
@@ -213,32 +244,30 @@ pub struct Bridge {
     display_handle: DisplayHandle,
     handle: LoopHandle<'static, Bridge>,
     signal: LoopSignal,
-    conn: Connection,
+    /// The bridge's own connection (the seat's selections), and each
+    /// client's (Bound: one per connected client with a window).
+    main: Connection,
+    apps: HashMap<ClientId, App>,
+    /// Where the host listens, and where its events go, for new apps.
+    socket: PathBuf,
+    host_events: smithay::reexports::calloop::channel::Sender<(From, ApEvent)>,
+    last_handle: u32,
     /// Toplevels and popups, in the order they were made.
     windows: Vec<Window>,
     /// The window the pointer was last over (an app's cursor is for it), and
     /// the cursor surface it uses, if a picture.
-    pointer_window: Option<ApWindow>,
+    pointer_window: Option<(ClientId, ApWindow)>,
     cursor_surface: Option<WlSurface>,
     /// Small surfaces' last pictures, which may become cursors (an app may
     /// draw one before naming it its cursor): oldest first.
     cursor_pictures: VecDeque<(ObjectId, cursor::Picture)>,
     output: Output,
     scale: f64,
-    /// The last host input applied, reported with each commit (and shared
-    /// with the accessibility reader, which stamps its updates with it).
-    input_serial: u64,
     /// Apps' text-input objects, for their carets (predictive echo).
     text_inputs: TextInputs,
-    shared_serial: Arc<AtomicU64>,
     a11y: tokio::sync::mpsc::UnboundedSender<a11y::Request>,
     /// Surfaces that committed without a new buffer, waiting for frame callbacks.
     idle_frames: Vec<WlSurface>,
-    /// Client buffers shared with the host, by wl_buffer and by AP id.
-    buffer_ids: HashMap<ObjectId, BufferId>,
-    shared: BTreeMap<BufferId, Shared>,
-    /// Commits sent, oldest first, with the buffers each named.
-    in_flight: VecDeque<(ApWindow, Vec<BufferId>)>,
     /// linux-dmabuf, offered when the host reads GPU buffers.
     gpu: gpu::Gpu,
 
@@ -254,6 +283,8 @@ pub struct Bridge {
     last_paste: u32,
     /// Reads of a client's selection for the host finish here.
     clipboard_reads: smithay::reexports::calloop::channel::Sender<(u32, Option<Vec<u8>>)>,
+    /// Disconnecting clients say so here.
+    clients_gone: smithay::reexports::calloop::channel::Sender<ClientId>,
     seat: Seat<Bridge>,
 }
 
@@ -263,11 +294,12 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     let dh = display.handle();
 
     // The host connection; its events wake this loop.
-    let (ap_tx, ap_rx) = smithay::reexports::calloop::channel::channel::<ApEvent>();
+    let (host_events, ap_rx) = smithay::reexports::calloop::channel::channel::<(From, ApEvent)>();
     let socket =
         options.socket.clone().or_else(pw_libap::default_socket_path).context("no host socket: pass --socket or set XDG_RUNTIME_DIR")?;
+    let ap_tx = host_events.clone();
     let conn = Connection::connect_with(&socket, "org.post-wayland.WaylandBridge", move |e| {
-        let _ = ap_tx.send(e);
+        let _ = ap_tx.send((From::Bridge, e));
     })
     .with_context(|| format!("connecting to the host at {}", socket.display()))?;
 
@@ -308,7 +340,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     let handle = event_loop.handle();
     handle
         .insert_source(listening, |stream, _, bridge| {
-            if let Err(e) = bridge.display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+            let state = ClientState { compositor_state: Default::default(), gone: bridge.clients_gone.clone() };
+            if let Err(e) = bridge.display_handle.insert_client(stream, Arc::new(state)) {
                 warn!("client insert failed: {e}");
             }
         })
@@ -325,25 +358,28 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         .map_err(|e| e.error)?;
     handle
         .insert_source(ap_rx, |event, _, bridge| match event {
-            ChannelEvent::Msg(event) => bridge.handle_host(event),
+            ChannelEvent::Msg((source, event)) => bridge.handle_host(source, event),
             ChannelEvent::Closed => bridge.signal.stop(),
         })
         .map_err(|e| e.error)?;
     // Apps' accessibility trees, read on their own thread.
-    let shared_serial = Arc::new(AtomicU64::new(0));
     let (a11y_tx, a11y_rx) = smithay::reexports::calloop::channel::channel::<a11y::Output>();
-    let a11y = a11y::spawn(a11y_tx, shared_serial.clone());
+    let a11y = a11y::spawn(a11y_tx);
     handle
         .insert_source(a11y_rx, |event, _, bridge| {
-            let sent = match event {
-                ChannelEvent::Msg(a11y::Output::Update { window, update, input_serial }) => {
-                    bridge.conn.a11y_update(window, update, input_serial)
-                }
-                ChannelEvent::Msg(a11y::Output::Announce { window, text, assertive }) => bridge.conn.announce(window, &text, assertive),
-                ChannelEvent::Closed => Ok(()),
-            };
-            if let Err(e) = sent {
-                bridge.host_failed(e);
+            if let ChannelEvent::Msg(output) = event {
+                bridge.a11y_output(output);
+            }
+        })
+        .map_err(|e| e.error)?;
+    // Clients that disconnected: their apps' connections close.
+    let (clients_gone, gone) = smithay::reexports::calloop::channel::channel::<ClientId>();
+    handle
+        .insert_source(gone, |event, _, bridge| {
+            if let ChannelEvent::Msg(client) = event
+                && bridge.apps.remove(&client).is_some()
+            {
+                info!(?client, "a client left: its app's connection closed");
             }
         })
         .map_err(|e| e.error)?;
@@ -353,7 +389,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     handle
         .insert_source(read_done, |event, _, bridge| {
             if let ChannelEvent::Msg((request, data)) = event
-                && let Err(e) = bridge.conn.clipboard_data(request, data)
+                && let Err(e) = bridge.main.clipboard_data(request, data)
             {
                 bridge.host_failed(e);
             }
@@ -374,21 +410,21 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         display_handle: dh,
         handle: handle.clone(),
         signal: event_loop.get_signal(),
-        conn,
+        main: conn,
+        apps: HashMap::new(),
+        socket: socket.clone(),
+        host_events,
+        last_handle: 0,
+        clients_gone,
         windows: Vec::new(),
         pointer_window: None,
         cursor_surface: None,
         cursor_pictures: VecDeque::new(),
         output,
         scale: options.scale,
-        input_serial: 0,
         text_inputs: TextInputs::default(),
-        shared_serial,
         a11y,
         idle_frames: Vec::new(),
-        buffer_ids: HashMap::new(),
-        shared: BTreeMap::new(),
-        in_flight: VecDeque::new(),
         gpu,
         seat_state,
         seat,
@@ -412,6 +448,18 @@ fn launch(command: &[String], socket_name: &OsString) {
     }
 }
 
+impl App {
+    fn register(&mut self, buffer: &WlBuffer, id: BufferId) {
+        self.buffer_ids.insert(buffer.id(), id);
+        self.shared.insert(id, Shared { buffer: buffer.clone(), in_flight: 0, latest: false, released: false });
+    }
+
+    fn mark_latest(&mut self, id: BufferId) {
+        let s = self.shared.get_mut(&id).expect("registered");
+        (s.latest, s.released) = (true, false);
+    }
+}
+
 impl Bridge {
     fn now_ms(&self) -> u32 {
         self.start.elapsed().as_millis() as u32
@@ -421,7 +469,10 @@ impl Bridge {
     /// viewers' predictive echo. The rectangle is surface-local; the
     /// picture starts at the window geometry.
     fn caret_changed(&mut self, surface: &WlSurface, change: CaretChange) {
-        let Some((ap, origin)) = self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (ap, self.windows[i].origin))) else {
+        let Some((client, ap, origin)) = self
+            .window_index(surface)
+            .and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap, self.windows[i].origin)))
+        else {
             return;
         };
         let field = match change {
@@ -440,8 +491,9 @@ impl Bridge {
             },
             CaretChange::Gone => TextField::default(),
         };
-        if let Err(e) = self.conn.set_text_field(ap, field, self.input_serial) {
-            self.host_failed(e);
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.set_text_field(ap, field, app.input_serial) {
+            self.app_failed(&client, e);
         }
     }
 
@@ -449,8 +501,92 @@ impl Bridge {
         self.windows.iter().position(|w| w.surface() == surface)
     }
 
-    fn by_ap(&self, ap: ApWindow) -> Option<&Window> {
-        self.windows.iter().find(|w| w.ap == Some(ap))
+    /// A shown window's client and AP window.
+    fn shown(&self, surface: &WlSurface) -> Option<(ClientId, ApWindow)> {
+        self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap)))
+    }
+
+    fn by_ap(&self, client: &ClientId, ap: ApWindow) -> Option<&Window> {
+        self.windows.iter().find(|w| w.ap == Some(ap) && w.client == *client)
+    }
+
+    fn by_handle(&self, handle: u32) -> Option<&Window> {
+        self.windows.iter().find(|w| w.ap.is_some() && w.handle == handle)
+    }
+
+    /// The client's app, connecting it to the host first if it's new: named
+    /// by `app_id`, else by its process's name.
+    fn ensure_app(&mut self, client: &ClientId, app_id: &str) -> bool {
+        if self.apps.contains_key(client) {
+            return true;
+        }
+        let name = if app_id.is_empty() || app_id.len() > pw_proto::records::MAX_NAME {
+            self.display_handle
+                .backend_handle()
+                .get_client_credentials(client.clone())
+                .ok()
+                .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "wayland-client".into())
+        } else {
+            app_id.to_string()
+        };
+        let events = self.host_events.clone();
+        let source = From::App(client.clone());
+        match Connection::connect_with(&self.socket, &name, move |e| {
+            let _ = events.send((source.clone(), e));
+        }) {
+            Ok(conn) => {
+                info!(?client, app = %name, "a client connected to the host as an app of its own");
+                let app = App { conn, input_serial: 0, buffer_ids: HashMap::new(), shared: BTreeMap::new(), in_flight: VecDeque::new() };
+                self.apps.insert(client.clone(), app);
+                true
+            }
+            Err(e) => {
+                warn!(?client, error = %e, "the host refused the client's app");
+                false
+            }
+        }
+    }
+
+    /// The host closed a client's app, or refused what it sent: the client is
+    /// disconnected (its windows are gone from the session).
+    fn app_failed(&mut self, client: &ClientId, e: impl std::fmt::Display) {
+        warn!(?client, error = %e, "lost the client's app at the host; disconnecting the client");
+        self.apps.remove(client);
+        let error = smithay::reexports::wayland_server::backend::protocol::ProtocolError {
+            code: 0,
+            object_id: 1,
+            object_interface: "wl_display".into(),
+            message: format!("the session host closed this app: {e}"),
+        };
+        self.display_handle.backend_handle().kill_client(client.clone(), DisconnectReason::ProtocolError(error));
+    }
+
+    /// The accessibility reader's update or announcement, sent by the window's app.
+    fn a11y_output(&mut self, output: a11y::Output) {
+        let handle = match &output {
+            a11y::Output::Update { window, .. } | a11y::Output::Announce { window, .. } => *window,
+        };
+        let Some((client, ap)) = self.by_handle(handle).and_then(|w| w.ap.map(|ap| (w.client.clone(), ap))) else { return };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        let sent = match output {
+            a11y::Output::Update { update, .. } => app.conn.a11y_update(ap, update, app.input_serial),
+            a11y::Output::Announce { text, assertive, .. } => app.conn.announce(ap, &text, assertive),
+        };
+        if let Err(e) = sent {
+            self.app_failed(&client, e);
+        }
+    }
+
+    /// The app id of a window's toplevel (a popup's root's).
+    fn window_app_id(&self, index: usize) -> String {
+        let root = match &self.windows[index].shell {
+            Shell::Toplevel(t) => return Self::app_id(t),
+            Shell::Popup(p) => smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(p.clone())).ok(),
+        };
+        root.and_then(|r| self.windows.iter().find(|w| *w.surface() == r)).and_then(Window::toplevel).map(Self::app_id).unwrap_or_default()
     }
 
     fn app_id(toplevel: &ToplevelSurface) -> String {
@@ -461,7 +597,7 @@ impl Bridge {
 
     /// Sends the pointer's window a cursor surface's picture, with its hotspot.
     fn send_cursor_picture(&mut self, surface: &WlSurface) {
-        let Some(window) = self.pointer_window else { return };
+        let Some((client, window)) = self.pointer_window.clone() else { return };
         let Some(picture) = self.cursor_pictures.iter().rev().find(|(id, _)| *id == surface.id()).map(|(_, p)| p.clone()) else { return };
         let hotspot = with_states(surface, |states| {
             states.data_map.get::<CursorImageSurfaceData>().map(|d| d.lock().unwrap().hotspot).unwrap_or_default()
@@ -469,8 +605,9 @@ impl Bridge {
         let to_buffer = |v: i32| (f64::from(v.max(0)) * picture.scale).round() as u32;
         let hotspot = (to_buffer(hotspot.x).min(picture.width - 1), to_buffer(hotspot.y).min(picture.height - 1));
         let (w, h, s) = (picture.width, picture.height, picture.scale);
-        if let Err(e) = self.conn.set_cursor_image(window, w, h, s, hotspot, &picture.pixels) {
-            self.host_failed(e);
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.set_cursor_image(window, w, h, s, hotspot, &picture.pixels) {
+            self.app_failed(&client, e);
         }
     }
 
@@ -485,17 +622,21 @@ impl Bridge {
         send_frames_surface_tree(surface, &self.output, self.start.elapsed(), None, |_, _| Some(self.output.clone()));
     }
 
-    fn handle_host(&mut self, event: ApEvent) {
+    fn handle_host(&mut self, source: From, event: ApEvent) {
+        let client = match source {
+            From::Bridge => return self.handle_bridge_event(event),
+            From::App(client) => client,
+        };
         match event {
             // Popups are sized by their positioner (PopupConfigured), not configured.
             ApEvent::Configure { window, width, height, .. } => {
-                if let Some(t) = self.by_ap(window).and_then(Window::toplevel) {
+                if let Some(t) = self.by_ap(&client, window).and_then(Window::toplevel) {
                     t.with_pending_state(|s| s.size = Some((width as i32, height as i32).into()));
                     t.send_pending_configure();
                 }
             }
             ApEvent::PopupConfigured { window, geometry } => {
-                let Some(Shell::Popup(popup)) = self.by_ap(window).map(|w| &w.shell) else { return };
+                let Some(Shell::Popup(popup)) = self.by_ap(&client, window).map(|w| &w.shell) else { return };
                 let rect = popup_rect(&geometry);
                 let changed = popup.with_pending_state(|s| std::mem::replace(&mut s.geometry, rect) != rect);
                 debug!(window, ?rect, changed, "popup placed");
@@ -504,26 +645,78 @@ impl Bridge {
                 }
             }
             ApEvent::FrameDone { window } => {
-                let Some(surface) = self.by_ap(window).map(|w| w.surface().clone()) else { return };
+                let Some(surface) = self.by_ap(&client, window).map(|w| w.surface().clone()) else { return };
                 self.send_frames(&surface);
             }
             ApEvent::Input { window, serial, event } => {
-                self.handle_input(window, event);
-                self.input_serial = serial;
-                self.shared_serial.store(serial, Ordering::Relaxed);
+                self.handle_input(&client, window, event);
+                if let Some(app) = self.apps.get_mut(&client) {
+                    app.input_serial = serial;
+                }
             }
             ApEvent::A11yAction { window, action } => {
-                let _ = self.a11y.send(a11y::Request::Action { window, action });
+                if let Some(handle) = self.by_ap(&client, window).map(|w| w.handle) {
+                    let _ = self.a11y.send(a11y::Request::Action { window: handle, action });
+                }
             }
             ApEvent::A11yResync { window } => {
                 warn!(window, "the host dropped this window's accessibility tree; sending it whole");
-                let _ = self.a11y.send(a11y::Request::Resync { window });
+                if let Some(handle) = self.by_ap(&client, window).map(|w| w.handle) {
+                    let _ = self.a11y.send(a11y::Request::Resync { window: handle });
+                }
             }
-            // The bridge doesn't map these to Wayland yet (xdg-activation,
-            // the session theme as settings portals).
             ApEvent::A11yGeometryRequest { window, nodes } => {
-                let _ = self.a11y.send(a11y::Request::Geometry { window, nodes });
+                if let Some(handle) = self.by_ap(&client, window).map(|w| w.handle) {
+                    let _ = self.a11y.send(a11y::Request::Geometry { window: handle, nodes });
+                }
             }
+            // For a popup: the viewer dismissed it (a click outside, Escape).
+            ApEvent::CloseRequested { window } => match self.by_ap(&client, window).map(|w| &w.shell) {
+                Some(Shell::Toplevel(t)) => t.send_close(),
+                Some(Shell::Popup(p)) => p.send_popup_done(),
+                None => {}
+            },
+            ApEvent::CommitCopied { window } => {
+                let Some(app) = self.apps.get_mut(&client) else { return };
+                let Some(i) = app.in_flight.iter().position(|(w, _)| *w == window) else {
+                    return warn!(window, "CommitCopied for no commit");
+                };
+                let (_, ids) = app.in_flight.remove(i).expect("found");
+                for &id in &ids {
+                    if let Some(s) = app.shared.get_mut(&id) {
+                        s.in_flight -= 1;
+                    }
+                }
+                for id in ids {
+                    self.maybe_release(&client, id);
+                }
+            }
+            // The host closed the app (after an error of ours), unless we did.
+            ApEvent::Disconnected => {
+                if self.apps.contains_key(&client) {
+                    self.app_failed(&client, "the host closed the connection");
+                }
+            }
+            // The seat's selections are the bridge connection's; the rest
+            // isn't mapped to Wayland yet (xdg-activation, the session theme
+            // as settings portals).
+            ApEvent::ClipboardRequest { .. }
+            | ApEvent::ClipboardOffered { .. }
+            | ApEvent::ClipboardContents { .. }
+            | ApEvent::Theme(_)
+            | ApEvent::AccessibilitySettings(_)
+            | ApEvent::KeyboardLayout(_)
+            | ApEvent::MenuChosen { .. }
+            | ApEvent::MenuClosed { .. }
+            | ApEvent::PointerConstraintChanged { .. }
+            | ApEvent::ActivationToken { .. }
+            | ApEvent::CapabilityResult { .. } => {}
+        }
+    }
+
+    /// The bridge connection's events: the seat's selections, and the host going away.
+    fn handle_bridge_event(&mut self, event: ApEvent) {
+        match event {
             ApEvent::ClipboardRequest { request, selection, mime } => self.read_client_selection(request, selection, mime),
             ApEvent::ClipboardOffered { selection, types } => {
                 let seat = self.seat.clone();
@@ -538,33 +731,8 @@ impl Bridge {
                 Some(fd) => clipboard::write_in_background(fd, data),
                 None => debug!(request, "a paste's contents for no paste"),
             },
-            ApEvent::Theme(_)
-            | ApEvent::AccessibilitySettings(_)
-            | ApEvent::KeyboardLayout(_)
-            | ApEvent::MenuChosen { .. }
-            | ApEvent::MenuClosed { .. }
-            | ApEvent::PointerConstraintChanged { .. }
-            | ApEvent::ActivationToken { .. }
-            | ApEvent::CapabilityResult { .. } => {}
-            // For a popup: the viewer dismissed it (a click outside, Escape).
-            ApEvent::CloseRequested { window } => match self.by_ap(window).map(|w| &w.shell) {
-                Some(Shell::Toplevel(t)) => t.send_close(),
-                Some(Shell::Popup(p)) => p.send_popup_done(),
-                None => {}
-            },
-            ApEvent::CommitCopied { window } => {
-                let Some(i) = self.in_flight.iter().position(|(w, _)| *w == window) else {
-                    return warn!(window, "CommitCopied for no commit");
-                };
-                let (_, ids) = self.in_flight.remove(i).expect("found");
-                for id in ids {
-                    if let Some(s) = self.shared.get_mut(&id) {
-                        s.in_flight -= 1;
-                    }
-                    self.maybe_release(id);
-                }
-            }
             ApEvent::Disconnected => self.signal.stop(),
+            _ => {}
         }
     }
 
@@ -596,8 +764,8 @@ impl Bridge {
         }
     }
 
-    fn handle_input(&mut self, window: ApWindow, event: InputEvent) {
-        let Some((surface, origin)) = self.by_ap(window).map(|w| (w.surface().clone(), w.origin)) else { return };
+    fn handle_input(&mut self, client: &ClientId, window: ApWindow, event: InputEvent) {
+        let Some((surface, origin)) = self.by_ap(client, window).map(|w| (w.surface().clone(), w.origin)) else { return };
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
         let pointer = self.seat.get_pointer().expect("the seat has a pointer");
@@ -622,7 +790,7 @@ impl Bridge {
             // typing meanwhile. Relative motion needs pointer constraints.
             InputEvent::Text(_) | InputEvent::PointerRelative { .. } => {}
             InputEvent::PointerMotion { x, y } => {
-                self.pointer_window = Some(window);
+                self.pointer_window = Some((client.clone(), window));
                 // Each window's surface is its own space: (0, 0) at its surface's origin.
                 let location = (x + f64::from(origin.0), y + f64::from(origin.1));
                 pointer.motion(self, Some((surface, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
@@ -680,15 +848,16 @@ impl Bridge {
                 None => return,
             },
         };
-        let ratio = self.windows[index].ratio;
-        if let Err(e) = self.conn.commit_regions(ap, width, height, ratio, regions, self.input_serial) {
-            return self.host_failed(e);
+        let (ratio, client) = (self.windows[index].ratio, self.windows[index].client.clone());
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.commit_regions(ap, width, height, ratio, regions, app.input_serial) {
+            return self.app_failed(&client, e);
         }
-        self.windows[index].sent = Some((width, height));
-        if let Some(s) = self.shared.get_mut(&shown.id) {
+        if let Some(s) = app.shared.get_mut(&shown.id) {
             s.in_flight += 1;
         }
-        self.in_flight.push_back((ap, vec![shown.id]));
+        app.in_flight.push_back((ap, vec![shown.id]));
+        self.windows[index].sent = Some((width, height));
     }
 
     /// Makes a window's AP window, `width` x `height` picture pixels: a
@@ -697,6 +866,7 @@ impl Bridge {
         let window = &self.windows[index];
         let (lw, lh) = ((f64::from(width) / window.ratio).round() as u32, (f64::from(height) / window.ratio).round() as u32);
         let (lw, lh) = (lw.max(1), lh.max(1));
+        let client = window.client.clone();
         let ap_of = |surface: Option<WlSurface>| surface.and_then(|s| self.windows.iter().find(|w| *w.surface() == s)).and_then(|w| w.ap);
         let new = match &window.shell {
             Shell::Toplevel(t) => {
@@ -731,15 +901,19 @@ impl Bridge {
             }
         };
         let (title, app_id, role, parent) = (new.title.clone(), new.app_id.clone(), new.role, new.parent);
-        let ap = match self.conn.create(new) {
+        let created = self.apps.get_mut(&client)?.conn.create(new);
+        let ap = match created {
             Ok(ap) => ap,
             Err(e) => {
-                self.host_failed(e);
+                self.app_failed(&client, e);
                 return None;
             }
         };
         info!(window = ap, %title, %app_id, ?role, parent, width, height, "window opened");
+        self.last_handle += 1;
+        let handle = self.last_handle;
         self.windows[index].ap = Some(ap);
+        self.windows[index].handle = handle;
         self.windows[index].parent = (parent != 0).then_some(parent);
         // Find a toplevel's accessibility tree by the Wayland client's process.
         if let Shell::Toplevel(t) = &self.windows[index].shell {
@@ -751,7 +925,7 @@ impl Bridge {
                 .map(|c| c.pid);
             if let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) {
                 let origin = self.windows[index].origin;
-                let _ = self.a11y.send(a11y::Request::Track { window: ap, pid, title, origin, size: (lw, lh) });
+                let _ = self.a11y.send(a11y::Request::Track { window: handle, pid, title, origin, size: (lw, lh) });
             }
         }
         Some(ap)
@@ -762,22 +936,27 @@ impl Bridge {
     /// at once, on their own (popups can't outlive their parent in Wayland).
     fn window_gone(&mut self, index: usize) {
         let window = self.windows.remove(index);
+        let client = window.client.clone();
         if let Some(s) = &window.shown {
-            self.superseded(s.id);
+            self.superseded(&client, s.id);
         }
         let Some(ap) = window.ap else { return };
         info!(window = ap, "window closed");
-        let _ = self.a11y.send(a11y::Request::Untrack { window: ap });
-        if let Err(e) = self.conn.destroy_window(ap) {
-            return self.host_failed(e);
+        let _ = self.a11y.send(a11y::Request::Untrack { window: window.handle });
+        // A client that left has no app any more: the host removed its windows with it.
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.destroy_window(ap) {
+            return self.app_failed(&client, e);
         }
         let mut gone = vec![ap];
         let mut orphans = Vec::new();
         while let Some(parent) = gone.pop() {
-            for (i, w) in self.windows.iter_mut().enumerate().filter(|(_, w)| w.ap.is_some() && w.parent == Some(parent)) {
+            for (i, w) in
+                self.windows.iter_mut().enumerate().filter(|(_, w)| w.ap.is_some() && w.client == client && w.parent == Some(parent))
+            {
                 let child = w.ap.take().expect("filtered");
                 (w.parent, w.sent) = (None, None);
-                let _ = self.a11y.send(a11y::Request::Untrack { window: child });
+                let _ = self.a11y.send(a11y::Request::Untrack { window: w.handle });
                 gone.push(child);
                 orphans.push(i);
             }
@@ -795,27 +974,28 @@ impl Bridge {
     /// Shares `buffer` with the host if it isn't yet, and marks it the latest
     /// on its surface. Returns where its pixels are, or None for buffers we
     /// can't share.
-    fn share(&mut self, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize))> {
+    fn share(&mut self, client: &ClientId, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize))> {
         if let Ok(dmabuf) = get_dmabuf(buffer) {
             let desc = self.gpu.describe(dmabuf)?;
             let size = (desc.width as usize, desc.height as usize);
-            let id = match self.buffer_ids.get(&buffer.id()) {
+            let app = self.apps.get_mut(client)?;
+            let id = match app.buffer_ids.get(&buffer.id()) {
                 Some(&id) => id,
                 None => {
                     let planes: Vec<_> = dmabuf.handles().collect();
                     debug!(width = desc.width, height = desc.height, layout = desc.layout, planes = planes.len(), "GPU buffer shared");
-                    let id = match self.conn.add_gpu_buffer(desc, &planes) {
+                    let id = match app.conn.add_gpu_buffer(desc, &planes) {
                         Ok(id) => id,
                         Err(e) => {
-                            self.host_failed(e);
+                            self.app_failed(client, e);
                             return None;
                         }
                     };
-                    self.register(buffer, id);
+                    app.register(buffer, id);
                     id
                 }
             };
-            self.mark_latest(id);
+            app.mark_latest(id);
             return Some((id, Place::Gpu, size));
         }
         let (fd, data) = match with_buffer_fd(buffer, |fd, data| (fd.try_clone_to_owned(), data)) {
@@ -832,47 +1012,38 @@ impl Bridge {
         if data.width <= 0 || data.height <= 0 || data.stride < data.width * 4 {
             return None;
         }
-        let id = match self.buffer_ids.get(&buffer.id()) {
+        let app = self.apps.get_mut(client)?;
+        let id = match app.buffer_ids.get(&buffer.id()) {
             Some(&id) => id,
             None => {
                 let fd = fd.ok()?;
-                let id = match self.conn.add_buffer(std::os::fd::AsFd::as_fd(&fd)) {
+                let id = match app.conn.add_buffer(std::os::fd::AsFd::as_fd(&fd)) {
                     Ok(id) => id,
                     Err(e) => {
-                        self.host_failed(e);
+                        self.app_failed(client, e);
                         return None;
                     }
                 };
-                self.register(buffer, id);
+                app.register(buffer, id);
                 id
             }
         };
-        self.mark_latest(id);
+        app.mark_latest(id);
         let layout = Layout { offset: data.offset as u64, stride: data.stride as u32 };
         Some((id, Place::Memory(layout), (data.width as usize, data.height as usize)))
     }
 
-    fn register(&mut self, buffer: &WlBuffer, id: BufferId) {
-        self.buffer_ids.insert(buffer.id(), id);
-        self.shared.insert(id, Shared { buffer: buffer.clone(), in_flight: 0, latest: false, released: false });
-    }
-
-    fn mark_latest(&mut self, id: BufferId) {
-        let s = self.shared.get_mut(&id).expect("registered");
-        (s.latest, s.released) = (true, false);
-    }
-
     /// A buffer stopped being the latest on its surface.
-    fn superseded(&mut self, id: BufferId) {
-        if let Some(s) = self.shared.get_mut(&id) {
+    fn superseded(&mut self, client: &ClientId, id: BufferId) {
+        if let Some(s) = self.apps.get_mut(client).and_then(|a| a.shared.get_mut(&id)) {
             s.latest = false;
         }
-        self.maybe_release(id);
+        self.maybe_release(client, id);
     }
 
     /// Releases a buffer to its client once nothing here or at the host needs it.
-    fn maybe_release(&mut self, id: BufferId) {
-        let Some(s) = self.shared.get_mut(&id) else { return };
+    fn maybe_release(&mut self, client: &ClientId, id: BufferId) {
+        let Some(s) = self.apps.get_mut(client).and_then(|a| a.shared.get_mut(&id)) else { return };
         if s.in_flight == 0 && !s.latest && !s.released {
             s.released = true;
             if s.buffer.is_alive() {
@@ -941,12 +1112,17 @@ fn popup_rect(r: &LogicalRect) -> smithay::utils::Rectangle<i32, smithay::utils:
     smithay::utils::Rectangle::new((x, y).into(), ((r.width.round() as i32).max(1), (r.height.round() as i32).max(1)).into())
 }
 
-#[derive(Default)]
 struct ClientState {
     compositor_state: CompositorClientState,
+    /// Where the client says it left (its app's connection closes).
+    gone: smithay::reexports::calloop::channel::Sender<ClientId>,
 }
 
-impl ClientData for ClientState {}
+impl ClientData for ClientState {
+    fn disconnected(&self, client: ClientId, _: DisconnectReason) {
+        let _ = self.gone.send(client);
+    }
+}
 
 impl CompositorHandler for Bridge {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -1006,7 +1182,11 @@ impl CompositorHandler for Bridge {
             self.idle_frame(surface);
             return;
         };
-        let Some((id, place, (w, h))) = self.share(&buffer) else {
+        // The client's app, connected to the host with its first window.
+        let client = self.windows[i].client.clone();
+        let app_id = self.window_app_id(i);
+        let shared = if self.ensure_app(&client, &app_id) { self.share(&client, &buffer) } else { None };
+        let Some((id, place, (w, h))) = shared else {
             buffer.release();
             self.idle_frame(surface);
             return;
@@ -1039,7 +1219,7 @@ impl CompositorHandler for Bridge {
             self.idle_frame(surface);
         }
         if let Some(old) = old {
-            self.superseded(old);
+            self.superseded(&client, old);
         }
     }
 }
@@ -1068,11 +1248,13 @@ impl Bridge {
 
 impl BufferHandler for Bridge {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
-        let Some(id) = self.buffer_ids.remove(&buffer.id()) else { return };
-        self.shared.remove(&id);
+        let Some(client) = buffer.client().map(|c| c.id()) else { return };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        let Some(id) = app.buffer_ids.remove(&buffer.id()) else { return };
+        app.shared.remove(&id);
         // The host forgets it after the commits already sent; its handle keeps the memory alive till then.
-        if let Err(e) = self.conn.remove_buffer(id) {
-            self.host_failed(e);
+        if let Err(e) = app.conn.remove_buffer(id) {
+            self.app_failed(&client, e);
         }
     }
 }
@@ -1120,7 +1302,8 @@ impl XdgShellHandler for Bridge {
                 s.states.set(edge);
             }
         });
-        self.windows.push(Window::new(Shell::Toplevel(toplevel), self.scale));
+        let Some(client) = toplevel.wl_surface().client().map(|c| c.id()) else { return };
+        self.windows.push(Window::new(Shell::Toplevel(toplevel), client, self.scale));
     }
 
     fn toplevel_destroyed(&mut self, toplevel: ToplevelSurface) {
@@ -1130,16 +1313,18 @@ impl XdgShellHandler for Bridge {
     }
 
     fn title_changed(&mut self, toplevel: ToplevelSurface) {
-        let Some(ap) = self.window_index(toplevel.wl_surface()).and_then(|i| self.windows[i].ap) else { return };
-        if let Err(e) = self.conn.set_title(ap, &Self::title(&toplevel)) {
-            self.host_failed(e);
+        let Some((client, ap)) = self.shown(toplevel.wl_surface()) else { return };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.set_title(ap, &Self::title(&toplevel)) {
+            self.app_failed(&client, e);
         }
     }
 
     fn app_id_changed(&mut self, toplevel: ToplevelSurface) {
-        let Some(ap) = self.window_index(toplevel.wl_surface()).and_then(|i| self.windows[i].ap) else { return };
-        if let Err(e) = self.conn.set_app_id(ap, &Self::app_id(&toplevel)) {
-            self.host_failed(e);
+        let Some((client, ap)) = self.shown(toplevel.wl_surface()) else { return };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.set_app_id(ap, &Self::app_id(&toplevel)) {
+            self.app_failed(&client, e);
         }
     }
 
@@ -1147,7 +1332,8 @@ impl XdgShellHandler for Bridge {
     /// viewer knows the screen; PopupConfigured).
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         surface.with_pending_state(|s| s.geometry = positioner.get_geometry());
-        self.windows.push(Window::new(Shell::Popup(surface), self.scale));
+        let Some(client) = surface.wl_surface().client().map(|c| c.id()) else { return };
+        self.windows.push(Window::new(Shell::Popup(surface), client, self.scale));
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
@@ -1166,10 +1352,11 @@ impl XdgShellHandler for Bridge {
             s.positioner = positioner;
         });
         surface.send_repositioned(token);
-        let Some(ap) = self.window_index(surface.wl_surface()).and_then(|i| self.windows[i].ap) else { return };
+        let Some((client, ap)) = self.shown(surface.wl_surface()) else { return };
         debug!(window = ap, "popup repositioned by the app");
-        if let Err(e) = self.conn.set_positioner(ap, rules) {
-            self.host_failed(e);
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.set_positioner(ap, rules) {
+            self.app_failed(&client, e);
         }
     }
 
@@ -1223,11 +1410,12 @@ impl SeatHandler for Bridge {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        let Some(window) = self.pointer_window else { return };
+        let Some((client, window)) = self.pointer_window.clone() else { return };
         self.cursor_surface = None;
+        let Some(conn) = self.apps.get_mut(&client).map(|a| &mut a.conn) else { return };
         let sent = match image {
-            CursorImageStatus::Hidden => self.conn.set_cursor_shape(window, CursorShape::None),
-            CursorImageStatus::Named(icon) => self.conn.set_cursor_shape(window, cursor::shape(icon)),
+            CursorImageStatus::Hidden => conn.set_cursor_shape(window, CursorShape::None),
+            CursorImageStatus::Named(icon) => conn.set_cursor_shape(window, cursor::shape(icon)),
             CursorImageStatus::Surface(surface) => {
                 self.send_cursor_picture(&surface);
                 self.cursor_surface = Some(surface);
@@ -1235,7 +1423,7 @@ impl SeatHandler for Bridge {
             }
         };
         if let Err(e) = sent {
-            self.host_failed(e);
+            self.app_failed(&client, e);
         }
     }
 }
@@ -1257,7 +1445,7 @@ impl SelectionHandler for Bridge {
             return;
         }
         debug!(?target, ?types, sensitive, "a client copied");
-        if let Err(e) = self.conn.clipboard_offer(clipboard::selection(target), types, sensitive) {
+        if let Err(e) = self.main.clipboard_offer(clipboard::selection(target), types, sensitive) {
             self.host_failed(e);
         }
     }
@@ -1268,7 +1456,7 @@ impl SelectionHandler for Bridge {
         }
         self.last_paste = self.last_paste.wrapping_add(1);
         self.pastes.insert(self.last_paste, fd);
-        if let Err(e) = self.conn.clipboard_read(self.last_paste, clipboard::selection(target), &mime) {
+        if let Err(e) = self.main.clipboard_read(self.last_paste, clipboard::selection(target), &mime) {
             self.host_failed(e);
         }
     }
@@ -1309,7 +1497,7 @@ impl Bridge {
     }
 
     fn answer_clipboard(&mut self, request: u32, data: Option<Vec<u8>>) {
-        if let Err(e) = self.conn.clipboard_data(request, data) {
+        if let Err(e) = self.main.clipboard_data(request, data) {
             self.host_failed(e);
         }
     }

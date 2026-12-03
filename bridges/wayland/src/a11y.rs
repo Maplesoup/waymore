@@ -16,10 +16,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
     time::Duration,
 };
 
@@ -100,29 +96,23 @@ pub enum Request {
 }
 
 pub enum Output {
-    Update {
-        window: ApWindow,
-        update: A11yUpdate,
-        input_serial: u64,
-    },
+    /// Stamped by the bridge with the app's last applied input as it's sent.
+    Update { window: ApWindow, update: A11yUpdate },
     /// The app announced something (AT-SPI's Object:Announcement).
-    Announce {
-        window: ApWindow,
-        text: String,
-        assertive: bool,
-    },
+    Announce { window: ApWindow, text: String, assertive: bool },
 }
 
-/// Starts the reader. Its updates arrive on `out`; `input_serial` is the
-/// bridge's last applied input, stamped on each update.
-pub fn spawn(out: Sender<Output>, input_serial: Arc<AtomicU64>) -> mpsc::UnboundedSender<Request> {
+/// Starts the reader. Its updates arrive on `out`. Windows are named by the
+/// bridge's own handles (each app's AP windows are numbered by its
+/// connection).
+pub fn spawn(out: Sender<Output>) -> mpsc::UnboundedSender<Request> {
     let (tx, rx) = mpsc::unbounded_channel();
     let spawned = std::thread::Builder::new().name("a11y".into()).spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(r) => r,
             Err(e) => return warn!(error = %e, "no accessibility runtime"),
         };
-        if let Err(e) = runtime.block_on(run(rx, out, input_serial)) {
+        if let Err(e) = runtime.block_on(run(rx, out)) {
             warn!(error = %e, "accessibility reader stopped");
         }
     });
@@ -176,18 +166,13 @@ struct FieldText {
 struct Reader {
     conn: zbus::Connection,
     out: Sender<Output>,
-    input_serial: Arc<AtomicU64>,
     tracked: BTreeMap<ApWindow, Tracked>,
     /// Windows whose app hasn't shown up yet.
     pending: BTreeMap<ApWindow, Pending>,
     last_id: u64,
 }
 
-async fn run(
-    mut requests: mpsc::UnboundedReceiver<Request>,
-    out: Sender<Output>,
-    input_serial: Arc<AtomicU64>,
-) -> Result<(), atspi::AtspiError> {
+async fn run(mut requests: mpsc::UnboundedReceiver<Request>, out: Sender<Output>) -> Result<(), atspi::AtspiError> {
     let a11y = atspi::AccessibilityConnection::new().await?;
     a11y.register_event::<ObjectEvents>().await?;
     a11y.register_event::<FocusEvents>().await?;
@@ -209,8 +194,7 @@ async fn run(
         }
         warn!("the accessibility event stream ended");
     });
-    let mut reader =
-        Reader { conn: a11y.connection().clone(), out, input_serial, tracked: BTreeMap::new(), pending: BTreeMap::new(), last_id: 0 };
+    let mut reader = Reader { conn: a11y.connection().clone(), out, tracked: BTreeMap::new(), pending: BTreeMap::new(), last_id: 0 };
     info!("accessibility reader ready");
     let mut flush_at: Option<tokio::time::Instant> = None;
     let mut retry = tokio::time::interval(Duration::from_millis(250));
@@ -905,8 +889,7 @@ impl Reader {
     }
 
     fn send(&self, window: ApWindow, update: A11yUpdate) {
-        let input_serial = self.input_serial.load(Ordering::Relaxed);
-        let _ = self.out.send(Output::Update { window, update, input_serial });
+        let _ = self.out.send(Output::Update { window, update });
     }
 
     async fn act(&self, window: ApWindow, action: A11yAction) {

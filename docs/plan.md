@@ -421,7 +421,9 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 
 **Fourth slice: GPU buffers (2026-12-03, AP draft 11).** Apps share GPU memory with the host the way they share memory: an `AddBuffer` describes a GPU buffer (size, format, layout, planes) with its dmabuf descriptors beside it, regions name rectangles of it, and the Welcome lists the formats and layouts the host reads. The host imports a buffer through EGL on the render node and reads each damaged rectangle with `glReadPixels`, so the GPU detiles and the CPU gets only what changed. The bridge offers linux-dmabuf only when the host reads GPU buffers, and passes clients' dmabufs through untouched. A whole 4K picture reads in 3.2 ms (123 ms reading a mapped dmabuf with the CPU; 2.0 ms from shared memory), a line of text in 0.09 ms; a tiled GTK 4 window at 1280×800 in 0.42 ms at p50. Checked at every layer, with a conformance case, on the real GPU, and end to end with GTK 4's GL renderer through the bridge, pixel-exact. Left: zero-copy encoding of GPU buffers, the render node passed beside the Welcome on multi-GPU machines, and the C ABI.
 
-Details in `docs/design/coexisting.md`. Next, in order: bridged apps as separate apps, XWayland, nested-compositor CI.
+**Fifth slice: bridged apps as apps of their own (2026-12-03).** Each Wayland client is now its own AP app (its own connection, named by its app id), so legacy apps get their own identity, limits and grants, and the host closing one disconnects only that client. The seat's clipboard stays on the bridge's own connection. Checked with two GTK clients on one bridge.
+
+Details in `docs/design/coexisting.md`. Next, in order: XWayland, nested-compositor CI.
 
 ## Stage 3 — Native app protocol
 

@@ -422,3 +422,56 @@ fn gpu_rendered_apps_share_gpu_buffers_the_host_reads() {
     };
     finish(outcome, &dir, &["bridge-app.log"]);
 }
+
+#[test]
+fn each_wayland_client_is_an_app_of_its_own() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwa");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    // One client launched by the bridge, another joining its display later.
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--wayland-socket", "apps-0", "--"]);
+    cmd.arg("python3").arg(root().join("testkit/apps/gpu.py"));
+    cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug"), ("GSK_RENDERER", "cairo")]);
+    cmd.env("XDG_RUNTIME_DIR", &dir);
+    let _bridge = spawn(cmd, &dir.join("bridge-app.log"));
+    let started = Instant::now();
+    while !dir.join("apps-0").exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut other = Command::new("python3");
+    other.arg(root().join("testkit/apps/clipboard.py"));
+    other.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("WAYLAND_DISPLAY", "apps-0")]).env("XDG_RUNTIME_DIR", &dir);
+    let mut other = Some(spawn(other, &dir.join("other.log")));
+    // Both windows, then the second client quits: only its window goes.
+    let (mut both, mut after) = (false, false);
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, _, _| {
+        let ids: Vec<&str> = viewer.windows().map(|w| w.app_id.as_str()).collect();
+        let (gpu, clipboard) = (ids.contains(&"org.waymore.GpuTest"), ids.contains(&"org.waymore.ClipboardTest"));
+        if !both && gpu && clipboard {
+            both = true;
+            other = None;
+        }
+        after = both && gpu && !clipboard;
+        after
+    }));
+    let log = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default();
+    let apps: Vec<&str> = log.lines().filter(|l| l.contains("as an app of its own")).collect();
+    let outcome = match outcome {
+        Err(e) => Err(e),
+        Ok(_) if !both => Err("the two clients' windows didn't both show".into()),
+        Ok(_) if !after => Err("the quitting client's window stayed, or the other's went".into()),
+        Ok(_) if apps.len() != 2 || !apps[0].contains("org.waymore.GpuTest") || !apps[1].contains("org.waymore.ClipboardTest") => {
+            Err(format!("expected two apps, by app id: {apps:?}"))
+        }
+        Ok(_) => Ok(()),
+    };
+    drop(other);
+    finish(outcome, &dir, &["bridge-app.log", "other.log"]);
+}

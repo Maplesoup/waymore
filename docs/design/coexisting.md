@@ -127,11 +127,23 @@ Not yet:
 - **No explicit sync** (linux-drm-syncobj): reads rely on the dmabufs' implicit fences.
 - **Untested here:** games.
 
+## Bridged apps as apps of their own (2026-12-03)
+
+The bridge was one AP connection for all its clients, so the host saw every legacy app as one: one identity, one set of limits, and a protocol error from any of them closed them all. Permissions and audio's mapping of streams to apps are per app, so that had to change first.
+
+- **One connection per client.** A Wayland client becomes an app of the host's when its first window shows: its own connection, named by its toplevel's app id (else its process's name, from `/proc/<pid>/comm`). Its windows, buffers, commits, input serials, cursors, carets and accessibility updates go through it. The connection closes when the client disconnects, and the host then removes its windows.
+- **Failures stay with their app.** If the host closes an app's connection, or refuses something it sent, the bridge disconnects only that client, with a protocol error saying why. Before, the whole bridge stopped.
+- **The clipboard stays on the bridge's own connection.** The seat has one selection for all its clients, and the broker offers the session's selection to every app. With one connection per client, each would get it and set the seat's selection again. Sensitive copies are still marked per copy (KDE's hint), but the broker sees the bridge as their owner, not the client.
+- **Accessibility:** the reader names windows by a handle of the bridge's own, since AP window numbers are now per connection, and updates are stamped with their app's last input.
+
+Checked (`testkit/tests/coexisting.rs`): two GTK clients on one bridge (one launched by it, one joining its display later) become two apps named by their app ids. When the second quits, only its window goes. The other coexisting tests, the golden images and the stack tests pass unchanged.
+
+Left: the clipboard per app (it needs the broker to say whose a selection is, or to offer it to one connection per bridge), and Hello's app id for a client whose toplevel sets its app id only after its first commit (the connection keeps the process's name).
+
 ## What's left for coexisting
 
 In order:
-1. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
-2. **XWayland**, for X11-only apps.
-3. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
-4. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
-5. **The clipboard under winit** (X11), and drag and drop on both sides.
+1. **XWayland**, for X11-only apps.
+2. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+3. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+4. **The clipboard under winit** (X11), and drag and drop on both sides.
