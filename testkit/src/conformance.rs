@@ -299,6 +299,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
         Case { name: "window: app ids and cursors, kept for viewers that attach later", run: app_ids_and_cursors },
+        Case { name: "window: a popup's new placement rules, kept for viewers that attach later", run: popup_rules },
         Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
         Case { name: "accessibility: trees, actions, resync, geometry, announcements, focus datagrams", run: accessibility },
         Case { name: "audio: streams, packets to the driving viewer, routing, preference", run: audio },
@@ -438,6 +439,39 @@ fn app_ids_and_cursors(h: &mut Harness) -> Verdict {
     );
     let out = h.app_msg(app, ap::AppMessage::SetCursor { window: 9, cursor: Cursor::default() });
     check!(closed_app(&out, app), "a cursor for a window that doesn't exist accepted");
+    Ok(())
+}
+
+fn popup_rules(h: &mut Harness) -> Verdict {
+    use pw_proto::common::{Positioner, Rect, WindowRole};
+    let rules = |x| Positioner { anchor: Some(Rect { x, y: 0.0, width: 2.0, height: 2.0 }), width: 4.0, height: 4.0, ..Default::default() };
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 8, height: 8, ..Default::default() }));
+    let popup = ap::NewWindow {
+        window: 2,
+        width: 4,
+        height: 4,
+        role: WindowRole::Popup,
+        parent: 1,
+        positioner: Some(rules(1.0)),
+        ..Default::default()
+    };
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(popup));
+    let Some(id) = to_viewer(&out, v).iter().find_map(|m| if let vp::HostMessage::WindowAdded(a) = m { Some(a.window) } else { None })
+    else {
+        return Err(format!("no WindowAdded: {out:?}"));
+    };
+    let out = h.app_msg(app, ap::AppMessage::SetPositioner { window: 2, positioner: rules(3.0) });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowPositioner { window: id, positioner: rules(3.0) }], "new rules: {out:?}");
+    let (late, out) = h.attach(2);
+    let announced = to_viewer(&out, late).iter().find_map(|m| match m {
+        vp::HostMessage::WindowAdded(a) if a.window == id => a.positioner,
+        _ => None,
+    });
+    check!(announced == Some(rules(3.0)), "a late viewer gets the latest rules: {announced:?}");
+    let out = h.app_msg(app, ap::AppMessage::SetPositioner { window: 1, positioner: rules(1.0) });
+    check!(closed_app(&out, app), "rules for a window that isn't a popup accepted");
     Ok(())
 }
 

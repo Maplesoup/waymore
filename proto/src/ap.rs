@@ -140,6 +140,11 @@ pub enum AppMessage {
         window: LocalWindow,
         cursor: crate::common::Cursor,
     },
+    /// A popup's new placement rules.
+    SetPositioner {
+        window: LocalWindow,
+        positioner: Positioner,
+    },
 }
 
 /// A window to create (see `schema/ap.proto`).
@@ -457,6 +462,11 @@ impl Message for AppMessage {
                 records::cursor(&cursor)?;
                 AppMessage::SetCursor { window: s.window, cursor }
             }
+            Msg::SetPositioner(s) => {
+                let positioner = s.positioner.ok_or(DecodeError::Missing("positioner"))?;
+                records::positioner(&positioner)?;
+                AppMessage::SetPositioner { window: s.window, positioner }
+            }
         })
     }
 
@@ -567,6 +577,9 @@ impl AppMessage {
             }
             AppMessage::SetAppId { window, app_id } => Msg::SetAppId(w::SetAppId { window: *window, app_id: app_id.clone() }),
             AppMessage::SetCursor { window, cursor } => Msg::SetCursor(w::SetCursor { window: *window, cursor: Some(cursor.clone()) }),
+            AppMessage::SetPositioner { window, positioner } => {
+                Msg::SetPositioner(w::SetPositioner { window: *window, positioner: Some(*positioner) })
+            }
         };
         w::AppMessage { msg: Some(msg) }
     }

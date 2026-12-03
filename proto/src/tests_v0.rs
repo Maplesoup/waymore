@@ -332,3 +332,24 @@ fn app_ids_and_cursors_round_trip_and_bad_pictures_are_refused() {
     assert!(set(Cursor { cursor: Some(CursorKind::Shape(99)) }).is_err(), "an unknown shape");
     assert!(app(w::app_message::Msg::SetAppId(w::SetAppId { window: 1, app_id: "x".repeat(257) })).is_err(), "a long app id");
 }
+
+#[test]
+fn draft_10_popups_get_new_rules() {
+    use crate::common::{Positioner, Rect};
+    use crate::wire::ap::v0 as w;
+    let rules = Positioner {
+        anchor: Some(Rect { x: 4.0, y: 8.0, width: 10.0, height: 2.0 }),
+        anchor_edge: 2,
+        gravity: 2,
+        adjust: 9,
+        width: 120.0,
+        height: 40.0,
+        ..Default::default()
+    };
+    rt(ap::AppMessage::SetPositioner { window: 2, positioner: rules });
+    rt(vp::HostMessage::WindowPositioner { window: 3, positioner: rules });
+    let set = |p: Option<Positioner>| app(w::app_message::Msg::SetPositioner(w::SetPositioner { window: 2, positioner: p }));
+    assert!(set(None).is_err(), "no rules");
+    assert!(set(Some(Positioner { width: 0.0, ..rules })).is_err(), "an empty popup");
+    assert!(set(Some(Positioner { anchor: None, ..rules })).is_err(), "no anchor");
+}

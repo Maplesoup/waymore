@@ -424,6 +424,14 @@ impl Connection {
         self.send(&AppMessage::SetCursor { window, cursor })
     }
 
+    /// A popup's new placement rules (its anchor moved, or its size
+    /// changed): viewers place it again and the answer comes as
+    /// [`Event::PopupConfigured`]. Only for a window made as a popup.
+    pub fn set_positioner(&mut self, window: Window, positioner: Positioner) -> Result<(), Error> {
+        pw_proto::records::positioner(&positioner).map_err(|_| Error::Invalid("a positioner needs an anchor and a size"))?;
+        self.send(&AppMessage::SetPositioner { window, positioner })
+    }
+
     /// Titles longer than the protocol allows (4096 bytes) are cut short.
     pub fn set_title(&mut self, window: Window, title: &str) -> Result<(), Error> {
         let mut title = title.to_string();

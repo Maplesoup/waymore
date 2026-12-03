@@ -16,7 +16,7 @@ use std::{
 };
 
 use pw_proto::{
-    common::{InputEvent, Rect},
+    common::{InputEvent, Positioner, Rect},
     vp::WindowId,
 };
 use pw_viewer_sdk::UiEvent;
@@ -109,8 +109,8 @@ impl App {
     /// Where a popup goes: placed against its parent's monitor, in its
     /// parent's logical pixels, and the screen position that is (None when
     /// the platform won't say where windows are: winit on Wayland).
-    fn place(&self, new: &NewNative) -> Option<(Rect, LogicalPosition<f64>)> {
-        let parent = self.native(new.parent)?;
+    fn place(&self, parent: WindowId, rules: &Positioner) -> Option<(Rect, LogicalPosition<f64>)> {
+        let parent = self.native(parent)?;
         let scale = parent.window.scale_factor();
         let size = parent.window.inner_size().to_logical::<f64>(scale);
         let origin = parent.window.inner_position().ok().map(|p| p.to_logical::<f64>(scale));
@@ -121,7 +121,7 @@ impl App {
             }
             _ => Rect { x: 0.0, y: 0.0, width: size.width, height: size.height },
         };
-        let rect = pw_viewer_sdk::place::place(new.positioner.as_ref()?, space);
+        let rect = pw_viewer_sdk::place::place(rules, space);
         let o = origin.unwrap_or_default();
         Some((rect, LogicalPosition::new(o.x + rect.x, o.y + rect.y)))
     }
@@ -140,7 +140,7 @@ impl App {
             .with_title(new.title.clone())
             .with_inner_size(LogicalSize::new(new.width, new.height))
             .with_visible(false);
-        let placed = new.is_popup().then(|| self.place(&new)).flatten();
+        let placed = new.positioner.as_ref().filter(|_| new.is_popup()).and_then(|rules| self.place(new.parent, rules));
         if let Some((rect, at)) = placed {
             attrs = attrs.with_decorations(false).with_position(at).with_inner_size(LogicalSize::new(rect.width, rect.height));
             #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -322,6 +322,15 @@ impl ApplicationHandler<Command> for App {
                         }
                     }
                 }
+            }
+            // A popup's new rules: placed again and moved there.
+            Command::Reposition(id, rules) => {
+                let Some(parent) = self.native(id).filter(|n| n.popup).map(|n| n.parent) else { return };
+                let Some((rect, at)) = self.place(parent, &rules) else { return };
+                let native = self.native(id).expect("found");
+                native.window.set_outer_position(at);
+                let _ = native.window.request_inner_size(LogicalSize::new(rect.width, rect.height));
+                self.send(UiEvent::PopupPlaced { window: id, geometry: rect });
             }
             Command::Remove(id) => {
                 self.menus.retain(|&m| m != id);

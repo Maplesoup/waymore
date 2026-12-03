@@ -94,6 +94,8 @@ enum A11yRequest {
 enum Command {
     Add(NewNative),
     Cursor(WindowId, pw_proto::common::Cursor),
+    /// A popup's new placement rules.
+    Reposition(WindowId, Positioner),
     Remove(WindowId),
     Title(WindowId, String),
     Present(WindowId, Shown),
@@ -212,6 +214,12 @@ impl Presenter for DesktopPresenter {
 
     fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
         self.sink.send(Command::Cursor(w.id, cursor.clone()));
+    }
+
+    fn repositioned(&mut self, w: &RemoteWindow) {
+        if let Some(positioner) = w.positioner {
+            self.sink.send(Command::Reposition(w.id, positioner));
+        }
     }
 }
 

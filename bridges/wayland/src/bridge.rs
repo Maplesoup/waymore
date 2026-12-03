@@ -1051,15 +1051,21 @@ impl XdgShellHandler for Bridge {
         }
     }
 
-    /// AP can't move a popup once made, so the app's new rules apply here
-    /// alone: viewers keep it where they put it.
+    /// The app's new rules (its window was resized, or the popup's size
+    /// changed): answered at once from the rules alone, as a new popup is,
+    /// and passed on so viewers place it again (PopupConfigured follows).
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
-        debug!("a popup asked to be repositioned; viewers keep it where it is");
+        let rules = self::positioner(&positioner);
         surface.with_pending_state(|s| {
             s.geometry = positioner.get_geometry();
             s.positioner = positioner;
         });
         surface.send_repositioned(token);
+        let Some(ap) = self.window_index(surface.wl_surface()).and_then(|i| self.windows[i].ap) else { return };
+        debug!(window = ap, "popup repositioned by the app");
+        if let Err(e) = self.conn.set_positioner(ap, rules) {
+            self.host_failed(e);
+        }
     }
 
     /// Asked before its first commit, so it's known when the AP window is made.

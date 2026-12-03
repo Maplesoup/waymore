@@ -415,9 +415,9 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 - **`hostrun foot`** starts the host, a bridge on a fixed socket and a viewer if they aren't running, then runs the app inside the host.
 - **Checked:** tests at every layer and a conformance case; the launcher end to end; and once on a real Hyprland, where the viewer's window had class `foot` and foot's text cursor came through.
 
-**Second slice: popups and dialogs as windows (2026-12-03).** The bridge sends popups as AP windows of their own (parent, xdg-positioner's rules, grab) and dialogs as children; the SDK resolves positioners for viewers that place popups themselves; the reference viewer shows them on a Wayland desktop as its own `xdg_popup`s and child toplevels (a new smithay-client-toolkit backend; winit can do neither), so menus are no longer clipped at their window's edge. Checked end to end through the real viewer onto a stand-in desktop, and once on a real Hyprland, which placed the popup exactly where its rules said.
+**Second slice: popups and dialogs as windows (2026-12-03).** The bridge sends popups as AP windows of their own (parent, xdg-positioner's rules, grab) and dialogs as children; the SDK resolves positioners for viewers that place popups themselves; the reference viewer shows them on a Wayland desktop as its own `xdg_popup`s and child toplevels (a new smithay-client-toolkit backend; winit can do neither), so menus are no longer clipped at their window's edge. Popups that move (AP/VP draft 10): an app may give an open popup new placement rules (`SetPositioner`, `WindowPositioner`), as GTK does when a popover's window is resized or its content grows; viewers place it again. Checked end to end through the real viewer onto a stand-in desktop, and once on a real Hyprland, which placed the popup exactly where its rules said.
 
-Details in `docs/design/coexisting.md`. Next, in order: popups that move (`xdg_popup.reposition`), the clipboard across the boundary, GPU buffers in the bridge, bridged apps as separate apps, XWayland, nested-compositor CI.
+Details in `docs/design/coexisting.md`. Next, in order: the clipboard across the boundary, GPU buffers in the bridge, bridged apps as separate apps, XWayland, nested-compositor CI.
 
 ## Stage 3 — Native app protocol
 

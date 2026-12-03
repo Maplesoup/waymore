@@ -61,13 +61,24 @@ Checked:
   - Hyprland put the dialog on a normal workspace although the viewer was on the special one.
 - **Unit tests:** placement, painting, key names, buttons and cursor shapes.
 
+## Popups that move (AP/VP draft 10)
+
+GTK moves a popover after it's shown, with `xdg_popup.reposition`: when its window is resized (its anchor moves) or its content changes size. Before this, AP couldn't change a popup's rules once it was made.
+
+- **Protocol.** `SetPositioner` (AP) gives a popup new rules; only a window made with a positioner may have them, anything else is the app's error. The host keeps the latest on the window (so `WindowAdded` carries it to a viewer attaching later) and sends `WindowPositioner` (VP). The driving viewer answers with `PopupPlaced` as for a new popup, which reaches the app as `PopupConfigured`.
+- **Bridge.** `xdg_popup.reposition` is answered at once from the rules alone (`repositioned`, then a configure) and passed on as `SetPositioner`. The viewer's placement follows as another configure.
+- **SDK.** `Effect::Repositioned` and `Presenter::repositioned`, with the window's new rules in `RemoteWindow::positioner`.
+- **Reference viewer.** Wayland: `xdg_popup.reposition` with the new rules (xdg-shell 3; older desktops keep the popup where it was), and the desktop's configure goes back as `PopupPlaced`. winit: the popup is placed again and moved.
+- **libap:** `Connection::set_positioner`. Neither C ABI has popups yet; they gain them together.
+
+Checked: proto round trips and refusals, a session test (the latest rules for late viewers, refused for a window that isn't a popup), the SDK, a conformance case (the suite now covers 104 messages), and both end-to-end tests. In those, the GTK app widens its popover from 133 to 302 px after showing it. The new rules reach the watcher through the bridge, and through bridge, viewer (its own `xdg_popup.reposition`) and the stand-in desktop.
+
 ## What's left for coexisting
 
 In order:
-1. **Popups that move.** GTK moves a popover after it's shown (`xdg_popup.reposition`): when its window is resized, or its content changes size. AP can't change a popup's rules once it's made, so viewers keep it where they first put it.
-2. **The clipboard across the boundary.** The host's broker exists. The bridge doesn't connect it to Wayland's data device yet, nor the viewer to the desktop's clipboard.
-3. **GPU buffers (linux-dmabuf) in the bridge**, so browsers and games run without turning the GPU off.
-4. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
-5. **XWayland**, for X11-only apps.
-6. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
-7. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+1. **The clipboard across the boundary.** The host's broker exists. The bridge doesn't connect it to Wayland's data device yet, nor the viewer to the desktop's clipboard.
+2. **GPU buffers (linux-dmabuf) in the bridge**, so browsers and games run without turning the GPU off.
+3. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
+4. **XWayland**, for X11-only apps.
+5. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+6. **The winit backend's popups on a real X11 desktop**: written, not yet run there.

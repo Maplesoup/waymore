@@ -1047,3 +1047,38 @@ fn cursors_reach_viewers_and_are_kept_within_the_limit() {
     set(&mut s, 1, &picture(4));
     assert_eq!(kept(&mut s, ViewerId(4)), [(1, picture(4)), (3, text)]);
 }
+
+#[test]
+fn popups_get_new_rules_and_late_viewers_the_latest() {
+    use pw_proto::common::{Positioner, Rect, WindowRole};
+    let rules = |x: f64| Positioner {
+        anchor: Some(Rect { x, y: 0.0, width: 10.0, height: 10.0 }),
+        width: 20.0,
+        height: 30.0,
+        ..Default::default()
+    };
+    let mut s = session();
+    app_with_window(&mut s);
+    let popup = ap::NewWindow {
+        window: 2,
+        width: 20,
+        height: 30,
+        role: WindowRole::Popup,
+        parent: 1,
+        positioner: Some(rules(1.0)),
+        ..Default::default()
+    };
+    s.handle(Event::FromApp(APP, AppMessage::CreateWindow(popup)));
+    attach(&mut s, VIEWER);
+    let out = s.handle(Event::FromApp(APP, AppMessage::SetPositioner { window: 2, positioner: rules(5.0) }));
+    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowPositioner { window: 2, positioner: rules(5.0) }]);
+    let out = attach(&mut s, ViewerId(2));
+    let announced = to_viewer(&out, ViewerId(2)).into_iter().find_map(|m| match m {
+        V::WindowAdded(a) if a.window == 2 => a.positioner,
+        _ => None,
+    });
+    assert_eq!(announced, Some(rules(5.0)), "a late viewer gets the latest rules");
+    // A window made without rules can't be given some: the app's error.
+    let out = s.handle(Event::FromApp(APP, AppMessage::SetPositioner { window: 1, positioner: rules(1.0) }));
+    assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "{out:?}");
+}

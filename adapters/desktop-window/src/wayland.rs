@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 
 use pw_proto::{
-    common::{CursorKind, InputEvent, Rect},
+    common::{CursorKind, InputEvent, Positioner, Rect},
     vp::WindowId,
 };
 use pw_viewer_sdk::UiEvent;
@@ -154,6 +154,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         pointer_focus: None,
         enter_serial: 0,
         input_serial: 0,
+        reposition_token: 0,
         screen_reader: false,
         exit: false,
     };
@@ -307,6 +308,8 @@ pub struct State {
     /// (for a menu's grab).
     enter_serial: u32,
     input_serial: u32,
+    /// The last xdg_popup.reposition token used.
+    reposition_token: u32,
     screen_reader: bool,
     exit: bool,
 }
@@ -333,6 +336,7 @@ impl State {
                     self.apply_cursor(id);
                 }
             }
+            Command::Reposition(id, rules) => self.reposition(id, rules),
             Command::Remove(id) => self.remove(id),
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
@@ -406,7 +410,7 @@ impl State {
         let mut accesskit = None;
         let shell = match self.natives.get(&new.parent).filter(|_| new.is_popup()) {
             Some(parent) => {
-                let Some(positioner) = self.positioner(&new) else { return };
+                let Some(positioner) = new.positioner.as_ref().and_then(|p| self.positioner(p)) else { return };
                 let popup = match Popup::from_surface(Some(parent.xdg_surface()), &positioner, &self.qh, surface, &self.xdg) {
                     Ok(p) => p,
                     Err(e) => return tracing::error!(error = %e, "making a popup"),
@@ -466,9 +470,8 @@ impl State {
     }
 
     /// xdg-positioner's rules from AP's (the same rules, as integers).
-    fn positioner(&self, new: &NewNative) -> Option<XdgPositioner> {
+    fn positioner(&self, p: &Positioner) -> Option<XdgPositioner> {
         use xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
-        let p = new.positioner.as_ref()?;
         let positioner = match XdgPositioner::new(&self.xdg) {
             Ok(p) => p,
             Err(e) => {
@@ -496,6 +499,22 @@ impl State {
         positioner.set_offset(px(p.offset_x), px(p.offset_y));
         positioner.set_constraint_adjustment(ConstraintAdjustment::from_bits_truncate(p.adjust & 0x3f));
         Some(positioner)
+    }
+
+    /// A popup's new rules: the desktop places it again (xdg_popup.reposition,
+    /// xdg-shell 3) and its configure says where, as for a new popup.
+    fn reposition(&mut self, id: WindowId, rules: Positioner) {
+        if let Some(p) = self.pending.iter_mut().find(|p| p.new.id == id) {
+            p.new.positioner = Some(rules);
+            return;
+        }
+        let Some(Shell::Popup(popup)) = self.natives.get(&id).map(|n| &n.shell) else { return };
+        if popup.xdg_popup().version() < 3 {
+            return tracing::debug!(window = id, "the desktop's xdg-shell can't move a popup (before version 3)");
+        }
+        let Some(positioner) = self.positioner(&rules) else { return };
+        self.reposition_token = self.reposition_token.wrapping_add(1);
+        popup.reposition(&positioner, self.reposition_token);
     }
 
     /// Makes the popups that were waiting for `parent` to be mapped.

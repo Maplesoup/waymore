@@ -209,6 +209,11 @@ pub enum HostMessage {
         window: WindowId,
         cursor: common::Cursor,
     },
+    /// A popup's new placement rules.
+    WindowPositioner {
+        window: WindowId,
+        positioner: Positioner,
+    },
 }
 
 /// A window announced to a viewer (see `schema/vp.proto`).
@@ -795,6 +800,11 @@ impl Message for HostMessage {
                 records::cursor(&cursor)?;
                 HostMessage::WindowCursor { window: c.window, cursor }
             }
+            Msg::WindowPositioner(p) => {
+                let positioner = p.positioner.ok_or(DecodeError::Missing("positioner"))?;
+                records::positioner(&positioner)?;
+                HostMessage::WindowPositioner { window: p.window, positioner }
+            }
         })
     }
 
@@ -897,6 +907,9 @@ impl HostMessage {
             HostMessage::WindowAppId { window, app_id } => Msg::WindowAppId(w::WindowAppId { window: *window, app_id: app_id.clone() }),
             HostMessage::WindowCursor { window, cursor } => {
                 Msg::WindowCursor(w::WindowCursor { window: *window, cursor: Some(cursor.clone()) })
+            }
+            HostMessage::WindowPositioner { window, positioner } => {
+                Msg::WindowPositioner(w::WindowPositioner { window: *window, positioner: Some(*positioner) })
             }
         };
         w::HostMessage { msg: Some(msg) }

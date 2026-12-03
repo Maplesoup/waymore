@@ -403,6 +403,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = id_of(self, window)?;
                 self.set_cursor(id, cursor, out);
             }
+            ap::AppMessage::SetPositioner { window, positioner } => {
+                let id = id_of(self, window)?;
+                if self.windows.get(id).is_some_and(|w| w.positioner.is_none()) {
+                    return Err(format!("window {window} isn't a popup: it has no positioner to change"));
+                }
+                self.windows.update(app, window, |w| w.positioner = Some(positioner)).map_err(|e| e.to_string())?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::WindowPositioner { window: id, positioner });
+            }
             other => unreachable!("handled in on_app: {other:?}"),
         }
         Ok(())

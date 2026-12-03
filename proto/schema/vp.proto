@@ -320,6 +320,7 @@ message HostMessage {
     A11yAnnouncement a11y_announcement = 26;
     WindowAppId window_app_id = 27;
     WindowCursor window_cursor = 28;
+    WindowPositioner window_positioner = 29;
   }
 }
 
@@ -579,6 +580,13 @@ message WindowAppId {
 message WindowCursor {
   uint64 window = 1;
   common.v0.Cursor cursor = 2;
+}
+
+// A popup's placement rules changed (draft 10): place it again and say where
+// (PopupPlaced). WindowAdded carries the latest for a viewer attaching later.
+message WindowPositioner {
+  uint64 window = 1;
+  common.v0.Positioner positioner = 2;
 }
 
 message WindowRemoved {

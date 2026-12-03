@@ -55,6 +55,7 @@ message AppMessage {
     A11yAnnounce a11y_announce = 26;
     SetAppId set_app_id = 27;
     SetCursor set_cursor = 28;
+    SetPositioner set_positioner = 29;
   }
 }
 
@@ -255,6 +256,15 @@ message SetAppId {
 message SetCursor {
   uint32 window = 1;
   common.v0.Cursor cursor = 2;
+}
+
+// A popup's placement rules changed (draft 10): its anchor moved (its parent
+// was resized or scrolled) or its size changed. Viewers place it again and
+// the driving viewer answers PopupConfigured. Only for windows made with a
+// positioner; hosts keep the latest, so viewers that attach later get it.
+message SetPositioner {
+  uint32 window = 1;
+  common.v0.Positioner positioner = 2;
 }
 
 

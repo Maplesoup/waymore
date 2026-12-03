@@ -331,6 +331,9 @@ pub enum Effect {
         window: WindowId,
         cursor: pw_proto::common::Cursor,
     },
+    /// A popup's placement rules changed ([`RemoteWindow::positioner`]):
+    /// place it again and answer with [`Viewer::popup_placed`].
+    Repositioned(WindowId),
 }
 
 /// The host broke the protocol; the connection can't continue.
@@ -426,6 +429,9 @@ pub trait Presenter {
     fn app_id_changed(&mut self, _window: &RemoteWindow) {}
     /// Show this cursor while the pointer is over the window, until the next.
     fn cursor(&mut self, _window: &RemoteWindow, _cursor: &pw_proto::common::Cursor) {}
+    /// A popup's placement rules changed ([`RemoteWindow::positioner`]):
+    /// place it again and answer through [`UiEvent::PopupPlaced`].
+    fn repositioned(&mut self, _window: &RemoteWindow) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -770,6 +776,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::WindowCursor { window, cursor } => {
                 if self.windows.contains_key(&window) {
                     out.push(Effect::Cursor { window, cursor });
+                }
+            }
+            HostMessage::WindowPositioner { window, positioner } => {
+                if let Some(w) = self.windows.get_mut(&window).filter(|w| w.positioner.is_some()) {
+                    w.positioner = Some(positioner);
+                    out.push(Effect::Repositioned(window));
                 }
             }
             HostMessage::A11yAnnouncement { window, text, assertive, system } => {
@@ -1495,6 +1507,23 @@ mod tests {
         v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
         assert!(v.handle(HostMessage::WindowCursor { window: 7, cursor: text }).unwrap().is_empty());
         assert!(v.handle(HostMessage::WindowAppId { window: 7, app_id: "x".into() }).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_popups_new_rules_replace_its_old_and_reach_the_presenter() {
+        use pw_proto::common::{Positioner, Rect};
+        let rules =
+            |x| Positioner { anchor: Some(Rect { x, y: 0.0, width: 1.0, height: 1.0 }), width: 5.0, height: 5.0, ..Default::default() };
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 1, width: 9, height: 9, ..Default::default() })).unwrap();
+        let popup = vp::AddedWindow { window: 2, width: 5, height: 5, parent: 1, positioner: Some(rules(1.0)), ..Default::default() };
+        v.handle(HostMessage::WindowAdded(popup)).unwrap();
+        let out = v.handle(HostMessage::WindowPositioner { window: 2, positioner: rules(3.0) }).unwrap();
+        assert_eq!((out, v.window(2).unwrap().positioner), (vec![Effect::Repositioned(2)], Some(rules(3.0))));
+        // Not for a window that wasn't a popup, nor one that's gone.
+        assert!(v.handle(HostMessage::WindowPositioner { window: 1, positioner: rules(3.0) }).unwrap().is_empty());
+        assert_eq!(v.window(1).unwrap().positioner, None);
+        assert!(v.handle(HostMessage::WindowPositioner { window: 9, positioner: rules(3.0) }).unwrap().is_empty());
     }
 
     #[test]

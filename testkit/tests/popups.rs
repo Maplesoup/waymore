@@ -1,16 +1,19 @@
 //! Popups and dialogs as windows of their own (Stage 2, coexisting). A GTK 4
-//! window opens a popover menu and a dialog by itself
-//! (`testkit/apps/popups.py`).
+//! window opens a popover menu and a dialog by itself, then widens the
+//! popover (`testkit/apps/popups.py`), which GTK does by giving it new
+//! placement rules (xdg_popup.reposition, AP's SetPositioner).
 //!
 //! - Through the bridge: a viewer core must see the popover as a popup of
 //!   the window, with its placement rules and its grab, and the dialog as a
-//!   dialog of it. Where the viewer puts the popup goes back to the app, and
+//!   dialog of it, and the popover's new rules. Where the viewer puts the
+//!   popup goes back to the app, and
 //!   dismissing it (a click outside, at a real viewer) closes it.
 //! - Through the reference viewer onto a Wayland desktop: a second bridge
 //!   stands in for the desktop (a real xdg-shell compositor), with its own
 //!   host and a viewer core watching it. The viewer must show the popover as
 //!   the desktop's own popup (xdg_popup, with a grab) and the dialog as a
-//!   child of its window (xdg_toplevel.set_parent), with the app's id; and
+//!   child of its window (xdg_toplevel.set_parent), with the app's id, and
+//!   move the popup on the desktop when its rules change; and
 //!   the desktop dismissing the popup must close it in the app.
 //!
 //! Needs the bridge and the viewer built (`cargo build -p pw-bridge-wayland
@@ -107,6 +110,8 @@ struct Seen {
     popup: Option<(WindowId, WindowId, bool)>,
     /// The dialog and its parent.
     dialog: Option<(WindowId, WindowId)>,
+    /// New placement rules for the popup arrived.
+    repositioned: bool,
     popup_closed: bool,
 }
 
@@ -142,6 +147,10 @@ async fn watch(
                         }
                     }
                     Effect::WindowRemoved(id) if seen.popup.is_some_and(|p| p.0 == id) => seen.popup_closed = true,
+                    Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
+                        println!("popups: popup {id} has new rules: {:?}", viewer.window(id).and_then(|w| w.positioner));
+                        seen.repositioned = true;
+                    }
                     _ => {}
                 }
             }
@@ -157,9 +166,9 @@ async fn watch(
     Ok(seen)
 }
 
-/// The popup's id once it has a picture.
+/// The popup's id once it has a picture and has been moved by its app.
 fn popup_shown(viewer: &Viewer, seen: &Seen) -> Option<WindowId> {
-    seen.popup.map(|p| p.0).filter(|&id| viewer.window(id).is_some_and(|w| w.picture.is_some()))
+    seen.popup.map(|p| p.0).filter(|&id| seen.repositioned && viewer.window(id).is_some_and(|w| w.picture.is_some()))
 }
 
 /// The popup and dialog belong to the window, the popup with its grab.
@@ -172,6 +181,9 @@ fn check_family(seen: &Seen) -> Result<(), String> {
     let (_, parent) = seen.dialog.ok_or("no dialog")?;
     if parent != toplevel {
         return Err(format!("the dialog's parent is {parent}, not the window {toplevel}"));
+    }
+    if !seen.repositioned {
+        return Err("the popup's new rules didn't arrive".into());
     }
     if !seen.popup_closed {
         return Err("dismissing the popup didn't close it".into());
