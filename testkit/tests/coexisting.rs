@@ -73,7 +73,19 @@ fn private_dir(name: &str) -> PathBuf {
 struct Running(Child);
 
 impl Drop for Running {
+    /// Asks it to stop (the bridge then removes Xwayland's lock and sockets),
+    /// and kills it if it hasn't within a second.
     fn drop(&mut self) {
+        if let Some(pid) = rustix::process::Pid::from_raw(self.0.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -524,4 +536,47 @@ fn a_whole_x11_screen_is_one_window_through_rootful_xwayland() {
         Ok(_) => Ok(()),
     };
     finish(outcome, &dir, &["bridge-app.log", "app.log"]);
+}
+
+#[test]
+fn x11_apps_get_windows_of_their_own() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwr");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    // The bridge runs it with DISPLAY at its own Xwayland; GTK's X11 backend makes it an X11 app.
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--wayland-socket", "r-0", "--"]);
+    cmd.arg("python3").arg(root().join("testkit/apps/gpu.py"));
+    cmd.envs([
+        ("GTK_THEME", "Adwaita"),
+        ("GSETTINGS_BACKEND", "memory"),
+        ("GDK_BACKEND", "x11"),
+        ("GSK_RENDERER", "cairo"),
+        ("RUST_LOG", "debug"),
+    ]);
+    cmd.env("XDG_RUNTIME_DIR", &dir);
+    let _bridge = spawn(cmd, &dir.join("bridge-app.log"));
+    let mut middle = None;
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, seen, _| {
+        let Some(p) = seen.toplevel.and_then(|w| viewer.window(w)).and_then(|w| w.picture.as_ref()) else { return false };
+        let at = ((p.height / 2 * p.width + p.width / 2) * 4) as usize;
+        middle = p.pixels.get(at..at + 3).map(|px| [px[0], px[1], px[2]]);
+        middle == Some([90, 30, 200])
+    }));
+    let log = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default();
+    let display = std::fs::read_to_string(dir.join("r-0.x11")).unwrap_or_default();
+    let outcome = match outcome {
+        Err(e) => Err(e),
+        Ok(_) if !log.contains("X11 window") => Err("no X11 window reached the bridge".into()),
+        Ok(_) if middle != Some([90, 30, 200]) => Err(format!("the window's middle is {middle:?} (BGR), not the app's colour")),
+        Ok(_) if !display.starts_with(':') => Err(format!("no X11 display beside the Wayland socket: {display:?}")),
+        Ok(_) => Ok(()),
+    };
+    finish(outcome, &dir, &["bridge-app.log"]);
 }

@@ -13,6 +13,7 @@ mod clipboard;
 mod cursor;
 mod gpu;
 mod text_input;
+mod x11;
 
 use std::path::PathBuf;
 
@@ -42,6 +43,9 @@ struct Args {
     repeat_delay: i32,
     #[arg(long, default_value_t = 25)]
     repeat_rate: i32,
+    /// Run X11 apps too (rootless Xwayland on a free display).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    x11: String,
     /// A command to launch inside the bridge, e.g. `-- foot`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -61,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         kb_options: args.kb_options.filter(|o| !o.is_empty()),
         repeat_delay: args.repeat_delay,
         repeat_rate: args.repeat_rate,
+        x11: args.x11 == "on",
     };
     bridge::run(options, args.command)
 }

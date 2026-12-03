@@ -114,6 +114,11 @@ use crate::{
     a11y,
     capture::{self, Crop, Layout, Rect},
     clipboard, cursor,
+    x11::{Focus, root_rect},
+};
+use smithay::{
+    wayland::xwayland_shell::XWaylandShellState,
+    xwayland::{X11Surface, X11Wm, xwm::WmWindowType},
 };
 
 /// Cursor surfaces' pictures kept (most apps use a handful).
@@ -141,6 +146,8 @@ pub struct Options {
     /// Key repeat: delay (ms) and rate (per second). Apps repeat keys themselves.
     pub repeat_delay: i32,
     pub repeat_rate: i32,
+    /// Run X11 apps too (rootless Xwayland).
+    pub x11: bool,
 }
 
 /// A surface's latest buffer: where its picture is.
@@ -161,15 +168,22 @@ enum Place {
 }
 
 /// What a window is on the Wayland side.
-enum Shell {
+pub(crate) enum Shell {
     Toplevel(ToplevelSurface),
     Popup(PopupSurface),
+    /// An X11 window (managed, or override-redirect: a menu), and the
+    /// wl_surface Xwayland draws it on.
+    X11(X11Surface, WlSurface),
 }
 
-struct Window {
-    shell: Shell,
-    /// Its Wayland client: the app it belongs to.
-    client: ClientId,
+/// The app a window belongs to: its Wayland client, and for X11 windows
+/// (all on Xwayland's one connection) the X client's process (else 0).
+pub(crate) type AppKey = (ClientId, u32);
+
+pub(crate) struct Window {
+    pub(crate) shell: Shell,
+    /// The app it belongs to.
+    client: AppKey,
     /// The AP window (numbered by its app's connection), once the surface
     /// has shown a buffer, and the bridge's own handle for it (what the
     /// accessibility reader names it by).
@@ -189,7 +203,7 @@ struct Window {
 }
 
 impl Window {
-    fn new(shell: Shell, client: ClientId, ratio: f64) -> Window {
+    fn new(shell: Shell, client: AppKey, ratio: f64) -> Window {
         Window { shell, client, ap: None, handle: 0, parent: None, grab: false, origin: (0, 0), ratio, shown: None, sent: None }
     }
 
@@ -197,13 +211,14 @@ impl Window {
         match &self.shell {
             Shell::Toplevel(t) => t.wl_surface(),
             Shell::Popup(p) => p.wl_surface(),
+            Shell::X11(_, s) => s,
         }
     }
 
     fn toplevel(&self) -> Option<&ToplevelSurface> {
         match &self.shell {
             Shell::Toplevel(t) => Some(t),
-            Shell::Popup(_) => None,
+            Shell::Popup(_) | Shell::X11(..) => None,
         }
     }
 }
@@ -225,7 +240,7 @@ struct App {
 enum From {
     /// The bridge's own (the clipboard).
     Bridge,
-    App(ClientId),
+    App(AppKey),
 }
 
 /// A client buffer shared with the host.
@@ -241,22 +256,27 @@ struct Shared {
 
 pub struct Bridge {
     start: Instant,
-    display_handle: DisplayHandle,
-    handle: LoopHandle<'static, Bridge>,
+    pub(crate) display_handle: DisplayHandle,
+    pub(crate) handle: LoopHandle<'static, Bridge>,
     signal: LoopSignal,
     /// The bridge's own connection (the seat's selections), and each
     /// client's (Bound: one per connected client with a window).
     main: Connection,
-    apps: HashMap<ClientId, App>,
+    apps: HashMap<AppKey, App>,
     /// Where the host listens, and where its events go, for new apps.
     socket: PathBuf,
     host_events: smithay::reexports::calloop::channel::Sender<(From, ApEvent)>,
     last_handle: u32,
-    /// Toplevels and popups, in the order they were made.
-    windows: Vec<Window>,
+    /// Toplevels, popups and X11 windows, in the order they were made.
+    pub(crate) windows: Vec<Window>,
+    /// The X11 window manager, once Xwayland runs, and Xwayland's shell.
+    pub(crate) xwm: Option<X11Wm>,
+    /// Its display, whose lock and sockets are removed on the way out.
+    pub(crate) x11_display: Option<u32>,
+    pub(crate) xwayland_shell_state: XWaylandShellState,
     /// The window the pointer was last over (an app's cursor is for it), and
     /// the cursor surface it uses, if a picture.
-    pointer_window: Option<(ClientId, ApWindow)>,
+    pointer_window: Option<(AppKey, ApWindow)>,
     cursor_surface: Option<WlSurface>,
     /// Small surfaces' last pictures, which may become cursors (an app may
     /// draw one before naming it its cursor): oldest first.
@@ -376,11 +396,28 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     let (clients_gone, gone) = smithay::reexports::calloop::channel::channel::<ClientId>();
     handle
         .insert_source(gone, |event, _, bridge| {
-            if let ChannelEvent::Msg(client) = event
-                && bridge.apps.remove(&client).is_some()
-            {
-                info!(?client, "a client left: its app's connection closed");
+            if let ChannelEvent::Msg(client) = event {
+                let before = bridge.apps.len();
+                bridge.apps.retain(|key, _| key.0 != client);
+                if bridge.apps.len() < before {
+                    info!(?client, "a client left: its apps' connections closed");
+                }
             }
+        })
+        .map_err(|e| e.error)?;
+
+    // SIGTERM and SIGINT end the loop like the host going away, so Xwayland's
+    // lock and sockets are removed on the way out (a self-pipe: blocking the
+    // signals instead would block them in every app launched from here).
+    let (stop_read, stop_write) = std::os::unix::net::UnixStream::pair()?;
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::low_level::pipe::register(signal, stop_write.try_clone()?)?;
+    }
+    handle
+        .insert_source(Generic::new(stop_read, Interest::READ, Mode::Level), |_, _, bridge| {
+            info!("asked to stop");
+            bridge.signal.stop();
+            Ok(PostAction::Remove)
         })
         .map_err(|e| e.error)?;
 
@@ -397,6 +434,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         .map_err(|e| e.error)?;
 
     let gpu = gpu::Gpu::offer(&dh, conn.gpu_formats());
+    let xwayland_shell_state = XWaylandShellState::new::<Bridge>(&dh);
     let mut bridge = Bridge {
         start: Instant::now(),
         compositor_state: CompositorState::new::<Bridge>(&dh),
@@ -417,6 +455,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         last_handle: 0,
         clients_gone,
         windows: Vec::new(),
+        xwm: None,
+        x11_display: None,
+        xwayland_shell_state,
         pointer_window: None,
         cursor_surface: None,
         cursor_pictures: VecDeque::new(),
@@ -431,17 +472,47 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     };
 
     info!(host = %socket.display(), wayland = ?socket_name, "bridge ready: run Wayland apps with WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
-    launch(&command, &socket_name);
+    // X11 apps' display, written beside the Wayland socket for hostrun.
+    let display_file = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join(format!("{}.x11", socket_name.to_string_lossy())));
+    if options.x11 {
+        let file = display_file.clone();
+        bridge.start_x11(move |_, display| {
+            if let (Some(display), Some(file)) = (display, &file)
+                && let Err(e) = std::fs::write(file, format!(":{display}\n"))
+            {
+                warn!(error = %e, "writing the X11 display beside the Wayland socket");
+            }
+            launch(&command, &socket_name, display);
+        });
+    } else {
+        launch(&command, &socket_name, None);
+    }
     event_loop.run(None, &mut bridge, |bridge| {
         let _ = bridge.display_handle.flush_clients();
     })?;
+    if let Some(file) = display_file {
+        let _ = std::fs::remove_file(file);
+    }
+    // Smithay removes these when its Xwayland source is dropped, but the event
+    // loop's sources aren't dropped before the process ends.
+    if let Some(display) = bridge.x11_display {
+        let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display}"));
+        let _ = std::fs::remove_file(format!("/tmp/.X{display}-lock"));
+    }
     info!("the host went away");
     Ok(())
 }
 
-fn launch(command: &[String], socket_name: &OsString) {
+/// Runs the command on the bridge's display, and its X11 display if it has one.
+fn launch(command: &[String], socket_name: &OsString, x11: Option<u32>) {
     if let Some((program, args)) = command.split_first() {
-        match std::process::Command::new(program).args(args).env("WAYLAND_DISPLAY", socket_name).env_remove("DISPLAY").spawn() {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).env("WAYLAND_DISPLAY", socket_name);
+        match x11 {
+            Some(display) => cmd.env("DISPLAY", format!(":{display}")),
+            None => cmd.env_remove("DISPLAY"),
+        };
+        match cmd.spawn() {
             Ok(child) => info!(pid = child.id(), %program, "launched"),
             Err(e) => warn!(%program, "launch failed: {e}"),
         }
@@ -502,11 +573,11 @@ impl Bridge {
     }
 
     /// A shown window's client and AP window.
-    fn shown(&self, surface: &WlSurface) -> Option<(ClientId, ApWindow)> {
+    fn shown(&self, surface: &WlSurface) -> Option<(AppKey, ApWindow)> {
         self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap)))
     }
 
-    fn by_ap(&self, client: &ClientId, ap: ApWindow) -> Option<&Window> {
+    fn by_ap(&self, client: &AppKey, ap: ApWindow) -> Option<&Window> {
         self.windows.iter().find(|w| w.ap == Some(ap) && w.client == *client)
     }
 
@@ -516,16 +587,16 @@ impl Bridge {
 
     /// The client's app, connecting it to the host first if it's new: named
     /// by `app_id`, else by its process's name.
-    fn ensure_app(&mut self, client: &ClientId, app_id: &str) -> bool {
+    fn ensure_app(&mut self, client: &AppKey, app_id: &str) -> bool {
         if self.apps.contains_key(client) {
             return true;
         }
         let name = if app_id.is_empty() || app_id.len() > pw_proto::records::MAX_NAME {
-            self.display_handle
-                .backend_handle()
-                .get_client_credentials(client.clone())
-                .ok()
-                .and_then(|c| std::fs::read_to_string(format!("/proc/{}/comm", c.pid)).ok())
+            let pid = match client.1 {
+                0 => self.display_handle.backend_handle().get_client_credentials(client.0.clone()).ok().map(|c| c.pid as u32),
+                pid => Some(pid),
+            };
+            pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
                 .map(|n| n.trim().to_string())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "wayland-client".into())
@@ -552,16 +623,69 @@ impl Bridge {
 
     /// The host closed a client's app, or refused what it sent: the client is
     /// disconnected (its windows are gone from the session).
-    fn app_failed(&mut self, client: &ClientId, e: impl std::fmt::Display) {
+    fn app_failed(&mut self, client: &AppKey, e: impl std::fmt::Display) {
         warn!(?client, error = %e, "lost the client's app at the host; disconnecting the client");
         self.apps.remove(client);
+        if client.1 != 0 {
+            // An X11 app: close its windows (Xwayland, which every X11 app shares, stays).
+            for w in &self.windows {
+                if let Shell::X11(x, _) = &w.shell
+                    && w.client == *client
+                {
+                    let _ = x.close();
+                }
+            }
+            return;
+        }
         let error = smithay::reexports::wayland_server::backend::protocol::ProtocolError {
             code: 0,
             object_id: 1,
             object_interface: "wl_display".into(),
             message: format!("the session host closed this app: {e}"),
         };
-        self.display_handle.backend_handle().kill_client(client.clone(), DisconnectReason::ProtocolError(error));
+        self.display_handle.backend_handle().kill_client(client.0.clone(), DisconnectReason::ProtocolError(error));
+    }
+
+    /// An X11 window tied to its wl_surface: a window here (once). Its app is
+    /// its X client's process (`_NET_WM_PID`; without one, an app of its own).
+    pub(crate) fn x11_associated(&mut self, window: X11Surface, surface: WlSurface) {
+        if self.windows.iter().any(|w| matches!(&w.shell, Shell::X11(x, _) if *x == window)) {
+            return;
+        }
+        let Some(client) = surface.client().map(|c| c.id()) else { return };
+        let process = window.pid().filter(|p| *p != 0).unwrap_or(u32::MAX);
+        debug!(title = %window.title(), class = %window.class(), process, menu = window.is_override_redirect(), "X11 window");
+        self.windows.push(Window::new(Shell::X11(window, surface), (client, process), 1.0));
+    }
+
+    /// An X11 window went (unmapped or destroyed); its app closes with its last window.
+    pub(crate) fn x11_gone(&mut self, window: &X11Surface) {
+        let Some(i) = self.windows.iter().position(|w| matches!(&w.shell, Shell::X11(x, _) if x == window)) else { return };
+        let key = self.windows[i].client.clone();
+        self.window_gone(i);
+        if !self.windows.iter().any(|w| w.client == key) && self.apps.remove(&key).is_some() {
+            info!(process = key.1, "an X11 app's last window went: its connection closed");
+        }
+    }
+
+    /// Whether the X11 window is shown at the host (the viewer sizes it).
+    pub(crate) fn x11_shown(&self, window: &X11Surface) -> bool {
+        self.windows.iter().any(|w| w.ap.is_some() && matches!(&w.shell, Shell::X11(x, _) if x == window))
+    }
+
+    pub(crate) fn x11_title_changed(&mut self, window: &X11Surface) {
+        let Some((client, ap)) = self
+            .windows
+            .iter()
+            .find(|w| matches!(&w.shell, Shell::X11(x, _) if x == window))
+            .and_then(|w| w.ap.map(|ap| (w.client.clone(), ap)))
+        else {
+            return;
+        };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.set_title(ap, &window.title()) {
+            self.app_failed(&client, e);
+        }
     }
 
     /// The accessibility reader's update or announcement, sent by the window's app.
@@ -585,6 +709,7 @@ impl Bridge {
         let root = match &self.windows[index].shell {
             Shell::Toplevel(t) => return Self::app_id(t),
             Shell::Popup(p) => smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(p.clone())).ok(),
+            Shell::X11(x, _) => return x.class(),
         };
         root.and_then(|r| self.windows.iter().find(|w| *w.surface() == r)).and_then(Window::toplevel).map(Self::app_id).unwrap_or_default()
     }
@@ -629,12 +754,16 @@ impl Bridge {
         };
         match event {
             // Popups are sized by their positioner (PopupConfigured), not configured.
-            ApEvent::Configure { window, width, height, .. } => {
-                if let Some(t) = self.by_ap(&client, window).and_then(Window::toplevel) {
+            ApEvent::Configure { window, width, height, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
+                Some(Shell::Toplevel(t)) => {
                     t.with_pending_state(|s| s.size = Some((width as i32, height as i32).into()));
                     t.send_pending_configure();
                 }
-            }
+                Some(Shell::X11(x, _)) if !x.is_override_redirect() => {
+                    let _ = x.configure(root_rect(width as i32, height as i32));
+                }
+                _ => {}
+            },
             ApEvent::PopupConfigured { window, geometry } => {
                 let Some(Shell::Popup(popup)) = self.by_ap(&client, window).map(|w| &w.shell) else { return };
                 let rect = popup_rect(&geometry);
@@ -674,6 +803,9 @@ impl Bridge {
             ApEvent::CloseRequested { window } => match self.by_ap(&client, window).map(|w| &w.shell) {
                 Some(Shell::Toplevel(t)) => t.send_close(),
                 Some(Shell::Popup(p)) => p.send_popup_done(),
+                Some(Shell::X11(x, _)) => {
+                    let _ = x.close();
+                }
                 None => {}
             },
             ApEvent::CommitCopied { window } => {
@@ -741,16 +873,24 @@ impl Bridge {
     fn focus(&mut self, surface: &WlSurface, serial: Serial) {
         let Some(i) = self.window_index(surface) else { return };
         let (target, root) = match &self.windows[i].shell {
-            Shell::Toplevel(t) => (t.wl_surface().clone(), t.wl_surface().clone()),
+            Shell::Toplevel(t) => (Focus::Wayland(t.wl_surface().clone()), t.wl_surface().clone()),
             Shell::Popup(p) => {
                 let root = smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(p.clone())).unwrap_or_else(|_| surface.clone());
-                (if self.windows[i].grab { surface.clone() } else { root.clone() }, root)
+                (Focus::Wayland(if self.windows[i].grab { surface.clone() } else { root.clone() }), root)
             }
+            // X11 menus take the keyboard with X's own grabs.
+            Shell::X11(x, _) if x.is_override_redirect() => return,
+            Shell::X11(x, s) => (Focus::X11(x.clone()), s.clone()),
         };
         let keyboard = self.seat.get_keyboard().expect("the seat has a keyboard");
         if keyboard.current_focus().as_ref() == Some(&target) {
             return;
         }
+        let x11 = match &target {
+            Focus::X11(x) => Some(x.clone()),
+            Focus::Wayland(_) => None,
+        };
+        self.x11_activate(x11.as_ref());
         keyboard.set_focus(self, Some(target), serial);
         for t in self.windows.iter().filter_map(Window::toplevel) {
             t.with_pending_state(|s| {
@@ -764,7 +904,7 @@ impl Bridge {
         }
     }
 
-    fn handle_input(&mut self, client: &ClientId, window: ApWindow, event: InputEvent) {
+    fn handle_input(&mut self, client: &AppKey, window: ApWindow, event: InputEvent) {
         let Some((surface, origin)) = self.by_ap(client, window).map(|w| (w.surface().clone(), w.origin)) else { return };
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
@@ -899,6 +1039,51 @@ impl Bridge {
                     ..Default::default()
                 }
             }
+            // A menu or tooltip: a popup of its app's latest window, at its point
+            // on the root (where that window's origin is).
+            Shell::X11(x, _) if x.is_override_redirect() => {
+                let parent = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.client == client && w.ap.is_some() && matches!(&w.shell, Shell::X11(p, _) if !p.is_override_redirect()))
+                    .and_then(|w| w.ap)?;
+                let at = x.geometry().loc;
+                let tooltip = matches!(x.window_type(), Some(WmWindowType::Tooltip));
+                NewWindow {
+                    width: lw,
+                    height: lh,
+                    role: if tooltip { WindowRole::Tooltip } else { WindowRole::Popup },
+                    parent,
+                    positioner: Some(Positioner {
+                        anchor: Some(LogicalRect { x: f64::from(at.x), y: f64::from(at.y), width: 1.0, height: 1.0 }),
+                        anchor_edge: 1 | 4,
+                        gravity: 2 | 8,
+                        adjust: 1 | 2,
+                        width: f64::from(lw),
+                        height: f64::from(lh),
+                        ..Default::default()
+                    }),
+                    app_id: x.class(),
+                    ..Default::default()
+                }
+            }
+            Shell::X11(x, _) => {
+                let parent = x
+                    .is_transient_for()
+                    .and_then(|id| self.windows.iter().find(|w| matches!(&w.shell, Shell::X11(p, _) if p.window_id() == id)))
+                    .filter(|w| w.client == client)
+                    .and_then(|w| w.ap);
+                NewWindow {
+                    title: x.title(),
+                    width: lw,
+                    height: lh,
+                    app_id: x.class(),
+                    role: if parent.is_some() { WindowRole::Dialog } else { WindowRole::Toplevel },
+                    parent: parent.unwrap_or(0),
+                    ..Default::default()
+                }
+            }
         };
         let (title, app_id, role, parent) = (new.title.clone(), new.app_id.clone(), new.role, new.parent);
         let created = self.apps.get_mut(&client)?.conn.create(new);
@@ -915,15 +1100,19 @@ impl Bridge {
         self.windows[index].ap = Some(ap);
         self.windows[index].handle = handle;
         self.windows[index].parent = (parent != 0).then_some(parent);
-        // Find a toplevel's accessibility tree by the Wayland client's process.
-        if let Shell::Toplevel(t) = &self.windows[index].shell {
-            let pid = self
+        // Find a toplevel's accessibility tree by its process.
+        let pid = match &self.windows[index].shell {
+            Shell::Toplevel(t) => self
                 .display_handle
                 .get_client(t.wl_surface().id())
                 .ok()
                 .and_then(|c| c.get_credentials(&self.display_handle).ok())
-                .map(|c| c.pid);
-            if let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) {
+                .and_then(|c| u32::try_from(c.pid).ok()),
+            Shell::X11(x, _) if !x.is_override_redirect() => Some(client.1),
+            _ => None,
+        };
+        {
+            if let Some(pid) = pid {
                 let origin = self.windows[index].origin;
                 let _ = self.a11y.send(a11y::Request::Track { window: handle, pid, title, origin, size: (lw, lh) });
             }
@@ -974,7 +1163,7 @@ impl Bridge {
     /// Shares `buffer` with the host if it isn't yet, and marks it the latest
     /// on its surface. Returns where its pixels are, or None for buffers we
     /// can't share.
-    fn share(&mut self, client: &ClientId, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize))> {
+    fn share(&mut self, client: &AppKey, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize))> {
         if let Ok(dmabuf) = get_dmabuf(buffer) {
             let desc = self.gpu.describe(dmabuf)?;
             let size = (desc.width as usize, desc.height as usize);
@@ -1034,7 +1223,7 @@ impl Bridge {
     }
 
     /// A buffer stopped being the latest on its surface.
-    fn superseded(&mut self, client: &ClientId, id: BufferId) {
+    fn superseded(&mut self, client: &AppKey, id: BufferId) {
         if let Some(s) = self.apps.get_mut(client).and_then(|a| a.shared.get_mut(&id)) {
             s.latest = false;
         }
@@ -1042,7 +1231,7 @@ impl Bridge {
     }
 
     /// Releases a buffer to its client once nothing here or at the host needs it.
-    fn maybe_release(&mut self, client: &ClientId, id: BufferId) {
+    fn maybe_release(&mut self, client: &AppKey, id: BufferId) {
         let Some(s) = self.apps.get_mut(client).and_then(|a| a.shared.get_mut(&id)) else { return };
         if s.in_flight == 0 && !s.latest && !s.released {
             s.released = true;
@@ -1130,6 +1319,9 @@ impl CompositorHandler for Bridge {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(xwayland) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &xwayland.compositor_state;
+        }
         &client.get_data::<ClientState>().expect("every client has our state").compositor_state
     }
 
@@ -1248,8 +1440,13 @@ impl Bridge {
 
 impl BufferHandler for Bridge {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
-        let Some(client) = buffer.client().map(|c| c.id()) else { return };
-        let Some(app) = self.apps.get_mut(&client) else { return };
+        let Some(owner) = buffer.client().map(|c| c.id()) else { return };
+        // X11 apps share Xwayland's connection: the app is whichever shared it.
+        let Some(client) = self.apps.iter().find(|(k, a)| k.0 == owner && a.buffer_ids.contains_key(&buffer.id())).map(|(k, _)| k.clone())
+        else {
+            return;
+        };
+        let app = self.apps.get_mut(&client).expect("found");
         let Some(id) = app.buffer_ids.remove(&buffer.id()) else { return };
         app.shared.remove(&id);
         // The host forgets it after the commits already sent; its handle keeps the memory alive till then.
@@ -1302,7 +1499,7 @@ impl XdgShellHandler for Bridge {
                 s.states.set(edge);
             }
         });
-        let Some(client) = toplevel.wl_surface().client().map(|c| c.id()) else { return };
+        let Some(client) = toplevel.wl_surface().client().map(|c| (c.id(), 0)) else { return };
         self.windows.push(Window::new(Shell::Toplevel(toplevel), client, self.scale));
     }
 
@@ -1332,7 +1529,7 @@ impl XdgShellHandler for Bridge {
     /// viewer knows the screen; PopupConfigured).
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         surface.with_pending_state(|s| s.geometry = positioner.get_geometry());
-        let Some(client) = surface.wl_surface().client().map(|c| c.id()) else { return };
+        let Some(client) = surface.wl_surface().client().map(|c| (c.id(), 0)) else { return };
         self.windows.push(Window::new(Shell::Popup(surface), client, self.scale));
     }
 
@@ -1387,7 +1584,7 @@ impl XdgDecorationHandler for Bridge {
 }
 
 impl SeatHandler for Bridge {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = Focus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -1395,7 +1592,9 @@ impl SeatHandler for Bridge {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Focus>) {
+        let surface = focused.and_then(Focus::surface);
+        let focused = surface.as_ref();
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
@@ -1532,6 +1731,7 @@ delegate_output!(Bridge);
 delegate_viewporter!(Bridge);
 delegate_cursor_shape!(Bridge);
 delegate_fractional_scale!(Bridge);
+smithay::delegate_xwayland_shell!(Bridge);
 
 impl GlobalDispatch<ZwpTextInputManagerV3, ()> for Bridge {
     fn bind(_: &mut Bridge, _: &DisplayHandle, _: &Client, resource: New<ZwpTextInputManagerV3>, _: &(), init: &mut DataInit<'_, Bridge>) {

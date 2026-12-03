@@ -74,7 +74,7 @@ fn capture(bridge: &Path, command: &[String], env: &[(&str, &str)], dir: &Path) 
         viewers.local_addr
     });
     let mut cmd = Command::new(bridge);
-    cmd.arg("--socket").arg(&socket).arg("--").args(command).envs(env.iter().copied());
+    cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--"]).args(command).envs(env.iter().copied());
     let _bridge = Running(cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?);
     runtime.block_on(async {
         let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.ok()?;

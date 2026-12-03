@@ -73,7 +73,8 @@ fn main() -> Result<()> {
         wait_for(&host_socket, "the host")?;
     }
     let wayland = runtime.join(&args.wayland_socket);
-    if !answers(&wayland) {
+    let started_bridge = !answers(&wayland);
+    if started_bridge {
         let mut bridge: Vec<OsString> = vec!["--wayland-socket".into(), args.wayland_socket.clone().into()];
         if let Some(scale) = args.scale {
             bridge.extend(["--scale".into(), scale.to_string().into()]);
@@ -98,9 +99,31 @@ fn main() -> Result<()> {
         let error = Command::new(program).args(rest).env("DISPLAY", format!(":{display}")).env_remove("WAYLAND_DISPLAY").exec();
         bail!("running {}: {error}", program.to_string_lossy());
     }
-    // X11 apps would bypass the host: without DISPLAY they fail visibly instead.
-    let error = Command::new(program).args(rest).env("WAYLAND_DISPLAY", &args.wayland_socket).env_remove("DISPLAY").exec();
+    // X11 apps go to the bridge's Xwayland; without one they'd bypass the
+    // host, so without DISPLAY they fail visibly instead.
+    let mut app = Command::new(program);
+    app.args(rest).env("WAYLAND_DISPLAY", &args.wayland_socket);
+    match bridge_x11_display(&runtime.join(format!("{}.x11", args.wayland_socket)), started_bridge) {
+        Some(display) => app.env("DISPLAY", display),
+        None => app.env_remove("DISPLAY"),
+    };
+    let error = app.exec();
     bail!("running {}: {error}", program.to_string_lossy())
+}
+
+/// The bridge's X11 display (`:N`), which it writes beside its Wayland
+/// socket once its Xwayland is up (waiting a little for a bridge just started).
+fn bridge_x11_display(file: &Path, wait: bool) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        if let Some(display) = std::fs::read_to_string(file).ok().map(|d| d.trim().to_string()).filter(|d| d.starts_with(':')) {
+            return Some(display);
+        }
+        if !wait || start.elapsed() > Duration::from_secs(3) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Something accepts connections on this Unix socket.

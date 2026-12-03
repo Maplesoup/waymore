@@ -425,7 +425,9 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 
 **Sixth slice: X11 desktops as one window (2026-12-03).** Rootful Xwayland is an ordinary client of the bridge, so the rootful X11 desktop mode needed only `hostrun --x11-desktop -- startxfce4`: Xwayland on a free display, the command on it. Checked with a GTK app on its X11 backend.
 
-Details in `docs/design/coexisting.md`. Next, in order: rootless XWayland, nested-compositor CI.
+**Seventh slice: X11 apps as windows of their own (2026-12-03).** The bridge runs rootless Xwayland with Smithay's X11 window manager: managed X11 windows become toplevels (dialogs when transient), override-redirect menus become popups anchored where they put themselves, and each X11 process is an app of its own at the host. hostrun gives apps the bridge's `DISPLAY`. Checked with a GTK app on its X11 backend. Left: the X11 clipboard, cursors and scaling.
+
+Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 ## Stage 3 — Native app protocol
 

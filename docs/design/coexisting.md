@@ -151,10 +151,28 @@ Checked (`testkit/tests/coexisting.rs`): Xwayland rootful through the bridge, an
 
 Not checked here: a real desktop session (no Xfce, MATE or i3 on this machine), keyboard layouts inside the X screen, and its resizing when a viewer resizes the window (rootful Xwayland keeps its `-geometry`).
 
+## X11 apps as windows of their own (rootless Xwayland, 2026-12-03)
+
+The bridge now starts Xwayland itself, rootless, with Smithay's X11 window manager (`bridges/wayland/src/x11.rs`). X11 windows become windows at the host like Wayland toplevels and popups. `--x11 off` turns it off.
+
+- **The display.** Xwayland takes the first free display. The bridge passes it to the command it launches as `DISPLAY`, and writes it to `$XDG_RUNTIME_DIR/<wayland socket>.x11`. hostrun reads that file, so apps it runs get both `WAYLAND_DISPLAY` and `DISPLAY`, and X11-only apps reach the host instead of failing.
+- **Managed windows** are mapped at the root's origin and sized by the viewer (`Configure` becomes an X configure). A window transient for another becomes a dialog of it. Titles follow `WM_NAME`, app ids come from `WM_CLASS`, and closing goes through `WM_DELETE_WINDOW`.
+- **Override-redirect windows** (menus, tooltips) place themselves on the root. They become popups of their app's latest window, anchored at that point, and may slide to stay on the viewer's screen. Their input stays correct because events are relative to each surface.
+- **Apps.** Every X11 client shares Xwayland's one Wayland connection, so the bridge tells X11 apps apart by `_NET_WM_PID`. Each process is an app of its own at the host, and its connection closes with its last window. If the host closes an X11 app, the bridge closes that app's windows, not Xwayland.
+- **Focus.** The seat's keyboard focus is now a Wayland surface or an X11 window. Focusing an X11 window also sets X's input focus (Smithay's focus target), marks the window active, and raises it.
+- **Stopping cleanly.** SIGTERM and SIGINT now end the bridge's loop, and the bridge removes Xwayland's lock and sockets in `/tmp` on the way out. Smithay would do that when its Xwayland source is dropped, but the loop's sources aren't dropped before the process ends. The tests ask the bridge to stop before killing it.
+
+Checked (`testkit/tests/coexisting.rs`): a GTK app with its X11 backend, launched by the bridge, becomes a window of its own whose middle pixel is the app's colour; the X11 display is written beside the Wayland socket. All the other bridge tests pass with X11 on, and leave nothing in `/tmp/.X11-unix`.
+
+Not yet:
+- **The clipboard between X11 apps and the session.** Smithay's XWM has the hooks; until they're wired, X11 apps don't get the seat's selection.
+- **Cursors** set by X11 apps.
+- **Scaling.** X11 apps draw at 1×.
+- **Real menus.** Placement of override-redirect menus isn't tested: GTK 4's X11 popovers are separate windows, and no classic X11 toolkit app (xterm, Tk) is installed here.
+
 ## What's left for coexisting
 
 In order:
-1. **Rootless XWayland**, so X11-only apps get windows of their own (until then, `hostrun --x11-desktop`).
-2. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
-3. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
-4. **The clipboard under winit** (X11), and drag and drop on both sides.
+1. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+2. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+3. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.
