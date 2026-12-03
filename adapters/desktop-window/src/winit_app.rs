@@ -390,6 +390,8 @@ impl ApplicationHandler<Command> for App {
         match event {
             WindowEvent::RedrawRequested => Self::redraw(native, &self.fonts, &mut self.columns),
             WindowEvent::CloseRequested => self.send(UiEvent::Close { window: remote }),
+            // Minimized or covered (where the platform says): the host sends it no frames.
+            WindowEvent::Occluded(occluded) => self.send(UiEvent::WindowShown { window: remote, shown: !occluded }),
             // A popup's size is its positioner's (placed above).
             WindowEvent::Resized(size) if !popup => {
                 let (w, h) = ((f64::from(size.width) / scale).round() as u32, (f64::from(size.height) / scale).round() as u32);

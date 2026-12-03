@@ -192,6 +192,9 @@ struct Native {
     scale: f64,
     scale_known: bool,
     configured: bool,
+    /// The desktop said it can't be seen (xdg-shell's suspended: minimized,
+    /// another workspace, the screen locked): the host sends it no frames.
+    suspended: bool,
     /// Its first picture is committed: popups of it may be made.
     mapped: bool,
     /// A frame callback is outstanding: draw when it fires.
@@ -464,6 +467,7 @@ impl State {
                 scale: f64::from(scale),
                 scale_known: false,
                 configured: false,
+                suspended: false,
                 mapped: false,
                 waiting: false,
                 dirty: true,
@@ -822,6 +826,11 @@ impl WindowHandler for State {
         if size != n.size {
             n.size = size;
             let _ = self.ui.send(UiEvent::Resize { window: id, width: size.0, height: size.1 });
+        }
+        let suspended = configure.state.contains(smithay_client_toolkit::reexports::csd_frame::WindowState::SUSPENDED);
+        if suspended != n.suspended {
+            n.suspended = suspended;
+            let _ = self.ui.send(UiEvent::WindowShown { window: id, shown: !suspended });
         }
         n.configured = true;
         n.dirty = true;

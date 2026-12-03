@@ -59,3 +59,23 @@ Checked:
 - **Simulation property** (200 seeds, `testkit/tests/sim.rs`): two viewers press and release keys and buttons in any interleaving, over links that reorder and duplicate input, one of them leaving midway. Nothing is left held at the app.
 
 Still to do: per-viewer input seats (two people typing into different windows at once, each with their own focus and keyboard state, which needs seats in the bridge), and desktop mode's mirrored layout with scaling (the layout record and its single authority exist; the reference viewer's desktop mode doesn't).
+
+## Attachment states: live, throttled, detached (VP draft 13, 2026-12-03)
+
+- **Detached** (no viewer): the host encodes nothing. No viewer takes an app's commits, so its apps get no frame callbacks and stop drawing, as under a compositor whose output is off. Measured with an animating GTK 4 window through the bridge (release builds, CPU over 10 s):
+
+  | | host | bridge | app |
+  | --- | --- | --- | --- |
+  | detached | 0 | 0 | 0 |
+  | attached (the probe viewer) | 7.39 s (74% of a core: a whole 1280×800 window changing every frame, lossless) | 0.28 s | 2.54 s |
+  | detached again | 0 | 0 | 0 |
+
+- **Throttled** (some or all of a viewer's windows can't be seen): `WindowShown` (VP draft 13) says the viewer can't show a window now (minimized, on another workspace, the screen locked or off). The host sends that window no frames for that viewer and doesn't count its commits as taken by it, so an app none of whose windows any viewer shows goes idle the same way. Window 0 means every window, including ones added later: the whole viewer hidden. Shown again, the window gets its latest picture at once. The SDK keeps what it said and tells a new connection again after a reattach. The reference viewer reports xdg-shell's `suspended` state on Wayland and winit's `Occluded` elsewhere.
+- **Live**: everything else, as before.
+
+Checked:
+- **Session tests:** detached means nothing encoded and no frame callbacks, and the latest picture on attaching. A hidden window gets no frames or frame callbacks, then the latest picture when shown. A throttled viewer gets nothing, even for windows added while it was throttled.
+- **SDK test:** what the viewer said is told again on reattaching, and forgotten when a window goes.
+- **Conformance case** for hidden windows.
+
+Not checked here: a real desktop sending `suspended` (Hyprland on another workspace) to the reference viewer, since that would mean driving your desktop.

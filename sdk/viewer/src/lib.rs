@@ -396,6 +396,12 @@ pub enum UiEvent {
         window: WindowId,
         geometry: Rect,
     },
+    /// The platform can (or can't) show the window now: minimized, on
+    /// another workspace, the screen locked (0: every window).
+    WindowShown {
+        window: WindowId,
+        shown: bool,
+    },
     /// The platform engaged or released a window's pointer constraint.
     ConstraintChanged {
         window: WindowId,
@@ -547,6 +553,11 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     screen_reader: bool,
     /// Whether this viewer asked to play audio even when not driving.
     audio_always: bool,
+    /// Bound: one per window: within `limits.windows` (removed with the window).
+    /// Windows the platform can't show now (draft 13), and whether it can
+    /// show none (the whole viewer hidden): told to the host again on reattaching.
+    hidden: std::collections::BTreeSet<WindowId>,
+    all_hidden: bool,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
@@ -658,6 +669,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             listening: false,
             screen_reader: false,
             audio_always: false,
+            hidden: Default::default(),
+            all_hidden: false,
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
@@ -687,7 +700,33 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         if self.audio_always {
             out.push(ViewerMessage::AudioPreference { always: true });
         }
+        if self.all_hidden {
+            out.push(ViewerMessage::WindowShown { window: 0, shown: false });
+        }
+        out.extend(self.hidden.iter().map(|&window| ViewerMessage::WindowShown { window, shown: false }));
         out
+    }
+
+    /// Whether the platform can show a window now (minimized, another
+    /// workspace, the screen locked): the host sends a window it can't show no
+    /// frames (draft 13). Window 0: every window (the whole viewer).
+    pub fn window_shown(&mut self, window: WindowId, shown: bool) -> ViewerMessage {
+        match (window, shown) {
+            (0, shown) => {
+                self.all_hidden = !shown;
+                if shown {
+                    self.hidden.clear();
+                }
+            }
+            (w, true) => {
+                self.hidden.remove(&w);
+            }
+            (w, false) if self.windows.contains_key(&w) => {
+                self.hidden.insert(w);
+            }
+            _ => {}
+        }
+        ViewerMessage::WindowShown { window, shown }
     }
 
     /// The connection dropped and a new one is starting: forget the old
@@ -760,6 +799,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::WindowRemoved { window } => {
                 self.early.remove(&window);
                 self.video.remove(&window);
+                self.hidden.remove(&window);
                 if self.windows.remove(&window).is_some() {
                     out.push(Effect::WindowRemoved(window));
                 }
@@ -1354,6 +1394,21 @@ mod tests {
             pts_us: 0,
             update,
         })
+    }
+
+    #[test]
+    fn windows_it_cant_show_are_told_again_on_reattaching() {
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 10, height: 10, ..Default::default() })).unwrap();
+        assert_eq!(v.window_shown(7, false), ViewerMessage::WindowShown { window: 7, shown: false });
+        assert!(v.greeting("v").contains(&ViewerMessage::WindowShown { window: 7, shown: false }), "a new connection hears of it");
+        v.window_shown(0, false);
+        assert!(v.greeting("v").contains(&ViewerMessage::WindowShown { window: 0, shown: false }));
+        v.window_shown(0, true);
+        assert!(!v.greeting("v").iter().any(|m| matches!(m, ViewerMessage::WindowShown { .. })), "all shown again");
+        v.window_shown(7, false);
+        v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
+        assert!(!v.greeting("v").iter().any(|m| matches!(m, ViewerMessage::WindowShown { .. })), "a window gone is forgotten");
     }
 
     fn welcomed() -> Viewer<Uncompressed> {

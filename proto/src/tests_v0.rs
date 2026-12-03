@@ -374,3 +374,9 @@ fn draft_11_gpu_buffers() {
         ],
     });
 }
+
+#[test]
+fn draft_13_windows_a_viewer_cant_show() {
+    rt(vp::ViewerMessage::WindowShown { window: 4, shown: false });
+    rt(vp::ViewerMessage::WindowShown { window: 0, shown: true });
+}

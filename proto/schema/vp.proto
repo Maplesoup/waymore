@@ -46,7 +46,20 @@ message ViewerMessage {
     ClaimLayout claim_layout = 19;
     ControlRequest control = 20;
     A11yGeometry a11y_geometry = 21;
+    WindowShown window_shown = 22;
   }
+}
+
+// Whether the viewer can show a window now (draft 13). A window it can't
+// (minimized, on another workspace, the screen locked or off) gets no frames
+// from the host, and its commits aren't taken for this viewer, so an app
+// whose windows no viewer shows gets no frame callbacks and goes idle, as
+// under a compositor. Shown again, it gets the latest picture. Window 0:
+// every window, including ones added later (the whole viewer hidden: its
+// attachment throttled). Windows start shown.
+message WindowShown {
+  uint64 window = 1;
+  bool shown = 2;
 }
 
 // --- Menus, popups and pointer constraints (decisions 16, 26) ---

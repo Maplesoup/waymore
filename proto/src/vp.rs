@@ -86,6 +86,11 @@ pub enum ViewerMessage {
     /// The layout authority's new layout.
     SetLayout(LayoutRecord),
     ClaimLayout,
+    /// Whether it can show the window now (0: every window; draft 13).
+    WindowShown {
+        window: WindowId,
+        shown: bool,
+    },
     Control(ControlRequest),
     /// Per-character geometry wanted for these text runs (the geometry tier).
     A11yGeometry {
@@ -609,6 +614,7 @@ impl Message for ViewerMessage {
                 ViewerMessage::SetLayout(l)
             }
             Msg::ClaimLayout(_) => ViewerMessage::ClaimLayout,
+            Msg::WindowShown(w) => ViewerMessage::WindowShown { window: w.window, shown: w.shown },
             Msg::Control(c) => {
                 records::control(&c)?;
                 ViewerMessage::Control(c)
@@ -687,6 +693,7 @@ impl ViewerMessage {
             ViewerMessage::SetAccessibilitySettings(a) => Msg::SetAccessibilitySettings(*a),
             ViewerMessage::SetLayout(l) => Msg::SetLayout(l.clone()),
             ViewerMessage::ClaimLayout => Msg::ClaimLayout(w::ClaimLayout {}),
+            ViewerMessage::WindowShown { window, shown } => Msg::WindowShown(w::WindowShown { window: *window, shown: *shown }),
             ViewerMessage::Control(c) => Msg::Control(c.clone()),
             ViewerMessage::A11yGeometry { window, nodes } => Msg::A11yGeometry(w::A11yGeometry { window: *window, nodes: nodes.clone() }),
         };

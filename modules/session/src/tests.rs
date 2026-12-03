@@ -1246,3 +1246,63 @@ mod several_viewers {
         assert_eq!(app_inputs(&out).len(), MAX_HELD + 1, "at most MAX_HELD released, then the motion");
     }
 }
+
+mod attachment_states {
+    use super::*;
+
+    fn shown(s: &mut Session<Uncompressed>, window: u64, shown: bool) -> Vec<Effect> {
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::WindowShown { window, shown }))
+    }
+
+    #[test]
+    fn a_detached_session_encodes_nothing_and_its_apps_go_idle() {
+        let mut s = session();
+        app_with_window(&mut s);
+        for value in 1..=5 {
+            let out = s.handle(Event::FromApp(APP, full_commit(value, 0)));
+            assert!(frames(&out).is_empty() && frame_dones(&out) == 0, "no viewer: nothing encoded, no frame callback: {out:?}");
+        }
+        // A viewer attaching gets the latest picture, and the app its frame callback.
+        let out = attach(&mut s, VIEWER);
+        assert_eq!(frames(&out).len(), 1);
+        assert_eq!(frame_dones(&out), 1);
+    }
+
+    #[test]
+    fn a_window_the_viewer_cant_show_gets_no_frames_until_it_can() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        s.handle(Event::FromApp(APP, full_commit(1, 0)));
+        shown(&mut s, 1, false);
+        for value in 2..=4 {
+            let out = s.handle(Event::FromApp(APP, full_commit(value, 0)));
+            assert!(frames(&out).is_empty() && frame_dones(&out) == 0, "hidden: no frames, and the app idles: {out:?}");
+        }
+        let out = shown(&mut s, 1, true);
+        assert_eq!(frames(&out).len(), 1, "shown again: the latest picture at once");
+        assert_eq!(frame_dones(&out), 1);
+    }
+
+    #[test]
+    fn a_throttled_viewer_gets_nothing_even_for_new_windows() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        shown(&mut s, 0, false);
+        let out = s.handle(Event::FromApp(APP, full_commit(2, 0)));
+        assert!(frames(&out).is_empty(), "{out:?}");
+        s.handle(Event::FromApp(
+            APP,
+            AppMessage::CreateWindow(ap::NewWindow { window: 2, title: "Later".into(), width: 4, height: 4, ..Default::default() }),
+        ));
+        let mut commit = full_commit(3, 0);
+        if let AppMessage::Commit(c) = &mut commit {
+            c.window = 2;
+        }
+        let out = s.handle(Event::FromApp(APP, commit));
+        assert!(frames(&out).is_empty(), "a window added while throttled: {out:?}");
+        let out = shown(&mut s, 0, true);
+        assert_eq!(frames(&out).len(), 2, "both windows' latest pictures");
+    }
+}

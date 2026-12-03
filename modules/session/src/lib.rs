@@ -186,6 +186,11 @@ struct Viewer<E> {
     /// Bound: one per window (Limits::windows), removed with the window.
     /// The size it last gave each window: applied while it drives (the others scale).
     sizes: BTreeMap<WindowId, (u32, u32)>,
+    /// Bound: one per window (Limits::windows), removed with the window.
+    /// Windows it can't show now (draft 13): no frames for them until shown.
+    hidden: std::collections::BTreeSet<WindowId>,
+    /// It can't show any window (its attachment is throttled).
+    all_hidden: bool,
 }
 
 /// A key or button a viewer holds down.
@@ -622,6 +627,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         control: false,
                         held: Vec::new(),
                         sizes: BTreeMap::new(),
+                        hidden: Default::default(),
+                        all_hidden: false,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -820,6 +827,24 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.apply_size(window, width, height, out);
                 }
             }
+            vp::ViewerMessage::WindowShown { window: 0, shown } => {
+                state.all_hidden = !shown;
+                if shown {
+                    state.hidden.clear();
+                    self.pump(out);
+                }
+            }
+            vp::ViewerMessage::WindowShown { window, shown } => {
+                if self.windows.get(window).is_none() {
+                    return;
+                }
+                if shown {
+                    state.hidden.remove(&window);
+                    self.pump(out);
+                } else {
+                    state.hidden.insert(window);
+                }
+            }
             vp::ViewerMessage::CloseWindow { window } => {
                 if let Some(w) = self.windows.get(window) {
                     out.push(Effect::ToApp(w.app, ap::HostMessage::CloseRequested { window: w.local }));
@@ -988,6 +1013,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted && v.flow_open) {
             for (&id, vw) in state.windows.iter_mut() {
+                // A window it can't show gets nothing (and its commits aren't taken for it).
+                if state.all_hidden || state.hidden.contains(&id) {
+                    continue;
+                }
                 let Some(window) = windows.get(id) else { continue };
                 let Some(picture) = &window.picture else { continue };
                 if picture.commit <= vw.commit {
@@ -1144,6 +1173,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         for state in self.viewers.values_mut() {
             state.windows.remove(&id);
             state.sizes.remove(&id);
+            state.hidden.remove(&id);
             state.held.retain(|(w, _)| *w != id);
         }
         self.to_greeted_viewers(out, |_| vp::HostMessage::WindowRemoved { window: id });

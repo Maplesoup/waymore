@@ -435,6 +435,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: several viewers (2026-12-03).** The driving viewer sizes windows and the others scale, each viewer's sizes applying when it takes over; handing over releases at the app whatever the last driver held down. Checked by session tests and a simulation property (nothing sticks, 200 seeds). Details in `docs/design/session-semantics.md`.
 
+**Progress: attachment states (2026-12-03, VP draft 13).** Detached sessions encode nothing and their apps go idle (no frame callbacks): host, bridge and an animating app all at 0 CPU, against 74% of a core for the host while attached. A viewer can say it can't show some or all windows (`WindowShown`; the reference viewer reports xdg-shell's suspended state and winit's occlusion), and those get no frames until shown. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

@@ -352,6 +352,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
         Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
+        Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
         Case { name: "system windows: marked, and apps can't claim it", run: system_windows },
         Case { name: "an app or viewer going away", run: going_away },
     ]
@@ -557,6 +558,19 @@ fn gpu_buffers(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
     let out = h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 7, gpu: Some(gpu(5)) });
     check!(closed_app(&out, app), "a GPU buffer in a layout the host didn't offer accepted: {out:?}");
+    Ok(())
+}
+
+fn hidden_windows(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    h.viewer_msg(v, vp::ViewerMessage::WindowShown { window: w, shown: false });
+    let out = h.app_msg(app, commit(1, 21, 0));
+    check!(!to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "a frame for a hidden window: {out:?}");
+    check!(!to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::FrameDone { .. })), "its app was asked to draw again: {out:?}");
+    let out = h.viewer_msg(v, vp::ViewerMessage::WindowShown { window: 0, shown: true });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown again: the latest picture: {out:?}");
     Ok(())
 }
 
