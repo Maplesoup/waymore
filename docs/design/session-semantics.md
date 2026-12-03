@@ -109,7 +109,7 @@ Before this, anyone who could reach the host's port and had its certificate (whi
 - **Host keys aren't stable.** A per-run host certificate means a remote device must fetch the new one after a host restart. A stable host key, and showing its fingerprint while pairing, are left.
 - **Stolen devices.** No passphrase protects a device's key.
 - **Rate limits per address** for connection attempts.
-- **The C viewer SDK** doesn't present device certificates yet.
+- **The C viewer SDK** presents this device's certificate and the local proof from `pw_viewer_connect`, as the reference viewer does; `pw_viewer_connect_with_code` pairs from another machine. (Only compiled and unit-tested so far; no end-to-end C run against a host that checks devices.)
 
 ### Checked
 

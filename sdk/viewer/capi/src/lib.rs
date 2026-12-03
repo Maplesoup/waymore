@@ -200,7 +200,42 @@ pub extern "C" fn pw_viewer_last_error() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_viewer_connect(address: *const c_char, cert_path: *const c_char, name: *const c_char) -> *mut PwViewer {
     // SAFETY: as documented.
-    let (address, cert_path, name) = unsafe { (text(address), text(cert_path), text(name)) };
+    unsafe { pw_viewer_connect_with_code(address, cert_path, name, std::ptr::null()) }
+}
+
+/// As `pw_viewer_connect`, pairing this device first with `code` (from
+/// `hostctl pair` on a device that controls the session; NULL or empty:
+/// none), for a host on another machine.
+///
+/// Either way the viewer presents this device's own certificate (made on
+/// first use in `$XDG_CONFIG_HOME/post-wayland`) and, where the host runs on
+/// this machine as this user, its local proof, so a host that admits only
+/// paired devices lets it in.
+///
+/// # Safety
+/// As `pw_viewer_connect`; `code` is NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_connect_with_code(
+    address: *const c_char,
+    cert_path: *const c_char,
+    name: *const c_char,
+    code: *const c_char,
+) -> *mut PwViewer {
+    // SAFETY: as documented.
+    let (address, cert_path, name, code) = unsafe { (text(address), text(cert_path), text(name), text(code)) };
+    let code = code.unwrap_or_default().to_string();
+    let device = match pw_quic::device::default_device_dir().map(|d| pw_quic::device::DeviceCert::load_or_create(&d)) {
+        Some(Ok(device)) => device,
+        Some(Err(e)) => {
+            fail(format!("this device's certificate: {e}"));
+            return std::ptr::null_mut();
+        }
+        None => {
+            fail("no place for this device's certificate: set HOME");
+            return std::ptr::null_mut();
+        }
+    };
+    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
     let Some(addr) = address.and_then(|a| a.parse::<SocketAddr>().ok()) else {
         fail("not an address (host:port)");
         return std::ptr::null_mut();
@@ -224,7 +259,10 @@ pub unsafe extern "C" fn pw_viewer_connect(address: *const c_char, cert_path: *c
         let result = (|| -> Result<(), String> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
             runtime.block_on(async {
-                let client = Arc::new(pw_quic::client::Client::new(&cert, pw_fec_rs::ReedSolomon::default).map_err(|e| e.to_string())?);
+                let client = Arc::new(
+                    pw_quic::client::Client::with_device(&cert, Some(&device), pw_fec_rs::ReedSolomon::default)
+                        .map_err(|e| e.to_string())?,
+                );
                 let connect = move || {
                     let client = client.clone();
                     async move {
@@ -237,7 +275,8 @@ pub unsafe extern "C" fn pw_viewer_connect(address: *const c_char, cert_path: *c
                     }
                 };
                 let zstd = pw_codec_zstd::Zstd::new(1).map_err(|e| e.to_string())?;
-                let viewer = Viewer::with_video(zstd, pw_codec_ffmpeg::FfmpegH264::default());
+                let mut viewer = Viewer::with_video(zstd, pw_codec_ffmpeg::FfmpegH264::default());
+                viewer.set_credentials(proof, code);
                 pw_viewer_shell::run_reconnecting(viewer, &name, connect, ui_rx, Reporter(tx), NoSpeaker).await.map_err(|e| e.to_string())
             })
         })();

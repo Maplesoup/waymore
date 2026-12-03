@@ -75,6 +75,22 @@ const char *pw_viewer_last_error(void);
 // The strings are NUL-terminated.
 struct PwViewer *pw_viewer_connect(const char *address, const char *cert_path, const char *name);
 
+// As `pw_viewer_connect`, pairing this device first with `code` (from
+// `hostctl pair` on a device that controls the session; NULL or empty:
+// none), for a host on another machine.
+//
+// Either way the viewer presents this device's own certificate (made on
+// first use in `$XDG_CONFIG_HOME/post-wayland`) and, where the host runs on
+// this machine as this user, its local proof, so a host that admits only
+// paired devices lets it in.
+//
+// # Safety
+// As `pw_viewer_connect`; `code` is NULL or a NUL-terminated string.
+struct PwViewer *pw_viewer_connect_with_code(const char *address,
+                                             const char *cert_path,
+                                             const char *name,
+                                             const char *code);
+
 // Detaches and frees the viewer (its pictures with it).
 //
 // # Safety
