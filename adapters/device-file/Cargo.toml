@@ -1,6 +1,6 @@
 [package]
 name = "pw-device-file"
-description = "Adapter: paired devices kept in a file (pw_session::ports::DeviceStore)."
+description = "Adapter: the host state that outlives it, in files: paired devices and capability grants (pw_session::ports::HostStore)."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 pw-identity.workspace = true
+pw-permissions.workspace = true
 pw-session.workspace = true
 tracing.workspace = true
 

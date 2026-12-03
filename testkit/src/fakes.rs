@@ -68,12 +68,19 @@ impl ViewerPort for RecordingViewerPort {
     }
 }
 
-/// The device store port in memory: what was stored last.
+/// The host store port in memory: what was stored last.
 #[derive(Clone, Default)]
-pub struct MemoryDevices(pub std::sync::Arc<std::sync::Mutex<Vec<pw_session::Device>>>);
+pub struct MemoryStore {
+    pub devices: std::sync::Arc<std::sync::Mutex<Vec<pw_session::Device>>>,
+    pub grants: std::sync::Arc<std::sync::Mutex<Vec<(String, pw_session::Capability)>>>,
+}
 
-impl pw_session::ports::DeviceStore for MemoryDevices {
-    fn store(&mut self, devices: &[pw_session::Device]) {
-        *self.0.lock().unwrap() = devices.to_vec();
+impl pw_session::ports::HostStore for MemoryStore {
+    fn store_devices(&mut self, devices: &[pw_session::Device]) {
+        *self.devices.lock().unwrap() = devices.to_vec();
+    }
+
+    fn store_grants(&mut self, grants: &[(String, pw_session::Capability)]) {
+        *self.grants.lock().unwrap() = grants.to_vec();
     }
 }

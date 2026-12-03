@@ -122,3 +122,25 @@ Before this, anyone who could reach the host's port and had its certificate (whi
   - Revoking the phone ends its connection, and the spent code can't bring it back.
 - **The auth handshake is a fuzz target** (`handshake`): a session with an identity, a device key or none, and any bytes as the first message. Nothing may panic or be admitted without the proof or the code. It runs in CI's smoke test and under cargo-fuzz.
 - **Device store:** a contract test for the fake and the file adapter.
+
+## The capability broker (VP draft 15, 2026-12-03)
+
+Decision 8: capabilities are a fixed list per version, and grants are per app, remembered and revocable. Until now every request was refused.
+
+- **The broker** (`modules/permissions`, pure) keeps grants by app id, pending requests (at most 64; another drops the oldest) and an audit log (the last 256 decisions and uses).
+- **Requests.** A request for a capability the app's id was granted before is answered at once, and its use is logged. Any other request waits for a device that controls the session to decide, with no answer meanwhile (AP's `RequestCapability` now says so). The answer comes when it's decided, however long that takes. A grant or revocation also reaches apps of that id that are running.
+- **The control channel** (draft 15): `ListPermissions` (grants, pending requests with the app's reason, the log) and `SetPermission` (grant, or revoke and refuse). hostctl has them as `permissions`, `grant APP CAPABILITY` and `deny APP CAPABILITY`, with capabilities named `screen-capture`, `input-injection` and so on. Watching devices can't use them.
+- **Grants persist** in `$XDG_STATE_HOME/post-wayland/grants`. The device-store port became a host-store port for devices and grants, and its file adapter (`adapters/device-file`) keeps both.
+
+Not yet:
+- **A prompt on the driving viewer** (a host-made system window) instead of hostctl.
+- **The in-use indicator.**
+- **Anything that uses a granted capability.** The host has no screen capture, global shortcuts or microphone path yet. The broker is the gate they'll go through.
+- **App ids are what apps say they are** (AP's Hello; a bridged app's own app id). An app can claim another's id and inherit its grants. Stronger app identity (sandbox ids, executable paths) is for later stages; for now, grant only what's safe for anything that can claim the id.
+
+Checked:
+- **Broker unit tests:** waiting, granting, remembering across a restart, revoking and refusing, every limit, capability names.
+- **Session test:** a request waits, the grant reaches the app, and the grants are stored.
+- **Conformance case:** pending, granted, remembered, revoked.
+- **Contract test** for the host store, the fake and the file adapter.
+- **End to end with the real hostctl:** an app asks, `permissions` shows it waiting with its reason, `grant` answers it, and an unknown capability is refused.

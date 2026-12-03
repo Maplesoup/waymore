@@ -170,7 +170,21 @@ message ControlRequest {
     ListDevices list_devices = 13;
     // A device's short id (as listed), or a prefix of its key in hex.
     string revoke_device = 14;
+    // The capability broker (draft 15): grants, pending requests, the audit log.
+    ListPermissions list_permissions = 15;
+    SetPermission set_permission = 16;
   }
+}
+
+message ListPermissions {}
+
+// Grants a capability to an app (by app id), or with `granted` false
+// revokes it (or refuses a pending request). Apps connected with that app
+// id are told at once.
+message SetPermission {
+  string app_id = 1;
+  common.v0.Capability capability = 2;
+  bool granted = 3;
 }
 
 // A one-time code for pairing a new device, good for five minutes.
@@ -224,7 +238,26 @@ message ControlReply {
     uint32 color = 6;
     PairingCode pairing_code = 7;
     DeviceList devices = 8;
+    PermissionList permissions = 9;
   }
+}
+
+message PermissionList {
+  repeated AppCapability grants = 1;
+  repeated PendingCapability pending = 2;
+  // The broker's audit log, oldest first.
+  repeated string log = 3;
+}
+
+message AppCapability {
+  string app_id = 1;
+  common.v0.Capability capability = 2;
+}
+
+message PendingCapability {
+  string app_id = 1;
+  common.v0.Capability capability = 2;
+  string reason = 3;
 }
 
 message PairingCode {

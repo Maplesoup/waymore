@@ -36,8 +36,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// 11 GPU buffers (apps share GPU memory, read by the host on the GPU);
 /// draft 12 control-only viewers (hostctl); draft 13 windows a viewer
 /// can't show (throttled attachments); draft 14 device identity (pairing
-/// codes, the local proof, device control requests).
-pub const VERSION: u32 = 14;
+/// codes, the local proof, device control requests); draft 15 the
+/// capability broker on the control channel (grants, pending requests).
+pub const VERSION: u32 = 15;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

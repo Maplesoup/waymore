@@ -6,7 +6,7 @@ use pw_audio::AudioCodec;
 use pw_frame::{Compressor, VideoCodec};
 use pw_session::{
     Effect, Event, Session, SharedMemory,
-    ports::{AppPort, DeviceStore, EventSink, NoDeviceStore, ViewerPort},
+    ports::{AppPort, EventSink, HostStore, NoStore, ViewerPort},
 };
 use tokio::sync::mpsc;
 
@@ -37,10 +37,10 @@ where
     A: AppPort,
     V: ViewerPort,
 {
-    run_with_store(session, events, apps, viewers, NoDeviceStore).await
+    run_with_store(session, events, apps, viewers, NoStore).await
 }
 
-/// As [`run`], keeping paired devices in `store`.
+/// As [`run`], keeping paired devices and capability grants in `store`.
 pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
     mut session: Session<C, S, Au, Vc>,
     mut events: mpsc::UnboundedReceiver<Event>,
@@ -54,7 +54,7 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
     Vc: VideoCodec,
     A: AppPort,
     V: ViewerPort,
-    D: DeviceStore,
+    D: HostStore,
 {
     // The session's clock: microseconds since the shell started.
     let epoch = tokio::time::Instant::now();
@@ -90,7 +90,8 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
                     tracing::warn!(viewer = viewer.0, %reason, "closing viewer");
                     viewers.close(viewer, &reason);
                 }
-                Effect::StoreDevices(devices) => store.store(&devices),
+                Effect::StoreDevices(devices) => store.store_devices(&devices),
+                Effect::StoreGrants(grants) => store.store_grants(&grants),
             }
         }
     }

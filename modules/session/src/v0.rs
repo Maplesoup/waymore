@@ -376,10 +376,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = id_of(self, window)?;
                 self.to_greeted_viewers(out, |_| vp::HostMessage::DemandsAttention { window: id });
             }
-            // No permission prompt yet (the permissions module comes with
-            // Stage 2's identity): every request is refused, and says so.
-            ap::AppMessage::RequestCapability { capability, .. } => {
-                out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: false }));
+            // The broker: a remembered grant is answered at once; anything
+            // else waits for a controlling device to decide (SetPermission).
+            ap::AppMessage::RequestCapability { capability, reason } => {
+                let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
+                if self.permissions.ask(&app_id, capability, &reason, self.now) == pw_permissions::Asked::Granted {
+                    out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: true }));
+                }
             }
             ap::AppMessage::A11yAnnounce { window, text, assertive } => {
                 let id = id_of(self, window)?;
@@ -575,6 +578,36 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.close_viewer(id, "this device was unpaired".into(), out);
                 }
                 R::Ok(true)
+            }
+            Command::ListPermissions(_) => R::Permissions(vp::PermissionList {
+                grants: self
+                    .permissions
+                    .grants()
+                    .into_iter()
+                    .map(|(app_id, c)| vp::AppCapability { app_id, capability: c as i32 })
+                    .collect(),
+                pending: self
+                    .permissions
+                    .pending()
+                    .iter()
+                    .map(|p| vp::PendingCapability { app_id: p.app_id.clone(), capability: p.capability as i32, reason: p.reason.clone() })
+                    .collect(),
+                log: self.permissions.log().cloned().collect(),
+            }),
+            Command::SetPermission(p) => {
+                let Ok(capability) = pw_proto::common::Capability::try_from(p.capability) else { return err("no such capability") };
+                match self.permissions.set(&p.app_id, capability, p.granted, self.now) {
+                    Err(e) => err(e),
+                    Ok(_) => {
+                        out.push(Effect::StoreGrants(self.permissions.grants()));
+                        // Apps of that id running now hear of it: an answer to
+                        // their request, or a grant gone.
+                        for (&app, _) in self.apps.iter().filter(|(_, a)| a.greeted && a.app_id == p.app_id) {
+                            out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: p.granted }));
+                        }
+                        R::Ok(true)
+                    }
+                }
             }
             Command::ListWindows(_) => R::Windows(vp::WindowList {
                 windows: self

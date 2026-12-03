@@ -2930,6 +2930,7 @@ name = "pw-device-file"
 version = "0.0.0"
 dependencies = [
  "pw-identity",
+ "pw-permissions",
  "pw-session",
  "tracing",
 ]
@@ -3035,6 +3036,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-permissions"
+version = "0.0.0"
+dependencies = [
+ "pw-proto",
+]
+
+[[package]]
 name = "pw-probe"
 version = "0.0.0"
 dependencies = [
@@ -3099,6 +3107,7 @@ dependencies = [
  "pw-frame",
  "pw-identity",
  "pw-input",
+ "pw-permissions",
  "pw-proto",
  "pw-windows",
  "xxhash-rust",

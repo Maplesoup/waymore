@@ -541,26 +541,36 @@ fn the_socket_adapter_takes_a_descriptor_per_gpu_plane() {
     assert!(staged.is_err(), "this host reads no GPU buffers");
 }
 
-/// DeviceStore: what's stored is what the host finds at its next start,
+/// HostStore: what's stored is what the host finds at its next start,
 /// replaced whole each time (the fake, and the file adapter).
-fn device_store_contract(store: &mut dyn pw_session::ports::DeviceStore, read: &dyn Fn() -> Vec<pw_session::Device>) {
-    use pw_session::{Device, Role};
+fn host_store_contract(
+    store: &mut dyn pw_session::ports::HostStore,
+    read: &dyn Fn() -> (Vec<pw_session::Device>, Vec<(String, pw_session::Capability)>),
+) {
+    use pw_session::{Capability, Device, Role};
     let laptop = Device { key: [1; 32], name: "laptop".into(), role: Role::Control, paired_at: 1 };
     let phone = Device { key: [2; 32], name: "phone".into(), role: Role::View, paired_at: 2 };
-    store.store(&[laptop.clone(), phone.clone()]);
-    assert_eq!(read(), [laptop.clone(), phone]);
-    store.store(std::slice::from_ref(&laptop));
-    assert_eq!(read(), [laptop], "replaced whole: a revoked device is gone");
-    store.store(&[]);
-    assert!(read().is_empty());
+    store.store_devices(&[laptop.clone(), phone.clone()]);
+    assert_eq!(read().0, [laptop.clone(), phone]);
+    store.store_devices(std::slice::from_ref(&laptop));
+    assert_eq!(read().0, [laptop], "replaced whole: a revoked device is gone");
+    store.store_devices(&[]);
+    assert!(read().0.is_empty());
+    let grants = vec![("org.example.A".to_string(), Capability::ScreenCapture), ("org.example.B".to_string(), Capability::Microphone)];
+    store.store_grants(&grants);
+    assert_eq!(read().1, grants);
+    store.store_grants(&grants[1..]);
+    assert_eq!(read().1, &grants[1..], "replaced whole: a revoked grant is gone");
 }
 
 #[test]
-fn device_stores_meet_the_contract() {
-    let memory = pw_testkit::fakes::MemoryDevices::default();
+fn host_stores_meet_the_contract() {
+    let memory = pw_testkit::fakes::MemoryStore::default();
     let kept = memory.clone();
-    device_store_contract(&mut memory.clone(), &move || kept.0.lock().unwrap().clone());
-    let path = temp_dir("devices").join("devices");
-    let read_path = path.clone();
-    device_store_contract(&mut pw_device_file::DeviceFile::new(path), &move || pw_device_file::load(&read_path));
+    host_store_contract(&mut memory.clone(), &move || (kept.devices.lock().unwrap().clone(), kept.grants.lock().unwrap().clone()));
+    let dir = temp_dir("host-state");
+    let read_dir = dir.clone();
+    host_store_contract(&mut pw_device_file::StateFiles::new(dir), &move || {
+        (pw_device_file::load(&read_dir.join("devices")), pw_device_file::load_grants(&read_dir.join("grants")))
+    });
 }

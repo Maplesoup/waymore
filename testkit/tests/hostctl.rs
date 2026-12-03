@@ -87,6 +87,31 @@ fn hostctl_lists_screenshots_and_resizes_windows() {
         configured = matches!(app.wait_event(Duration::from_millis(100)), Some(pw_libap::Event::Configure { width: 640, height: 480, .. }));
     }
     assert!(configured, "the app wasn't asked for 640x480");
+    // The capability broker: the app asks, hostctl sees it waiting and grants it.
+    app.request_capability(pw_libap::Capability::ScreenCapture, "record a tutorial").unwrap();
+    let started = Instant::now();
+    let waiting = loop {
+        let (ok, out, err) = run(&["permissions"]);
+        assert!(ok, "permissions: {err}");
+        if out.contains("record a tutorial") || started.elapsed() > Duration::from_secs(5) {
+            break out;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(waiting.contains("org.waymore.HostctlTest") && waiting.contains("screen-capture"), "pending: {waiting}");
+    let (ok, _, err) = run(&["grant", "org.waymore.HostctlTest", "screen-capture"]);
+    assert!(ok, "grant: {err}");
+    let started = Instant::now();
+    let mut granted = false;
+    while !granted && started.elapsed() < Duration::from_secs(5) {
+        granted = matches!(
+            app.wait_event(Duration::from_millis(100)),
+            Some(pw_libap::Event::CapabilityResult { capability: pw_libap::Capability::ScreenCapture, granted: true })
+        );
+    }
+    assert!(granted, "the grant didn't reach the app");
+    let (ok, _, err) = run(&["grant", "org.waymore.HostctlTest", "root"]);
+    assert!(!ok && err.contains("capability"), "an unknown capability: {err}");
     let (ok, _, err) = run(&["close", "999"]);
     assert!(!ok && err.contains("no such window"), "a window that isn't there: {err}");
     let _ = std::fs::remove_dir_all(&dir);

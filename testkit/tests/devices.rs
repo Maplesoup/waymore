@@ -14,7 +14,7 @@ use std::{
 };
 
 use pw_libap::{Connection, Event as AppEvent, InputEvent};
-use pw_session::{Device, ports::DeviceStore};
+use pw_session::{Device, ports::HostStore};
 use pw_viewer_sdk::{Effect, Viewer};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -31,10 +31,12 @@ fn hostctl() -> Option<PathBuf> {
 #[derive(Clone, Default)]
 struct Kept(Arc<Mutex<Vec<Device>>>);
 
-impl DeviceStore for Kept {
-    fn store(&mut self, devices: &[Device]) {
+impl HostStore for Kept {
+    fn store_devices(&mut self, devices: &[Device]) {
         *self.0.lock().unwrap() = devices.to_vec();
     }
+
+    fn store_grants(&mut self, _: &[(String, pw_session::Capability)]) {}
 }
 
 /// A viewer device: its own certificate (in `dir`) and the SDK core.

@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use pw_proto::{
     VERSION,
-    common::PixelFormat,
+    common::{Capability, PixelFormat},
     vp::{self, control_reply::Result as Reply, control_request::Command as Request},
 };
 
@@ -75,6 +75,14 @@ enum Command {
     Devices,
     /// Unpair a device (by its id, as `devices` prints it); its connections end.
     Revoke { device: String },
+    /// Capability grants, requests waiting for a decision, and the audit log.
+    Permissions,
+    /// Grant an app (by app id) a capability: screen-capture, global-shortcut,
+    /// notify, file-pick, input-injection, window-control,
+    /// assistive-technology, microphone or clipboard-history.
+    Grant { app_id: String, capability: String },
+    /// Revoke a capability from an app, or refuse its request.
+    Deny { app_id: String, capability: String },
 }
 
 /// How long the host has to answer.
@@ -94,6 +102,14 @@ fn request(command: &Command) -> Request {
         Command::Pair { view_only, ref name } => Request::PairDevice(vp::PairDevice { view_only, name: name.clone() }),
         Command::Devices => Request::ListDevices(vp::ListDevices {}),
         Command::Revoke { ref device } => Request::RevokeDevice(device.clone()),
+        Command::Permissions => Request::ListPermissions(vp::ListPermissions {}),
+        Command::Grant { ref app_id, ref capability } | Command::Deny { ref app_id, ref capability } => {
+            Request::SetPermission(vp::SetPermission {
+                app_id: app_id.clone(),
+                capability: capability_by_name(capability) as i32,
+                granted: matches!(command, Command::Grant { .. }),
+            })
+        }
     }
 }
 
@@ -152,6 +168,20 @@ async fn main() -> Result<()> {
             println!("{}", code.code);
             eprintln!("good for {} s: on the new device, run its viewer (or hostctl) with --pair {}", code.expires_in_s, code.code);
         }
+        Some(Reply::Permissions(p)) => {
+            println!("granted:");
+            for g in &p.grants {
+                println!("  {:<40} {}", g.app_id, capability_name(g.capability));
+            }
+            println!("waiting for a decision (hostctl grant / deny):");
+            for r in &p.pending {
+                println!("  {:<40} {}  \"{}\"", r.app_id, capability_name(r.capability), r.reason);
+            }
+            println!("log:");
+            for l in &p.log {
+                println!("  {l}");
+            }
+        }
         Some(Reply::Devices(list)) => {
             for d in list.devices {
                 let role = if d.view_only { "view" } else { "control" };
@@ -163,6 +193,27 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+
+/// The protocol's capability named as people type it (unknown: unspecified, which the host refuses).
+fn capability_by_name(name: &str) -> Capability {
+    CAPABILITIES.iter().find(|(n, _)| *n == name).map_or(Capability::Unspecified, |(_, c)| *c)
+}
+
+fn capability_name(value: i32) -> &'static str {
+    CAPABILITIES.iter().find(|(_, c)| *c as i32 == value).map_or("unknown", |(n, _)| n)
+}
+
+const CAPABILITIES: [(&str, Capability); 9] = [
+    ("screen-capture", Capability::ScreenCapture),
+    ("global-shortcut", Capability::GlobalShortcut),
+    ("notify", Capability::Notify),
+    ("file-pick", Capability::FilePick),
+    ("input-injection", Capability::InputInjection),
+    ("window-control", Capability::WindowControl),
+    ("assistive-technology", Capability::AssistiveTechnology),
+    ("microphone", Capability::Microphone),
+    ("clipboard-history", Capability::ClipboardHistory),
+];
 
 fn vp_role(role: i32) -> &'static str {
     use pw_proto::common::WindowRole;

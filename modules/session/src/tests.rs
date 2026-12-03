@@ -635,7 +635,7 @@ mod v0 {
     }
 
     #[test]
-    fn the_control_channel_lists_windows_and_reads_pixels_and_capabilities_are_refused() {
+    fn the_control_channel_lists_windows_reads_pixels_and_grants_capabilities() {
         let mut s = session();
         app_with_window(&mut s);
         attach(&mut s, V1);
@@ -653,7 +653,18 @@ mod v0 {
         assert_eq!(reply.result, Some(vp::control_reply::Result::Color(0x404040ff)));
         let out =
             s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: String::new() }));
-        assert_eq!(to_app(&out), [&ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: false }]);
+        assert!(to_app(&out).is_empty(), "nobody has decided: no answer yet");
+        let set = vp::ControlRequest {
+            id: 3,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "test".into(),
+                capability: Capability::ScreenCapture as i32,
+                granted: true,
+            })),
+        };
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::Control(set)));
+        assert_eq!(to_app(&out), [&ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: true }]);
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreGrants(g) if g.len() == 1)), "kept");
     }
 }
 

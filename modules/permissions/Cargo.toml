@@ -1,0 +1,13 @@
+[package]
+name = "pw-permissions"
+description = "The capability broker (decision 8): per-app grants, remembered and revocable, pending requests, an audit log. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+
+[lints]
+workspace = true

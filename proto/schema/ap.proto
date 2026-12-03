@@ -165,6 +165,11 @@ message RequestAttention {
   uint32 window = 1;
 }
 
+// Asks for a capability (decision 8). A grant remembered for the app's id
+// is answered at once; otherwise the request waits for the user to decide
+// (draft 15: hostctl now, a host-made prompt later), and CapabilityResult
+// comes then, however long that takes. The host may also send one unasked:
+// a capability granted, or revoked, while the app runs.
 message RequestCapability {
   common.v0.Capability capability = 1;
   // Shown to the user when asked.

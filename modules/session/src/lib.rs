@@ -33,6 +33,7 @@ use pw_encode::{EncodeScratch, WindowEncoder};
 use pw_frame::{Compressor, NoVideo, VideoCodec};
 pub use pw_identity::{Device, DeviceKey, Identity, Role};
 use pw_input::{InputLog, Reorder};
+pub use pw_permissions::{Capability, Permissions};
 use pw_proto::{
     VERSION, ap,
     vp::{self, WindowId},
@@ -108,8 +109,10 @@ pub enum Effect {
     /// Send unreliably (a QUIC datagram): late is worse than lost.
     DatagramToViewer(ViewerId, vp::HostDatagram),
     CloseViewer(ViewerId, String),
-    /// The paired devices changed: keep them (the device store port).
+    /// The paired devices changed: keep them (the host store port).
     StoreDevices(Vec<Device>),
+    /// The capability grants changed: keep them.
+    StoreGrants(Vec<(String, Capability)>),
 }
 
 /// After a tree is refused for its size, the app is asked for it whole
@@ -394,6 +397,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Which devices may attach, and as what (None: any, as control; for
     /// tests and hosts that leave it to the transport).
     identity: Option<Identity>,
+    /// The capability broker (decision 8).
+    permissions: Permissions,
 }
 
 impl<C: Compressor> Session<C> {
@@ -446,6 +451,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             last_driver: None,
             gpu_formats: Vec::new(),
             identity: None,
+            permissions: Permissions::default(),
         }
     }
 }
@@ -495,6 +501,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             last_driver: None,
             gpu_formats: self.gpu_formats,
             identity: self.identity,
+            permissions: self.permissions,
         }
     }
 }
@@ -542,6 +549,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             last_driver: None,
             gpu_formats: self.gpu_formats,
             identity: self.identity,
+            permissions: self.permissions,
         }
     }
 }
@@ -573,6 +581,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.gpu_formats.push(f);
             }
         }
+        self
+    }
+
+    /// The session with the capability grants kept from before.
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = permissions;
         self
     }
 

@@ -946,10 +946,33 @@ fn activation(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v) == [&vp::HostMessage::DemandsAttention { window: w }], "a spent token only asks for attention: {out:?}");
     let out = h.app_msg(app, ap::AppMessage::RequestAttention { window: 1 });
     check!(to_viewer(&out, v) == [&vp::HostMessage::DemandsAttention { window: w }], "attention: {out:?}");
+    // Capabilities (draft 15): a request waits for a controlling device; the
+    // grant reaches the app and is remembered; a revocation reaches it too.
     let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "share".into() });
+    check!(to_app(&out, app).is_empty(), "a request nobody decided was answered: {out:?}");
+    let list = vp::ControlRequest { id: 9, command: Some(vp::control_request::Command::ListPermissions(vp::ListPermissions {})) };
+    let out = h.viewer_msg(v, vp::ViewerMessage::Control(list));
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ControlReply(vp::ControlReply { result: Some(vp::control_reply::Result::Permissions(p)), .. }) if p.pending.len() == 1)),
+        "the request pending: {out:?}"
+    );
+    let set = |granted| vp::ControlRequest {
+        id: 10,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            app_id: "org.example.App1".into(),
+            capability: Capability::ScreenCapture as i32,
+            granted,
+        })),
+    };
+    let out = h.viewer_msg(v, vp::ViewerMessage::Control(set(true)));
+    let granted = ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: true };
+    check!(to_app(&out, app) == [&granted], "the grant reached the app: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "again".into() });
+    check!(to_app(&out, app) == [&granted], "remembered: {out:?}");
+    let out = h.viewer_msg(v, vp::ViewerMessage::Control(set(false)));
     check!(
         to_app(&out, app) == [&ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: false }],
-        "answered: {out:?}"
+        "revoked: {out:?}"
     );
     Ok(())
 }

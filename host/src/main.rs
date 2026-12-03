@@ -75,17 +75,20 @@ async fn main() -> anyhow::Result<()> {
 
     // Device identity first: the local proof must be in place before anything
     // can connect (hostrun starts a viewer as soon as the app socket answers).
+    // What outlives the host: paired devices and capability grants.
+    let state = pw_device_file::default_dir().context("no place for the host's state: set HOME or XDG_STATE_HOME")?;
+    let permissions = pw_session::Permissions::new(pw_device_file::load_grants(&state.join("grants")));
     let identity = if args.devices == "on" {
-        let devices_path = pw_device_file::default_path().context("no place for paired devices: set HOME or XDG_STATE_HOME")?;
         let proof = random_bytes()?;
         let proof_path = pw_quic::device::default_local_proof_path().context("no XDG_RUNTIME_DIR for the local proof")?;
         pw_quic::device::write_local_proof(&proof_path, &proof)?;
-        let identity = pw_session::Identity::new(pw_device_file::load(&devices_path), random_bytes()?, proof);
-        tracing::info!(paired = identity.devices().len(), devices = %devices_path.display(), "admitting paired devices");
-        Some((identity, pw_device_file::DeviceFile::new(devices_path)))
+        let identity = pw_session::Identity::new(pw_device_file::load(&state.join("devices")), random_bytes()?, proof);
+        tracing::info!(paired = identity.devices().len(), state = %state.display(), "admitting paired devices");
+        Some(identity)
     } else {
         None
     };
+    let store = pw_device_file::StateFiles::new(state);
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")
         .with_context(|| format!("listening on {}", socket.display()))?;
@@ -107,12 +110,12 @@ async fn main() -> anyhow::Result<()> {
         .with_video(video, mode)
         .with_audio(pw_codec_opus::Opus)
         .with_token_seed(random_seed())
-        .with_gpu_formats(apps.gpu_formats());
-    match identity {
-        Some((identity, store)) => {
-            pw_session_shell::run_with_store(session.with_identity(identity), events, apps, viewers.server, store).await
-        }
-        None => pw_session_shell::run(session, events, apps, viewers.server).await,
-    }
+        .with_gpu_formats(apps.gpu_formats())
+        .with_permissions(permissions);
+    let session = match identity {
+        Some(identity) => session.with_identity(identity),
+        None => session,
+    };
+    pw_session_shell::run_with_store(session, events, apps, viewers.server, store).await;
     Ok(())
 }

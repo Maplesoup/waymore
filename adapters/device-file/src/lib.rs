@@ -1,7 +1,13 @@
-//! Paired devices in a file, one per line: the device's key in hex, its
-//! role (`control` or `view`), when it was paired (µs on the host's clock
-//! then) and its name, separated by tabs. Written whole to a temporary file
-//! and renamed over the old one, readable only by the user.
+//! The host's state that outlives it, in a directory of small files:
+//!
+//! - `devices`: paired devices, one per line: the device's key in hex, its
+//!   role (`control` or `view`), when it was paired (µs on the host's clock
+//!   then) and its name, separated by tabs.
+//! - `grants`: capability grants, one per line: the app id and the
+//!   capability's name (`screen-capture`), separated by a tab.
+//!
+//! Each written whole to a temporary file and renamed over the old one,
+//! readable only by the user.
 
 use std::{
     io::Write,
@@ -10,15 +16,26 @@ use std::{
 };
 
 use pw_identity::{Device, Role};
-use pw_session::ports::DeviceStore;
+use pw_permissions::Capability;
+use pw_session::ports::HostStore;
 
-/// Where the host keeps paired devices: `$XDG_STATE_HOME/post-wayland/devices`,
-/// else `~/.local/state/post-wayland/devices`.
-pub fn default_path() -> Option<PathBuf> {
+/// Where the host keeps its state: `$XDG_STATE_HOME/post-wayland`, else
+/// `~/.local/state/post-wayland`.
+pub fn default_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local").join("state")))
-        .map(|d| d.join("post-wayland").join("devices"))
+        .map(|d| d.join("post-wayland"))
+}
+
+/// The grants in `path` (none if it doesn't exist; lines that don't parse are skipped).
+pub fn load_grants(path: &Path) -> Vec<(String, Capability)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(app, cap)| pw_permissions::by_name(cap).map(|c| (app.to_string(), c)))
+        .filter(|(app, _)| !app.is_empty())
+        .collect()
 }
 
 /// The devices in `path` (none if it doesn't exist; lines that don't parse are skipped).
@@ -55,34 +72,39 @@ fn line(d: &Device) -> String {
     format!("{hex}\t{role}\t{}\t{name}\n", d.paired_at)
 }
 
-/// The device store port on a file.
-pub struct DeviceFile {
-    path: PathBuf,
+/// The host store port on a directory of files.
+pub struct StateFiles {
+    dir: PathBuf,
 }
 
-impl DeviceFile {
-    pub fn new(path: PathBuf) -> DeviceFile {
-        DeviceFile { path }
+impl StateFiles {
+    pub fn new(dir: PathBuf) -> StateFiles {
+        StateFiles { dir }
     }
 
-    fn write(&self, devices: &[Device]) -> std::io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let temporary = self.path.with_extension("new");
+    fn write(&self, name: &str, lines: impl Iterator<Item = String>) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let (path, temporary) = (self.dir.join(name), self.dir.join(format!("{name}.new")));
         let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temporary)?;
-        for d in devices {
-            file.write_all(line(d).as_bytes())?;
+        for l in lines {
+            file.write_all(l.as_bytes())?;
         }
         file.sync_all()?;
-        std::fs::rename(&temporary, &self.path)
+        std::fs::rename(&temporary, &path)
     }
 }
 
-impl DeviceStore for DeviceFile {
-    fn store(&mut self, devices: &[Device]) {
-        if let Err(e) = self.write(devices) {
-            tracing::warn!(path = %self.path.display(), error = %e, "keeping the paired devices");
+impl HostStore for StateFiles {
+    fn store_devices(&mut self, devices: &[Device]) {
+        if let Err(e) = self.write("devices", devices.iter().map(line)) {
+            tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the paired devices");
+        }
+    }
+
+    fn store_grants(&mut self, grants: &[(String, Capability)]) {
+        let lines = grants.iter().map(|(app, c)| format!("{}\t{}\n", app.replace(['\t', '\n'], " "), pw_permissions::name(*c)));
+        if let Err(e) = self.write("grants", lines) {
+            tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the capability grants");
         }
     }
 }
@@ -97,11 +119,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("devices");
         assert!(load(&path).is_empty(), "no file: no devices");
+        assert!(load_grants(&dir.join("grants")).is_empty());
         let devices = vec![
             Device { key: [0xab; 32], name: "laptop\twith a tab".into(), role: Role::Control, paired_at: 5 },
             Device { key: [1; 32], name: "phone".into(), role: Role::View, paired_at: 9 },
         ];
-        DeviceFile::new(path.clone()).store(&devices);
+        StateFiles::new(dir.clone()).store_devices(&devices);
         let back = load(&path);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].name, "laptop with a tab");
