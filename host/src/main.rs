@@ -38,6 +38,10 @@ struct Args {
     /// The QP lossy frames start from (0-51, lower is finer).
     #[arg(long, default_value_t = 22)]
     h264_qp: u32,
+    /// Let apps share GPU buffers, read on the GPU (off: apps share memory,
+    /// for comparison).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    gpu_buffers: String,
 }
 
 /// A random value for activation tokens (std's per-process hasher keys,
@@ -57,7 +61,8 @@ async fn main() -> anyhow::Result<()> {
     let cert = args.cert.or_else(pw_quic::default_cert_path).context("no certificate path: pass --cert or set XDG_RUNTIME_DIR")?;
 
     let (sink, events) = pw_session_shell::channel();
-    let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).with_context(|| format!("listening on {}", socket.display()))?;
+    let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")
+        .with_context(|| format!("listening on {}", socket.display()))?;
     let options = pw_quic::server::ServerOptions {
         new_coder: pw_fec_rs::ReedSolomon::default,
         sender: pw_transport::SenderConfig { fec: args.fec == "on", rate_control: args.rate_control == "on", ..Default::default() },
@@ -75,7 +80,8 @@ async fn main() -> anyhow::Result<()> {
     let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(args.zstd_level)?, apps.shared_memory())
         .with_video(video, mode)
         .with_audio(pw_codec_opus::Opus)
-        .with_token_seed(random_seed());
+        .with_token_seed(random_seed())
+        .with_gpu_formats(apps.gpu_formats());
     pw_session_shell::run(session, events, apps, viewers.server).await;
     Ok(())
 }

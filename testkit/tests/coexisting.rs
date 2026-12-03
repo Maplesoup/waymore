@@ -88,17 +88,26 @@ fn spawn(mut cmd: Command, log: &Path) -> Running {
 /// A host, wired as in host/src/main.rs: its app socket and certificate in
 /// `dir` under `name`; returns its viewer address.
 fn host(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str) -> SocketAddr {
+    host_with(runtime, dir, name, false).0
+}
+
+/// As [`host`]; with `gpu`, reading apps' GPU buffers if it can (and says
+/// whether it does).
+fn host_with(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str, gpu: bool) -> (SocketAddr, bool) {
     let (socket, cert) = (dir.join(format!("{name}.sock")), dir.join(format!("{name}.der")));
     runtime.block_on(async {
         let (sink, events) = pw_session_shell::channel();
-        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), gpu).unwrap();
+        let formats = apps.gpu_formats();
+        let reads_gpu = !formats.is_empty();
         let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
         let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
-        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_gpu_formats(formats);
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
-        viewers.local_addr
+        (viewers.local_addr, reads_gpu)
     })
 }
 
@@ -378,4 +387,38 @@ fn the_viewer_shows_them_as_the_desktops_own_popups_and_dialogs() {
     let log = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default();
     let outcome = outcome.and_then(|()| if log.contains("popup placed") { Ok(()) } else { Err("no placement reached the app".into()) });
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
+#[test]
+fn gpu_rendered_apps_share_gpu_buffers_the_host_reads() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwg");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (addr, reads_gpu) = host_with(&runtime, &dir, "app", true);
+    if !reads_gpu {
+        let _ = std::fs::remove_dir_all(&dir);
+        return println!("coexisting: this machine can't read GPU buffers (no render node or EGL dmabuf import): skipped");
+    }
+    let _bridge = bridged_app(&bridge, &dir, "app", "gpu");
+    // The window's middle pixel, once it's the app's colour (BGRX).
+    let mut middle = None;
+    let seen = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, seen, _| {
+        let Some(p) = seen.toplevel.and_then(|w| viewer.window(w)).and_then(|w| w.picture.as_ref()) else { return false };
+        let at = ((p.height / 2 * p.width + p.width / 2) * 4) as usize;
+        middle = p.pixels.get(at..at + 3).map(|px| [px[0], px[1], px[2]]);
+        middle == Some([90, 30, 200])
+    }));
+    let log = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default();
+    let outcome = match seen {
+        Err(e) => Err(e),
+        Ok(_) if !log.contains("GPU buffer shared") => Err("the app shared no GPU buffer".into()),
+        Ok(_) if middle != Some([90, 30, 200]) => Err(format!("the window's middle is {middle:?} (BGR), not the app's colour")),
+        Ok(_) => Ok(()),
+    };
+    finish(outcome, &dir, &["bridge-app.log"]);
 }

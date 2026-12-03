@@ -11,6 +11,7 @@ mod bridge;
 mod capture;
 mod clipboard;
 mod cursor;
+mod gpu;
 mod text_input;
 
 use std::path::PathBuf;

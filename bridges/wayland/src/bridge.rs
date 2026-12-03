@@ -1,6 +1,7 @@
 //! The compositor half: a headless Smithay compositor that never renders and
 //! never touches pixels. Each client buffer is shared with the host once (its
-//! shm pool's descriptor, through libap); each commit names the damaged
+//! shm pool's descriptor through libap, or a dmabuf's planes when the host
+//! reads GPU buffers: `gpu.rs`); each commit names the damaged
 //! rectangles of the window's picture in that buffer, cropped to the window
 //! geometry, and the host reads them from there with one copy. Popups are
 //! windows of their own (role popup, with their parent and xdg-positioner's
@@ -32,10 +33,16 @@ use pw_libap::{
     TextField, Window as ApWindow, WindowRole,
 };
 
-use crate::text_input::{CaretChange, TextInputs};
+use crate::{
+    gpu,
+    text_input::{CaretChange, TextInputs},
+};
 use smithay::{
-    backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale, delegate_output,
+    backend::{
+        allocator::{Buffer as _, dmabuf::Dmabuf},
+        input::{Axis, AxisSource, ButtonState, KeyState},
+    },
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output,
     delegate_primary_selection, delegate_seat, delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, utils::send_frames_surface_tree},
     input::{
@@ -72,6 +79,7 @@ use smithay::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, get_role, with_states,
         },
         cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
         output::{OutputHandler, OutputManagerState},
         selection::{
@@ -133,8 +141,17 @@ pub struct Options {
 #[derive(Clone)]
 struct Shown {
     id: BufferId,
-    layout: Layout,
+    place: Place,
     crop: Crop,
+}
+
+/// Where a buffer's pixels are for the host.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Shared memory, laid out so.
+    Memory(Layout),
+    /// A GPU buffer, read by pixel position.
+    Gpu,
 }
 
 /// What a window is on the Wayland side.
@@ -222,6 +239,8 @@ pub struct Bridge {
     shared: BTreeMap<BufferId, Shared>,
     /// Commits sent, oldest first, with the buffers each named.
     in_flight: VecDeque<(ApWindow, Vec<BufferId>)>,
+    /// linux-dmabuf, offered when the host reads GPU buffers.
+    gpu: gpu::Gpu,
 
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
@@ -341,6 +360,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         })
         .map_err(|e| e.error)?;
 
+    let gpu = gpu::Gpu::offer(&dh, conn.gpu_formats());
     let mut bridge = Bridge {
         start: Instant::now(),
         compositor_state: CompositorState::new::<Bridge>(&dh),
@@ -369,6 +389,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         buffer_ids: HashMap::new(),
         shared: BTreeMap::new(),
         in_flight: VecDeque::new(),
+        gpu,
         seat_state,
         seat,
     };
@@ -772,8 +793,31 @@ impl Bridge {
     }
 
     /// Shares `buffer` with the host if it isn't yet, and marks it the latest
-    /// on its surface. Returns its layout, or None for buffers we can't share.
-    fn share(&mut self, buffer: &WlBuffer) -> Option<(BufferId, Layout, (usize, usize))> {
+    /// on its surface. Returns where its pixels are, or None for buffers we
+    /// can't share.
+    fn share(&mut self, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize))> {
+        if let Ok(dmabuf) = get_dmabuf(buffer) {
+            let desc = self.gpu.describe(dmabuf)?;
+            let size = (desc.width as usize, desc.height as usize);
+            let id = match self.buffer_ids.get(&buffer.id()) {
+                Some(&id) => id,
+                None => {
+                    let planes: Vec<_> = dmabuf.handles().collect();
+                    debug!(width = desc.width, height = desc.height, layout = desc.layout, planes = planes.len(), "GPU buffer shared");
+                    let id = match self.conn.add_gpu_buffer(desc, &planes) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            self.host_failed(e);
+                            return None;
+                        }
+                    };
+                    self.register(buffer, id);
+                    id
+                }
+            };
+            self.mark_latest(id);
+            return Some((id, Place::Gpu, size));
+        }
         let (fd, data) = match with_buffer_fd(buffer, |fd, data| (fd.try_clone_to_owned(), data)) {
             Ok(r) => r,
             Err(e) => {
@@ -799,14 +843,23 @@ impl Bridge {
                         return None;
                     }
                 };
-                self.buffer_ids.insert(buffer.id(), id);
-                self.shared.insert(id, Shared { buffer: buffer.clone(), in_flight: 0, latest: false, released: false });
+                self.register(buffer, id);
                 id
             }
         };
+        self.mark_latest(id);
+        let layout = Layout { offset: data.offset as u64, stride: data.stride as u32 };
+        Some((id, Place::Memory(layout), (data.width as usize, data.height as usize)))
+    }
+
+    fn register(&mut self, buffer: &WlBuffer, id: BufferId) {
+        self.buffer_ids.insert(buffer.id(), id);
+        self.shared.insert(id, Shared { buffer: buffer.clone(), in_flight: 0, latest: false, released: false });
+    }
+
+    fn mark_latest(&mut self, id: BufferId) {
         let s = self.shared.get_mut(&id).expect("registered");
         (s.latest, s.released) = (true, false);
-        Some((id, Layout { offset: data.offset as u64, stride: data.stride as u32 }, (data.width as usize, data.height as usize)))
     }
 
     /// A buffer stopped being the latest on its surface.
@@ -831,13 +884,11 @@ impl Bridge {
 
 /// A region of the picture at `area`, read from `shown`'s buffer.
 fn region(shown: &Shown, area: Rect) -> Region {
-    Region {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: area.height,
-        source: Source::Shared { buffer: shown.id, offset: shown.layout.at(shown.crop, area.x, area.y), stride: shown.layout.stride },
-    }
+    let source = match shown.place {
+        Place::Memory(layout) => Source::Shared { buffer: shown.id, offset: layout.at(shown.crop, area.x, area.y), stride: layout.stride },
+        Place::Gpu => Source::Gpu { buffer: shown.id, x: shown.crop.x as u32 + area.x, y: shown.crop.y as u32 + area.y },
+    };
+    Region { x: area.x, y: area.y, width: area.width, height: area.height, source }
 }
 
 /// xdg-positioner's rules as AP's: the same edges, gravity and adjustment
@@ -955,7 +1006,7 @@ impl CompositorHandler for Bridge {
             self.idle_frame(surface);
             return;
         };
-        let Some((id, layout, (w, h))) = self.share(&buffer) else {
+        let Some((id, place, (w, h))) = self.share(&buffer) else {
             buffer.release();
             self.idle_frame(surface);
             return;
@@ -964,7 +1015,7 @@ impl CompositorHandler for Bridge {
         let ratio = dst.map_or(f64::from(buffer_scale), |d| w as f64 / f64::from(d.w.max(1)));
         let geometry = geometry.map(|g| (g.loc.x, g.loc.y, g.size.w, g.size.h));
         let crop = Crop::new(geometry, ratio, w, h);
-        let shown = Shown { id, layout, crop };
+        let shown = Shown { id, place, crop };
         let rects: Vec<Rect> = damage
             .iter()
             .filter_map(|d| {
@@ -1022,6 +1073,23 @@ impl BufferHandler for Bridge {
         // The host forgets it after the commits already sent; its handle keeps the memory alive till then.
         if let Err(e) = self.conn.remove_buffer(id) {
             self.host_failed(e);
+        }
+    }
+}
+
+impl DmabufHandler for Bridge {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.gpu.state
+    }
+
+    /// Nothing to import here: the host imports it on its first commit. A
+    /// dmabuf it wouldn't read is refused now, so the client knows.
+    fn dmabuf_imported(&mut self, _: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        if self.gpu.describe(&dmabuf).is_some() {
+            let _ = notifier.successful::<Bridge>();
+        } else {
+            warn!(format = ?dmabuf.format(), planes = dmabuf.num_planes(), "a dmabuf the host can't read");
+            notifier.failed();
         }
     }
 }
@@ -1266,6 +1334,7 @@ impl FractionalScaleHandler for Bridge {
 
 delegate_compositor!(Bridge);
 delegate_shm!(Bridge);
+delegate_dmabuf!(Bridge);
 delegate_xdg_shell!(Bridge);
 delegate_xdg_decoration!(Bridge);
 delegate_seat!(Bridge);

@@ -60,7 +60,10 @@ use pw_proto::{
 pub mod capi;
 
 pub use pw_proto::{
-    ap::{AUDIO_RATES, AudioStream, BufferId, LocalWindow as Window, NewWindow, Region, Source},
+    ap::{
+        AUDIO_RATES, AudioStream, BufferId, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES, NewWindow, Region,
+        Source,
+    },
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
         AccessibilitySettings, Capability, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, Rect as LogicalRect,
@@ -236,6 +239,8 @@ pub struct Connection {
     /// Inline pixels are carved from here; its memory comes back once the
     /// messages using it are sent.
     arena: BytesMut,
+    /// The GPU buffers the host reads (its Welcome).
+    gpu_formats: Vec<GpuFormat>,
 }
 
 impl Connection {
@@ -268,7 +273,7 @@ impl Connection {
         let reader = stream.try_clone()?;
         thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, on_event))?;
         match welcome_rx.recv_timeout(CONNECT_TIMEOUT) {
-            Ok(VERSION) => Ok(Self {
+            Ok((VERSION, gpu_formats)) => Ok(Self {
                 stream,
                 events: None,
                 last_window: 0,
@@ -278,6 +283,7 @@ impl Connection {
                 next_pts: 0,
                 out: Vec::new(),
                 arena: BytesMut::new(),
+                gpu_formats,
             }),
             _ => Err(Error::Refused),
         }
@@ -565,15 +571,38 @@ impl Connection {
     /// the host; commits may then name rectangles of it. The host keeps its
     /// own handle, so the app may close `fd` afterwards.
     pub fn add_buffer(&mut self, fd: BorrowedFd<'_>) -> Result<BufferId, Error> {
+        self.share(None, &[fd])
+    }
+
+    /// The GPU buffers the host reads: per pixel format, the layouts (on
+    /// Linux, DRM format modifiers). Empty: share memory.
+    pub fn gpu_formats(&self) -> &[GpuFormat] {
+        &self.gpu_formats
+    }
+
+    /// Shares a buffer of GPU memory (on Linux, a dmabuf: one descriptor per
+    /// plane) with the host, which reads the rectangles commits name on the
+    /// GPU ([`Source::Gpu`]). It must be a format and layout
+    /// [`Connection::gpu_formats`] lists. The host keeps its own handles.
+    pub fn add_gpu_buffer(&mut self, buffer: GpuBuffer, planes: &[BorrowedFd<'_>]) -> Result<BufferId, Error> {
+        if planes.len() != buffer.planes.len() || !(1..=MAX_GPU_PLANES).contains(&planes.len()) {
+            return Err(Error::Invalid("a GPU buffer has one to four planes, a descriptor each"));
+        }
+        if !self.gpu_formats.iter().any(|f| f.format == buffer.format && f.layouts.contains(&buffer.layout)) {
+            return Err(Error::Invalid("the host doesn't read GPU buffers of that format and layout"));
+        }
+        self.share(Some(buffer), planes)
+    }
+
+    fn share(&mut self, gpu: Option<GpuBuffer>, fds: &[BorrowedFd<'_>]) -> Result<BufferId, Error> {
         self.last_buffer += 1;
         let buffer = self.last_buffer;
         self.out.clear();
-        AppMessage::AddBuffer { buffer }.encode_delimited_into(&mut self.out);
-        // The descriptor rides with the message's first bytes.
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        AppMessage::AddBuffer { buffer, gpu }.encode_delimited_into(&mut self.out);
+        // The descriptors ride with the message's first bytes.
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_GPU_PLANES))];
         let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
-        let fds = [fd];
-        control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+        control.push(rustix::net::SendAncillaryMessage::ScmRights(fds));
         let sent = rustix::net::sendmsg(&self.stream, &[IoSlice::new(&self.out)], &mut control, rustix::net::SendFlags::empty())
             .map_err(std::io::Error::from)?;
         self.stream.write_all(&self.out[sent..])?;
@@ -646,7 +675,7 @@ pub fn default_socket_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(|d| Path::new(&d).join("post-wayland").join("host.sock")))
 }
 
-fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: impl FnMut(Event)) {
+fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)>, mut on_event: impl FnMut(Event)) {
     let mut deframer = Deframer::for_message::<HostMessage>();
     let mut buf = vec![0u8; 64 << 10];
     loop {
@@ -665,8 +694,8 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<u32>, mut on_event: i
                 Err(_) => return on_event(Event::Disconnected),
             };
             let event = match msg {
-                HostMessage::Welcome { version } => {
-                    let _ = welcome.send(version);
+                HostMessage::Welcome { version, gpu_formats } => {
+                    let _ = welcome.send((version, gpu_formats));
                     continue;
                 }
                 ap::HostMessage::Configure { window, width, height, scale } => Event::Configure { window, width, height, scale },

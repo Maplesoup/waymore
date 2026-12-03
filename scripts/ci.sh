@@ -6,8 +6,9 @@ cd "$(dirname "$0")/.."
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-# The bridge binary first: the golden-image test drives it.
-cargo build --locked -p pw-bridge-wayland
+# The bridge and viewer binaries first: the golden-image and coexisting
+# tests drive them (a stale one speaks an older protocol draft).
+cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs: their headers compile as C11 and C++17 with every warning an

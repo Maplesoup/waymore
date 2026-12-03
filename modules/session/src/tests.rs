@@ -31,7 +31,7 @@ fn full_commit(value: u8, input_serial: u64) -> AppMessage {
 fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>) {
     s.handle(Event::AppConnected(APP));
     let out = s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
-    assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::Welcome { version: VERSION }));
+    assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::Welcome { version: VERSION, gpu_formats: vec![] }));
     assert!(matches!(out[1], Effect::ToApp(APP, ap::HostMessage::Theme(_))), "the session's records follow");
     s.handle(Event::FromApp(
         APP,
@@ -239,7 +239,7 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
         APP,
         AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "T".into(), width: 4, height: 4, ..Default::default() }),
     ));
-    assert!(s.handle(Event::FromApp(APP, AppMessage::AddBuffer { buffer: 5 })).is_empty());
+    assert!(s.handle(Event::FromApp(APP, AppMessage::AddBuffer { buffer: 5, gpu: None })).is_empty());
     let region = Region { x: 0, y: 0, width: 4, height: 4, source: Source::Shared { buffer: 5, offset: 0, stride: 16 } };
     let commit = AppMessage::Commit(Commit {
         window: 1,
@@ -955,7 +955,7 @@ fn an_app_past_the_limit_is_closed_as_it_connects() {
     s.handle(Event::AppGone(APP));
     s.handle(Event::AppConnected(OTHER));
     let out = s.handle(Event::FromApp(OTHER, AppMessage::Hello { version: VERSION, app_id: "other".into() }));
-    assert_eq!(out[0], Effect::ToApp(OTHER, ap::HostMessage::Welcome { version: VERSION }));
+    assert_eq!(out[0], Effect::ToApp(OTHER, ap::HostMessage::Welcome { version: VERSION, gpu_formats: vec![] }));
 }
 
 fn to_viewer(out: &[Effect], viewer: ViewerId) -> Vec<&V> {
@@ -1081,4 +1081,25 @@ fn popups_get_new_rules_and_late_viewers_the_latest() {
     // A window made without rules can't be given some: the app's error.
     let out = s.handle(Event::FromApp(APP, AppMessage::SetPositioner { window: 1, positioner: rules(1.0) }));
     assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "{out:?}");
+}
+
+#[test]
+fn apps_are_offered_the_gpu_buffers_the_host_reads_and_share_only_those() {
+    use ap::{GpuBuffer, GpuFormat, GpuPlane};
+    let formats = vec![
+        GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 7] },
+        GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![9] },
+    ];
+    let mut s = Session::new(Uncompressed).with_gpu_formats(formats);
+    s.handle(Event::AppConnected(APP));
+    let out = s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
+    let offered = vec![GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 7] }];
+    assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::Welcome { version: VERSION, gpu_formats: offered }), "each format once");
+    let add = |buffer, format, layout| AppMessage::AddBuffer {
+        buffer,
+        gpu: Some(GpuBuffer { width: 4, height: 4, format, layout, planes: vec![GpuPlane { offset: 0, stride: 16 }] }),
+    };
+    assert!(s.handle(Event::FromApp(APP, add(1, PixelFormat::Bgrx8888, 7))).is_empty());
+    let out = s.handle(Event::FromApp(APP, add(2, PixelFormat::Bgrx8888, 9)));
+    assert!(matches!(out[..], [Effect::CloseApp(APP, _)]), "a layout not offered: {out:?}");
 }

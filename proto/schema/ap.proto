@@ -301,6 +301,7 @@ message Region {
   oneof source {
     bytes pixels = 5;
     SharedPixels shared = 6;
+    GpuPixels gpu = 7;
   }
 }
 
@@ -314,14 +315,54 @@ message SharedPixels {
   uint32 stride = 3;
 }
 
-// Shares a buffer of memory with the host. Its handle travels beside this
-// message, never in it (decision 7): on Unix, a file descriptor of shared
-// memory (memfd, shm) in SCM_RIGHTS ancillary data sent with this message's
-// bytes, one per AddBuffer, in order. Buffers are numbered by the app; the
-// host reads them and may outlast the app's own mapping, so reading past the
-// end is a protocol error, never a crash.
+// Where a region's pixels are in a GPU buffer (draft 11): its top-left pixel
+// at (x, y) in the buffer's image, which must hold the whole rectangle. The
+// buffer's format must be the commit's. As with shared memory, the host reads
+// them while handling the commit and then sends CommitCopied; until then the
+// app must not draw into the buffer.
+message GpuPixels {
+  uint32 buffer = 1;
+  uint32 x = 2;
+  uint32 y = 3;
+}
+
+// Shares a buffer with the host. Its handles travel beside this message,
+// never in it (decision 7), in order, in SCM_RIGHTS ancillary data sent with
+// this message's bytes on Unix. Buffers are numbered by the app; the host
+// reads them and may outlast the app's own mapping, so reading past the end
+// is a protocol error, never a crash.
+//
+// - Memory (no `gpu`): one handle, a file descriptor of shared memory (memfd,
+//   shm).
+// - GPU memory (`gpu`, draft 11): one handle per plane, on Linux dmabuf file
+//   descriptors. The host reads them on the GPU, so GPU-rendered apps never
+//   copy their pictures to the CPU; a GPU buffer the host can't read is a
+//   protocol error, so apps share only the formats and layouts its Welcome
+//   offers.
 message AddBuffer {
   uint32 buffer = 1;
+  GpuBuffer gpu = 2;
+}
+
+// An image in GPU memory: `width` x `height` pixels of `format`, arranged as
+// `layout` says.
+message GpuBuffer {
+  uint32 width = 1;
+  uint32 height = 2;
+  common.v0.PixelFormat format = 3;
+  // How the pixels are arranged in memory (tiling, compression), as the
+  // platform names it: on Linux, a DRM format modifier. One of those the
+  // host's Welcome offers for the format.
+  uint64 layout = 4;
+  // One to four, in the layout's order (a compressed layout's metadata
+  // planes follow the pixels').
+  repeated GpuPlane planes = 5;
+}
+
+// Where a plane starts in its handle's memory, and its rows' pitch in bytes.
+message GpuPlane {
+  uint32 offset = 1;
+  uint32 stride = 2;
 }
 
 // The host forgets the buffer (after handling every commit sent before this).
@@ -447,6 +488,16 @@ message A11yActionRequest {
 
 message Welcome {
   uint32 version = 1;
+  // The GPU buffers the host can read (draft 11): per format, the layouts.
+  // Empty: none; share pictures in memory.
+  repeated GpuFormat gpu_formats = 2;
+}
+
+// A pixel format the host reads from GPU memory, and the layouts it reads it
+// in (at most 64; each format once).
+message GpuFormat {
+  common.v0.PixelFormat format = 1;
+  repeated uint64 layouts = 2;
 }
 
 // The window should be this logical size, at this scale (a viewer resized it).

@@ -10,12 +10,20 @@
 //! the buffer against shrinking, else with `pread` ([`SharedFile`]). A read
 //! past the end is an error, not a crash.
 //!
+//! GPU buffers (AP draft 11): an `AddBuffer` with a GPU buffer arrives with
+//! one dmabuf descriptor per plane. With [`bind_with`], the port reads the
+//! rectangles a commit names on the GPU (`gpu.rs`: EGL import, GLES
+//! readback) and the host offers apps the formats it reads; with [`bind`] it
+//! offers none.
+//!
 //! The socket's path is configuration, never part of the protocol: apps find
 //! it through libap (`$POST_WAYLAND_SOCKET`, else
 //! `$XDG_RUNTIME_DIR/post-wayland/host.sock`).
 
+mod gpu;
 mod shared_file;
 
+pub use gpu::render_node;
 pub use shared_file::SharedFile;
 
 use std::{
@@ -30,7 +38,7 @@ use std::{
     },
 };
 
-use pw_proto::{Deframer, Message, ap};
+use pw_proto::{Deframer, Message, ap, common::PixelFormat};
 use pw_session::{
     AppId, Event, SharedMemory,
     ports::{AppPort, EventSink},
@@ -44,8 +52,10 @@ use tokio::{
 
 /// Bytes read per system call.
 const READ_SIZE: usize = 64 << 10;
-/// Descriptors accepted per read (each AddBuffer carries one).
+/// Descriptors accepted per read (each AddBuffer carries one per plane).
 const MAX_FDS_PER_READ: usize = 32;
+/// GPU regions one commit stages (more: the commit is refused).
+const MAX_STAGED: usize = 256;
 
 /// Where the host listens by default.
 pub fn default_socket_path() -> Option<PathBuf> {
@@ -59,20 +69,32 @@ enum Outgoing {
     Close,
 }
 
+/// A buffer an app shared: memory, or GPU memory.
+enum Buffer {
+    Memory(SharedFile),
+    Gpu(gpu::Held),
+}
+
 type Connections = Arc<Mutex<BTreeMap<AppId, mpsc::UnboundedSender<Outgoing>>>>;
-type Buffers = Arc<Mutex<BTreeMap<(AppId, ap::BufferId), SharedFile>>>;
+type Buffers = Arc<Mutex<BTreeMap<(AppId, ap::BufferId), Buffer>>>;
 
 /// Sends to connected apps.
 #[derive(Clone)]
 pub struct ApServer {
     connections: Connections,
     buffers: Buffers,
+    gpu: Option<Arc<Mutex<gpu::Gpu>>>,
 }
 
 impl ApServer {
     /// The session's port for reading apps' shared buffers.
     pub fn shared_memory(&self) -> SharedBuffers {
-        SharedBuffers { buffers: self.buffers.clone() }
+        SharedBuffers { buffers: self.buffers.clone(), gpu: self.gpu.clone(), staged: Vec::new(), slots: Vec::new() }
+    }
+
+    /// The GPU buffers the port reads (for the session to offer apps).
+    pub fn gpu_formats(&self) -> Vec<ap::GpuFormat> {
+        self.gpu.as_ref().map(|g| g.lock().unwrap().formats().to_vec()).unwrap_or_default()
     }
 }
 
@@ -95,22 +117,95 @@ impl AppPort for ApServer {
 }
 
 /// Reads apps' shared buffers (the session's [`SharedMemory`] port).
-#[derive(Clone)]
 pub struct SharedBuffers {
     buffers: Buffers,
+    gpu: Option<Arc<Mutex<gpu::Gpu>>>,
+    /// The commit's GPU regions read off the GPU, one after another, and
+    /// where each starts (Bound: MAX_STAGED regions; kept for the next commit).
+    staged: Vec<u8>,
+    slots: Vec<std::ops::Range<usize>>,
 }
 
 impl SharedMemory for SharedBuffers {
     fn read(&mut self, app: AppId, buffer: ap::BufferId, offset: u64, dst: &mut [u8]) -> Result<(), String> {
         let mut buffers = self.buffers.lock().unwrap();
-        let file = buffers.get_mut(&(app, buffer)).ok_or_else(|| format!("no buffer {buffer}"))?;
-        file.read_at(offset, dst).map_err(|e| format!("buffer {buffer} at {offset}: {e}"))
+        match buffers.get_mut(&(app, buffer)) {
+            Some(Buffer::Memory(file)) => file.read_at(offset, dst).map_err(|e| format!("buffer {buffer} at {offset}: {e}")),
+            Some(Buffer::Gpu(_)) => Err(format!("buffer {buffer} is GPU memory")),
+            None => Err(format!("no buffer {buffer}")),
+        }
+    }
+
+    fn stage_gpu(&mut self, app: AppId, buffer: ap::BufferId, format: PixelFormat, rect: [u32; 4], slot: usize) -> Result<(), String> {
+        if slot == 0 {
+            self.staged.clear();
+            self.slots.clear();
+        }
+        if slot != self.slots.len() || slot >= MAX_STAGED {
+            return Err(format!("GPU region {slot} out of order or past {MAX_STAGED}"));
+        }
+        let gpu = self.gpu.as_ref().ok_or("this host reads no GPU buffers")?;
+        let mut buffers = self.buffers.lock().unwrap();
+        let Some(Buffer::Gpu(held)) = buffers.get_mut(&(app, buffer)) else { return Err(format!("no GPU buffer {buffer}")) };
+        if held.desc.format != format {
+            return Err(format!("GPU buffer {buffer} is {:?}, the commit {format:?}", held.desc.format));
+        }
+        let start = self.staged.len();
+        let len = rect[2] as usize * rect[3] as usize * format.bytes_per_pixel();
+        self.staged.resize(start + len, 0);
+        let started = std::time::Instant::now();
+        gpu.lock().unwrap().read(held, rect, &mut self.staged[start..]).map_err(|e| format!("GPU buffer {buffer}: {e}"))?;
+        tracing::trace!(buffer, ?rect, took = ?started.elapsed(), "read off the GPU");
+        self.slots.push(start..start + len);
+        Ok(())
+    }
+
+    fn read_staged(&mut self, slot: usize, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+        let range = self.slots.get(slot).ok_or_else(|| format!("nothing staged in slot {slot}"))?;
+        let start = usize::try_from(offset).ok().and_then(|o| range.start.checked_add(o)).ok_or("offset overflows")?;
+        let src =
+            self.staged.get(start..start + dst.len()).filter(|_| start + dst.len() <= range.end).ok_or("read past a staged region")?;
+        dst.copy_from_slice(src);
+        Ok(())
     }
 }
 
 /// Listens at `path` (replacing a stale socket there; the directory is made
-/// private to the user). Returns the port and the accept loop to spawn.
+/// private to the user), reading no GPU buffers. Returns the port and the
+/// accept loop to spawn.
 pub fn bind<S: EventSink + Clone + 'static>(path: &Path, sink: S) -> io::Result<(ApServer, impl Future<Output = ()> + use<S>)> {
+    bind_with(path, sink, false)
+}
+
+/// As [`bind`]; with `gpu`, reading apps' GPU buffers on the render node if
+/// this machine can (else none, with a warning).
+pub fn bind_with<S: EventSink + Clone + 'static>(
+    path: &Path,
+    sink: S,
+    gpu: bool,
+) -> io::Result<(ApServer, impl Future<Output = ()> + use<S>)> {
+    let gpu = if !gpu {
+        None
+    } else {
+        match gpu::Gpu::new() {
+            Ok(gpu) => {
+                tracing::info!(formats = ?gpu.formats().iter().map(|f| (f.format, f.layouts.len())).collect::<Vec<_>>(), "reading GPU buffers");
+                Some(Arc::new(Mutex::new(gpu)))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "can't read GPU buffers here; apps share memory");
+                None
+            }
+        }
+    };
+    listen(path, sink, gpu)
+}
+
+fn listen<S: EventSink + Clone + 'static>(
+    path: &Path,
+    sink: S,
+    gpu: Option<Arc<Mutex<gpu::Gpu>>>,
+) -> io::Result<(ApServer, impl Future<Output = ()> + use<S>)> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
@@ -124,7 +219,7 @@ pub fn bind<S: EventSink + Clone + 'static>(path: &Path, sink: S) -> io::Result<
         _ => {}
     }
     let listener = UnixListener::bind(path)?;
-    let server = ApServer { connections: Connections::default(), buffers: Buffers::default() };
+    let server = ApServer { connections: Connections::default(), buffers: Buffers::default(), gpu };
     let next_id = AtomicU64::new(1);
     let shared = server.clone();
     let accept = async move {
@@ -191,12 +286,32 @@ async fn serve<S: EventSink>(stream: UnixStream, app: AppId, sink: S, server: Ap
             deframer.push(&buf[..n]);
             while let Some(bytes) = deframer.next_message().map_err(|e| e.to_string())? {
                 let msg = ap::AppMessage::decode(bytes).map_err(|e| e.to_string())?;
-                if let ap::AppMessage::AddBuffer { buffer } = msg {
-                    let fd = fds.pop_front().ok_or("AddBuffer without a descriptor")?;
-                    let file = SharedFile::new(fd);
-                    tracing::debug!(app = app.0, buffer, mapped = file.is_mapped(), "buffer added");
+                if let ap::AppMessage::AddBuffer { buffer, gpu } = &msg {
+                    let added = match gpu {
+                        None => {
+                            let fd = fds.pop_front().ok_or("AddBuffer without a descriptor")?;
+                            let file = SharedFile::new(fd);
+                            tracing::debug!(app = app.0, buffer, mapped = file.is_mapped(), "buffer added");
+                            Buffer::Memory(file)
+                        }
+                        Some(desc) => {
+                            if fds.len() < desc.planes.len() {
+                                return Err(format!("GPU buffer {buffer} without a descriptor per plane"));
+                            }
+                            let fds: Vec<OwnedFd> = fds.drain(..desc.planes.len()).collect();
+                            tracing::debug!(
+                                app = app.0,
+                                buffer,
+                                width = desc.width,
+                                height = desc.height,
+                                layout = desc.layout,
+                                "GPU buffer added"
+                            );
+                            Buffer::Gpu(gpu::Held { desc: desc.clone(), fds, imported: None })
+                        }
+                    };
                     let mut buffers = server.buffers.lock().unwrap();
-                    if buffers.insert((app, buffer), file).is_some() {
+                    if buffers.insert((app, *buffer), added).is_some() {
                         return Err(format!("buffer {buffer} added twice"));
                     }
                 }

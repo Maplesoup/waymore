@@ -35,12 +35,21 @@ use pw_windows::SharedMemory;
 pub const ELSEWHERE: &[(&str, &str)] =
     &[("vp.HostDatagram.symbol", "frames cut into symbols by the transport adapter: modules/transport and testkit/tests/stack.rs")];
 
-/// Shared buffers the cases put contents in, as the app's handles would.
+/// Shared buffers the cases put contents in, as the app's handles would:
+/// memory, and GPU buffers (BGRX images, packed, of the given width), read
+/// as a GPU adapter would.
 #[derive(Clone, Default)]
-pub struct Buffers(Rc<RefCell<Contents>>);
+pub struct Buffers(Rc<RefCell<Contents>>, Rc<RefCell<GpuImages>>, Rc<RefCell<Vec<Vec<u8>>>>);
 
 /// Each buffer's bytes, by app and buffer id.
 type Contents = BTreeMap<(AppId, u32), Vec<u8>>;
+/// Each GPU buffer's width and pixels, by app and buffer id.
+type GpuImages = BTreeMap<(AppId, u32), (u32, Vec<u8>)>;
+
+/// The formats and layouts the harness's host reads GPU buffers in.
+pub fn gpu_formats() -> Vec<ap::GpuFormat> {
+    vec![ap::GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0] }]
+}
 
 impl SharedMemory for Buffers {
     fn read(&mut self, app: AppId, buffer: u32, offset: u64, dst: &mut [u8]) -> Result<(), String> {
@@ -49,6 +58,28 @@ impl SharedMemory for Buffers {
         let start = usize::try_from(offset).map_err(|e| e.to_string())?;
         let src = data.get(start..start + dst.len()).ok_or("past the end")?;
         dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn stage_gpu(&mut self, app: AppId, buffer: u32, format: PixelFormat, rect: [u32; 4], slot: usize) -> Result<(), String> {
+        let images = self.1.borrow();
+        let (width, image) = images.get(&(app, buffer)).ok_or_else(|| format!("no GPU buffer {buffer}"))?;
+        let ([x, y, w, h], width) = (rect.map(|v| v as usize), *width as usize);
+        if format != PixelFormat::Bgrx8888 || x + w > width || (y + h) * width * 4 > image.len() {
+            return Err("outside the GPU buffer".into());
+        }
+        let mut staged = self.2.borrow_mut();
+        if slot == 0 {
+            staged.clear();
+        }
+        staged.push((y..y + h).flat_map(|row| image[(row * width + x) * 4..][..w * 4].iter().copied()).collect());
+        Ok(())
+    }
+
+    fn read_staged(&mut self, slot: usize, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+        let staged = self.2.borrow();
+        let start = usize::try_from(offset).map_err(|e| e.to_string())?;
+        dst.copy_from_slice(staged.get(slot).and_then(|s| s.get(start..start + dst.len())).ok_or("past a staged region")?);
         Ok(())
     }
 }
@@ -118,7 +149,10 @@ macro_rules! check {
 impl Harness {
     fn new(names: Rc<Names>) -> Self {
         let buffers = Buffers::default();
-        let host = Session::with_shared_memory(Uncompressed, buffers.clone()).with_audio(pw_audio::Raw).with_token_seed(7);
+        let host = Session::with_shared_memory(Uncompressed, buffers.clone())
+            .with_audio(pw_audio::Raw)
+            .with_token_seed(7)
+            .with_gpu_formats(gpu_formats());
         Harness { host, buffers, now: 1_000_000, names, seen: BTreeSet::new() }
     }
 
@@ -176,7 +210,10 @@ impl Harness {
         let app = AppId(id);
         self.event(Event::AppConnected(app));
         let out = self.app_msg(app, ap::AppMessage::Hello { version: VERSION, app_id: format!("org.example.App{id}") });
-        check!(to_app(&out, app).first() == Some(&&ap::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
+        check!(
+            to_app(&out, app).first() == Some(&&ap::HostMessage::Welcome { version: VERSION, gpu_formats: gpu_formats() }),
+            "no Welcome first: {out:?}"
+        );
         Ok(app)
     }
 
@@ -295,6 +332,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "viewer: hello gets a welcome and the windows; wrong drafts and second hellos are refused", run: viewer_lifecycle },
         Case { name: "window: created, titled, drawn, taken, destroyed", run: window_lifecycle },
         Case { name: "window: commits from shared buffers are copied, and buffers forgotten", run: shared_buffers },
+        Case { name: "window: GPU buffers in the layouts offered are read like shared memory; others refused", run: gpu_buffers },
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
@@ -479,7 +517,7 @@ fn shared_buffers(h: &mut Harness) -> Verdict {
     let app = h.app(1)?;
     let v = h.viewer(1)?;
     h.buffers.0.borrow_mut().insert((app, 5), vec![7; 64]);
-    h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 5 });
+    h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 5, gpu: None });
     h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
     let mut c = commit(1, 0, 0);
     if let ap::AppMessage::Commit(c) = &mut c {
@@ -490,6 +528,32 @@ fn shared_buffers(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
     let out = h.app_msg(app, ap::AppMessage::RemoveBuffer { buffer: 5 });
     check!(out.contains(&Effect::ForgetBuffer(app, 5)), "forgotten: {out:?}");
+    Ok(())
+}
+
+fn gpu_buffers(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    // An 8x4 image whose pixels are 9; the window is its right half.
+    h.buffers.1.borrow_mut().insert((app, 6), (8, vec![9; 8 * 4 * 4]));
+    let gpu = |layout| ap::GpuBuffer {
+        width: 8,
+        height: 4,
+        format: PixelFormat::Bgrx8888,
+        layout,
+        planes: vec![ap::GpuPlane { offset: 0, stride: 32 }],
+    };
+    h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 6, gpu: Some(gpu(0)) });
+    h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
+    let mut c = commit(1, 0, 0);
+    if let ap::AppMessage::Commit(c) = &mut c {
+        c.regions[0].source = ap::Source::Gpu { buffer: 6, x: 4, y: 0 };
+    }
+    let out = h.app_msg(app, c);
+    check!(to_app(&out, app).contains(&&ap::HostMessage::CommitCopied { window: 1 }), "copied: {out:?}");
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
+    let out = h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 7, gpu: Some(gpu(5)) });
+    check!(closed_app(&out, app), "a GPU buffer in a layout the host didn't offer accepted: {out:?}");
     Ok(())
 }
 

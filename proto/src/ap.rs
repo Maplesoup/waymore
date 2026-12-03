@@ -32,9 +32,11 @@ pub enum AppMessage {
     DestroyWindow {
         window: LocalWindow,
     },
-    /// Shares a buffer; its handle travels beside the message (see `schema/ap.proto`).
+    /// Shares a buffer of memory, or of GPU memory (`gpu`, draft 11); its
+    /// handles travel beside the message (see `schema/ap.proto`).
     AddBuffer {
         buffer: BufferId,
+        gpu: Option<GpuBuffer>,
     },
     RemoveBuffer {
         buffer: BufferId,
@@ -187,6 +189,39 @@ pub struct AudioOpen {
 /// An app's own number for a buffer it shared.
 pub type BufferId = u32;
 
+/// The most planes a GPU buffer has.
+pub const MAX_GPU_PLANES: usize = 4;
+/// The most layouts the host offers for one GPU format.
+pub const MAX_GPU_LAYOUTS: usize = 64;
+
+/// An image in GPU memory (draft 11): `width` x `height` pixels of `format`,
+/// arranged as `layout` says (on Linux, a DRM format modifier), one handle
+/// per plane beside the AddBuffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub layout: u64,
+    /// 1 to [`MAX_GPU_PLANES`].
+    pub planes: Vec<GpuPlane>,
+}
+
+/// Where a GPU buffer's plane starts in its handle's memory, and its pitch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPlane {
+    pub offset: u32,
+    pub stride: u32,
+}
+
+/// A format the host reads from GPU memory, in these layouts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuFormat {
+    pub format: PixelFormat,
+    /// At most [`MAX_GPU_LAYOUTS`].
+    pub layouts: Vec<u64>,
+}
+
 /// A new picture for a window; regions replace parts of the previous one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
@@ -218,6 +253,8 @@ pub enum Source {
     Inline(Bytes),
     /// In a shared buffer: the top-left pixel at `offset` bytes, rows `stride` apart.
     Shared { buffer: BufferId, offset: u64, stride: u32 },
+    /// In a GPU buffer, the top-left pixel at (`x`, `y`) in its image.
+    Gpu { buffer: BufferId, x: u32, y: u32 },
 }
 
 /// Host -> app.
@@ -225,6 +262,8 @@ pub enum Source {
 pub enum HostMessage {
     Welcome {
         version: u32,
+        /// The GPU buffers the host can read (each format once; empty: none).
+        gpu_formats: Vec<GpuFormat>,
     },
     Configure {
         window: LocalWindow,
@@ -375,7 +414,7 @@ impl Message for AppMessage {
                 pts_us: c.pts_us,
             }),
             Msg::DestroyWindow(d) => AppMessage::DestroyWindow { window: d.window },
-            Msg::AddBuffer(b) => AppMessage::AddBuffer { buffer: b.buffer },
+            Msg::AddBuffer(b) => AppMessage::AddBuffer { buffer: b.buffer, gpu: b.gpu.map(GpuBuffer::from_wire).transpose()? },
             Msg::RemoveBuffer(b) => AppMessage::RemoveBuffer { buffer: b.buffer },
             Msg::A11yUpdate(u) => {
                 AppMessage::A11yUpdate { window: u.window, update: A11yUpdate::from_wire(u.update)?, input_serial: u.input_serial }
@@ -518,7 +557,9 @@ impl AppMessage {
                 pts_us: c.pts_us,
             }),
             AppMessage::DestroyWindow { window } => Msg::DestroyWindow(w::DestroyWindow { window: *window }),
-            AppMessage::AddBuffer { buffer } => Msg::AddBuffer(w::AddBuffer { buffer: *buffer }),
+            AppMessage::AddBuffer { buffer, gpu } => {
+                Msg::AddBuffer(w::AddBuffer { buffer: *buffer, gpu: gpu.as_ref().map(GpuBuffer::to_wire) })
+            }
             AppMessage::RemoveBuffer { buffer } => Msg::RemoveBuffer(w::RemoveBuffer { buffer: *buffer }),
             AppMessage::A11yUpdate { window, update, input_serial } => {
                 Msg::A11yUpdate(w::A11yTreeUpdate { window: *window, update: Some(update.to_wire()), input_serial: *input_serial })
@@ -591,7 +632,16 @@ impl Message for HostMessage {
     fn decode(buf: Bytes) -> Result<Self, DecodeError> {
         use w::host_message::Msg;
         Ok(match required(w::HostMessage::decode(buf)?.msg, "host message")? {
-            Msg::Welcome(m) => HostMessage::Welcome { version: m.version },
+            Msg::Welcome(m) => {
+                if m.gpu_formats.len() > 2 {
+                    return Err(DecodeError::Invalid("GPU formats"));
+                }
+                let gpu_formats: Vec<GpuFormat> = m.gpu_formats.into_iter().map(GpuFormat::from_wire).collect::<Result<_, _>>()?;
+                if gpu_formats.len() == 2 && gpu_formats[0].format == gpu_formats[1].format {
+                    return Err(DecodeError::Invalid("a GPU format offered twice"));
+                }
+                HostMessage::Welcome { version: m.version, gpu_formats }
+            }
             Msg::Configure(c) => {
                 HostMessage::Configure { window: c.window, width: c.width, height: c.height, scale: common::scale(c.scale)? }
             }
@@ -651,7 +701,9 @@ impl HostMessage {
     fn wire(&self) -> w::HostMessage {
         use w::host_message::Msg;
         let msg = match self {
-            HostMessage::Welcome { version } => Msg::Welcome(w::Welcome { version: *version }),
+            HostMessage::Welcome { version, gpu_formats } => {
+                Msg::Welcome(w::Welcome { version: *version, gpu_formats: gpu_formats.iter().map(GpuFormat::to_wire).collect() })
+            }
             HostMessage::Configure { window, width, height, scale } => {
                 Msg::Configure(w::Configure { window: *window, width: *width, height: *height, scale: *scale })
             }
@@ -707,6 +759,7 @@ impl Region {
         let source = match required(r.source, "region pixels")? {
             S::Pixels(p) => Source::Inline(p),
             S::Shared(s) => Source::Shared { buffer: s.buffer, offset: s.offset, stride: s.stride },
+            S::Gpu(g) => Source::Gpu { buffer: g.buffer, x: g.x, y: g.y },
         };
         Ok(Region { x: r.x, y: r.y, width: r.width, height: r.height, source })
     }
@@ -716,8 +769,51 @@ impl Region {
         let source = match &self.source {
             Source::Inline(p) => S::Pixels(p.clone()),
             Source::Shared { buffer, offset, stride } => S::Shared(w::SharedPixels { buffer: *buffer, offset: *offset, stride: *stride }),
+            Source::Gpu { buffer, x, y } => S::Gpu(w::GpuPixels { buffer: *buffer, x: *x, y: *y }),
         };
         w::Region { x: self.x, y: self.y, width: self.width, height: self.height, source: Some(source) }
+    }
+}
+
+impl GpuBuffer {
+    /// 1 to MAX_DIMENSION pixels a side, a known format, 1 to MAX_GPU_PLANES planes.
+    fn from_wire(b: w::GpuBuffer) -> Result<Self, DecodeError> {
+        if !(1..=crate::MAX_DIMENSION).contains(&b.width) || !(1..=crate::MAX_DIMENSION).contains(&b.height) {
+            return Err(DecodeError::Invalid("GPU buffer size"));
+        }
+        if !(1..=MAX_GPU_PLANES).contains(&b.planes.len()) {
+            return Err(DecodeError::Invalid("GPU buffer planes"));
+        }
+        Ok(GpuBuffer {
+            width: b.width,
+            height: b.height,
+            format: PixelFormat::from_wire(b.format)?,
+            layout: b.layout,
+            planes: b.planes.into_iter().map(|p| GpuPlane { offset: p.offset, stride: p.stride }).collect(),
+        })
+    }
+
+    fn to_wire(&self) -> w::GpuBuffer {
+        w::GpuBuffer {
+            width: self.width,
+            height: self.height,
+            format: self.format.to_wire(),
+            layout: self.layout,
+            planes: self.planes.iter().map(|p| w::GpuPlane { offset: p.offset, stride: p.stride }).collect(),
+        }
+    }
+}
+
+impl GpuFormat {
+    fn from_wire(f: w::GpuFormat) -> Result<Self, DecodeError> {
+        if f.layouts.len() > MAX_GPU_LAYOUTS {
+            return Err(DecodeError::Invalid("GPU layouts"));
+        }
+        Ok(GpuFormat { format: PixelFormat::from_wire(f.format)?, layouts: f.layouts })
+    }
+
+    fn to_wire(&self) -> w::GpuFormat {
+        w::GpuFormat { format: self.format.to_wire(), layouts: self.layouts.clone() }
     }
 }
 
@@ -744,7 +840,17 @@ mod tests {
     fn every_message_round_trips() {
         let msgs = [
             AppMessage::Hello { version: crate::VERSION, app_id: "a".into() },
-            AppMessage::AddBuffer { buffer: 3 },
+            AppMessage::AddBuffer { buffer: 3, gpu: None },
+            AppMessage::AddBuffer {
+                buffer: 4,
+                gpu: Some(GpuBuffer {
+                    width: 64,
+                    height: 32,
+                    format: PixelFormat::Bgrx8888,
+                    layout: 0x0200_0000_0000_0001,
+                    planes: vec![GpuPlane { offset: 0, stride: 256 }, GpuPlane { offset: 8192, stride: 64 }],
+                }),
+            },
             AppMessage::RemoveBuffer { buffer: 3 },
             AppMessage::Commit(Commit {
                 window: 1,
@@ -755,6 +861,7 @@ mod tests {
                 regions: vec![
                     Region { x: 0, y: 0, width: 1, height: 1, source: Source::Inline(Bytes::from_static(&[1, 2, 3, 4])) },
                     Region { x: 1, y: 0, width: 3, height: 2, source: Source::Shared { buffer: 3, offset: 4096, stride: 16 } },
+                    Region { x: 0, y: 1, width: 1, height: 1, source: Source::Gpu { buffer: 4, x: 10, y: 20 } },
                 ],
                 input_serial: 9,
                 pts_us: 1_000_000,
@@ -766,9 +873,35 @@ mod tests {
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
-        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }] {
+        let welcome = HostMessage::Welcome {
+            version: crate::VERSION,
+            gpu_formats: vec![GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 0x0200_0000_0000_0001] }],
+        };
+        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }, welcome] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn gpu_buffers_and_formats_have_limits() {
+        let add = |width, planes: usize| {
+            let gpu = w::GpuBuffer { width, height: 8, format: 1, planes: vec![w::GpuPlane::default(); planes], ..Default::default() };
+            let m = w::AppMessage { msg: Some(w::app_message::Msg::AddBuffer(w::AddBuffer { buffer: 1, gpu: Some(gpu) })) };
+            AppMessage::decode(m.encode_to_vec().into())
+        };
+        assert!(add(8, 1).is_ok());
+        assert!(matches!(add(0, 1), Err(DecodeError::Invalid("GPU buffer size"))));
+        assert!(matches!(add(8, 0), Err(DecodeError::Invalid("GPU buffer planes"))));
+        assert!(matches!(add(8, MAX_GPU_PLANES + 1), Err(DecodeError::Invalid("GPU buffer planes"))));
+        let welcome = |formats: Vec<w::GpuFormat>| {
+            let m = w::HostMessage { msg: Some(w::host_message::Msg::Welcome(w::Welcome { version: 1, gpu_formats: formats })) };
+            HostMessage::decode(m.encode_to_vec().into())
+        };
+        let format = |format, layouts: usize| w::GpuFormat { format, layouts: vec![0; layouts] };
+        assert!(welcome(vec![format(1, MAX_GPU_LAYOUTS), format(2, 1)]).is_ok());
+        assert!(matches!(welcome(vec![format(1, MAX_GPU_LAYOUTS + 1)]), Err(DecodeError::Invalid("GPU layouts"))));
+        assert!(matches!(welcome(vec![format(1, 1), format(1, 1)]), Err(DecodeError::Invalid("a GPU format offered twice"))));
+        assert!(matches!(welcome(vec![format(1, 1), format(2, 1), format(1, 1)]), Err(DecodeError::Invalid("GPU formats"))));
     }
 
     #[test]

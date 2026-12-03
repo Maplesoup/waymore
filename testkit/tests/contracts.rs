@@ -49,7 +49,7 @@ trait AppPortHarness {
 fn app_port_contract(h: &mut dyn AppPortHarness) {
     let app = h.app();
     let msgs = vec![
-        ap::HostMessage::Welcome { version: VERSION },
+        ap::HostMessage::Welcome { version: VERSION, gpu_formats: vec![] },
         ap::HostMessage::Configure { window: 1, width: 640, height: 480, scale: 1.0 },
         ap::HostMessage::FrameDone { window: 1 },
     ];
@@ -473,16 +473,61 @@ fn the_socket_adapter_forgets_buffers_when_told() {
     let buffer = pw_libap::SharedBuffer::new(16).unwrap();
     buffer.write_at(0, &[5; 16]).unwrap();
     let mut out = Vec::new();
-    ap::AppMessage::AddBuffer { buffer: 1 }.encode_delimited_into(&mut out);
+    ap::AppMessage::AddBuffer { buffer: 1, gpu: None }.encode_delimited_into(&mut out);
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
     let fds = [buffer.fd()];
     control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
     rustix::net::sendmsg(&client, &[std::io::IoSlice::new(&out)], &mut control, rustix::net::SendFlags::empty()).unwrap();
-    wait_for(&sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 1 }) if *a == app).then_some(()));
+    wait_for(&sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 1, gpu: None }) if *a == app).then_some(()));
     let mut dst = [0u8; 8];
     shared.read(app, 1, 4, &mut dst).unwrap();
     assert_eq!(dst, [5; 8]);
     port.forget_buffer(app, 1);
     assert!(shared.read(app, 1, 0, &mut dst).is_err());
+}
+
+/// AppPort: a GPU buffer takes one descriptor per plane, so the buffers after
+/// it get theirs; a host that reads no GPU buffers refuses to stage one.
+#[test]
+fn the_socket_adapter_takes_a_descriptor_per_gpu_plane() {
+    use pw_session::SharedMemory;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let path = temp_dir("ap-gpu").join("host.sock");
+    let sink = VecSink::default();
+    let (port, accept) = {
+        let _guard = runtime.enter();
+        pw_ap_socket::bind(&path, sink.clone()).unwrap()
+    };
+    runtime.spawn(accept);
+    let mut shared = port.shared_memory();
+    let client = UnixStream::connect(&path).unwrap();
+    let app = wait_for(&sink, |e| if let Event::AppConnected(a) = e { Some(*a) } else { None });
+    // Two planes (memory stands in for dmabufs: nothing reads them here), then a memory buffer.
+    let planes = [pw_libap::SharedBuffer::new(16).unwrap(), pw_libap::SharedBuffer::new(16).unwrap()];
+    let memory = pw_libap::SharedBuffer::new(16).unwrap();
+    memory.write_at(0, &[3; 16]).unwrap();
+    let gpu = ap::GpuBuffer {
+        width: 2,
+        height: 2,
+        format: pw_proto::common::PixelFormat::Bgrx8888,
+        layout: 0,
+        planes: vec![ap::GpuPlane { offset: 0, stride: 8 }, ap::GpuPlane { offset: 0, stride: 8 }],
+    };
+    let mut out = Vec::new();
+    ap::AppMessage::AddBuffer { buffer: 1, gpu: Some(gpu) }.encode_delimited_into(&mut out);
+    ap::AppMessage::AddBuffer { buffer: 2, gpu: None }.encode_delimited_into(&mut out);
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    let fds = [planes[0].fd(), planes[1].fd(), memory.fd()];
+    control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(&client, &[std::io::IoSlice::new(&out)], &mut control, rustix::net::SendFlags::empty()).unwrap();
+    wait_for(&sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 2, .. }) if *a == app).then_some(()));
+    let mut dst = [0u8; 8];
+    shared.read(app, 2, 0, &mut dst).unwrap();
+    assert_eq!(dst, [3; 8], "the memory buffer got its own descriptor");
+    assert!(shared.read(app, 1, 0, &mut dst).is_err(), "a GPU buffer isn't read as memory");
+    let staged = shared.stage_gpu(app, 1, pw_proto::common::PixelFormat::Bgrx8888, [0, 0, 1, 1], 0);
+    assert!(staged.is_err(), "this host reads no GPU buffers");
 }

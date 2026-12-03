@@ -353,3 +353,19 @@ fn draft_10_popups_get_new_rules() {
     assert!(set(Some(Positioner { width: 0.0, ..rules })).is_err(), "an empty popup");
     assert!(set(Some(Positioner { anchor: None, ..rules })).is_err(), "no anchor");
 }
+
+#[test]
+fn draft_11_gpu_buffers() {
+    use crate::ap::{GpuBuffer, GpuFormat, GpuPlane};
+    use crate::common::PixelFormat;
+    let gpu =
+        GpuBuffer { width: 800, height: 600, format: PixelFormat::Bgrx8888, layout: 0, planes: vec![GpuPlane { offset: 0, stride: 3200 }] };
+    rt(ap::AppMessage::AddBuffer { buffer: 1, gpu: Some(gpu) });
+    rt(ap::HostMessage::Welcome {
+        version: crate::VERSION,
+        gpu_formats: vec![
+            GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0] },
+            GpuFormat { format: PixelFormat::Bgra8888Premultiplied, layouts: vec![0] },
+        ],
+    });
+}

@@ -7,6 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+glow.workspace = true
+khronos-egl.workspace = true
 pw-proto.workspace = true
 pw-session.workspace = true
 rustix.workspace = true

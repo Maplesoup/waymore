@@ -97,12 +97,41 @@ Checked (`testkit/tests/coexisting.rs`, with `testkit/apps/clipboard.py`, a GTK 
 
 Not yet checked: the primary selection end to end (wired the same way on both sides); the real desktop's clipboard (checking it would overwrite yours).
 
+## GPU buffers (AP draft 11, 2026-12-03)
+
+Before this the bridge offered only shared memory, so GPU-rendered apps either drew on the CPU (GTK 4 fell back to Cairo) or read their pictures back themselves. Now an app can share GPU memory with the host, the way it shares memory, and the host reads the damaged rectangles on the GPU.
+
+- **Protocol.** `AddBuffer` may describe a GPU buffer: size, pixel format, a layout (on Linux, the DRM format modifier) and one to four planes (offset, pitch). Its handles, one per plane (dmabuf descriptors), travel beside the message as shared memory's does (decision 7). A region's pixels may be in one (`GpuPixels`: the buffer and the top-left pixel); the host reads them while handling the commit and sends `CommitCopied` as for memory. The Welcome lists the GPU formats and layouts the host reads (each format once, at most 64 layouts each). A GPU buffer in a format or layout it didn't offer is the app's error, and the session closes the app.
+- **Host** (`adapters/ap-socket/src/gpu.rs`). An EGL display on the render node (EGL_EXT_platform_device; Mesa's surfaceless platform otherwise) and a GLES 3 context with no surface. A buffer is imported on its first read (`EGL_LINUX_DMA_BUF_EXT` with its modifier, as a texture attached to a framebuffer) and kept until the app removes it. Each GPU region is read with `glReadPixels`: the GPU detiles and decompresses, and the CPU gets only the rectangle, from cached memory. The window model stages a commit's GPU regions through its port (`SharedMemory::stage_gpu`), then copies them into band buffers like shared memory. The formats offered are those EGL imports for XRGB8888 and ARGB8888 that a framebuffer can read (not the ones only external textures can sample). `pw-host --gpu-buffers off` turns it off for comparison. Where there's no render node or no dmabuf import, the host offers nothing and apps share memory, as before.
+- **Bridge** (`bridges/wayland/src/gpu.rs`). linux-dmabuf is offered only if the host reads GPU buffers: XRGB8888 and ARGB8888 in the host's BGRX layouts, with the render node as the main device. A client's dmabuf goes to the host as it is; the bridge never touches its pixels. ARGB buffers are shared as BGRX, as shared memory's are, since the bridge doesn't show translucent windows yet. A dmabuf the host can't read (another format, more than four planes, upside down) is refused at import, so the client falls back. Buffers are held until the host has copied every commit naming them, as with memory.
+- **libap.** `Connection::gpu_formats` and `Connection::add_gpu_buffer`. The C ABI doesn't have GPU buffers yet.
+
+What it costs (this machine: Ryzen with Radeon 780M, Mesa 26.2):
+- **4K, linear buffer** (`cargo test -p pw-ap-socket --release -- --ignored --nocapture read_costs`, p50 of 50 reads): the whole picture in 3.2 ms, a quarter of its rows in 0.67 ms, a line of text in 0.09 ms. Mapping a linear dmabuf and reading it with the CPU took 123 ms for the whole picture (`docs/upstream.md`). Shared memory takes 2.0 ms.
+- **A GTK 4 window, tiled (AMD's modifiers), 1280×800**, animating with a viewer attached: 959 reads at 0.42 ms p50 and 1.61 ms p95. The first read of a buffer includes its import (about 5 ms).
+- **Chromium** with its GPU on (`--ozone-platform=wayland`, a WebGL page), 1280×800: 190 reads at 0.30 ms p50 and 1.50 ms p95.
+
+Checked:
+- Proto round trips and refusals.
+- The window model: GPU regions staged and read, beside inline ones in one commit, and refused outside the image, for an unknown buffer, or on a host that reads none.
+- A session test: the formats offered, each once, and a layout not offered closes the app.
+- A conformance case.
+- The socket adapter's contract: one descriptor per plane, so the buffers after a GPU buffer get theirs.
+- The reader on the real GPU: a linear dmabuf made with `/dev/udmabuf`, rectangles read back exactly.
+- End to end (`testkit/apps/gpu.py`, GTK 4 with GSK's GL renderer, through the bridge to a host reading GPU buffers): the app shares a dmabuf in a tiled layout, and the window's middle pixel the host read is the app's colour exactly.
+
+Not yet:
+- **The render node is chosen by convention.** Host and bridge both take `$PW_RENDER_NODE`, else the first `/dev/dri/renderD*`. On machines with several GPUs, the host should pass its device beside the Welcome.
+- **No zero-copy video encoding.** Lossy frames still encode from the host's CPU copy; the spike's zero-copy VA-API import (0.27 ms a 4K frame) needs a GPU frame path through the window model and the encoder.
+- **The local VP path**, passing the buffers on to a local viewer (decision 9), is Stage 3.
+- **No explicit sync** (linux-drm-syncobj): reads rely on the dmabufs' implicit fences.
+- **Untested here:** games.
+
 ## What's left for coexisting
 
 In order:
-1. **GPU buffers (linux-dmabuf) in the bridge**, so browsers and games run without turning the GPU off.
-2. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
-3. **XWayland**, for X11-only apps.
-4. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
-5. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
-6. **The clipboard under winit** (X11), and drag and drop on both sides.
+1. **Bridged apps as separate apps.** The bridge is one AP connection for all its clients. Per-client connections would give each legacy app its own identity, budgets and grants (permissions, and audio's mapping of streams to apps, are per app).
+2. **XWayland**, for X11-only apps.
+3. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+4. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+5. **The clipboard under winit** (X11), and drag and drop on both sides.

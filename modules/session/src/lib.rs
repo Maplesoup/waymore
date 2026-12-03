@@ -348,6 +348,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     recent_input: std::collections::VecDeque<(u64, ViewerId, u64)>,
     /// The driving viewer when the last event was handled.
     last_driver: Option<ViewerId>,
+    /// Bound: one entry per pixel format, each within MAX_GPU_LAYOUTS (truncated in `set_gpu_formats`).
+    /// The GPU buffers the host reads, offered in apps' Welcome.
+    gpu_formats: Vec<ap::GpuFormat>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -398,6 +401,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             tokens: BTreeMap::new(),
             recent_input: Default::default(),
             last_driver: None,
+            gpu_formats: Vec::new(),
         }
     }
 }
@@ -445,6 +449,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             tokens: self.tokens,
             recent_input: Default::default(),
             last_driver: None,
+            gpu_formats: self.gpu_formats,
         }
     }
 }
@@ -490,6 +495,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             tokens: self.tokens,
             recent_input: Default::default(),
             last_driver: None,
+            gpu_formats: self.gpu_formats,
         }
     }
 }
@@ -507,6 +513,20 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.limits = limits;
         self.windows.set_limits(limits.windows);
         self.clipboard = pw_clipboard::Clipboard::with_limits(limits.clipboard);
+        self
+    }
+
+    /// The session with the GPU buffers its shared-memory port reads (from
+    /// its adapter), offered to apps in their Welcome: each format once, at
+    /// most MAX_GPU_LAYOUTS layouts each (more are dropped).
+    pub fn with_gpu_formats(mut self, formats: Vec<ap::GpuFormat>) -> Self {
+        self.gpu_formats.clear();
+        for mut f in formats {
+            if !self.gpu_formats.iter().any(|g| g.format == f.format) {
+                f.layouts.truncate(ap::MAX_GPU_LAYOUTS);
+                self.gpu_formats.push(f);
+            }
+        }
         self
     }
 
@@ -622,7 +642,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 ap::AppMessage::Hello { version: VERSION, app_id } => {
                     state.greeted = true;
                     state.app_id = app_id;
-                    out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version: VERSION }));
+                    out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version: VERSION, gpu_formats: self.gpu_formats.clone() }));
                     self.app_greeted(app, out);
                 }
                 ap::AppMessage::Hello { version, .. } => self.close_app(app, format!("protocol draft {version} isn't {VERSION}"), out),
@@ -645,7 +665,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 .map_err(|e| e.to_string()),
             ap::AppMessage::Commit(commit) => match self.windows.commit(app, &mut self.shared, &commit) {
                 Ok(_) => {
-                    if commit.regions.iter().any(|r| matches!(r.source, ap::Source::Shared { .. })) {
+                    if commit.regions.iter().any(|r| matches!(r.source, ap::Source::Shared { .. } | ap::Source::Gpu { .. })) {
                         out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: commit.window }));
                     }
                     self.pump(out);
@@ -653,7 +673,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 Err(e) => Err(e.to_string()),
             },
-            // The transport took the handle when the message arrived.
+            // The transport took the handles when the message arrived. A GPU
+            // buffer must be one the host said it reads.
+            ap::AppMessage::AddBuffer { gpu: Some(g), .. }
+                if !self.gpu_formats.iter().any(|f| f.format == g.format && f.layouts.contains(&g.layout)) =>
+            {
+                Err(format!("a GPU buffer in {:?} with layout {:#x}, which the host didn't offer", g.format, g.layout))
+            }
             ap::AppMessage::AddBuffer { .. } => Ok(()),
             ap::AppMessage::RemoveBuffer { buffer } => {
                 out.push(Effect::ForgetBuffer(app, buffer));
