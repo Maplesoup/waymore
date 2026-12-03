@@ -31,8 +31,8 @@ use bytes::{Buf, Bytes, BytesMut};
 /// request (with widths splices), focus moves as datagrams, announcements and
 /// the system flag on host-made windows; draft 8 the tile cache (deltas that
 /// refer to and keep content-addressed tiles, blank deltas, the viewer's
-/// cache offered in its Hello).
-pub const VERSION: u32 = 8;
+/// cache offered in its Hello); draft 9 windows' own app ids and cursors.
+pub const VERSION: u32 = 9;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

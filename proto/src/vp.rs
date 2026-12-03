@@ -200,6 +200,15 @@ pub enum HostMessage {
         /// From a host-made window.
         system: bool,
     },
+    WindowAppId {
+        window: WindowId,
+        app_id: String,
+    },
+    /// The pointer's look over the window.
+    WindowCursor {
+        window: WindowId,
+        cursor: common::Cursor,
+    },
 }
 
 /// A window announced to a viewer (see `schema/vp.proto`).
@@ -217,6 +226,8 @@ pub struct AddedWindow {
     pub grab: bool,
     /// Made by the host itself: present it distinctly ("System: ...").
     pub system: bool,
+    /// For window rules: the app's, or the window's own.
+    pub app_id: String,
 }
 
 // The layout record and the control channel are plain data: the generated
@@ -704,6 +715,7 @@ impl Message for HostMessage {
                     positioner: a.positioner,
                     grab: a.grab,
                     system: a.system,
+                    app_id: records::name(a.app_id, "app id")?,
                 })
             }
             Msg::WindowRemoved(r) => HostMessage::WindowRemoved { window: r.window },
@@ -777,6 +789,12 @@ impl Message for HostMessage {
                 }
                 HostMessage::A11yAnnouncement { window: a.window, text: a.text, assertive: a.assertive, system: a.system }
             }
+            Msg::WindowAppId(a) => HostMessage::WindowAppId { window: a.window, app_id: records::name(a.app_id, "app id")? },
+            Msg::WindowCursor(c) => {
+                let cursor = c.cursor.unwrap_or_default();
+                records::cursor(&cursor)?;
+                HostMessage::WindowCursor { window: c.window, cursor }
+            }
         })
     }
 
@@ -815,6 +833,7 @@ impl HostMessage {
                 positioner: a.positioner,
                 grab: a.grab,
                 system: a.system,
+                app_id: a.app_id.clone(),
             }),
             HostMessage::WindowRemoved { window } => Msg::WindowRemoved(w::WindowRemoved { window: *window }),
             HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
@@ -874,6 +893,10 @@ impl HostMessage {
             HostMessage::ControlReply(r) => Msg::ControlReply(r.clone()),
             HostMessage::A11yAnnouncement { window, text, assertive, system } => {
                 Msg::A11yAnnouncement(w::A11yAnnouncement { window: *window, text: text.clone(), assertive: *assertive, system: *system })
+            }
+            HostMessage::WindowAppId { window, app_id } => Msg::WindowAppId(w::WindowAppId { window: *window, app_id: app_id.clone() }),
+            HostMessage::WindowCursor { window, cursor } => {
+                Msg::WindowCursor(w::WindowCursor { window: *window, cursor: Some(cursor.clone()) })
             }
         };
         w::HostMessage { msg: Some(msg) }

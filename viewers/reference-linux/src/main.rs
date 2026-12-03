@@ -33,11 +33,23 @@ enum Audio {
     Off,
 }
 
+/// `$XDG_RUNTIME_DIR/post-wayland/viewer.lock`, locked shared: any number
+/// of viewers hold it; a launcher that can lock it exclusively knows none runs.
+fn viewer_lock() -> Option<std::fs::File> {
+    let dir = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("post-wayland");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("viewer.lock")).ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    // Held shared while this viewer runs, so a launcher (hostrun) can tell one is.
+    let _running = viewer_lock();
     let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
     let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();

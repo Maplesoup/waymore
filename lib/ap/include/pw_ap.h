@@ -120,6 +120,36 @@ int pw_ap_destroy_window(struct PwApConnection *conn, uint32_t window);
 // `conn` is from `pw_ap_connect`; `title` a NUL-terminated string.
 int pw_ap_set_title(struct PwApConnection *conn, uint32_t window, const char *title);
 
+// Sets a window's own app id, for viewers' window rules (empty: the
+// connection's).
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `app_id` a NUL-terminated string.
+int pw_ap_set_app_id(struct PwApConnection *conn, uint32_t window, const char *app_id);
+
+// Sets the pointer's look over a window to a CSS cursor shape: the
+// schema's `CursorShape` numbers (0 the default arrow, 1 hidden, 9 text,
+// ...; common.proto lists them).
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_set_cursor_shape(struct PwApConnection *conn, uint32_t window, uint32_t shape);
+
+// Sets the pointer's look over a window to the app's own picture:
+// `pixels` is `width` x `height` (1 to 256) premultiplied BGRA (stride
+// `width` * 4) at `scale`, pointing from (`hotspot_x`, `hotspot_y`).
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `pixels` points to `width * height * 4` bytes.
+int pw_ap_set_cursor_image(struct PwApConnection *conn,
+                           uint32_t window,
+                           uint32_t width,
+                           uint32_t height,
+                           double scale,
+                           uint32_t hotspot_x,
+                           uint32_t hotspot_y,
+                           const uint8_t *pixels);
+
 // Shows new pixels: `pixels` is `width` x `height` BGRX (stride `width` *
 // 4), at `scale` buffer pixels per logical pixel; only the `damage`
 // rectangles changed (all of it if `n_damage` is 0). `input_serial` is the

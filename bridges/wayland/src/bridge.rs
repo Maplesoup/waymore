@@ -24,18 +24,21 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use pw_libap::{BufferId, Connection, Event as ApEvent, InputEvent, LogicalRect, Region, Source, TextCaret, TextField, Window as ApWindow};
+use pw_libap::{
+    BufferId, Connection, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, Region, Source, TextCaret, TextField,
+    Window as ApWindow,
+};
 
 use crate::text_input::{CaretChange, TextInputs};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm,
-    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_fractional_scale, delegate_output, delegate_seat,
+    delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, PopupManager, utils::send_frames_surface_tree},
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, Keycode, XkbConfig},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent},
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
@@ -61,7 +64,10 @@ use smithay::{
     utils::{SERIAL_COUNTER, Serial, Transform},
     wayland::{
         buffer::BufferHandler,
-        compositor::{BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, with_states},
+        compositor::{
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, get_role, with_states,
+        },
+        cursor_shape::CursorShapeManagerState,
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
         output::{OutputHandler, OutputManagerState},
         selection::{
@@ -83,7 +89,11 @@ use tracing::{debug, info, warn};
 use crate::{
     a11y,
     capture::{self, Crop, Layout, Rect},
+    cursor,
 };
+
+/// Cursor surfaces' pictures kept (most apps use a handful).
+const CURSOR_PICTURES: usize = 64;
 
 /// Logical size offered to new windows until a viewer configures one.
 const INITIAL_SIZE: (i32, i32) = (1280, 800);
@@ -97,6 +107,8 @@ const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 /// How the bridge presents itself to apps.
 pub struct Options {
     pub socket: Option<std::path::PathBuf>,
+    /// The Wayland socket's name in $XDG_RUNTIME_DIR (None: the first free wayland-N).
+    pub wayland_socket: Option<String>,
     /// Output scale: apps that support fractional scaling draw at exactly this.
     pub scale: f64,
     pub kb_layout: String,
@@ -161,6 +173,13 @@ pub struct Bridge {
     windows: Vec<Window>,
     layers: Vec<Layer>,
     pointer_on_popup: bool,
+    /// The window the pointer was last over (an app's cursor is for it), and
+    /// the cursor surface it uses, if a picture.
+    pointer_window: Option<ApWindow>,
+    cursor_surface: Option<WlSurface>,
+    /// Small surfaces' last pictures, which may become cursors (an app may
+    /// draw one before naming it its cursor): oldest first.
+    cursor_pictures: VecDeque<(ObjectId, cursor::Picture)>,
     output: Output,
     scale: f64,
     /// The last host input applied, reported with each commit (and shared
@@ -205,6 +224,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     let _outputs = OutputManagerState::new_with_xdg_output::<Bridge>(&dh);
     let _viewporter = ViewporterState::new::<Bridge>(&dh);
     let _fractional_scale = FractionalScaleManagerState::new::<Bridge>(&dh);
+    let _cursor_shape = CursorShapeManagerState::new::<Bridge>(&dh);
 
     let mut seat_state = SeatState::new();
     let mut seat: Seat<Bridge> = seat_state.new_wl_seat(&dh, "post-wayland");
@@ -229,7 +249,10 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
     output.set_preferred(mode);
 
-    let listening = ListeningSocketSource::new_auto()?;
+    let listening = match &options.wayland_socket {
+        Some(name) => ListeningSocketSource::with_name(name).with_context(|| format!("listening on Wayland socket {name}"))?,
+        None => ListeningSocketSource::new_auto()?,
+    };
     let socket_name: OsString = listening.socket_name().to_os_string();
     let handle = event_loop.handle();
     handle
@@ -287,6 +310,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         windows: Vec::new(),
         layers: Vec::new(),
         pointer_on_popup: false,
+        pointer_window: None,
+        cursor_surface: None,
+        cursor_pictures: VecDeque::new(),
         output,
         scale: options.scale,
         input_serial: 0,
@@ -359,6 +385,27 @@ impl Bridge {
 
     fn by_ap(&self, ap: ApWindow) -> Option<&Window> {
         self.windows.iter().find(|w| w.ap == Some(ap))
+    }
+
+    fn app_id(toplevel: &ToplevelSurface) -> String {
+        with_states(toplevel.wl_surface(), |states| {
+            states.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().unwrap().app_id.clone()).unwrap_or_default()
+        })
+    }
+
+    /// Sends the pointer's window a cursor surface's picture, with its hotspot.
+    fn send_cursor_picture(&mut self, surface: &WlSurface) {
+        let Some(window) = self.pointer_window else { return };
+        let Some(picture) = self.cursor_pictures.iter().rev().find(|(id, _)| *id == surface.id()).map(|(_, p)| p.clone()) else { return };
+        let hotspot = with_states(surface, |states| {
+            states.data_map.get::<CursorImageSurfaceData>().map(|d| d.lock().unwrap().hotspot).unwrap_or_default()
+        });
+        let to_buffer = |v: i32| (f64::from(v.max(0)) * picture.scale).round() as u32;
+        let hotspot = (to_buffer(hotspot.x).min(picture.width - 1), to_buffer(hotspot.y).min(picture.height - 1));
+        let (w, h, s) = (picture.width, picture.height, picture.scale);
+        if let Err(e) = self.conn.set_cursor_image(window, w, h, s, hotspot, &picture.pixels) {
+            self.host_failed(e);
+        }
     }
 
     fn title(toplevel: &ToplevelSurface) -> String {
@@ -485,6 +532,7 @@ impl Bridge {
             // typing meanwhile. Relative motion needs pointer constraints.
             InputEvent::Text(_) | InputEvent::PointerRelative { .. } => {}
             InputEvent::PointerMotion { x, y } => {
+                self.pointer_window = Some(window);
                 let location = (x + f64::from(origin.0), y + f64::from(origin.1));
                 // The topmost popup under the pointer, else the toplevel.
                 let (wx, wy) = (x as i32, y as i32);
@@ -559,10 +607,12 @@ impl Bridge {
             Some(ap) => ap,
             None => {
                 let (lw, lh) = ((f64::from(width) / window.ratio).round() as u32, (f64::from(height) / window.ratio).round() as u32);
-                let title = Self::title(&window.toplevel);
-                match self.conn.create_window(&title, lw.max(1), lh.max(1)) {
+                let (title, app_id) = (Self::title(&window.toplevel), Self::app_id(&window.toplevel));
+                let new =
+                    NewWindow { title: title.clone(), width: lw.max(1), height: lh.max(1), app_id: app_id.clone(), ..Default::default() };
+                match self.conn.create(new) {
                     Ok(ap) => {
-                        info!(window = ap, %title, width, height, "window opened");
+                        info!(window = ap, %title, %app_id, width, height, "window opened");
                         self.windows[index].ap = Some(ap);
                         // Find the app's accessibility tree by the Wayland client's process.
                         let surface = self.windows[index].toplevel.wl_surface().clone();
@@ -767,6 +817,20 @@ impl CompositorHandler for Bridge {
             _ => None,
         };
         if window.is_none() && popup.is_none() {
+            // A cursor's picture (or a small surface's that may become one) is copied.
+            let role = get_role(surface);
+            if (role.is_none() || role == Some(smithay::wayland::seat::CURSOR_IMAGE_ROLE))
+                && let Some(picture) = cursor::read(&buffer, f64::from(buffer_scale.max(1)))
+            {
+                self.cursor_pictures.retain(|(id, _)| *id != surface.id());
+                if self.cursor_pictures.len() >= CURSOR_PICTURES {
+                    self.cursor_pictures.pop_front();
+                }
+                self.cursor_pictures.push_back((surface.id(), picture));
+                if self.cursor_surface.as_ref() == Some(surface) {
+                    self.send_cursor_picture(&surface.clone());
+                }
+            }
             // Subsurfaces and the like aren't shown yet: hand the buffer straight back.
             buffer.release();
             self.idle_frame(surface);
@@ -905,6 +969,13 @@ impl XdgShellHandler for Bridge {
         }
     }
 
+    fn app_id_changed(&mut self, toplevel: ToplevelSurface) {
+        let Some(ap) = self.windows.iter().find(|w| w.toplevel == toplevel).and_then(|w| w.ap) else { return };
+        if let Err(e) = self.conn.set_app_id(ap, &Self::app_id(&toplevel)) {
+            self.host_failed(e);
+        }
+    }
+
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         // Keep popups inside their toplevel (flip, slide, resize): they're drawn
         // into its picture, so anything outside would be lost.
@@ -980,7 +1051,26 @@ impl SeatHandler for Bridge {
         }
         self.text_inputs.set_focus(focused);
     }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let Some(window) = self.pointer_window else { return };
+        self.cursor_surface = None;
+        let sent = match image {
+            CursorImageStatus::Hidden => self.conn.set_cursor_shape(window, CursorShape::None),
+            CursorImageStatus::Named(icon) => self.conn.set_cursor_shape(window, cursor::shape(icon)),
+            CursorImageStatus::Surface(surface) => {
+                self.send_cursor_picture(&surface);
+                self.cursor_surface = Some(surface);
+                Ok(())
+            }
+        };
+        if let Err(e) = sent {
+            self.host_failed(e);
+        }
+    }
 }
+
+impl smithay::wayland::tablet_manager::TabletSeatHandler for Bridge {}
 
 impl SelectionHandler for Bridge {
     type SelectionUserData = ();
@@ -1011,6 +1101,7 @@ delegate_seat!(Bridge);
 delegate_data_device!(Bridge);
 delegate_output!(Bridge);
 delegate_viewporter!(Bridge);
+delegate_cursor_shape!(Bridge);
 delegate_fractional_scale!(Bridge);
 
 impl GlobalDispatch<ZwpTextInputManagerV3, ()> for Bridge {

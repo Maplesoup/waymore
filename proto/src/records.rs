@@ -20,6 +20,33 @@ pub const MAX_TITLE: usize = 4_096;
 /// The most MIME types one clipboard offer lists.
 pub const MAX_CLIPBOARD_TYPES: usize = 64;
 
+/// The largest cursor picture, in pixels a side.
+pub const MAX_CURSOR_SIDE: u32 = 256;
+
+/// A cursor: a known shape, or a picture 1 to [`MAX_CURSOR_SIDE`] a side
+/// whose pixels fill it exactly, with its hotspot inside and a positive
+/// finite scale.
+pub fn cursor(c: &crate::common::Cursor) -> Result<(), DecodeError> {
+    use crate::common::{CursorKind, CursorShape};
+    match &c.cursor {
+        None => Ok(()),
+        Some(CursorKind::Shape(s)) => CursorShape::try_from(*s).map(|_| ()).map_err(|_| DecodeError::Invalid("cursor shape")),
+        Some(CursorKind::Image(i)) => {
+            let sides = (1..=MAX_CURSOR_SIDE).contains(&i.width) && (1..=MAX_CURSOR_SIDE).contains(&i.height);
+            if !sides || i.pixels.len() != i.width as usize * i.height as usize * 4 {
+                return Err(DecodeError::Invalid("cursor picture size"));
+            }
+            if i.hotspot_x >= i.width || i.hotspot_y >= i.height {
+                return Err(DecodeError::Invalid("cursor hotspot"));
+            }
+            if finite(i.scale)? <= 0.0 {
+                return Err(DecodeError::Invalid("cursor scale"));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// A name or identifier no longer than [`MAX_NAME`].
 pub fn name(s: String, what: &'static str) -> Result<String, DecodeError> {
     if s.len() > MAX_NAME { Err(DecodeError::Invalid(what)) } else { Ok(s) }

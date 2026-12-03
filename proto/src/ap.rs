@@ -130,6 +130,16 @@ pub enum AppMessage {
         text: String,
         assertive: bool,
     },
+    /// The window's own app id (empty: the app's).
+    SetAppId {
+        window: LocalWindow,
+        app_id: String,
+    },
+    /// The pointer's look over the window.
+    SetCursor {
+        window: LocalWindow,
+        cursor: crate::common::Cursor,
+    },
 }
 
 /// A window to create (see `schema/ap.proto`).
@@ -147,6 +157,8 @@ pub struct NewWindow {
     /// A popup's placement rules.
     pub positioner: Option<Positioner>,
     pub grab: bool,
+    /// The window's own app id, if not the app's (empty: the app's).
+    pub app_id: String,
 }
 
 /// An app's own number for one of its audio streams.
@@ -343,6 +355,7 @@ impl Message for AppMessage {
                     offset,
                     positioner: c.positioner,
                     grab: c.grab,
+                    app_id: records::name(c.app_id, "app id")?,
                 })
             }
             Msg::SetTitle(s) => AppMessage::SetTitle { window: s.window, title: records::title(s.title)? },
@@ -438,6 +451,12 @@ impl Message for AppMessage {
                 }
                 AppMessage::A11yAnnounce { window: a.window, text: a.text, assertive: a.assertive }
             }
+            Msg::SetAppId(s) => AppMessage::SetAppId { window: s.window, app_id: records::name(s.app_id, "app id")? },
+            Msg::SetCursor(s) => {
+                let cursor = s.cursor.unwrap_or_default();
+                records::cursor(&cursor)?;
+                AppMessage::SetCursor { window: s.window, cursor }
+            }
         })
     }
 
@@ -475,6 +494,7 @@ impl AppMessage {
                 offset_y: n.offset.map(|o| o.1),
                 positioner: n.positioner,
                 grab: n.grab,
+                app_id: n.app_id.clone(),
             }),
             AppMessage::SetTitle { window, title } => Msg::SetTitle(w::SetTitle { window: *window, title: title.clone() }),
             AppMessage::Commit(c) => Msg::Commit(w::Commit {
@@ -545,6 +565,8 @@ impl AppMessage {
             AppMessage::A11yAnnounce { window, text, assertive } => {
                 Msg::A11yAnnounce(w::A11yAnnounce { window: *window, text: text.clone(), assertive: *assertive })
             }
+            AppMessage::SetAppId { window, app_id } => Msg::SetAppId(w::SetAppId { window: *window, app_id: app_id.clone() }),
+            AppMessage::SetCursor { window, cursor } => Msg::SetCursor(w::SetCursor { window: *window, cursor: Some(cursor.clone()) }),
         };
         w::AppMessage { msg: Some(msg) }
     }

@@ -409,6 +409,14 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 
 **Wayland status:** unchanged from Stage 1.
 
+**Progress: coexisting with a desktop, first slice (2026-12-03, AP/VP draft 9).** Stage 2 starts with migration step 1 (coexist), so the host can be used under an unchanged desktop:
+- **App ids.** Windows carry their own app id, so the desktop's window rules match a bridged or web app as if it ran there. The bridge passes each toplevel's own.
+- **Cursors.** Per window: a CSS cursor keyword (Wayland's cursor-shape-v1 set) or the app's own picture. The host keeps each window's latest for viewers that attach later, pictures within a limit.
+- **`hostrun foot`** starts the host, a bridge on a fixed socket and a viewer if they aren't running, then runs the app inside the host.
+- **Checked:** tests at every layer and a conformance case; the launcher end to end; and once on a real Hyprland, where the viewer's window had class `foot` and foot's text cursor came through.
+
+Details in `docs/design/coexisting.md`. Next, in order: popups and dialogs as real windows, the clipboard across the boundary, GPU buffers in the bridge, bridged apps as separate apps, XWayland, nested-compositor CI.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

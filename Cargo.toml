@@ -34,6 +34,7 @@ members = [
     "viewers/reference-linux",
     "testkit",
     "testkit/probe",
+    "tools/hostrun",
     "xtask",
 ]
 exclude = ["spike", "fuzz"]

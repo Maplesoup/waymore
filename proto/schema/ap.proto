@@ -10,7 +10,7 @@
 // - names and identifiers (app id, MIME types, stream names, fonts): 256
 //   bytes; window titles: 4096 bytes; MIME types per clipboard offer: 64;
 // - windows open at once: 256 per app; audio streams open: 64 per app;
-// - buffer sizes: 1 to 16384 pixels a side;
+// - buffer sizes: 1 to 16384 pixels a side; cursor pictures: 1 to 256;
 // - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
 //   64 MiB for all of an app's trees together (a session may also hold
 //   less in all, shared by its apps). Past one the host drops the tree and
@@ -53,6 +53,8 @@ message AppMessage {
     RequestAttention request_attention = 24;
     RequestCapability request_capability = 25;
     A11yAnnounce a11y_announce = 26;
+    SetAppId set_app_id = 27;
+    SetCursor set_cursor = 28;
   }
 }
 
@@ -232,6 +234,27 @@ message CreateWindow {
   common.v0.Positioner positioner = 9;
   // A popup that takes the pointer and keyboard until dismissed (a menu).
   bool grab = 10;
+  // The window's own app id, for viewers' window rules, when it isn't the
+  // app's (empty: the app's, from Hello). A bridge's windows each have their
+  // legacy app's; a browser's web apps each have their own.
+  string app_id = 11;
+}
+
+// Changes a window's app id (empty: the app's). Viewers that can't change
+// a native window's app id in place may recreate it.
+message SetAppId {
+  uint32 window = 1;
+  string app_id = 2;
+}
+
+// The pointer's look while it's over the window (default: the arrow).
+// Hosts keep each window's latest, so viewers that attach later get it, as
+// far as a host's limit on kept cursor pictures allows (beyond it, a window's
+// picture reaches viewers attached at the time, and later ones see the
+// arrow until it changes); shapes are always kept.
+message SetCursor {
+  uint32 window = 1;
+  common.v0.Cursor cursor = 2;
 }
 
 

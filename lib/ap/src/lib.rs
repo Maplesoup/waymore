@@ -66,6 +66,7 @@ pub use pw_proto::{
         AccessibilitySettings, Capability, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, Rect as LogicalRect,
         ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
     },
+    common::{Cursor, CursorImage, CursorKind, CursorShape},
 };
 
 /// How long [`Connection::connect`] waits for the host's Welcome.
@@ -387,6 +388,40 @@ impl Connection {
     /// equivalents); `assertive` interrupts what they're saying.
     pub fn announce(&mut self, window: Window, text: &str, assertive: bool) -> Result<(), Error> {
         self.send(&AppMessage::A11yAnnounce { window, text: text.to_string(), assertive })
+    }
+
+    /// The window's own app id, for viewers' window rules, when it isn't the
+    /// connection's (empty: the connection's). At most 256 bytes.
+    pub fn set_app_id(&mut self, window: Window, app_id: &str) -> Result<(), Error> {
+        if app_id.len() > pw_proto::records::MAX_NAME {
+            return Err(Error::Invalid("an app id is at most 256 bytes"));
+        }
+        self.send(&AppMessage::SetAppId { window, app_id: app_id.to_string() })
+    }
+
+    /// The pointer's look over the window: a shape from the viewer's theme.
+    pub fn set_cursor_shape(&mut self, window: Window, shape: CursorShape) -> Result<(), Error> {
+        self.send(&AppMessage::SetCursor { window, cursor: Cursor { cursor: Some(CursorKind::Shape(shape as i32)) } })
+    }
+
+    /// The pointer's look over the window: the app's own picture, packed
+    /// premultiplied BGRA, `width` x `height` (1 to 256) at `scale`, pointing
+    /// from `hotspot` (buffer pixels, inside it).
+    pub fn set_cursor_image(
+        &mut self,
+        window: Window,
+        width: u32,
+        height: u32,
+        scale: f64,
+        hotspot: (u32, u32),
+        pixels: &[u8],
+    ) -> Result<(), Error> {
+        let image =
+            CursorImage { width, height, scale, hotspot_x: hotspot.0, hotspot_y: hotspot.1, pixels: bytes::Bytes::copy_from_slice(pixels) };
+        let cursor = Cursor { cursor: Some(CursorKind::Image(image)) };
+        pw_proto::records::cursor(&cursor)
+            .map_err(|_| Error::Invalid("a cursor picture is 1 to 256 pixels a side, filled, with its hotspot inside"))?;
+        self.send(&AppMessage::SetCursor { window, cursor })
     }
 
     /// Titles longer than the protocol allows (4096 bytes) are cut short.

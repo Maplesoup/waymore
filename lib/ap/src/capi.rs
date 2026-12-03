@@ -247,6 +247,71 @@ pub unsafe extern "C" fn pw_ap_set_title(conn: *mut PwApConnection, window: u32,
     }
 }
 
+/// Sets a window's own app id, for viewers' window rules (empty: the
+/// connection's).
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `app_id` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_set_app_id(conn: *mut PwApConnection, window: u32, app_id: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    match (unsafe { connection(conn) }, unsafe { text(app_id) }) {
+        (Ok(c), Some(id)) => c.set_app_id(window, id).map_or_else(fail, |()| 0),
+        (Err(e), _) => e,
+        (_, None) => fail("app_id isn't a UTF-8 string"),
+    }
+}
+
+/// Sets the pointer's look over a window to a CSS cursor shape: the
+/// schema's `CursorShape` numbers (0 the default arrow, 1 hidden, 9 text,
+/// ...; common.proto lists them).
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_set_cursor_shape(conn: *mut PwApConnection, window: u32, shape: u32) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match i32::try_from(shape).ok().and_then(|s| crate::CursorShape::try_from(s).ok()) {
+        Some(shape) => c.set_cursor_shape(window, shape).map_or_else(fail, |()| 0),
+        None => fail("unknown cursor shape"),
+    }
+}
+
+/// Sets the pointer's look over a window to the app's own picture:
+/// `pixels` is `width` x `height` (1 to 256) premultiplied BGRA (stride
+/// `width` * 4) at `scale`, pointing from (`hotspot_x`, `hotspot_y`).
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `pixels` points to `width * height * 4` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_set_cursor_image(
+    conn: *mut PwApConnection,
+    window: u32,
+    width: u32,
+    height: u32,
+    scale: f64,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    pixels: *const u8,
+) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let len = width as usize * height as usize * 4;
+    if pixels.is_null() || len == 0 || width > 256 || height > 256 {
+        return fail("a cursor picture is 1 to 256 pixels a side");
+    }
+    // SAFETY: as documented; the size is checked to be at most 256 KiB.
+    let pixels = unsafe { std::slice::from_raw_parts(pixels, len) };
+    c.set_cursor_image(window, width, height, scale, (hotspot_x, hotspot_y), pixels).map_or_else(fail, |()| 0)
+}
+
 /// Shows new pixels: `pixels` is `width` x `height` BGRX (stride `width` *
 /// 4), at `scale` buffer pixels per logical pixel; only the `damage`
 /// rectangles changed (all of it if `n_damage` is 0). `input_serial` is the

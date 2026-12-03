@@ -9,6 +9,8 @@ pub use w::{
     PreeditStyle, Rect, ScrollArea, ScrollMode, TextCaret, TextField, TextPurpose, Theme, ThemeColors, ThemeShape, WindowRole,
 };
 pub use w::{Capability, ConstraintKind, Selection};
+// The pointer's look (draft 9): a CSS shape or the app's picture.
+pub use w::{Cursor, CursorImage, CursorShape, cursor::Cursor as CursorKind};
 
 /// How a picture's bytes are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

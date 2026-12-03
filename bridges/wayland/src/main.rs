@@ -4,10 +4,12 @@
 //!
 //!     pw-bridge-wayland -- foot
 //!     pw-bridge-wayland --scale 1.5 -- chromium --ozone-platform=wayland
+//!     pw-bridge-wayland --wayland-socket waymore-0     # serve any app started with WAYLAND_DISPLAY=waymore-0
 
 mod a11y;
 mod bridge;
 mod capture;
+mod cursor;
 mod text_input;
 
 use std::path::PathBuf;
@@ -19,6 +21,9 @@ struct Args {
     /// The host's AP socket [default: $POST_WAYLAND_SOCKET or $XDG_RUNTIME_DIR/post-wayland/host.sock].
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// The Wayland socket apps connect to, a name in $XDG_RUNTIME_DIR [default: the first free wayland-N].
+    #[arg(long)]
+    wayland_socket: Option<String>,
     /// Output scale offered to apps.
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
@@ -47,6 +52,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let options = bridge::Options {
         socket: args.socket,
+        wayland_socket: args.wayland_socket,
         scale: args.scale,
         kb_layout: args.kb_layout,
         kb_variant: args.kb_variant,

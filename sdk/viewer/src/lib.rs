@@ -83,6 +83,9 @@ impl Default for ViewerLimits {
 pub struct RemoteWindow {
     pub id: WindowId,
     pub title: String,
+    /// For the local window manager's rules: give it to the native window
+    /// (Wayland's app id, X11's class).
+    pub app_id: String,
     /// Logical size, as the host last announced or the viewer last asked.
     pub width: u32,
     pub height: u32,
@@ -142,6 +145,7 @@ impl RemoteWindow {
         Self {
             id: a.window,
             title: a.title,
+            app_id: a.app_id,
             width: a.width,
             height: a.height,
             picture: None,
@@ -318,6 +322,14 @@ pub enum Effect {
         assertive: bool,
         system: bool,
     },
+    /// The window's app id changed ([`RemoteWindow::app_id`]).
+    AppIdChanged(WindowId),
+    /// Show this cursor while the pointer is over the window, until the next
+    /// (the viewer doesn't keep it: the presenter does, with its window).
+    Cursor {
+        window: WindowId,
+        cursor: pw_proto::common::Cursor,
+    },
 }
 
 /// The host broke the protocol; the connection can't continue.
@@ -409,6 +421,10 @@ pub trait Presenter {
     /// Have the platform's screen reader say `text` now (interrupting if
     /// assertive). A system window's announcements must be told apart.
     fn announce(&mut self, _window: &RemoteWindow, _text: &str, _assertive: bool) {}
+    /// The window's app id changed ([`RemoteWindow::app_id`]).
+    fn app_id_changed(&mut self, _window: &RemoteWindow) {}
+    /// Show this cursor while the pointer is over the window, until the next.
+    fn cursor(&mut self, _window: &RemoteWindow, _cursor: &pw_proto::common::Cursor) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -742,6 +758,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                     if let Some(nodes) = geometry {
                         out.push(Effect::Send(ViewerMessage::A11yGeometry { window, nodes }));
                     }
+                }
+            }
+            HostMessage::WindowAppId { window, app_id } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    w.app_id = app_id;
+                    out.push(Effect::AppIdChanged(window));
+                }
+            }
+            HostMessage::WindowCursor { window, cursor } => {
+                if self.windows.contains_key(&window) {
+                    out.push(Effect::Cursor { window, cursor });
                 }
             }
             HostMessage::A11yAnnouncement { window, text, assertive, system } => {
@@ -1449,6 +1476,24 @@ mod tests {
         assert!(!out.iter().any(|e| matches!(e, Effect::Send(_))), "already asked");
         let out = v.handle(HostMessage::A11yAnnouncement { window: 7, text: "Saved".into(), assertive: false, system: false }).unwrap();
         assert_eq!(out, [Effect::Announce { window: 7, text: "Saved".into(), assertive: false, system: false }]);
+    }
+
+    #[test]
+    fn app_ids_and_cursors_reach_the_presenter() {
+        use pw_proto::common::{Cursor, CursorKind, CursorShape};
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, app_id: "foot".into(), ..Default::default() }))
+            .unwrap();
+        assert_eq!(v.window(7).unwrap().app_id, "foot");
+        let out = v.handle(HostMessage::WindowAppId { window: 7, app_id: "footclient".into() }).unwrap();
+        assert_eq!((out, v.window(7).unwrap().app_id.as_str()), (vec![Effect::AppIdChanged(7)], "footclient"));
+        let text = Cursor { cursor: Some(CursorKind::Shape(CursorShape::Text as i32)) };
+        let out = v.handle(HostMessage::WindowCursor { window: 7, cursor: text.clone() }).unwrap();
+        assert_eq!(out, [Effect::Cursor { window: 7, cursor: text.clone() }]);
+        // A removed window's are dropped (they may still be in flight).
+        v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
+        assert!(v.handle(HostMessage::WindowCursor { window: 7, cursor: text }).unwrap().is_empty());
+        assert!(v.handle(HostMessage::WindowAppId { window: 7, app_id: "x".into() }).unwrap().is_empty());
     }
 
     #[test]

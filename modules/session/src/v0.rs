@@ -5,7 +5,7 @@
 //! 21-23, 26-28).
 
 use pw_clipboard::{Effect as Clip, Party};
-use pw_proto::common::{ConstraintKind, PixelFormat, Selection};
+use pw_proto::common::{ConstraintKind, Cursor, CursorKind, PixelFormat, Selection};
 
 use super::*;
 
@@ -26,6 +26,13 @@ fn from_clip(s: pw_clipboard::Selection) -> Selection {
     match s {
         pw_clipboard::Selection::Clipboard => Selection::Clipboard,
         pw_clipboard::Selection::Primary => Selection::Primary,
+    }
+}
+
+fn picture_bytes(c: &Cursor) -> usize {
+    match &c.cursor {
+        Some(CursorKind::Image(i)) => i.pixels.len(),
+        _ => 0,
     }
 }
 
@@ -149,6 +156,35 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             if w.inhibit_shortcuts {
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::ShortcutsInhibited { window: w.id, inhibit: true }));
             }
+        }
+        for (&window, cursor) in &self.cursors {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowCursor { window, cursor: cursor.clone() }));
+        }
+    }
+
+    /// A window's new cursor: to the viewers attached, and kept for later
+    /// ones as far as [`Limits::cursor_bytes`] allows. The same cursor again
+    /// (an app sets it each time the pointer enters) goes nowhere.
+    fn set_cursor(&mut self, id: WindowId, cursor: Cursor, out: &mut Vec<Effect>) {
+        let unchanged = match self.cursors.get(&id) {
+            Some(kept) => *kept == cursor,
+            None => cursor == Cursor::default(),
+        };
+        if unchanged {
+            return;
+        }
+        self.forget_cursor(id);
+        let bytes = picture_bytes(&cursor);
+        if cursor != Cursor::default() && self.cursor_bytes + bytes <= self.limits.cursor_bytes {
+            self.cursor_bytes += bytes;
+            self.cursors.insert(id, cursor.clone());
+        }
+        self.to_greeted_viewers(out, |_| vp::HostMessage::WindowCursor { window: id, cursor: cursor.clone() });
+    }
+
+    pub(crate) fn forget_cursor(&mut self, id: WindowId) {
+        if let Some(old) = self.cursors.remove(&id) {
+            self.cursor_bytes -= picture_bytes(&old);
         }
     }
 
@@ -354,6 +390,18 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         vp::HostMessage::A11yAnnouncement { window: id, text: text.clone(), assertive, system },
                     ));
                 }
+            }
+            ap::AppMessage::SetAppId { window, app_id } => {
+                let app_id = match app_id.is_empty() {
+                    true => self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default(),
+                    false => app_id,
+                };
+                let id = self.windows.update(app, window, |w| w.app_id = app_id.clone()).map_err(|e| e.to_string())?;
+                self.to_greeted_viewers(out, |_| vp::HostMessage::WindowAppId { window: id, app_id: app_id.clone() });
+            }
+            ap::AppMessage::SetCursor { window, cursor } => {
+                let id = id_of(self, window)?;
+                self.set_cursor(id, cursor, out);
             }
             other => unreachable!("handled in on_app: {other:?}"),
         }

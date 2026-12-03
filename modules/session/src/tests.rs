@@ -64,7 +64,14 @@ fn a_viewer_attaching_gets_the_windows_then_a_keyframe() {
         out[1],
         Effect::ToViewer(
             VIEWER,
-            V::WindowAdded(pw_proto::vp::AddedWindow { window: 1, title: "T".into(), width: 4, height: 4, ..Default::default() })
+            V::WindowAdded(pw_proto::vp::AddedWindow {
+                window: 1,
+                title: "T".into(),
+                width: 4,
+                height: 4,
+                app_id: "test".into(),
+                ..Default::default()
+            })
         )
     );
     let f = frames(&out);
@@ -949,4 +956,94 @@ fn an_app_past_the_limit_is_closed_as_it_connects() {
     s.handle(Event::AppConnected(OTHER));
     let out = s.handle(Event::FromApp(OTHER, AppMessage::Hello { version: VERSION, app_id: "other".into() }));
     assert_eq!(out[0], Effect::ToApp(OTHER, ap::HostMessage::Welcome { version: VERSION }));
+}
+
+fn to_viewer(out: &[Effect], viewer: ViewerId) -> Vec<&V> {
+    out.iter().filter_map(|e| if let Effect::ToViewer(v, m) = e { (*v == viewer).then_some(m) } else { None }).collect()
+}
+
+#[test]
+fn windows_carry_their_own_app_id_or_their_apps() {
+    use pw_proto::vp::AddedWindow;
+    let mut s = session();
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    let out = s.handle(Event::FromApp(
+        APP,
+        AppMessage::CreateWindow(ap::NewWindow {
+            window: 2,
+            width: 4,
+            height: 4,
+            app_id: "chrome-xyz-Default".into(),
+            ..Default::default()
+        }),
+    ));
+    assert!(
+        matches!(to_viewer(&out, VIEWER)[..], [V::WindowAdded(AddedWindow { window: 2, app_id, .. })] if app_id == "chrome-xyz-Default")
+    );
+    let out = s.handle(Event::FromApp(APP, AppMessage::SetAppId { window: 1, app_id: "foot".into() }));
+    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowAppId { window: 1, app_id: "foot".into() }]);
+    // Empty: back to the app's.
+    let out = s.handle(Event::FromApp(APP, AppMessage::SetAppId { window: 2, app_id: String::new() }));
+    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowAppId { window: 2, app_id: "test".into() }]);
+    // A viewer attaching later gets each window's.
+    let out = attach(&mut s, ViewerId(2));
+    let ids: Vec<_> = to_viewer(&out, ViewerId(2))
+        .into_iter()
+        .filter_map(|m| if let V::WindowAdded(a) = m { Some((a.window, a.app_id.as_str())) } else { None })
+        .collect();
+    assert_eq!(ids, [(1, "foot"), (2, "test")]);
+    // An unknown window is the app's error.
+    let out = s.handle(Event::FromApp(APP, AppMessage::SetAppId { window: 9, app_id: "x".into() }));
+    assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "{out:?}");
+}
+
+#[test]
+fn cursors_reach_viewers_and_are_kept_within_the_limit() {
+    use pw_proto::common::{Cursor, CursorImage, CursorKind, CursorShape};
+    let picture = |fill: u8| Cursor {
+        cursor: Some(CursorKind::Image(CursorImage {
+            width: 4,
+            height: 4,
+            scale: 1.0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: Bytes::from(vec![fill; 64]),
+        })),
+    };
+    let text = Cursor { cursor: Some(CursorKind::Shape(CursorShape::Text as i32)) };
+    // Room for one picture.
+    let mut s = session().with_limits(Limits { cursor_bytes: 100, ..Limits::default() });
+    app_with_window(&mut s);
+    for window in 2..=3 {
+        s.handle(Event::FromApp(APP, AppMessage::CreateWindow(ap::NewWindow { window, width: 4, height: 4, ..Default::default() })));
+    }
+    attach(&mut s, VIEWER);
+    let set = |s: &mut Session<Uncompressed>, window, cursor: &Cursor| {
+        s.handle(Event::FromApp(APP, AppMessage::SetCursor { window, cursor: cursor.clone() }))
+    };
+    let out = set(&mut s, 1, &picture(1));
+    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowCursor { window: 1, cursor: picture(1) }]);
+    assert!(set(&mut s, 1, &picture(1)).is_empty(), "the same cursor again goes nowhere");
+    assert!(set(&mut s, 3, &Cursor::default()).is_empty(), "nor does the default to a window that has it");
+    // Past the limit: still sent, but not kept.
+    let out = set(&mut s, 2, &picture(2));
+    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowCursor { window: 2, cursor: picture(2) }]);
+    set(&mut s, 3, &text);
+    let kept = |s: &mut Session<Uncompressed>, viewer| {
+        let out = attach(s, viewer);
+        to_viewer(&out, viewer)
+            .into_iter()
+            .filter_map(|m| if let V::WindowCursor { window, cursor } = m { Some((*window, cursor.clone())) } else { None })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&mut s, ViewerId(2)), [(1, picture(1)), (3, text.clone())], "shapes are always kept");
+    // Window 1 back to the arrow frees its picture's room; window 2's next one is kept.
+    set(&mut s, 1, &Cursor::default());
+    set(&mut s, 2, &picture(3));
+    assert_eq!(kept(&mut s, ViewerId(3)), [(2, picture(3)), (3, text.clone())]);
+    // Destroying a window frees its room too.
+    s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 2 }));
+    set(&mut s, 1, &picture(4));
+    assert_eq!(kept(&mut s, ViewerId(4)), [(1, picture(4)), (3, text)]);
 }

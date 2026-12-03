@@ -14,6 +14,7 @@
 //! place instead of copying it.
 
 mod a11y;
+mod cursor;
 pub mod echo;
 
 use std::{
@@ -62,7 +63,8 @@ struct Scroll {
 }
 
 enum Command {
-    Add { id: WindowId, title: String, width: u32, height: u32 },
+    Add { id: WindowId, title: String, app_id: String, width: u32, height: u32 },
+    Cursor(WindowId, pw_proto::common::Cursor),
     Remove(WindowId),
     Title(WindowId, String),
     Present(WindowId, Shown),
@@ -100,7 +102,8 @@ impl WinitPresenter {
 
 impl Presenter for WinitPresenter {
     fn window_added(&mut self, w: &RemoteWindow) {
-        let _ = self.proxy.send_event(Command::Add { id: w.id, title: shown_title(w), width: w.width, height: w.height });
+        let (id, title, app_id) = (w.id, shown_title(w), w.app_id.clone());
+        let _ = self.proxy.send_event(Command::Add { id, title, app_id, width: w.width, height: w.height });
         self.present(w);
     }
 
@@ -139,6 +142,15 @@ impl Presenter for WinitPresenter {
 
     fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {
         let _ = self.proxy.send_event(Command::Announce(w.id, text.to_string(), assertive));
+    }
+
+    fn app_id_changed(&mut self, w: &RemoteWindow) {
+        // winit sets a window's app id only as it's made.
+        tracing::debug!(window = w.id, app_id = %w.app_id, "app id changed; the native window keeps its first");
+    }
+
+    fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
+        let _ = self.proxy.send_event(Command::Cursor(w.id, cursor.clone()));
     }
 }
 
@@ -202,7 +214,7 @@ impl App {
         let _ = self.ui.send(event);
     }
 
-    fn add(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: String, width: u32, height: u32) {
+    fn add(&mut self, event_loop: &ActiveEventLoop, id: WindowId, title: String, app_id: String, width: u32, height: u32) {
         // Announced again after a reconnect: the window it was stays.
         if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
             native.window.set_title(&title);
@@ -214,6 +226,18 @@ impl App {
         // Invisible until AccessKit's adapter is attached (it must come first).
         let attrs =
             Window::default_attributes().with_title(title.clone()).with_inner_size(LogicalSize::new(width, height)).with_visible(false);
+        // The app's id, so the local window manager's rules match it as if it ran here.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let attrs = match app_id.is_empty() {
+            true => attrs,
+            false => {
+                use winit::platform::x11::WindowAttributesExtX11;
+                let attrs = WindowAttributesExtX11::with_name(attrs, app_id.clone(), app_id.clone());
+                winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, app_id.clone(), app_id)
+            }
+        };
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let _ = app_id;
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => return tracing::error!(error = %e, "creating a window"),
@@ -363,7 +387,31 @@ impl ApplicationHandler<Command> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         match command {
-            Command::Add { id, title, width, height } => self.add(event_loop, id, title, width, height),
+            Command::Add { id, title, app_id, width, height } => self.add(event_loop, id, title, app_id, width, height),
+            Command::Cursor(id, cursor) => {
+                let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) else { return };
+                let look = cursor::look(&cursor);
+                match &look {
+                    cursor::Look::Picture { width, height, .. } => tracing::debug!(window = id, width, height, "cursor picture"),
+                    other => tracing::debug!(window = id, look = ?other, "cursor"),
+                }
+                match look {
+                    cursor::Look::Hidden => native.window.set_cursor_visible(false),
+                    cursor::Look::Shape(icon) => {
+                        native.window.set_cursor_visible(true);
+                        native.window.set_cursor(icon);
+                    }
+                    cursor::Look::Picture { rgba, width, height, hotspot } => {
+                        match winit::window::CustomCursor::from_rgba(rgba, width, height, hotspot.0, hotspot.1) {
+                            Ok(source) => {
+                                native.window.set_cursor_visible(true);
+                                native.window.set_cursor(event_loop.create_custom_cursor(source));
+                            }
+                            Err(e) => tracing::debug!(error = %e, "a cursor picture winit refused"),
+                        }
+                    }
+                }
+            }
             Command::Remove(id) => {
                 if let Some(native) = self.by_remote.remove(&id) {
                     self.windows.remove(&native);

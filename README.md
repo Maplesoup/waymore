@@ -5,7 +5,7 @@ Waymore (a working name; the code and crates still say post-wayland and `pw-`) i
 - Architecture and staged plan: `docs/plan.md` (live copy: https://claude.ai/artifact/WfgAcWSuvadFPsQriV9wTC)
 - Stage 0 spike (throwaway, its own workspace): `spike/README.md`
 
-Status: **Stage 1 done** (`docs/design/stage1-exit.md`). A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees flow from apps, through the bridge's AT-SPI reader, as property-level changes with text runs, to viewers whose screen reader is running, which serve them to it through AccessKit. Apps' audio reaches the viewer the user is driving as Opus over QUIC datagrams, played in step with its timestamps. Frames and input survive packet loss without resend round trips (error-corrected datagrams), a returning viewer reattaches with 0-RTT, and on a path too slow for lossless frames a window switches to H.264 until it's still, then refreshes losslessly. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. The whole v0 protocol is in place (menus, text fields, clipboard, layout, control channel, the accessibility tiers, the tile cache), with predictive echo and remembered scrolling in the viewer SDK, a viewer that reconnects by itself, and C ABIs for libap and the SDK. Stage 1's proof is in: the conformance suite, golden images, timed simulation, fuzzing and the perf gate. Next: Stage 2 (`docs/plan.md`).
+Status: **Stage 1 done** (`docs/design/stage1-exit.md`). A native app (libap) or any Wayland app (through the Wayland bridge, a separate process) draws windows; pixels reach the host through shared memory, which copies them once into its window model, then encodes them losslessly per viewer and sends them over QUIC; the reference viewer shows each as a native window and sends input back. Steady state allocates nothing large. Accessibility trees flow from apps, through the bridge's AT-SPI reader, as property-level changes with text runs, to viewers whose screen reader is running, which serve them to it through AccessKit. Apps' audio reaches the viewer the user is driving as Opus over QUIC datagrams, played in step with its timestamps. Frames and input survive packet loss without resend round trips (error-corrected datagrams), a returning viewer reattaches with 0-RTT, and on a path too slow for lossless frames a window switches to H.264 until it's still, then refreshes losslessly. The real module structure (pure cores, thin shells, adapters, composition roots) is in place with its CI gates. The whole v0 protocol is in place (menus, text fields, clipboard, layout, control channel, the accessibility tiers, the tile cache), with predictive echo and remembered scrolling in the viewer SDK, a viewer that reconnects by itself, and C ABIs for libap and the SDK. Stage 1's proof is in: the conformance suite, golden images, timed simulation, fuzzing and the perf gate. Stage 2 has begun with coexisting with a desktop: windows' own app ids for window rules, cursors, and `hostrun` (`docs/design/coexisting.md`).
 
 ## Run it
 
@@ -15,6 +15,12 @@ cargo run --release --bin pw-bridge-wayland -- foot    # Wayland apps, through t
 cargo run --release -p pw-libap --example paint        # or a native app: drag to paint, keys 1-5 pick a colour, C clears
 cargo run --release -p pw-libap --example click        # a native app with sound: flashes and clicks on every key
 cargo run --release --bin pw-viewer                    # a viewer: each remote window as a native window
+```
+
+Or, on a desktop such as Hyprland, let `hostrun` start what isn't running (the host, a bridge on `WAYLAND_DISPLAY=waymore-0`, a viewer) and run the app inside the host. Its window appears as an ordinary window, with its own app id for window rules, and outlives the viewer and the compositor:
+
+```sh
+cargo build --release && target/release/hostrun foot   # logs in $XDG_RUNTIME_DIR/post-wayland/
 ```
 
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. GPU buffers aren't offered yet, so GPU apps fall back to shared memory or fail (`chromium --disable-gpu` works).
@@ -88,6 +94,7 @@ LD_LIBRARY_PATH=target/debug ./tour 127.0.0.1:4433 $XDG_RUNTIME_DIR/post-wayland
 | `host/`, `viewers/reference-linux` | root | Composition roots: wiring only |
 | `testkit/` | testkit | Port fakes, fake app and viewer, deterministic simulation; contract and end-to-end tests; `testkit/probe` (`pw-probe`), the latency probe |
 | `xtask/` | tool | `cargo xtask check-arch` |
+| `tools/hostrun` | tool | `hostrun`: runs an app in the host, starting the host, a bridge and a viewer if needed |
 
 ## License
 

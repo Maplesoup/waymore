@@ -289,3 +289,46 @@ fn the_tile_cache_round_trips() {
     };
     assert!(vp::ViewerMessage::decode(bad.encode_to_vec().into()).is_err());
 }
+
+#[test]
+fn app_ids_and_cursors_round_trip_and_bad_pictures_are_refused() {
+    use crate::common::{Cursor, CursorImage, CursorKind, CursorShape};
+    use crate::wire::ap::v0 as w;
+    let image = |width: u32, height: u32, len: usize| CursorImage {
+        width,
+        height,
+        scale: 2.0,
+        hotspot_x: 1,
+        hotspot_y: 2,
+        pixels: Bytes::from(vec![7; len]),
+    };
+    let picture = Cursor { cursor: Some(CursorKind::Image(image(4, 3, 48))) };
+    let text = Cursor { cursor: Some(CursorKind::Shape(CursorShape::Text as i32)) };
+    rt(ap::AppMessage::CreateWindow(ap::NewWindow {
+        window: 1,
+        width: 10,
+        height: 10,
+        app_id: "chrome-abc-Default".into(),
+        ..Default::default()
+    }));
+    rt(ap::AppMessage::SetAppId { window: 1, app_id: "foot".into() });
+    rt(ap::AppMessage::SetCursor { window: 1, cursor: text.clone() });
+    rt(ap::AppMessage::SetCursor { window: 1, cursor: picture.clone() });
+    rt(ap::AppMessage::SetCursor { window: 1, cursor: Cursor::default() });
+    rt(vp::HostMessage::WindowAdded(vp::AddedWindow { window: 2, app_id: "foot".into(), ..Default::default() }));
+    rt(vp::HostMessage::WindowAppId { window: 2, app_id: "org.gnome.Nautilus".into() });
+    rt(vp::HostMessage::WindowCursor { window: 2, cursor: picture });
+    rt(vp::HostMessage::WindowCursor { window: 2, cursor: text });
+
+    let set = |cursor| app(w::app_message::Msg::SetCursor(w::SetCursor { window: 1, cursor: Some(cursor) }));
+    let with = |i: CursorImage| Cursor { cursor: Some(CursorKind::Image(i)) };
+    assert!(set(with(image(4, 3, 47))).is_err(), "pixels that don't fill the picture");
+    assert!(set(with(image(0, 3, 0))).is_err(), "an empty picture");
+    assert!(set(with(image(257, 1, 257 * 4))).is_err(), "a picture past 256 pixels a side");
+    assert!(set(with(image(256, 256, 256 * 256 * 4))).is_ok(), "the largest picture");
+    assert!(set(with(CursorImage { hotspot_x: 4, ..image(4, 3, 48) })).is_err(), "a hotspot outside");
+    assert!(set(with(CursorImage { scale: 0.0, ..image(4, 3, 48) })).is_err(), "no scale");
+    assert!(set(with(CursorImage { scale: f64::NAN, ..image(4, 3, 48) })).is_err(), "a scale that isn't a number");
+    assert!(set(Cursor { cursor: Some(CursorKind::Shape(99)) }).is_err(), "an unknown shape");
+    assert!(app(w::app_message::Msg::SetAppId(w::SetAppId { window: 1, app_id: "x".repeat(257) })).is_err(), "a long app id");
+}

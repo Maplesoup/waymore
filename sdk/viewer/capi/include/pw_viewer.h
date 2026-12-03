@@ -25,6 +25,13 @@ typedef enum PwViewerEventKind {
   PwViewerEventAnnounce = 5,
   // The viewer stopped (`title` says why); nothing more will come.
   PwViewerEventStopped = 6,
+  // The window's app id is now `app_id`.
+  PwViewerEventAppId = 7,
+  // Show this cursor over the window: `cursor_shape` (the schema's
+  // `CursorShape`: 0 the arrow, 1 hidden, 9 text, ...), or, when `width`
+  // isn't 0, a `width` x `height` picture at `scale` pointing from
+  // (`hotspot_x`, `hotspot_y`); read it with `pw_viewer_cursor_picture`.
+  PwViewerEventCursor = 8,
 } PwViewerEventKind;
 
 // A viewer attached to a host (opaque).
@@ -42,6 +49,11 @@ typedef struct PwViewerEvent {
   bool system;
   bool assertive;
   char title[256];
+  // For the window manager's rules (Wayland's app id, X11's class).
+  char app_id[257];
+  uint32_t cursor_shape;
+  uint32_t hotspot_x;
+  uint32_t hotspot_y;
 } PwViewerEvent;
 
 #ifdef __cplusplus
@@ -88,6 +100,19 @@ int pw_viewer_picture(struct PwViewer *viewer,
                       const uint8_t **pixels,
                       uint32_t *width,
                       uint32_t *height);
+
+// The window's cursor picture: packed premultiplied BGRA, `*width` x
+// `*height` (stride `*width` * 4). The pixels stay valid until the window's
+// next cursor event, its removal or the viewer's end.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; the out pointers point to writable
+// values.
+int pw_viewer_cursor_picture(struct PwViewer *viewer,
+                             uint64_t window,
+                             const uint8_t **pixels,
+                             uint32_t *width,
+                             uint32_t *height);
 
 // A key went down or up: `code` as W3C KeyboardEvent.code ("KeyA"), `key`
 // as the layout has it ("a"), `modifiers` (bits: 1 shift, 2 control, 4

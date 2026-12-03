@@ -34,11 +34,15 @@ pub struct PwViewer {
     events: mpsc::Receiver<Happened>,
     /// Each window's latest picture handed to C: (width, height, pixels).
     pictures: BTreeMap<WindowId, (u32, u32, Arc<Vec<u8>>)>,
+    /// Each window's cursor picture handed to C, while it has one.
+    cursors: BTreeMap<WindowId, pw_proto::common::CursorImage>,
 }
 
 /// What the viewer's thread reports.
 enum Happened {
-    Added { window: WindowId, width: u32, height: u32, title: String, system: bool },
+    Added { window: WindowId, width: u32, height: u32, title: String, app_id: String, system: bool },
+    AppId(WindowId, String),
+    Cursor(WindowId, pw_proto::common::Cursor),
     Removed(WindowId),
     Title(WindowId, String),
     Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>> },
@@ -66,6 +70,13 @@ pub enum PwViewerEventKind {
     PwViewerEventAnnounce = 5,
     /// The viewer stopped (`title` says why); nothing more will come.
     PwViewerEventStopped = 6,
+    /// The window's app id is now `app_id`.
+    PwViewerEventAppId = 7,
+    /// Show this cursor over the window: `cursor_shape` (the schema's
+    /// `CursorShape`: 0 the arrow, 1 hidden, 9 text, ...), or, when `width`
+    /// isn't 0, a `width` x `height` picture at `scale` pointing from
+    /// (`hotspot_x`, `hotspot_y`); read it with `pw_viewer_cursor_picture`.
+    PwViewerEventCursor = 8,
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
@@ -82,6 +93,11 @@ pub struct PwViewerEvent {
     pub system: bool,
     pub assertive: bool,
     pub title: [c_char; 256],
+    /// For the window manager's rules (Wayland's app id, X11's class).
+    pub app_id: [c_char; 257],
+    pub cursor_shape: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
 }
 
 /// Reports what the SDK's shell presents (on the viewer's thread).
@@ -89,7 +105,8 @@ struct Reporter(mpsc::Sender<Happened>);
 
 impl Presenter for Reporter {
     fn window_added(&mut self, w: &RemoteWindow) {
-        let _ = self.0.send(Happened::Added { window: w.id, width: w.width, height: w.height, title: w.title.clone(), system: w.system });
+        let (title, app_id) = (w.title.clone(), w.app_id.clone());
+        let _ = self.0.send(Happened::Added { window: w.id, width: w.width, height: w.height, title, app_id, system: w.system });
         self.present(w);
     }
 
@@ -119,6 +136,14 @@ impl Presenter for Reporter {
 
     fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {
         let _ = self.0.send(Happened::Announce { window: w.id, text: text.to_string(), assertive });
+    }
+
+    fn app_id_changed(&mut self, w: &RemoteWindow) {
+        let _ = self.0.send(Happened::AppId(w.id, w.app_id.clone()));
+    }
+
+    fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
+        let _ = self.0.send(Happened::Cursor(w.id, cursor.clone()));
     }
 }
 
@@ -222,7 +247,7 @@ pub unsafe extern "C" fn pw_viewer_connect(address: *const c_char, cert_path: *c
         fail(e);
         return std::ptr::null_mut();
     }
-    Box::into_raw(Box::new(PwViewer { ui, events, pictures: BTreeMap::new() }))
+    Box::into_raw(Box::new(PwViewer { ui, events, pictures: BTreeMap::new(), cursors: BTreeMap::new() }))
 }
 
 /// Detaches and frees the viewer (its pictures with it).
@@ -260,6 +285,10 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
         system: false,
         assertive: false,
         title: [0; 256],
+        app_id: [0; 257],
+        cursor_shape: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
     };
     use PwViewerEventKind as K;
     let got = match next {
@@ -270,12 +299,32 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
         }
         Ok(happened) => {
             match happened {
-                Happened::Added { window, width, height, title, system } => {
+                Happened::Added { window, width, height, title, app_id, system } => {
                     (e.kind, e.window, e.width, e.height, e.system) = (K::PwViewerEventWindowAdded, window, width, height, system);
                     copy_into(&title, &mut e.title);
+                    copy_into(&app_id, &mut e.app_id);
+                }
+                Happened::AppId(window, app_id) => {
+                    (e.kind, e.window) = (K::PwViewerEventAppId, window);
+                    copy_into(&app_id, &mut e.app_id);
+                }
+                Happened::Cursor(window, cursor) => {
+                    use pw_proto::common::CursorKind;
+                    (e.kind, e.window) = (K::PwViewerEventCursor, window);
+                    v.cursors.remove(&window);
+                    match cursor.cursor {
+                        None => {}
+                        Some(CursorKind::Shape(shape)) => e.cursor_shape = u32::try_from(shape).unwrap_or(0),
+                        Some(CursorKind::Image(image)) => {
+                            (e.width, e.height, e.scale, e.hotspot_x, e.hotspot_y) =
+                                (image.width, image.height, image.scale, image.hotspot_x, image.hotspot_y);
+                            v.cursors.insert(window, image);
+                        }
+                    }
                 }
                 Happened::Removed(window) => {
                     v.pictures.remove(&window);
+                    v.cursors.remove(&window);
                     (e.kind, e.window) = (K::PwViewerEventWindowRemoved, window);
                 }
                 Happened::Title(window, title) => {
@@ -331,6 +380,36 @@ pub unsafe extern "C" fn pw_viewer_picture(
             0
         }
         None => fail("no picture for that window yet"),
+    }
+}
+
+/// The window's cursor picture: packed premultiplied BGRA, `*width` x
+/// `*height` (stride `*width` * 4). The pixels stay valid until the window's
+/// next cursor event, its removal or the viewer's end.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; the out pointers point to writable
+/// values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_cursor_picture(
+    viewer: *mut PwViewer,
+    window: u64,
+    pixels: *mut *const u8,
+    width: *mut u32,
+    height: *mut u32,
+) -> c_int {
+    // SAFETY: as documented.
+    let (Some(v), Some(pixels), Some(width), Some(height)) =
+        (unsafe { viewer.as_ref() }, unsafe { pixels.as_mut() }, unsafe { width.as_mut() }, unsafe { height.as_mut() })
+    else {
+        return fail("null argument");
+    };
+    match v.cursors.get(&window) {
+        Some(c) => {
+            (*pixels, *width, *height) = (c.pixels.as_ptr(), c.width, c.height);
+            0
+        }
+        None => fail("the window's cursor isn't a picture"),
     }
 }
 

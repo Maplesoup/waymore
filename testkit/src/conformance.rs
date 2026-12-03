@@ -298,6 +298,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
+        Case { name: "window: app ids and cursors, kept for viewers that attach later", run: app_ids_and_cursors },
         Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
         Case { name: "accessibility: trees, actions, resync, geometry, announcements, focus datagrams", run: accessibility },
         Case { name: "audio: streams, packets to the driving viewer, routing, preference", run: audio },
@@ -391,6 +392,52 @@ fn window_lifecycle(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v) == [&vp::HostMessage::WindowRemoved { window: w }], "removed: {out:?}");
     let out = h.app_msg(app, ap::AppMessage::DestroyWindow { window: 1 });
     check!(closed_app(&out, app), "destroying it twice accepted");
+    Ok(())
+}
+
+fn app_ids_and_cursors(h: &mut Harness) -> Verdict {
+    use pw_proto::common::{Cursor, CursorImage, CursorKind, CursorShape};
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let new = ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() };
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(new));
+    let added = |out: &[Effect], v| {
+        to_viewer(out, v)
+            .iter()
+            .find_map(|m| if let vp::HostMessage::WindowAdded(a) = m { Some((a.window, a.app_id.clone())) } else { None })
+    };
+    let Some((w, app_id)) = added(&out, v) else { return Err(format!("no WindowAdded: {out:?}")) };
+    check!(app_id == "org.example.App1", "a window without its own app id has its app's: {app_id:?}");
+    let new = ap::NewWindow { window: 2, width: 4, height: 4, app_id: "org.example.Web".into(), ..Default::default() };
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(new));
+    let Some((w2, app_id)) = added(&out, v) else { return Err(format!("no WindowAdded: {out:?}")) };
+    check!(app_id == "org.example.Web", "a window's own app id: {app_id:?}");
+    let out = h.app_msg(app, ap::AppMessage::SetAppId { window: 1, app_id: "foot".into() });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowAppId { window: w, app_id: "foot".into() }], "app id changed: {out:?}");
+    let text = Cursor { cursor: Some(CursorKind::Shape(CursorShape::Text as i32)) };
+    let picture = Cursor {
+        cursor: Some(CursorKind::Image(CursorImage {
+            width: 2,
+            height: 2,
+            scale: 1.0,
+            hotspot_x: 1,
+            hotspot_y: 1,
+            pixels: bytes::Bytes::from(vec![255; 16]),
+        })),
+    };
+    let out = h.app_msg(app, ap::AppMessage::SetCursor { window: 1, cursor: text.clone() });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowCursor { window: w, cursor: text.clone() }], "cursor: {out:?}");
+    h.app_msg(app, ap::AppMessage::SetCursor { window: 2, cursor: picture.clone() });
+    let (late, out) = h.attach(2);
+    check!(added(&out, late) == Some((w, "foot".into())), "a late viewer gets the window's app id: {out:?}");
+    let cursors: Vec<_> = to_viewer(&out, late).into_iter().filter(|m| matches!(m, vp::HostMessage::WindowCursor { .. })).collect();
+    check!(
+        cursors
+            == [&vp::HostMessage::WindowCursor { window: w, cursor: text }, &vp::HostMessage::WindowCursor { window: w2, cursor: picture }],
+        "a late viewer gets the windows' cursors: {cursors:?}"
+    );
+    let out = h.app_msg(app, ap::AppMessage::SetCursor { window: 9, cursor: Cursor::default() });
+    check!(closed_app(&out, app), "a cursor for a window that doesn't exist accepted");
     Ok(())
 }
 

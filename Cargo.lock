@@ -2897,6 +2897,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-hostrun"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+]
+
+[[package]]
 name = "pw-input"
 version = "0.0.0"
 dependencies = [
@@ -3116,6 +3124,7 @@ version = "0.0.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
+ "bytes",
  "fontdue",
  "pw-a11y",
  "pw-proto",

@@ -250,6 +250,11 @@ pub struct Limits {
     /// encoders let go of theirs (the viewer gets a keyframe next): those of
     /// viewers not taking frames first, then the largest.
     pub lagging_bytes: usize,
+    /// Bytes of cursor pictures kept for viewers that attach later (shapes
+    /// cost nothing and are always kept). A picture past it still reaches
+    /// the viewers attached, but isn't kept: later ones see the arrow until
+    /// the window's cursor changes, which pointing at it again usually does.
+    pub cursor_bytes: usize,
 }
 
 /// Audio streams an app may have open at once (the protocol's floor).
@@ -270,6 +275,7 @@ impl Default for Limits {
             a11y_bytes_per_app: pw_a11y::MAX_TREE_BYTES,
             a11y_bytes: 4 * pw_a11y::MAX_TREE_BYTES,
             lagging_bytes: 512 << 20,
+            cursor_bytes: 16 << 20,
         }
     }
 }
@@ -289,6 +295,11 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     trees: BTreeMap<WindowId, Tree>,
     /// Their bytes against the session's limits.
     a11y: A11yBudget,
+    /// Bound: one per window (Limits::windows), defaults not kept; pictures' bytes within Limits::cursor_bytes (past it, not kept).
+    /// Per window, its cursor, for viewers that attach later.
+    cursors: BTreeMap<WindowId, pw_proto::common::Cursor>,
+    /// Bytes of the pictures in `cursors`.
+    cursor_bytes: usize,
     /// Bound: one per window: Limits::windows.
     /// How many updates each window's tree has had (VP's `seq`).
     tree_seq: BTreeMap<WindowId, u64>,
@@ -357,6 +368,8 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             taken: BTreeMap::new(),
             trees: BTreeMap::new(),
             a11y: A11yBudget::default(),
+            cursors: BTreeMap::new(),
+            cursor_bytes: 0,
             tree_seq: BTreeMap::new(),
             last_serial: 0,
             streams: BTreeMap::new(),
@@ -402,6 +415,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             taken: self.taken,
             trees: self.trees,
             a11y: self.a11y,
+            cursors: self.cursors,
+            cursor_bytes: self.cursor_bytes,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: self.streams,
@@ -445,6 +460,8 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             taken: self.taken,
             trees: self.trees,
             a11y: self.a11y,
+            cursors: self.cursors,
+            cursor_bytes: self.cursor_bytes,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: BTreeMap::new(),
@@ -615,7 +632,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         let result = match msg {
             ap::AppMessage::Hello { .. } => Err("Hello sent twice".to_string()),
-            ap::AppMessage::CreateWindow(new) => self.windows.create(app, new).map(|id| self.announce(id, out)).map_err(|e| e.to_string()),
+            ap::AppMessage::CreateWindow(mut new) => {
+                if new.app_id.is_empty() {
+                    new.app_id = state.app_id.clone();
+                }
+                self.windows.create(app, new).map(|id| self.announce(id, out)).map_err(|e| e.to_string())
+            }
             ap::AppMessage::SetTitle { window, title } => self
                 .windows
                 .set_title(app, window, title.clone())
@@ -1056,6 +1078,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.taken.remove(&id);
         self.trees.remove(&id);
         self.a11y.remove(id);
+        self.forget_cursor(id);
         self.tree_seq.remove(&id);
         self.menus.retain(|(w, _), _| *w != id);
         if v0::remove_from_layout(&mut self.layout, id) {
@@ -1115,6 +1138,7 @@ fn window_added(w: &Window, system: bool) -> vp::HostMessage {
         positioner: w.positioner,
         grab: w.grab,
         system,
+        app_id: w.app_id.clone(),
     })
 }
 

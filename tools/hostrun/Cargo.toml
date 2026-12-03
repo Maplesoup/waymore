@@ -1,0 +1,18 @@
+[package]
+name = "pw-hostrun"
+description = "Tool: runs an app in the session host (starting the host, a Wayland bridge and a viewer if they aren't running)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hostrun"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

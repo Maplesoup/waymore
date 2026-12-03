@@ -134,6 +134,8 @@ where
                         Effect::ClipboardRequest { request, .. } => send(viewer.clipboard_data(request, None))?,
                         Effect::ClipboardOffered { .. } | Effect::ClipboardContents { .. } => {}
                         Effect::ControlReply(reply) => tracing::info!(?reply, "control reply"),
+                        Effect::AppIdChanged(id) => if let Some(w) = viewer.window(id) { presenter.app_id_changed(w) },
+                        Effect::Cursor { window, cursor } => if let Some(w) = viewer.window(window) { presenter.cursor(w, &cursor) },
                         Effect::Announce { window, text, assertive, system } => if let Some(w) = viewer.window(window) {
                             tracing::debug!(window, %text, assertive, system, "announcement");
                             if system { presenter.announce(w, &format!("System: {text}"), assertive) } else { presenter.announce(w, &text, assertive) }

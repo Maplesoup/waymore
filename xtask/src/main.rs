@@ -69,7 +69,7 @@ fn layer(rel: &str) -> Option<Layer> {
         ["bridges", _] => Layer::Bridge,
         ["host"] | ["viewers", _] => Layer::Root,
         ["testkit", ..] => Layer::Testkit,
-        ["xtask"] => Layer::Tool,
+        ["xtask"] | ["tools", _] => Layer::Tool,
         _ => return None,
     })
 }
@@ -379,6 +379,7 @@ mod tests {
         assert_eq!(layer("viewers/reference-linux"), Some(Layer::Root));
         assert_eq!(layer("bridges/wayland"), Some(Layer::Bridge));
         assert_eq!(layer("testkit/probe"), Some(Layer::Testkit));
+        assert_eq!(layer("tools/hostrun"), Some(Layer::Tool));
         assert_eq!(layer("somewhere/else"), None);
     }
 

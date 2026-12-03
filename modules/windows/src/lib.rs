@@ -45,6 +45,8 @@ pub struct Window {
     /// The app's own number for the window.
     pub local: LocalWindow,
     pub title: String,
+    /// For viewers' window rules: the window's own, else its app's.
+    pub app_id: String,
     /// Logical size: what the app asked for, or what a viewer last configured.
     pub width: u32,
     pub height: u32,
@@ -152,7 +154,7 @@ impl Windows {
     }
 
     pub fn create(&mut self, app: AppId, new: NewWindow) -> Result<WindowId, WindowError> {
-        let NewWindow { window: local, title, width, height, role, parent, offset, positioner, grab } = new;
+        let NewWindow { window: local, title, width, height, role, parent, offset, positioner, grab, app_id } = new;
         if self.index.contains_key(&(app, local)) {
             return Err(WindowError::DuplicateWindow(local));
         }
@@ -179,6 +181,7 @@ impl Windows {
                 app,
                 local,
                 title,
+                app_id,
                 width,
                 height,
                 picture: None,
