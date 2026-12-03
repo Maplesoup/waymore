@@ -140,10 +140,21 @@ Checked (`testkit/tests/coexisting.rs`): two GTK clients on one bridge (one laun
 
 Left: the clipboard per app (it needs the broker to say whose a selection is, or to offer it to one connection per bridge), and Hello's app id for a client whose toplevel sets its app id only after its first commit (the connection keeps the process's name).
 
+## X11 desktops as one window (rootful Xwayland, 2026-12-03)
+
+The plan's rootful X11 desktop mode (a whole Xfce, MATE or i3 desktop as one host window, until Stage 7's direct X11 bridge) needed no bridge changes: rootful Xwayland is an ordinary Wayland client, one toplevel holding an X screen, so it runs through the bridge like any app and becomes an app of its own (`org.freedesktop.Xwayland`).
+
+- **`hostrun --x11-desktop -- startxfce4`** starts a rootful Xwayland on the bridge, on the first free display from :10 (`--x11-size`, default 1920×1080, `-noreset`, so the screen outlives its clients), then runs the command on that display, without `WAYLAND_DISPLAY`, so everything inside uses X and its window manager. It also suits a single X11-only app until rootless X11 windows come.
+- **The X screen goes when the bridge does:** Xwayland exits when it loses its Wayland connection.
+
+Checked (`testkit/tests/coexisting.rs`): Xwayland rootful through the bridge, and a GTK app with its X11 backend on that screen. The host has one window, Xwayland's, and the app's colour shows in it. hostrun's choice of display skips displays with a socket or a lock file.
+
+Not checked here: a real desktop session (no Xfce, MATE or i3 on this machine), keyboard layouts inside the X screen, and its resizing when a viewer resizes the window (rootful Xwayland keeps its `-geometry`).
+
 ## What's left for coexisting
 
 In order:
-1. **XWayland**, for X11-only apps.
+1. **Rootless XWayland**, so X11-only apps get windows of their own (until then, `hostrun --x11-desktop`).
 2. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
 3. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
 4. **The clipboard under winit** (X11), and drag and drop on both sides.

@@ -12,6 +12,13 @@
 //! listens there) and a viewer (if none holds the viewer lock). Then it
 //! becomes the app, with `WAYLAND_DISPLAY` pointing at the bridge. The
 //! programs are looked for beside hostrun, then on `PATH`.
+//!
+//! With `--x11-desktop`, a whole X11 desktop (Xfce, MATE, i3) or an X11-only
+//! app runs as one host window instead: hostrun starts a rootful Xwayland on
+//! the bridge (one window holding an X screen) on a free display, and the
+//! command runs on that display:
+//!
+//!     hostrun --x11-desktop -- startxfce4
 
 use std::{
     ffi::OsString,
@@ -39,6 +46,13 @@ struct Args {
     /// Don't start a viewer (another machine attaches, or you run one yourself).
     #[arg(long)]
     no_viewer: bool,
+    /// Run the command on an X screen of its own in one host window (a
+    /// rootful Xwayland on the bridge): for X11 desktops and X11-only apps.
+    #[arg(long)]
+    x11_desktop: bool,
+    /// The X screen's size, in pixels.
+    #[arg(long, default_value = "1920x1080", requires = "x11_desktop")]
+    x11_size: String,
     /// The app and its arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<OsString>,
@@ -75,6 +89,15 @@ fn main() -> Result<()> {
     }
 
     let (program, rest) = args.command.split_first().context("no command")?;
+    if args.x11_desktop {
+        let display = free_display(Path::new("/tmp/.X11-unix"), Path::new("/tmp")).context("no free X display")?;
+        let xwayland = [format!(":{display}"), "-geometry".into(), args.x11_size.clone(), "-noreset".into()].map(OsString::from);
+        start_with("Xwayland", &xwayland, &state, &[("WAYLAND_DISPLAY", args.wayland_socket.as_str())])?;
+        wait_for(&Path::new("/tmp/.X11-unix").join(format!("X{display}")), "Xwayland")?;
+        // Inside the X desktop, apps use X (and its window manager).
+        let error = Command::new(program).args(rest).env("DISPLAY", format!(":{display}")).env_remove("WAYLAND_DISPLAY").exec();
+        bail!("running {}: {error}", program.to_string_lossy());
+    }
     // X11 apps would bypass the host: without DISPLAY they fail visibly instead.
     let error = Command::new(program).args(rest).env("WAYLAND_DISPLAY", &args.wayland_socket).env_remove("DISPLAY").exec();
     bail!("running {}: {error}", program.to_string_lossy())
@@ -109,13 +132,25 @@ fn viewer_running(lock: &Path) -> bool {
     }
 }
 
+/// The first X display from 10 with neither a socket in `sockets` nor a
+/// lock file in `locks` (`/tmp/.X<n>-lock`).
+fn free_display(sockets: &Path, locks: &Path) -> Option<u32> {
+    (10..1000).find(|n| !sockets.join(format!("X{n}")).exists() && !locks.join(format!(".X{n}-lock")).exists())
+}
+
 /// Starts `name` in the background, in its own process group (so the
 /// terminal's Ctrl-C doesn't reach it), logging to `<state>/<name>.log`.
 fn start(name: &str, args: &[OsString], state: &Path) -> Result<()> {
+    start_with(name, args, state, &[])
+}
+
+/// As [`start`], with these variables set.
+fn start_with(name: &str, args: &[OsString], state: &Path, env: &[(&str, &str)]) -> Result<()> {
     let program = find(name);
     let log = File::create(state.join(format!("{name}.log"))).with_context(|| format!("making {name}'s log"))?;
     let child = Command::new(&program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
@@ -154,6 +189,19 @@ mod tests {
         assert!(viewer_running(&lock), "another still does");
         drop(second);
         assert!(!viewer_running(&lock), "both gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn x_displays_in_use_are_skipped() {
+        let dir = std::env::temp_dir().join(format!("hostrun-x-{}", std::process::id()));
+        let (sockets, locks) = (dir.join("sockets"), dir.join("locks"));
+        std::fs::create_dir_all(&sockets).unwrap();
+        std::fs::create_dir_all(&locks).unwrap();
+        assert_eq!(free_display(&sockets, &locks), Some(10));
+        std::fs::write(sockets.join("X10"), b"").unwrap();
+        std::fs::write(locks.join(".X11-lock"), b"").unwrap();
+        assert_eq!(free_display(&sockets, &locks), Some(12), "a socket or a lock means taken");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

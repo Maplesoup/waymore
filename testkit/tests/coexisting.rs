@@ -475,3 +475,53 @@ fn each_wayland_client_is_an_app_of_its_own() {
     drop(other);
     finish(outcome, &dir, &["bridge-app.log", "other.log"]);
 }
+
+#[test]
+fn a_whole_x11_screen_is_one_window_through_rootful_xwayland() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
+    }
+    let Some(display) =
+        (50..200).find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
+    else {
+        return println!("coexisting: no free X display: skipped");
+    };
+    let dir = private_dir("pwx");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--wayland-socket", "x-0", "--"]);
+    cmd.args(["Xwayland", &format!(":{display}"), "-geometry", "640x480", "-noreset"]);
+    cmd.env("XDG_RUNTIME_DIR", &dir).env("RUST_LOG", "debug");
+    let _bridge = spawn(cmd, &dir.join("bridge-app.log"));
+    let socket = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
+    let started = Instant::now();
+    while !socket.exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // An X11 app on that screen (GTK's X11 backend; no window manager, so at the top left).
+    let mut app = Command::new("python3");
+    app.arg(root().join("testkit/apps/gpu.py"));
+    app.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo")]);
+    app.env("DISPLAY", format!(":{display}")).env_remove("WAYLAND_DISPLAY");
+    let _app = spawn(app, &dir.join("app.log"));
+    let (mut shown, mut coloured) = (None, false);
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, seen, _| {
+        let Some(w) = seen.toplevel.and_then(|w| viewer.window(w)) else { return false };
+        shown = Some(w.app_id.clone());
+        // The app's colour somewhere on the screen.
+        coloured = w.picture.as_ref().is_some_and(|p| p.pixels.as_chunks::<4>().0.iter().any(|px| px[..3] == [90, 30, 200]));
+        coloured
+    }));
+    let outcome = match outcome {
+        Err(e) => Err(e),
+        Ok(seen) if seen.toplevel.is_none() => Err("no window for the X screen".into()),
+        Ok(_) if shown.as_deref() != Some("org.freedesktop.Xwayland") => Err(format!("the window is {shown:?}, not Xwayland's")),
+        Ok(_) if !coloured => Err("the X11 app's colour never showed on the screen's window".into()),
+        Ok(_) => Ok(()),
+    };
+    finish(outcome, &dir, &["bridge-app.log", "app.log"]);
+}

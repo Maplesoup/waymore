@@ -21,6 +21,7 @@ Or, on a desktop such as Hyprland, let `hostrun` start what isn't running (the h
 
 ```sh
 cargo build --release && target/release/hostrun foot   # logs in $XDG_RUNTIME_DIR/post-wayland/
+target/release/hostrun --x11-desktop -- startxfce4     # a whole X11 desktop as one window
 ```
 
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. Where the host can read GPU buffers (a render node with EGL dmabuf import), the bridge offers linux-dmabuf and GPU-rendered apps (Chromium, GTK 4) keep the GPU on; `pw-host --gpu-buffers off` makes them share memory instead.

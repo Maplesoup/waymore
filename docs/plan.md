@@ -423,7 +423,9 @@ Details in `docs/design/prediction.md`. Still to come: fonts and surrounding tex
 
 **Fifth slice: bridged apps as apps of their own (2026-12-03).** Each Wayland client is now its own AP app (its own connection, named by its app id), so legacy apps get their own identity, limits and grants, and the host closing one disconnects only that client. The seat's clipboard stays on the bridge's own connection. Checked with two GTK clients on one bridge.
 
-Details in `docs/design/coexisting.md`. Next, in order: XWayland, nested-compositor CI.
+**Sixth slice: X11 desktops as one window (2026-12-03).** Rootful Xwayland is an ordinary client of the bridge, so the rootful X11 desktop mode needed only `hostrun --x11-desktop -- startxfce4`: Xwayland on a free display, the command on it. Checked with a GTK app on its X11 backend.
+
+Details in `docs/design/coexisting.md`. Next, in order: rootless XWayland, nested-compositor CI.
 
 ## Stage 3 — Native app protocol
 
