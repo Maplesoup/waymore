@@ -433,6 +433,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: chaos tests (2026-12-03).** Through the real adapters and a UDP proxy: a 5 s outage is ridden out on the same connection; 12 s (60 s by hand) ends in a reattach with the app untouched; the viewer's address changing keeps the connection (QUIC migration); a viewer dying mid-frame doesn't hold up the next; killing a bridge takes only its windows. Details in `docs/design/session-semantics.md`.
 
+**Progress: several viewers (2026-12-03).** The driving viewer sizes windows and the others scale, each viewer's sizes applying when it takes over; handing over releases at the app whatever the last driver held down. Checked by session tests and a simulation property (nothing sticks, 200 seeds). Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

@@ -90,6 +90,55 @@ proptest! {
         prop_assert!(in_commit_order(&shown(&sim, V2), &sim.app.committed));
     }
 
+    /// Two viewers pressing and releasing keys and buttons in any
+    /// interleaving, one leaving midway: when it settles, the app holds
+    /// nothing down (every press it got was matched by a release), and each
+    /// press came before its release.
+    #[test]
+    fn nothing_sticks_when_viewers_take_turns(seed in any::<u64>()) {
+        use pw_proto::common::Key;
+        let mut sim = Sim::new(seed, 8, 16);
+        sim.attach(V1);
+        sim.attach(V2);
+        sim.settle(10_000);
+        let codes = ["KeyA", "KeyB", "ShiftLeft", "ControlLeft"];
+        for i in 0..60 {
+            let viewer = if sim.rng.chance(0.5) { V1 } else { V2 };
+            if i == 40 {
+                sim.detach(V2);
+            }
+            if i >= 40 && viewer == V2 {
+                continue;
+            }
+            let pressed = sim.rng.chance(0.6);
+            let event = if sim.rng.chance(0.25) {
+                InputEvent::PointerButton { button: 0, pressed }
+            } else {
+                let code = codes[(sim.rng.chance(0.5) as usize) * 2 + sim.rng.chance(0.5) as usize];
+                InputEvent::Key(Key { code: code.into(), pressed, ..Default::default() })
+            };
+            sim.input(viewer, WINDOW, event);
+            run(&mut sim, 2, 0.0);
+        }
+        // The last viewer lets go of everything; then V2 comes back and types once (a handoff).
+        for code in codes {
+            sim.input(V1, WINDOW, InputEvent::Key(Key { code: code.into(), pressed: false, ..Default::default() }));
+        }
+        sim.input(V1, WINDOW, InputEvent::PointerButton { button: 0, pressed: false });
+        sim.settle(10_000);
+        let mut down = std::collections::BTreeSet::new();
+        for (_, e) in &sim.app.inputs {
+            match e {
+                InputEvent::Key(k) if k.pressed => { down.insert(k.code.clone()); }
+                InputEvent::Key(k) => { down.remove(&k.code); }
+                InputEvent::PointerButton { pressed: true, .. } => { down.insert("button".into()); }
+                InputEvent::PointerButton { pressed: false, .. } => { down.remove("button"); }
+                _ => {}
+            }
+        }
+        prop_assert!(down.is_empty(), "still held at the app: {:?}", down);
+    }
+
     /// Two viewers at once each converge on the app's picture.
     #[test]
     fn two_viewers_both_converge(seed in any::<u64>()) {

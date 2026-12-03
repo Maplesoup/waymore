@@ -1128,3 +1128,121 @@ fn control_clients_get_only_their_replies_and_never_drive() {
     let out = s.handle(Event::FromViewer(control, ViewerMessage::ScreenReader { active: true }));
     assert!(out.iter().any(|e| matches!(e, Effect::CloseViewer(v, _) if *v == control)), "anything else closes it: {out:?}");
 }
+
+mod several_viewers {
+    use super::*;
+    use pw_proto::common::Key;
+
+    fn to_app(out: &[Effect]) -> Vec<&ap::HostMessage> {
+        out.iter().filter_map(|e| if let Effect::ToApp(_, m) = e { Some(m) } else { None }).collect()
+    }
+
+    const V1: ViewerId = ViewerId(1);
+    const V2: ViewerId = ViewerId(2);
+
+    fn key(code: &str, pressed: bool) -> InputEvent {
+        InputEvent::Key(Key { code: code.into(), key: code.to_lowercase(), pressed, ..Default::default() })
+    }
+
+    fn send(s: &mut Session<Uncompressed>, viewer: ViewerId, seq: u64, event: InputEvent) -> Vec<Effect> {
+        s.handle(Event::FromViewer(viewer, ViewerMessage::Input(vp::Input { seq, window: 1, event })))
+    }
+
+    fn resize(s: &mut Session<Uncompressed>, viewer: ViewerId, width: u32, height: u32) -> Vec<Effect> {
+        s.handle(Event::FromViewer(viewer, ViewerMessage::ResizeWindow { window: 1, width, height }))
+    }
+
+    fn configures(out: &[Effect]) -> Vec<(u32, u32)> {
+        to_app(out)
+            .into_iter()
+            .filter_map(|m| match *m {
+                ap::HostMessage::Configure { width, height, .. } => Some((width, height)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn app_inputs(out: &[Effect]) -> Vec<InputEvent> {
+        to_app(out)
+            .iter()
+            .filter_map(|m| match m {
+                ap::HostMessage::Input { event, .. } => Some(event.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_driving_viewer_sizes_windows_and_the_others_scale_until_they_drive() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        assert_eq!(configures(&resize(&mut s, V1, 800, 600)), [(800, 600)], "the only viewer drives");
+        attach(&mut s, V2);
+        assert_eq!(configures(&resize(&mut s, V2, 400, 300)), [(400, 300)], "attaching counts as using");
+        assert!(configures(&resize(&mut s, V1, 1000, 700)).is_empty(), "a viewer not driving scales instead");
+        let out = send(&mut s, V1, 1, InputEvent::PointerMotion { x: 1.0, y: 1.0 });
+        assert_eq!(configures(&out), [(1000, 700)], "using it applies its size");
+        let out = send(&mut s, V2, 1, InputEvent::PointerMotion { x: 1.0, y: 1.0 });
+        assert_eq!(configures(&out), [(400, 300)], "and back");
+        let out = s.handle(Event::ViewerGone(V2));
+        assert_eq!(configures(&out), [(1000, 700)], "the driver left: the next one's size");
+    }
+
+    #[test]
+    fn what_a_viewer_holds_is_released_when_another_takes_over_or_it_leaves() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2);
+        send(&mut s, V1, 1, key("ShiftLeft", true));
+        send(&mut s, V1, 2, InputEvent::PointerButton { button: 0, pressed: true });
+        send(&mut s, V1, 3, key("KeyA", true));
+        send(&mut s, V1, 4, key("KeyA", false));
+        // V2 types: V1's Shift and button come up first, so nothing sticks.
+        let out = send(&mut s, V2, 1, key("KeyB", true));
+        assert_eq!(app_inputs(&out), [key("ShiftLeft", false), InputEvent::PointerButton { button: 0, pressed: false }, key("KeyB", true)]);
+        // V2 leaves holding B: released.
+        let out = s.handle(Event::ViewerGone(V2));
+        assert_eq!(app_inputs(&out), [key("KeyB", false)]);
+        let serials: Vec<u64> =
+            to_app(&out).iter().filter_map(|m| if let ap::HostMessage::Input { serial, .. } = m { Some(*serial) } else { None }).collect();
+        assert_eq!(serials, [8], "released input is numbered like the rest (4 typed, 2 released, B, then this)");
+    }
+
+    #[test]
+    fn two_viewers_typing_into_one_window_are_applied_in_arrival_order_once_each() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2);
+        let mut typed = Vec::new();
+        let (mut seq1, mut seq2) = (0, 0);
+        // Interleaved typing: each key pressed and released by one viewer at a time.
+        for (i, viewer) in [V1, V2, V2, V1, V2, V1, V1].into_iter().enumerate() {
+            let code = format!("Key{}", (b'A' + i as u8) as char);
+            let seq = if viewer == V1 { &mut seq1 } else { &mut seq2 };
+            for pressed in [true, false] {
+                *seq += 1;
+                let out = send(&mut s, viewer, *seq, key(&code, pressed));
+                typed.extend(app_inputs(&out));
+            }
+        }
+        let expected: Vec<InputEvent> =
+            (0..7).flat_map(|i| [true, false].map(|p| key(&format!("Key{}", (b'A' + i as u8) as char), p))).collect();
+        assert_eq!(typed, expected, "every key once, in order, none stuck");
+    }
+
+    #[test]
+    fn held_input_is_bounded() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2);
+        for i in 0..(MAX_HELD as u64 + 5) {
+            send(&mut s, V1, i + 1, key(&format!("Key{i}"), true));
+        }
+        let out = send(&mut s, V2, 1, InputEvent::PointerMotion { x: 0.0, y: 0.0 });
+        assert_eq!(app_inputs(&out).len(), MAX_HELD + 1, "at most MAX_HELD released, then the motion");
+    }
+}

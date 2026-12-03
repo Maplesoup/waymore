@@ -179,7 +179,24 @@ struct Viewer<E> {
     keyboard: Option<pw_proto::common::KeyboardLayout>,
     /// The model of its tile cache, if it keeps one (VP draft 8).
     tiles: Option<pw_frame::tiles::TileIndex>,
+    /// Bound: MAX_HELD; a press past it isn't tracked (nor released on handoff).
+    /// Keys and buttons it holds down, by window: released at the app when
+    /// another viewer takes over or it leaves.
+    held: Vec<(WindowId, Held)>,
+    /// Bound: one per window (Limits::windows), removed with the window.
+    /// The size it last gave each window: applied while it drives (the others scale).
+    sizes: BTreeMap<WindowId, (u32, u32)>,
 }
+
+/// A key or button a viewer holds down.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Held {
+    Key(pw_proto::common::Key),
+    Button(u32),
+}
+
+/// Keys and buttons tracked per viewer (more are held only by unusual hands).
+const MAX_HELD: usize = 32;
 
 /// One window as one viewer has it.
 #[derive(Debug)]
@@ -603,6 +620,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     Viewer {
                         greeted: false,
                         control: false,
+                        held: Vec::new(),
+                        sizes: BTreeMap::new(),
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -618,11 +637,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 );
             }
             Event::FromViewer(viewer, msg) => self.on_viewer(viewer, msg, out),
-            Event::ViewerGone(viewer) => {
-                self.viewers.remove(&viewer);
-                self.viewer_left(viewer, out);
-                self.route_audio(out);
-            }
+            Event::ViewerGone(viewer) => self.remove_viewer(viewer, out),
             Event::ViewerFlow { viewer, open } => {
                 if let Some(v) = self.viewers.get_mut(&viewer) {
                     v.flow_open = open;
@@ -750,11 +765,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::AudioStart(s.start.clone())));
                     }
                     self.viewer_greeted(viewer, out);
-                    let Some(state) = self.viewers.get_mut(&viewer) else { return };
                     // Attaching counts as using it: it drives until another viewer is used.
-                    self.activity += 1;
-                    state.active = self.activity;
-                    self.route_audio(out);
+                    self.take_over(viewer, out);
                     self.pump(out);
                 }
                 vp::ViewerMessage::Hello { version, .. } => {
@@ -768,11 +780,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             vp::ViewerMessage::Hello { .. } => self.close_viewer(viewer, "Hello sent twice".into(), out),
             vp::ViewerMessage::Input(input) => {
                 if self.driver() != Some(viewer) {
-                    self.activity += 1;
-                    if let Some(state) = self.viewers.get_mut(&viewer) {
-                        state.active = self.activity;
-                    }
-                    self.route_audio(out);
+                    self.take_over(viewer, out);
                 }
                 let Some(state) = self.viewers.get_mut(&viewer) else { return };
                 // A copy too far ahead is dropped (Pushed::TooFarAhead): its
@@ -785,6 +793,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         self.recent_input.pop_front();
                     }
                     self.recent_input.push_back((self.last_serial, viewer, self.now));
+                    track_held(&mut state.held, input.window, &input.event);
                     let msg = ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event };
                     out.push(Effect::ToApp(window.app, msg));
                 });
@@ -801,8 +810,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
                     return self.close_viewer(viewer, format!("window size {width}x{height} is out of range"), out);
                 }
-                if let Ok(w) = self.windows.configure(window, width, height) {
-                    out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale: 1.0 }));
+                // The driving viewer sizes windows; the others scale its pictures
+                // until they drive (their sizes are kept for then).
+                if self.windows.get(window).is_none() {
+                    return;
+                }
+                state.sizes.insert(window, (width, height));
+                if self.driver() == Some(viewer) {
+                    self.apply_size(window, width, height, out);
                 }
             }
             vp::ViewerMessage::CloseWindow { window } => {
@@ -1128,6 +1143,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         for state in self.viewers.values_mut() {
             state.windows.remove(&id);
+            state.sizes.remove(&id);
+            state.held.retain(|(w, _)| *w != id);
         }
         self.to_greeted_viewers(out, |_| vp::HostMessage::WindowRemoved { window: id });
     }
@@ -1162,9 +1179,90 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     fn close_viewer(&mut self, viewer: ViewerId, reason: String, out: &mut Vec<Effect>) {
         out.push(Effect::CloseViewer(viewer, reason));
+        self.remove_viewer(viewer, out);
+    }
+
+    /// A viewer went: what it held is released, and whoever drives now sizes windows.
+    fn remove_viewer(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let was_driving = self.driver() == Some(viewer);
+        self.release_held(viewer, out);
         self.viewers.remove(&viewer);
         self.viewer_left(viewer, out);
         self.route_audio(out);
+        if was_driving && let Some(next) = self.driver() {
+            self.apply_sizes(next, out);
+        }
+    }
+
+    /// `viewer` becomes the one the user drives (it attached or was used):
+    /// audio follows it, what the last driver held is released, and its
+    /// window sizes apply (decision: the active viewer sets sizes, others scale).
+    fn take_over(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let before = self.driver();
+        self.activity += 1;
+        if let Some(state) = self.viewers.get_mut(&viewer) {
+            state.active = self.activity;
+        }
+        self.route_audio(out);
+        if before != Some(viewer) {
+            if let Some(before) = before {
+                self.release_held(before, out);
+            }
+            self.apply_sizes(viewer, out);
+        }
+    }
+
+    /// Releases at the apps the keys and buttons `viewer` holds down.
+    fn release_held(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let Some(state) = self.viewers.get_mut(&viewer) else { return };
+        for (window, held) in std::mem::take(&mut state.held) {
+            let Some(w) = self.windows.get(window) else { continue };
+            let event = match held {
+                Held::Key(key) => pw_proto::common::InputEvent::Key(pw_proto::common::Key { pressed: false, repeat: false, ..key }),
+                Held::Button(button) => pw_proto::common::InputEvent::PointerButton { button, pressed: false },
+            };
+            self.last_serial += 1;
+            out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event }));
+        }
+    }
+
+    /// The sizes `viewer` gave windows, where they differ from what the windows have.
+    fn apply_sizes(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let Some(state) = self.viewers.get(&viewer) else { return };
+        let sizes: Vec<_> = state.sizes.iter().map(|(&w, &s)| (w, s)).collect();
+        for (window, (width, height)) in sizes {
+            if self.windows.get(window).is_some_and(|w| (w.width, w.height) != (width, height)) {
+                self.apply_size(window, width, height, out);
+            }
+        }
+    }
+
+    fn apply_size(&mut self, window: WindowId, width: u32, height: u32, out: &mut Vec<Effect>) {
+        if let Ok(w) = self.windows.configure(window, width, height) {
+            out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale: 1.0 }));
+        }
+    }
+}
+
+/// Keeps `held` in step with an input event: presses added (up to
+/// MAX_HELD), releases removed. Repeats change nothing.
+fn track_held(held: &mut Vec<(WindowId, Held)>, window: WindowId, event: &pw_proto::common::InputEvent) {
+    use pw_proto::common::InputEvent as E;
+    let (item, pressed) = match event {
+        E::Key(k) if !k.repeat => (Held::Key(pw_proto::common::Key { pressed: true, repeat: false, ..k.clone() }), k.pressed),
+        E::PointerButton { button, pressed } => (Held::Button(*button), *pressed),
+        _ => return,
+    };
+    let same = |h: &(WindowId, Held)| match (&h.1, &item) {
+        (Held::Key(a), Held::Key(b)) => a.code == b.code,
+        (a, b) => a == b,
+    };
+    match (pressed, held.iter().position(same)) {
+        (true, None) if held.len() < MAX_HELD => held.push((window, item)),
+        (false, Some(i)) => {
+            held.remove(i);
+        }
+        _ => {}
     }
 }
 

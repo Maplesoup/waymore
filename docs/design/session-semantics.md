@@ -46,3 +46,16 @@ Stage 2's chaos tests, through the real adapters: a libap app on the Unix socket
 | A bridge is killed (SIGKILL) beside a native app (`coexisting.rs`) | The host removes the bridge's windows, and the native app keeps its window and keeps committing. Wayland apps die with their compositor; a restarted bridge can't adopt them. | passes |
 
 Repeated three times in a row without a failure. Still to do from the chaos list: the viewer's own process killed mid-frame (the proxy stands in for it), an IP change while frames are in flight at volume, and a 72-hour soak.
+
+## Several viewers: who sizes windows, and conflicting input (2026-12-03)
+
+Several viewers could already attach at once and all see the session. Two rules were missing, both in the session core (`modules/session`):
+
+- **The driving viewer sizes windows; the others scale.** The plan's sizing policy for per-window viewers. A viewer's `ResizeWindow` is kept for that viewer, but reaches the app only while that viewer drives, that is, the one attached or used last. The others show its pictures scaled. When another viewer takes over, by attaching or by input, its kept sizes apply, so a phone and a desktop attached at once don't fight over a window's size. The same happens when the driver leaves.
+- **Handing over releases what the last driver held.** The session tracks the keys and buttons each viewer holds down (up to 32, a stated limit; presses beyond it aren't tracked). When another viewer takes over, the previous driver's held keys and buttons are released at the app first, numbered like any input, so a held Shift or a drag doesn't stick or leak into the new driver's typing. A viewer that leaves has its held input released too.
+
+Checked:
+- **Session tests:** sizes follow the driver, are applied on handoff and on the driver leaving, and are ignored from a viewer that isn't driving. Held input is released on handoff and on leaving, in order, with serials. Two viewers typing in turns reach the app once each, in arrival order. The held-input limit holds.
+- **Simulation property** (200 seeds, `testkit/tests/sim.rs`): two viewers press and release keys and buttons in any interleaving, over links that reorder and duplicate input, one of them leaving midway. Nothing is left held at the app.
+
+Still to do: per-viewer input seats (two people typing into different windows at once, each with their own focus and keyboard state, which needs seats in the bridge), and desktop mode's mirrored layout with scaling (the layout record and its single authority exist; the reference viewer's desktop mode doesn't).
