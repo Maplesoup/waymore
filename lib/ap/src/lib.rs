@@ -180,6 +180,8 @@ pub enum Event {
         stream: u32,
         reason: String,
     },
+    /// The answer to [`Connection::host_control`], by its id.
+    HostControlReply(control::ControlReply),
     /// Your global shortcut `id` was pressed ([`Connection::register_shortcut`]).
     ShortcutActivated {
         id: u32,
@@ -472,6 +474,16 @@ impl Connection {
 
     pub fn unregister_shortcut(&mut self, id: u32) -> Result<(), Error> {
         self.send(&AppMessage::UnregisterShortcut { id })
+    }
+
+    /// A control-channel command, the same as hostctl's: list, focus, close,
+    /// move or resize the session's windows (needs
+    /// [`Capability::WindowControl`]), send input to one
+    /// ([`Capability::InputInjection`]), take a screenshot or a colour
+    /// ([`Capability::ScreenCapture`]). The answer comes as
+    /// [`Event::HostControlReply`] with the request's id.
+    pub fn host_control(&mut self, request: control::ControlRequest) -> Result<(), Error> {
+        self.send(&AppMessage::HostControl(request))
     }
 
     /// Asks to capture a window, which the user picks in the host's prompt:
@@ -772,6 +784,15 @@ impl Drop for Connection {
     }
 }
 
+/// The control channel's commands and replies, for
+/// [`Connection::host_control`] (VP's types: the same commands hostctl sends).
+pub mod control {
+    pub use pw_proto::vp::{
+        ControlReply, ControlRequest, ListWindows, MoveWindow, PickColor, ResizeWindowCommand, ScriptedInput, WindowCommand, WindowInfo,
+        WindowList, control_reply, control_request,
+    };
+}
+
 /// A microphone stream, numbered by this connection.
 pub type MicStream = u32;
 
@@ -845,6 +866,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::CapabilitiesPending(pending) => Event::CapabilitiesPending(pending),
                 ap::HostMessage::ShortcutActivated { id } => Event::ShortcutActivated { id },
                 ap::HostMessage::CapturePick { request, app_id, windows } => Event::CapturePick { request, app_id, windows },
+                ap::HostMessage::HostControlReply(reply) => Event::HostControlReply(reply),
                 ap::HostMessage::CaptureStarted { stream, title } => Event::CaptureStarted { stream, title },
                 ap::HostMessage::CaptureFrame { stream, width, height, pixels } => Event::CaptureFrame { stream, width, height, pixels },
                 ap::HostMessage::CaptureEnded { stream, reason } => Event::CaptureEnded { stream, reason },

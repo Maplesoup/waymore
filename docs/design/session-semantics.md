@@ -156,7 +156,7 @@ Decision 8: capabilities are a fixed list per version, and grants are per app, r
 
 Not yet:
 - **In-use indicators** for the capabilities nothing uses yet. The microphone's is in: the reference viewer marks every window's title while it captures.
-- **Anything that uses a granted capability.** The host has no screen capture, global shortcuts or microphone path yet. The broker is the gate they'll go through.
+- **The assistive-technology capability's use**: reading other apps' trees as an app. The others have uses now: the microphone (draft 17), global shortcuts (draft 19), screen capture (draft 20), and window control and input injection through the control channel for apps (draft 21; `docs/design/parity.md`).
 - **App ids are what apps say they are** (AP's Hello; a bridged app's own app id). An app can claim another's id and inherit its grants. Stronger app identity (sandbox ids, executable paths) is for later stages; for now, grant only what's safe for anything that can claim the id.
 
 Checked:

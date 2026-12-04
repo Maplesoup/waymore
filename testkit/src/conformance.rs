@@ -372,6 +372,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "microphone: the grant, the driving viewer asked and heard, the ask following the driver", run: microphone },
         Case { name: "global shortcuts: the grant, a shortcut's key to its app, unregistering", run: global_shortcuts },
         Case { name: "screen capture: the grant, the prompt's pick, frames, closing", run: screen_capture },
+        Case { name: "the control channel for apps: each command behind its capability", run: app_control },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -1136,6 +1137,43 @@ fn screen_capture(h: &mut Harness) -> Verdict {
     check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureStarted { stream: 2, .. })), "started: {out:?}");
     check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureFrame { stream: 2, .. })), "a frame: {out:?}");
     check!(h.app_msg(caller, ap::AppMessage::CaptureClose { stream: 2 }).is_empty(), "closed quietly");
+    Ok(())
+}
+
+fn app_control(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let tool = h.app(2)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let ask =
+        |h: &mut Harness, id, command| h.app_msg(tool, ap::AppMessage::HostControl(vp::ControlRequest { id, command: Some(command) }));
+    let list = vp::control_request::Command::ListWindows(vp::ListWindows {});
+    let out = ask(h, 1, list.clone());
+    check!(
+        to_app(&out, tool)
+            .iter()
+            .any(|m| matches!(m, ap::HostMessage::HostControlReply(r) if matches!(r.result, Some(vp::control_reply::Result::Error(_))))),
+        "refused without the grant: {out:?}"
+    );
+    for capability in [Capability::WindowControl, Capability::InputInjection] {
+        let grant = vp::ControlRequest {
+            id: 1,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "org.example.App2".into(),
+                capability: capability as i32,
+                granted: true,
+            })),
+        };
+        h.viewer_msg(v, vp::ViewerMessage::Control(grant));
+    }
+    let out = ask(h, 2, list);
+    check!(
+        to_app(&out, tool).iter().any(|m| matches!(m, ap::HostMessage::HostControlReply(r) if matches!(&r.result, Some(vp::control_reply::Result::Windows(l)) if l.windows.iter().any(|i| i.window == w)))),
+        "the windows listed: {out:?}"
+    );
+    let event = InputEvent::PointerButton { button: 0, pressed: true }.to_wire();
+    let out = ask(h, 3, vp::control_request::Command::Input(vp::ScriptedInput { window: w, event: Some(event) }));
+    check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { .. })), "the input reached the window's app: {out:?}");
     Ok(())
 }
 

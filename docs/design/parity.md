@@ -5,6 +5,7 @@ Stage 2 asks for the workflow parity suite to run nightly through the bridges, s
 | Workflow | Status | Checked by |
 | --- | --- | --- |
 | xdotool-style scripts | pass | `parity`: `hostctl type`, `key` (with a modifier held) and `click` into a bridged GTK entry |
+| xdotool and wmctrl as an app | pass | `parity`: an app granted window control and input injection lists the windows, finds a bridged GTK entry and types into it; without screen capture it gets no screenshot |
 | force-quit | pass | `parity`: `hostctl kill` ends a bridged app at once |
 | colour pick, screenshots | pass | `parity`: `hostctl pick` and `screenshot` read a bridged GTK window's colour |
 | screen readers (bridged app) | pass | `parity`: a viewer whose screen reader runs gets the GTK entry's tree, its text input included |
@@ -34,6 +35,11 @@ Global shortcuts (AP draft 19) are in for native apps.
 - **Registering.** An app granted the global-shortcut capability registers key combinations: a W3C code and the modifiers held, at most 32 per app and 256 in the session. Without the grant, or when another app already holds the combination, the shortcut is refused. Revoking the grant drops the app's shortcuts.
 - **Pressing.** When the driving viewer presses one in any session window, the session sends the owner `ShortcutActivated` instead of delivering the key, and takes its release and repeats too.
 - **Checked** by session tests, a conformance case and the end-to-end test above.
+
+The control channel is open to apps (AP draft 21): `HostControl` carries the same commands as hostctl (VP's `ControlRequest`), answered by `HostControlReply`.
+- **Each command needs its capability:** window control to list, focus, close, force-quit, move and resize windows and switch workspaces; input injection to send input; screen capture for screenshots and colours.
+- **Device, pairing and permission commands** stay with devices that control the session.
+- **Checked** by session tests, a conformance case and the end-to-end test above. libap has `host_control` and the `control` types.
 
 Screen capture (AP draft 20) is in for native apps, the user picking the window in the host's prompt.
 - **Asking.** An app granted screen capture opens a capture stream. Without the grant it ends at once.

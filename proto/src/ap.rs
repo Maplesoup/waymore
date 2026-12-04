@@ -76,6 +76,8 @@ pub enum AppMessage {
     UnregisterShortcut {
         id: u32,
     },
+    /// A control-channel command (draft 21), each behind its capability.
+    HostControl(crate::vp::ControlRequest),
     /// Asks to capture a window the user picks (draft 20; needs screen capture).
     CaptureOpen {
         stream: u32,
@@ -422,6 +424,8 @@ pub enum HostMessage {
         stream: u32,
         reason: String,
     },
+    /// The answer to a HostControl (draft 21).
+    HostControlReply(crate::vp::ControlReply),
 }
 
 /// A window a capture may take.
@@ -547,6 +551,7 @@ impl Message for AppMessage {
                 description: records::name(r.description, "shortcut description")?,
             },
             Msg::UnregisterShortcut(u) => AppMessage::UnregisterShortcut { id: u.id },
+            Msg::HostControl(c) => AppMessage::HostControl(c.request.ok_or(DecodeError::Missing("control request"))?),
             Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
             Msg::CaptureClose(c) => AppMessage::CaptureClose { stream: c.stream },
             Msg::CapturePicked(p) => AppMessage::CapturePicked { request: p.request, window: p.window },
@@ -706,6 +711,7 @@ impl AppMessage {
                 description: description.clone(),
             }),
             AppMessage::UnregisterShortcut { id } => Msg::UnregisterShortcut(w::UnregisterShortcut { id: *id }),
+            AppMessage::HostControl(r) => Msg::HostControl(w::HostControl { request: Some(r.clone()) }),
             AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
             AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
             AppMessage::CapturePicked { request, window } => Msg::CapturePicked(w::CapturePicked { request: *request, window: *window }),
@@ -833,6 +839,7 @@ impl Message for HostMessage {
                 HostMessage::CapturePick { request: p.request, app_id: records::name(p.app_id, "app id")?, windows }
             }
             Msg::CaptureStarted(c) => HostMessage::CaptureStarted { stream: c.stream, title: records::title(c.title)? },
+            Msg::HostControlReply(r) => HostMessage::HostControlReply(r.reply.ok_or(DecodeError::Missing("control reply"))?),
             Msg::CaptureFrame(f) => {
                 if !(1..=crate::MAX_DIMENSION).contains(&f.width)
                     || !(1..=crate::MAX_DIMENSION).contains(&f.height)
@@ -954,6 +961,7 @@ impl HostMessage {
             HostMessage::CaptureStarted { stream, title } => {
                 Msg::CaptureStarted(w::CaptureStarted { stream: *stream, title: title.clone() })
             }
+            HostMessage::HostControlReply(r) => Msg::HostControlReply(w::HostControlReply { reply: Some(r.clone()) }),
             HostMessage::CaptureFrame { stream, width, height, pixels } => {
                 Msg::CaptureFrame(w::CaptureFrame { stream: *stream, width: *width, height: *height, pixels: pixels.clone() })
             }
@@ -1097,6 +1105,10 @@ mod tests {
             AppMessage::CaptureOpen { stream: 1 },
             AppMessage::CaptureClose { stream: 1 },
             AppMessage::CapturePicked { request: 2, window: 9 },
+            AppMessage::HostControl(crate::vp::ControlRequest {
+                id: 3,
+                command: Some(crate::vp::control_request::Command::ListWindows(crate::vp::ListWindows {})),
+            }),
         ];
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
@@ -1122,7 +1134,9 @@ mod tests {
         let started = HostMessage::CaptureStarted { stream: 1, title: "Notes".into() };
         let frame = HostMessage::CaptureFrame { stream: 1, width: 1, height: 1, pixels: Bytes::from_static(&[1, 2, 3, 0]) };
         let over = HostMessage::CaptureEnded { stream: 1, reason: "closed".into() };
-        for m in [pick, started, frame, over] {
+        let reply =
+            HostMessage::HostControlReply(crate::vp::ControlReply { id: 3, result: Some(crate::vp::control_reply::Result::Ok(true)) });
+        for m in [pick, started, frame, over, reply] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
         for m in [

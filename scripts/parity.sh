@@ -15,6 +15,7 @@ cargo build --locked -q -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p
 # Workflow | test binary | test name ("-" for a gap) | what's missing, for gaps
 workflows=(
     "xdotool-style scripts|parity|an_xdotool_style_script_types_into_a_bridged_app|"
+    "xdotool and wmctrl as an app|parity|an_automation_app_finds_and_types_into_a_bridged_app|"
     "force-quit|parity|force_quit_ends_a_bridged_app_at_once|"
     "colour pick, screenshots|parity|colour_pick_and_screenshots_read_a_bridged_apps_pixels|"
     "screen readers (bridged app)|parity|a_screen_reader_reads_a_bridged_apps_tree|"

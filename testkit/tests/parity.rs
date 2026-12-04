@@ -74,6 +74,12 @@ struct Setup {
 
 impl Setup {
     fn new(name: &str, app: &str) -> Option<Setup> {
+        Self::granting(name, app, &[])
+    }
+
+    /// As [`Setup::new`], with capabilities granted to app ids.
+    fn granting(name: &str, app: &str, grants: &[(&str, pw_proto::common::Capability)]) -> Option<Setup> {
+        let grants: Vec<(String, pw_proto::common::Capability)> = grants.iter().map(|(a, c)| (a.to_string(), *c)).collect();
         let (Some(bridge), Some(hostctl)) = (binary("pw-bridge-wayland"), binary("hostctl")) else {
             println!("parity: the bridge or hostctl isn't built: skipped");
             return None;
@@ -94,7 +100,8 @@ impl Setup {
             let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
             tokio::spawn(accept_apps);
             tokio::spawn(viewers.accept);
-            let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+            let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+                .with_permissions(pw_session::Permissions::new(grants));
             tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
             viewers.local_addr
         });
@@ -277,5 +284,60 @@ fn a_screen_reader_reads_a_bridged_apps_tree() {
         }
         Err("no tree with the entry's text input reached the viewer".to_string())
     });
+    s.finish(outcome);
+}
+
+#[test]
+fn an_automation_app_finds_and_types_into_a_bridged_app() {
+    use pw_libap::control::{ControlRequest, ScriptedInput, control_reply::Result as R, control_request::Command as C};
+    use pw_proto::common::{Capability, InputEvent, Key};
+    let grants = [("org.waymore.Automation", Capability::WindowControl), ("org.waymore.Automation", Capability::InputInjection)];
+    let Some(s) = Setup::granting("pwpi", "entry", &grants) else { return };
+    let outcome = (|| {
+        s.window("org.waymore.EntryTest")?;
+        // An app of the session's own (xdotool and wmctrl as an app): it
+        // lists the windows, finds the entry, and types into it.
+        let mut conn = pw_libap::Connection::connect_to(&s.dir.join("host.sock"), "org.waymore.Automation").map_err(|e| e.to_string())?;
+        let ask = |conn: &mut pw_libap::Connection, id, command| -> Result<R, String> {
+            conn.host_control(ControlRequest { id, command: Some(command) }).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            while started.elapsed() < GIVE_UP {
+                if let Some(pw_libap::Event::HostControlReply(r)) = conn.wait_event(Duration::from_millis(100))
+                    && r.id == id
+                {
+                    return r.result.ok_or_else(|| "an empty reply".to_string());
+                }
+            }
+            Err("no reply".into())
+        };
+        let R::Windows(list) = ask(&mut conn, 1, C::ListWindows(Default::default()))? else { return Err("no window list".into()) };
+        let entry = list.windows.iter().find(|w| w.app_id == "org.waymore.EntryTest").ok_or("the entry isn't listed")?.window;
+        for (i, ch) in "hi".chars().enumerate() {
+            for pressed in [true, false] {
+                let key = InputEvent::Key(Key {
+                    code: format!("Key{}", ch.to_ascii_uppercase()),
+                    key: ch.to_string(),
+                    pressed,
+                    ..Default::default()
+                });
+                let reply = ask(
+                    &mut conn,
+                    10 + i as u64 * 2 + u64::from(pressed),
+                    C::Input(ScriptedInput { window: entry, event: Some(key.to_wire()) }),
+                )?;
+                if !matches!(reply, R::Ok(true)) {
+                    return Err(format!("input refused: {reply:?}"));
+                }
+            }
+        }
+        if !s.wait_for("text: hi") {
+            return Err("the entry didn't get what the automation app typed".into());
+        }
+        // Screen capture wasn't granted: no screenshot for it.
+        match ask(&mut conn, 99, C::Screenshot(pw_libap::control::WindowCommand { window: entry }))? {
+            R::Error(e) if e.contains("screen-capture") => Ok(()),
+            other => Err(format!("a screenshot without the grant: {other:?}")),
+        }
+    })();
     s.finish(outcome);
 }

@@ -546,6 +546,37 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         out.push(Effect::ToViewer(viewer, vp::HostMessage::ControlReply(vp::ControlReply { id: request.id, result: Some(result) })));
     }
 
+    /// An app's control-channel command (draft 21): each behind its
+    /// capability; devices' and permissions' commands aren't for apps.
+    pub(crate) fn app_control(&mut self, app: AppId, request: vp::ControlRequest, out: &mut Vec<Effect>) {
+        use pw_proto::common::Capability;
+        use vp::{control_reply::Result as R, control_request::Command};
+        let needs = match &request.command {
+            Some(
+                Command::ListWindows(_)
+                | Command::Focus(_)
+                | Command::Close(_)
+                | Command::ForceQuit(_)
+                | Command::Move(_)
+                | Command::Resize(_)
+                | Command::SwitchWorkspace(_),
+            ) => Some(Capability::WindowControl),
+            Some(Command::Input(_)) => Some(Capability::InputInjection),
+            Some(Command::Screenshot(_) | Command::PickColor(_)) => Some(Capability::ScreenCapture),
+            _ => None,
+        };
+        let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
+        let result = match needs {
+            None => R::Error("only devices that control the session may do that".into()),
+            Some(c) if !self.permissions.granted(&app_id, c) => {
+                R::Error(format!("{} isn't granted to this app (RequestCapability first)", pw_permissions::name(c)))
+            }
+            // Apps aren't devices: the commands that care which viewer asked don't reach here.
+            Some(_) => self.control(ViewerId(0), request.command, out),
+        };
+        out.push(Effect::ToApp(app, ap::HostMessage::HostControlReply(vp::ControlReply { id: request.id, result: Some(result) })));
+    }
+
     fn control(
         &mut self,
         viewer: ViewerId,

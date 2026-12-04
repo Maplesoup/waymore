@@ -1923,3 +1923,60 @@ mod capture {
         assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: 1, .. }))), "{out:?}");
     }
 }
+
+mod app_control {
+    use super::*;
+    use pw_proto::common::Capability;
+    use vp::{control_reply::Result as R, control_request::Command};
+
+    const TOOL: AppId = AppId(2);
+
+    fn session(grants: &[Capability]) -> Session<Uncompressed> {
+        let grants: Vec<(String, Capability)> = grants.iter().map(|&c| ("tool".to_string(), c)).collect();
+        let mut s = super::session().with_permissions(Permissions::new(grants));
+        app_with_window(&mut s);
+        s.handle(Event::AppConnected(TOOL));
+        s.handle(Event::FromApp(TOOL, AppMessage::Hello { version: VERSION, app_id: "tool".into() }));
+        s
+    }
+
+    fn ask(s: &mut Session<Uncompressed>, command: Command) -> (Option<R>, Vec<Effect>) {
+        let out = s.handle(Event::FromApp(TOOL, AppMessage::HostControl(vp::ControlRequest { id: 7, command: Some(command) })));
+        let reply = out.iter().find_map(|e| match e {
+            Effect::ToApp(TOOL, ap::HostMessage::HostControlReply(r)) if r.id == 7 => r.result.clone(),
+            _ => None,
+        });
+        (reply, out)
+    }
+
+    #[test]
+    fn each_command_needs_its_capability_and_devices_commands_arent_for_apps() {
+        let mut s = session(&[]);
+        let (reply, _) = ask(&mut s, Command::ListWindows(vp::ListWindows {}));
+        assert!(matches!(&reply, Some(R::Error(e)) if e.contains("window-control")), "{reply:?}");
+        let (reply, _) = ask(&mut s, Command::PairDevice(vp::PairDevice { view_only: false, name: String::new() }));
+        assert!(matches!(&reply, Some(R::Error(e)) if e.contains("only devices")), "{reply:?}");
+        let (reply, _) = ask(&mut s, Command::ListPermissions(vp::ListPermissions {}));
+        assert!(matches!(&reply, Some(R::Error(_))), "an app can't read the grants: {reply:?}");
+    }
+
+    #[test]
+    fn granted_window_control_and_input_injection_act_on_other_apps_windows() {
+        let mut s = session(&[Capability::WindowControl, Capability::InputInjection]);
+        let (reply, _) = ask(&mut s, Command::ListWindows(vp::ListWindows {}));
+        let Some(R::Windows(list)) = reply else { panic!("{reply:?}") };
+        assert_eq!(list.windows.iter().map(|w| (w.window, w.app_id.as_str())).collect::<Vec<_>>(), [(1, "test")]);
+        let (reply, out) = ask(&mut s, Command::Close(vp::WindowCommand { window: 1 }));
+        assert_eq!(reply, Some(R::Ok(true)));
+        assert!(out.contains(&Effect::ToApp(APP, ap::HostMessage::CloseRequested { window: 1 })));
+        let event = InputEvent::PointerButton { button: 0, pressed: true };
+        let (reply, out) = ask(&mut s, Command::Input(vp::ScriptedInput { window: 1, event: Some(event.to_wire()) }));
+        assert_eq!(reply, Some(R::Ok(true)));
+        assert!(
+            out.iter().any(|e| matches!(e, Effect::ToApp(APP, ap::HostMessage::Input { event: InputEvent::PointerButton { .. }, .. })))
+        );
+        // Screen capture wasn't granted: no screenshot.
+        let (reply, _) = ask(&mut s, Command::Screenshot(vp::WindowCommand { window: 1 }));
+        assert!(matches!(&reply, Some(R::Error(e)) if e.contains("screen-capture")), "{reply:?}");
+    }
+}

@@ -851,6 +851,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Ok(())
             }
             ap::AppMessage::CaptureOpen { stream } => self.capture_open(app, stream, out),
+            ap::AppMessage::HostControl(request) => {
+                self.app_control(app, request, out);
+                Ok(())
+            }
             ap::AppMessage::CaptureClose { stream } => {
                 self.capture_close(app, stream);
                 Ok(())

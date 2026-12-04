@@ -25,6 +25,7 @@ syntax = "proto3";
 package ap.v0;
 
 import "common.proto";
+import "vp.proto";
 
 // App -> host. The first message is Hello; the host answers Welcome or closes.
 message AppMessage {
@@ -66,6 +67,7 @@ message AppMessage {
     CaptureOpen capture_open = 35;
     CaptureClose capture_close = 36;
     CapturePicked capture_picked = 37;
+    HostControl host_control = 38;
   }
 }
 
@@ -274,6 +276,18 @@ message CaptureClose {
 message CapturePicked {
   uint32 request = 1;
   uint64 window = 2;
+}
+
+// --- The control channel for apps (decisions 8 and 15; draft 21) ---
+
+// A control-channel command (VP's ControlRequest, the same as hostctl's),
+// answered by HostControlReply with the same id. Each needs its capability:
+// window control to list, focus, close, force-quit, move or resize windows
+// and switch workspaces; input injection to send input to a window; screen
+// capture for a screenshot or a colour. Devices', pairings' and
+// permissions' commands are only for devices that control the session.
+message HostControl {
+  vp.v0.ControlRequest request = 1;
 }
 
 // --- The permission prompt (decision 8; draft 18) ---
@@ -495,7 +509,13 @@ message HostMessage {
     CaptureStarted capture_started = 28;
     CaptureFrame capture_frame = 29;
     CaptureEnded capture_ended = 30;
+    HostControlReply host_control_reply = 31;
   }
+}
+
+// The answer to HostControl (draft 21).
+message HostControlReply {
+  vp.v0.ControlReply reply = 1;
 }
 
 // To system clients (draft 20): an app wants to capture a window; offer the
