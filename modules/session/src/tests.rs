@@ -2058,3 +2058,104 @@ mod watch {
         assert!(out.iter().any(|e| matches!(e, Effect::ToApp(READER, ap::HostMessage::A11yWatchEnded { .. }))), "{out:?}");
     }
 }
+
+mod notify {
+    use super::*;
+    use pw_proto::common::Capability;
+
+    const NOTIFIER: AppId = AppId(2);
+    const V2: ViewerId = ViewerId(2);
+
+    fn session(granted: bool) -> Session<Uncompressed> {
+        let grants = if granted { vec![("notifier".to_string(), Capability::Notify)] } else { Vec::new() };
+        let mut s = super::session().with_permissions(Permissions::new(grants));
+        app_with_window(&mut s);
+        s.handle(Event::AppConnected(NOTIFIER));
+        s.handle(Event::FromApp(NOTIFIER, AppMessage::Hello { version: VERSION, app_id: "notifier".into() }));
+        s
+    }
+
+    fn notify(s: &mut Session<Uncompressed>, id: u32, summary: &str) -> Vec<Effect> {
+        s.handle(Event::FromApp(NOTIFIER, AppMessage::Notify { id, summary: summary.into(), body: "body".into(), urgency: 1 }))
+    }
+
+    /// (viewer, host id, summary) shown; (viewer, host id) withdrawn.
+    fn shown(out: &[Effect]) -> Vec<(ViewerId, u64, String)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToViewer(v, V::Notification { notification, summary, .. }) => Some((*v, *notification, summary.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn withdrawn(out: &[Effect]) -> Vec<(ViewerId, u64)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToViewer(v, V::NotificationWithdrawn { notification }) => Some((*v, *notification)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn closed(out: &[Effect]) -> Vec<(u32, bool)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToApp(NOTIFIER, ap::HostMessage::NotificationClosed { id, activated, .. }) => Some((*id, *activated)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notifications_show_on_the_driver_follow_it_and_answers_reach_the_app() {
+        let mut s = session(true);
+        // Kept while no device is attached, shown on the first to drive.
+        assert!(shown(&notify(&mut s, 5, "Build done")).is_empty());
+        let out = attach(&mut s, VIEWER);
+        assert_eq!(shown(&out), [(VIEWER, 1, "Build done".to_string())]);
+        // The same number again replaces it, under the same host id.
+        assert_eq!(shown(&notify(&mut s, 5, "Build failed")), [(VIEWER, 1, "Build failed".to_string())]);
+        // Another device drives: withdrawn from the first, shown on it.
+        let out = attach(&mut s, V2);
+        assert_eq!(withdrawn(&out), [(VIEWER, 1)]);
+        assert_eq!(shown(&out), [(V2, 1, "Build failed".to_string())]);
+        // Clicked: the app hears it was activated, and it's taken down.
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::NotificationAnswered { notification: 1, activated: true }));
+        assert_eq!(closed(&out), [(5, true)]);
+        assert_eq!(withdrawn(&out), [(V2, 1)]);
+        // The app closes one itself.
+        notify(&mut s, 6, "Downloading");
+        let out = s.handle(Event::FromApp(NOTIFIER, AppMessage::CloseNotification { id: 6 }));
+        assert_eq!((closed(&out), withdrawn(&out)), (vec![(6, false)], vec![(V2, 2)]));
+    }
+
+    #[test]
+    fn without_the_grant_none_shows_an_apps_oldest_goes_at_its_limit_and_revoking_takes_them_down() {
+        let mut s = session(false);
+        attach(&mut s, VIEWER);
+        let out = notify(&mut s, 1, "hi");
+        assert!(shown(&out).is_empty());
+        assert_eq!(closed(&out), [(1, false)]);
+        let mut s = session(true);
+        attach(&mut s, VIEWER);
+        for i in 0..crate::notify::PER_APP as u32 {
+            notify(&mut s, i, "n");
+        }
+        let out = notify(&mut s, 100, "one more");
+        assert_eq!(closed(&out), [(0, false)], "the oldest went");
+        assert_eq!(withdrawn(&out), [(VIEWER, 1)]);
+        let revoke = vp::ControlRequest {
+            id: 1,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "notifier".into(),
+                capability: Capability::Notify as i32,
+                granted: false,
+            })),
+        };
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(revoke)));
+        assert_eq!(withdrawn(&out).len(), crate::notify::PER_APP);
+        // The app going takes its notifications down too (none left here).
+        assert!(withdrawn(&s.handle(Event::AppGone(NOTIFIER))).is_empty());
+    }
+}

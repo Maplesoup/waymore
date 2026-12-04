@@ -33,6 +33,8 @@ workflows=(
     "global hotkeys (bridged apps, outside the session)|-|-|bridged apps ask the desktop portal; the bridge offers none, and the viewer doesn't register them on its desktop"
     "screen sharing (native apps, a window)|prompt|the_prompt_picks_the_window_a_capture_gets|"
     "screen sharing (bridged apps: Zoom, Slack, OBS)|-|-|bridged apps ask the desktop portal and PipeWire for video; the bridge offers neither"
+    "notifications (native apps)|coexisting|an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it|"
+    "notifications (bridged apps)|-|-|bridged apps call org.freedesktop.Notifications on the session bus they inherit, which is the host machine's desktop's, not the session's"
     "pointer lock in games|coexisting|an_apps_pointer_lock_reaches_the_desktop_and_relative_motion_comes_back|"
     "keyboard grab in VM clients|coexisting|an_apps_keyboard_grab_reaches_the_desktop|"
 )

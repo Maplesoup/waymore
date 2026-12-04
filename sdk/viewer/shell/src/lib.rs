@@ -132,6 +132,8 @@ where
                                 presenter.title_changed(w);
                             }
                         }
+                        Effect::Notification(n) => presenter.notification(&n),
+                        Effect::NotificationWithdrawn(id) => presenter.notification_withdrawn(id),
                         Effect::WindowChanged(id) => if let Some(w) = viewer.window(id) { presenter.window_changed(w) },
                         Effect::ShowMenu { window, menu, items, anchor } => match viewer.window(window) {
                             Some(w) => presenter.show_menu(w, menu, &items, anchor),
@@ -189,6 +191,7 @@ where
                         }
                         msg
                     }
+                    UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
                     UiEvent::Resize { window, width, height } => viewer.resize(window, width, height),
                     UiEvent::Close { window } => viewer.close(window),
                     UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),

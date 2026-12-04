@@ -22,6 +22,7 @@
 
 mod capture;
 mod microphone;
+mod notify;
 pub mod ports;
 mod prompt;
 mod shortcuts;
@@ -436,6 +437,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Bound: watch::WATCHERS (one more is refused).
     /// Apps watching every window's tree (draft 22).
     watchers: Vec<AppId>,
+    /// Apps' notifications (draft 23).
+    notices: notify::Notices,
 }
 
 impl<C: Compressor> Session<C> {
@@ -494,6 +497,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             shortcuts: Default::default(),
             captures: Default::default(),
             watchers: Vec::new(),
+            notices: Default::default(),
         }
     }
 }
@@ -549,6 +553,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             shortcuts: Default::default(),
             captures: Default::default(),
             watchers: Vec::new(),
+            notices: Default::default(),
         }
     }
 }
@@ -602,6 +607,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             shortcuts: Default::default(),
             captures: Default::default(),
             watchers: Vec::new(),
+            notices: Default::default(),
         }
     }
 }
@@ -687,6 +693,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         // Whoever drives now, and whichever streams are open: who captures.
         self.microphone_route(out);
+        self.notices_route(out);
         // Requests waiting for a decision: the prompt shows them.
         self.prompt_update(None, out);
         let next = self.next_refresh();
@@ -858,6 +865,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Ok(())
             }
             ap::AppMessage::CaptureOpen { stream } => self.capture_open(app, stream, out),
+            ap::AppMessage::Notify { id, summary, body, urgency } => {
+                self.notify(app, id, summary, body, urgency, out);
+                Ok(())
+            }
+            ap::AppMessage::CloseNotification { id } => {
+                self.close_notification(app, id, out);
+                Ok(())
+            }
             ap::AppMessage::A11yWatch { on } => {
                 self.a11y_watch(app, on, out);
                 Ok(())
@@ -1026,6 +1041,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
             }
             vp::ViewerMessage::Microphone(packet) => self.microphone_packet(viewer, packet, out),
+            vp::ViewerMessage::NotificationAnswered { notification, activated } => {
+                self.notification_answered(viewer, notification, activated, out)
+            }
             vp::ViewerMessage::DeviceAppearance { dark } => {
                 state.dark = Some(dark);
                 self.follow_device(viewer, out);
@@ -1403,6 +1421,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.shortcuts_app_gone(app);
         self.captures_app_gone(app);
         self.watchers.retain(|&w| w != app);
+        self.notices_app_gone(app, out);
         let gone: Vec<_> = self.streams.iter().filter(|(_, s)| s.app == app).map(|(&id, _)| id).collect();
         for id in gone {
             self.streams.remove(&id);

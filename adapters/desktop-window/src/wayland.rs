@@ -144,7 +144,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let relative = globals.bind::<ZwpRelativePointerManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
-    start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone(), microphone: Default::default() });
+    start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone(), microphone: Default::default(), notifier: None });
     let mut state = State {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),

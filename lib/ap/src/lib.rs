@@ -194,6 +194,14 @@ pub enum Event {
     A11yWatchEnded {
         reason: String,
     },
+    /// Your notification `id` is gone ([`Connection::notify`]): the user
+    /// clicked it (`activated`) or dismissed it, you closed it, or it was
+    /// never shown (`reason` says why: not granted, too many).
+    NotificationClosed {
+        id: u32,
+        activated: bool,
+        reason: String,
+    },
     /// Your global shortcut `id` was pressed ([`Connection::register_shortcut`]).
     ShortcutActivated {
         id: u32,
@@ -486,6 +494,20 @@ impl Connection {
 
     pub fn unregister_shortcut(&mut self, id: u32) -> Result<(), Error> {
         self.send(&AppMessage::UnregisterShortcut { id })
+    }
+
+    /// Shows a notification on the device the user is driving, numbered by
+    /// you (the same `id` again replaces it); `urgency` 0 low, 1 normal, 2
+    /// critical. It stays until the user clicks or dismisses it or you close
+    /// it: [`Event::NotificationClosed`] either way. Needs
+    /// [`Capability::Notify`]. The summary is at most 256 bytes, the body 4096.
+    pub fn notify(&mut self, id: u32, summary: &str, body: &str, urgency: u32) -> Result<(), Error> {
+        self.send(&AppMessage::Notify { id, summary: summary.into(), body: body.into(), urgency })
+    }
+
+    /// Takes your notification `id` down.
+    pub fn close_notification(&mut self, id: u32) -> Result<(), Error> {
+        self.send(&AppMessage::CloseNotification { id })
     }
 
     /// Watch every window's accessibility tree (or stop), as an in-session
@@ -894,6 +916,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::HostControlReply(reply) => Event::HostControlReply(reply),
                 ap::HostMessage::A11yTreeOf { window, app_id, update } => Event::A11yTreeOf { window, app_id, update },
                 ap::HostMessage::A11yWatchEnded { reason } => Event::A11yWatchEnded { reason },
+                ap::HostMessage::NotificationClosed { id, activated, reason } => Event::NotificationClosed { id, activated, reason },
                 ap::HostMessage::CaptureStarted { stream, title } => Event::CaptureStarted { stream, title },
                 ap::HostMessage::CaptureFrame { stream, width, height, pixels } => Event::CaptureFrame { stream, width, height, pixels },
                 ap::HostMessage::CaptureEnded { stream, reason } => Event::CaptureEnded { stream, reason },

@@ -288,6 +288,12 @@ pub enum Effect {
         on: bool,
         apps: Vec<String>,
     },
+    /// Show a notification (draft 23; the same id again replaces it): answer
+    /// with [`Viewer::notification_answered`] when the user clicks or
+    /// dismisses it.
+    Notification(Notification),
+    /// Take a notification down (its app closed it, or another device drives).
+    NotificationWithdrawn(u64),
     /// A window's menu bar, text field, scroll areas, constraint or shortcut
     /// inhibit changed (read them from [`RemoteWindow`]).
     WindowChanged(WindowId),
@@ -369,12 +375,29 @@ pub enum ViewerError {
     Limit { what: &'static str, limit: usize },
 }
 
+/// An app's notification, to show on this device (draft 23).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notification {
+    /// The host's number for it: the same again replaces it.
+    pub id: u64,
+    pub app_id: String,
+    pub summary: String,
+    pub body: String,
+    /// 0 low, 1 normal, 2 critical.
+    pub urgency: u32,
+}
+
 /// Something the user did, for the shell to pass on (sent by a platform adapter).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
     /// 10 ms the microphone heard (Opus, 48 kHz mono), from the [`Speaker`]
     /// while it captures.
     Microphone(bytes::Bytes),
+    /// The user clicked (`activated`) or dismissed a notification.
+    NotificationAnswered {
+        notification: u64,
+        activated: bool,
+    },
     Input {
         window: WindowId,
         event: InputEvent,
@@ -486,6 +509,13 @@ pub trait Presenter {
     /// doesn't): show it, plainly (decision 8). The shell then re-announces
     /// every window's title, for presenters that mark them.
     fn microphone_in_use(&mut self, _apps: &[String]) {}
+    /// Show an app's notification on the device (the same id again replaces
+    /// it); send the user's click or dismissal as
+    /// [`UiEvent::NotificationAnswered`]. A presenter that can't show them
+    /// leaves them be: they wait at the host.
+    fn notification(&mut self, _notification: &Notification) {}
+    /// Take a notification down.
+    fn notification_withdrawn(&mut self, _id: u64) {}
     /// The session's selection changed: make it the device's (the types are
     /// read when something on the device pastes, through
     /// [`UiEvent::ClipboardRead`]).
@@ -971,6 +1001,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.capturing = on;
                 out.push(Effect::Microphone { on, apps });
             }
+            HostMessage::Notification { notification, app_id, summary, body, urgency } => {
+                out.push(Effect::Notification(Notification { id: notification, app_id, summary, body, urgency }));
+            }
+            HostMessage::NotificationWithdrawn { notification } => out.push(Effect::NotificationWithdrawn(notification)),
             HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, out),
             HostMessage::TextField { window, field, input_seq } => {
                 if let Some(w) = self.windows.get_mut(&window) {
@@ -1214,6 +1248,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     /// The user resized the window (logical size).
+    /// The user clicked (`activated`) or dismissed a notification.
+    pub fn notification_answered(&mut self, notification: u64, activated: bool) -> ViewerMessage {
+        ViewerMessage::NotificationAnswered { notification, activated }
+    }
+
     pub fn resize(&mut self, window: WindowId, width: u32, height: u32) -> ViewerMessage {
         if let Some(w) = self.windows.get_mut(&window) {
             (w.width, w.height) = (width, height);

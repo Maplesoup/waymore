@@ -687,6 +687,14 @@ impl Presenter for DesktopMode {
         self.inner.clipboard_offered(selection, types);
     }
 
+    fn notification(&mut self, n: &pw_viewer_sdk::Notification) {
+        self.inner.notification(n);
+    }
+
+    fn notification_withdrawn(&mut self, id: u64) {
+        self.inner.notification_withdrawn(id);
+    }
+
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
         self.inner.clipboard_request(request, selection, mime)
     }

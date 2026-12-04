@@ -50,6 +50,7 @@ message ViewerMessage {
     DeviceAppearance device_appearance = 23;
     // Sent as a datagram (draft 17); on the stream it's accepted the same.
     MicrophonePacket microphone = 24;
+    NotificationAnswered notification_answered = 25;
   }
 }
 
@@ -320,6 +321,12 @@ message ViewerDatagram {
   }
 }
 
+// The user clicked (`activated`) or dismissed a notification (draft 23).
+message NotificationAnswered {
+  uint64 notification = 1;
+  bool activated = 2;
+}
+
 // 10 ms of this viewer's microphone (draft 17), while the host asks for it
 // (MicrophoneWanted): Opus, 48 kHz mono. `seq` counts packets from 1 per
 // capture; gaps are losses, which the host conceals. Packets from a viewer
@@ -435,6 +442,8 @@ message HostMessage {
     WindowCursor window_cursor = 28;
     WindowPositioner window_positioner = 29;
     MicrophoneWanted microphone_wanted = 30;
+    Notification notification = 31;
+    NotificationWithdrawn notification_withdrawn = 32;
   }
 }
 
@@ -708,6 +717,23 @@ message WindowPositioner {
 // names them (app ids), for the indicator a viewer must show while it
 // captures (decision 8). Asked again with `on` false when that ends or the
 // user drives another viewer.
+// Show this notification on the device (draft 23), for the app named: only
+// the driving viewer is sent them. The same id again replaces it. Answer
+// with NotificationAnswered when the user clicks or dismisses it.
+message Notification {
+  uint64 notification = 1;
+  string app_id = 2;
+  string summary = 3;
+  string body = 4;
+  // 0 low, 1 normal, 2 critical.
+  uint32 urgency = 5;
+}
+
+// The app closed the notification: take it down.
+message NotificationWithdrawn {
+  uint64 notification = 1;
+}
+
 message MicrophoneWanted {
   bool on = 1;
   repeated string apps = 2;

@@ -30,6 +30,7 @@ mod cursor;
 pub mod desktop_mode;
 pub mod echo;
 mod keys;
+pub mod notify;
 mod paint;
 mod wayland;
 mod winit_app;
@@ -167,6 +168,8 @@ pub struct DesktopPresenter {
     /// The apps hearing this device's microphone (empty: none), marked in
     /// every window's title while it's on. Shared by the clones.
     microphone: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The desktop's notification service, if given one.
+    notifier: Option<notify::Notifier>,
 }
 
 impl DesktopPresenter {
@@ -174,6 +177,11 @@ impl DesktopPresenter {
     /// viewer core (`Viewer::set_text_measure`).
     pub fn fonts(&self) -> echo::Fonts {
         self.fonts.clone()
+    }
+
+    /// Shows apps' notifications through the desktop's notification service.
+    pub fn set_notifier(&mut self, notifier: notify::Notifier) {
+        self.notifier = Some(notifier);
     }
 
     /// Ends the event loop (the connection ended).
@@ -208,6 +216,18 @@ impl Presenter for DesktopPresenter {
 
     fn microphone_in_use(&mut self, apps: &[String]) {
         *self.microphone.lock().unwrap() = apps.to_vec();
+    }
+
+    fn notification(&mut self, n: &pw_viewer_sdk::Notification) {
+        if let Some(notifier) = &self.notifier {
+            notifier.send(notify::Command::Show(n.clone()));
+        }
+    }
+
+    fn notification_withdrawn(&mut self, id: u64) {
+        if let Some(notifier) = &self.notifier {
+            notifier.send(notify::Command::Withdraw(id));
+        }
     }
 
     fn window_changed(&mut self, w: &RemoteWindow) {

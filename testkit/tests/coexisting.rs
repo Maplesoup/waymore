@@ -261,7 +261,24 @@ fn finish(outcome: Result<(), String>, dir: &Path, logs: &[&str]) {
 /// showing it on a stand-in desktop (a second bridge with its own host,
 /// "desk"), and that host's viewer address, for watching the desktop.
 fn on_a_desktop(runtime: &tokio::runtime::Runtime, dir: &Path, bridge: &Path, viewer: &Path, app: &str) -> (Vec<Running>, SocketAddr) {
-    let app_addr = host(runtime, dir, "app");
+    // Notifications never reach this desktop's real notification service.
+    on_a_desktop_with(runtime, dir, bridge, viewer, app, &[], |v| {
+        v.arg("--no-notifications");
+    })
+}
+
+/// As [`on_a_desktop`], with capabilities granted at the session's host and
+/// the viewer's command adjusted.
+fn on_a_desktop_with(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    bridge: &Path,
+    viewer: &Path,
+    app: &str,
+    grants: &[(&str, pw_proto::common::Capability)],
+    adjust: impl FnOnce(&mut Command),
+) -> (Vec<Running>, SocketAddr) {
+    let app_addr = host_granting(runtime, dir, "app", false, grants).0;
     let desk_addr = host(runtime, dir, "desk");
     let mut running = vec![bridged_app(bridge, dir, "app", app)];
     let mut desk = Command::new(bridge);
@@ -282,6 +299,7 @@ fn on_a_desktop(runtime: &tokio::runtime::Runtime, dir: &Path, bridge: &Path, vi
         .env("XDG_CONFIG_HOME", dir)
         .env("RUST_LOG", "debug")
         .env_remove("PW_VIEWER_BACKEND");
+    adjust(&mut cmd);
     running.push(spawn(cmd, &dir.join("viewer.log")));
     (running, desk_addr)
 }
@@ -1087,4 +1105,142 @@ fn an_apps_pointer_lock_reaches_the_desktop_and_relative_motion_comes_back() {
     };
     drop(running);
     finish(outcome, &dir, &["bridge-app.log", "bridge-desk.log", "viewer.log"]);
+}
+
+/// A notification shown: its id, app name, summary and body.
+type ShownNotification = (u32, String, String, String);
+
+/// A stand-in for the desktop's notification service (mako, dunst): it
+/// records what it's asked to show and take down.
+#[derive(Default, Clone)]
+struct FakeNotifications {
+    shown: std::sync::Arc<std::sync::Mutex<Vec<ShownNotification>>>,
+    closed: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl FakeNotifications {
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: String,
+        replaces_id: u32,
+        _app_icon: String,
+        summary: String,
+        body: String,
+        _actions: Vec<String>,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _expire_timeout: i32,
+    ) -> u32 {
+        let mut shown = self.shown.lock().unwrap();
+        let id = if replaces_id != 0 { replaces_id } else { shown.len() as u32 + 1 };
+        shown.push((id, app_name, summary, body));
+        id
+    }
+
+    fn close_notification(&self, id: u32) {
+        self.closed.lock().unwrap().push(id);
+    }
+
+    fn get_capabilities(&self) -> Vec<String> {
+        vec!["actions".into(), "body".into()]
+    }
+
+    #[zbus(signal)]
+    async fn action_invoked(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
+}
+
+#[test]
+fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
+    use pw_proto::common::Capability;
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or the viewer isn't built: skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let Some(dbus) = binary("dbus-daemon").or_else(|| Some(PathBuf::from("/usr/bin/dbus-daemon")).filter(|p| p.exists())) else {
+        return println!("coexisting: no dbus-daemon: skipped");
+    };
+    let dir = private_dir("pwn");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    // A session bus of the test's own: nothing reaches the real desktop's.
+    let bus = format!("unix:path={}", dir.join("bus").display());
+    let mut daemon = Command::new(dbus);
+    daemon.args(["--session", "--nofork", "--nopidfile"]).arg(format!("--address={bus}"));
+    let mut running = vec![spawn(daemon, &dir.join("dbus.log"))];
+    let started = Instant::now();
+    while !dir.join("bus").exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let fake = FakeNotifications::default();
+    let service = runtime
+        .block_on(async {
+            zbus::connection::Builder::address(bus.as_str())?
+                .name("org.freedesktop.Notifications")?
+                .serve_at("/org/freedesktop/Notifications", fake.clone())?
+                .build()
+                .await
+        })
+        .expect("the stand-in notification service");
+    let grants = [("org.waymore.Notifier", Capability::Notify)];
+    let (desktop, _) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "entry", &grants, |v| {
+        v.env("DBUS_SESSION_BUS_ADDRESS", &bus);
+    });
+    running.extend(desktop);
+    let outcome = (|| {
+        let mut conn = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Notifier").map_err(|e| e.to_string())?;
+        // Shown on the desktop, as the app's.
+        conn.notify(1, "Build done", "42 tests passed", 1).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let id = loop {
+            if let Some((id, app, summary, body)) = fake.shown.lock().unwrap().first().cloned() {
+                if (app.as_str(), summary.as_str(), body.as_str()) != ("org.waymore.Notifier", "Build done", "42 tests passed") {
+                    return Err(format!("shown as {app:?}: {summary:?} / {body:?}"));
+                }
+                break id;
+            }
+            if started.elapsed() > GIVE_UP {
+                return Err("the notification didn't reach the desktop's service".into());
+            }
+            let _ = conn.wait_event(Duration::from_millis(50));
+        };
+        // The user clicks it: the app hears.
+        runtime
+            .block_on(async {
+                let iface = service.object_server().interface::<_, FakeNotifications>("/org/freedesktop/Notifications").await?;
+                FakeNotifications::action_invoked(iface.signal_emitter(), id, "default").await
+            })
+            .map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(pw_libap::Event::NotificationClosed { id: 1, activated: true, .. }) => break,
+                Some(pw_libap::Event::NotificationClosed { id, activated, reason }) => {
+                    return Err(format!("closed otherwise: {id} {activated} {reason:?}"));
+                }
+                _ if started.elapsed() > GIVE_UP => return Err("the click didn't reach the app".into()),
+                _ => {}
+            }
+        }
+        // The app takes another down: so does the desktop.
+        conn.notify(2, "Downloading", "", 0).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        while fake.shown.lock().unwrap().len() < 2 && started.elapsed() < GIVE_UP {
+            let _ = conn.wait_event(Duration::from_millis(50));
+        }
+        let second = fake.shown.lock().unwrap().get(1).map(|s| s.0).ok_or("the second didn't show")?;
+        conn.close_notification(2).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        while !fake.closed.lock().unwrap().contains(&second) {
+            if started.elapsed() > GIVE_UP {
+                return Err("closing it didn't take it off the desktop".into());
+            }
+            let _ = conn.wait_event(Duration::from_millis(50));
+        }
+        Ok(())
+    })();
+    drop(service);
+    drop(running);
+    finish(outcome, &dir, &["viewer.log", "dbus.log"]);
 }

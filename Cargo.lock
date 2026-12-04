@@ -3287,6 +3287,7 @@ dependencies = [
  "pw-windows",
  "rustix 1.1.6",
  "tokio",
+ "zbus",
 ]
 
 [[package]]

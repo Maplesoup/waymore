@@ -101,6 +101,11 @@ pub enum ViewerMessage {
     },
     /// 10 ms of this viewer's microphone (draft 17; sent as a datagram).
     Microphone(MicrophonePacket),
+    /// The user clicked or dismissed a notification (draft 23).
+    NotificationAnswered {
+        notification: u64,
+        activated: bool,
+    },
     Control(ControlRequest),
     /// Per-character geometry wanted for these text runs (the geometry tier).
     A11yGeometry {
@@ -235,6 +240,17 @@ pub enum HostMessage {
     MicrophoneWanted {
         on: bool,
         apps: Vec<String>,
+    },
+    /// Show a notification for an app (draft 23).
+    Notification {
+        notification: u64,
+        app_id: String,
+        summary: String,
+        body: String,
+        urgency: u32,
+    },
+    NotificationWithdrawn {
+        notification: u64,
     },
 }
 
@@ -657,6 +673,7 @@ impl Message for ViewerMessage {
             Msg::WindowShown(w) => ViewerMessage::WindowShown { window: w.window, shown: w.shown },
             Msg::DeviceAppearance(a) => ViewerMessage::DeviceAppearance { dark: a.dark },
             Msg::Microphone(m) => ViewerMessage::Microphone(MicrophonePacket { seq: m.seq, data: m.data }),
+            Msg::NotificationAnswered(a) => ViewerMessage::NotificationAnswered { notification: a.notification, activated: a.activated },
             Msg::Control(c) => {
                 records::control(&c)?;
                 ViewerMessage::Control(c)
@@ -740,6 +757,9 @@ impl ViewerMessage {
             ViewerMessage::WindowShown { window, shown } => Msg::WindowShown(w::WindowShown { window: *window, shown: *shown }),
             ViewerMessage::DeviceAppearance { dark } => Msg::DeviceAppearance(w::DeviceAppearance { dark: *dark }),
             ViewerMessage::Microphone(m) => Msg::Microphone(w::MicrophonePacket { seq: m.seq, data: m.data.clone() }),
+            ViewerMessage::NotificationAnswered { notification, activated } => {
+                Msg::NotificationAnswered(w::NotificationAnswered { notification: *notification, activated: *activated })
+            }
             ViewerMessage::Control(c) => Msg::Control(c.clone()),
             ViewerMessage::A11yGeometry { window, nodes } => Msg::A11yGeometry(w::A11yGeometry { window: *window, nodes: nodes.clone() }),
         };
@@ -861,6 +881,19 @@ impl Message for HostMessage {
                 records::positioner(&positioner)?;
                 HostMessage::WindowPositioner { window: p.window, positioner }
             }
+            Msg::Notification(n) => {
+                if n.summary.len() > crate::ap::MAX_SUMMARY || n.body.len() > crate::ap::MAX_BODY || n.urgency > 2 {
+                    return Err(DecodeError::Invalid("a notification's summary, body or urgency"));
+                }
+                HostMessage::Notification {
+                    notification: n.notification,
+                    app_id: records::name(n.app_id, "app id")?,
+                    summary: n.summary,
+                    body: n.body,
+                    urgency: n.urgency,
+                }
+            }
+            Msg::NotificationWithdrawn(w) => HostMessage::NotificationWithdrawn { notification: w.notification },
             Msg::MicrophoneWanted(m) => {
                 if m.apps.len() > MAX_MICROPHONE_APPS {
                     return Err(DecodeError::Invalid("too many apps using the microphone"));
@@ -975,6 +1008,16 @@ impl HostMessage {
                 Msg::WindowPositioner(w::WindowPositioner { window: *window, positioner: Some(*positioner) })
             }
             HostMessage::MicrophoneWanted { on, apps } => Msg::MicrophoneWanted(w::MicrophoneWanted { on: *on, apps: apps.clone() }),
+            HostMessage::Notification { notification, app_id, summary, body, urgency } => Msg::Notification(w::Notification {
+                notification: *notification,
+                app_id: app_id.clone(),
+                summary: summary.clone(),
+                body: body.clone(),
+                urgency: *urgency,
+            }),
+            HostMessage::NotificationWithdrawn { notification } => {
+                Msg::NotificationWithdrawn(w::NotificationWithdrawn { notification: *notification })
+            }
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -1320,6 +1363,15 @@ mod tests {
         round_trip(ViewerDatagram::Microphone(packet.clone()));
         round_trip(ViewerMessage::Microphone(packet));
         round_trip(HostMessage::MicrophoneWanted { on: true, apps: vec!["org.example.Call".into()] });
+        round_trip(HostMessage::Notification {
+            notification: 3,
+            app_id: "org.example.Build".into(),
+            summary: "Build done".into(),
+            body: "42 tests passed".into(),
+            urgency: 1,
+        });
+        round_trip(HostMessage::NotificationWithdrawn { notification: 3 });
+        round_trip(ViewerMessage::NotificationAnswered { notification: 3, activated: true });
         let crowd = HostMessage::MicrophoneWanted { on: true, apps: vec!["a".into(); MAX_MICROPHONE_APPS + 1] };
         assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps named are bounded");
         round_trip(HostDatagram::Symbol(FrameSymbol {

@@ -12,6 +12,8 @@
 // - windows open at once: 256 per app; audio streams open: 64 per app;
 //   microphone streams open: 4 per app; global shortcuts: 32 per app;
 //   capture streams open: 4 per app; windows offered in a CapturePick: 64;
+//   notifications shown at once: 32 per app (another drops the app's oldest);
+//   a notification's summary: 256 bytes, its body: 4096;
 // - buffer sizes: 1 to 16384 pixels a side; cursor pictures: 1 to 256;
 // - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
 //   64 MiB for all of an app's trees together (a session may also hold
@@ -70,6 +72,8 @@ message AppMessage {
     HostControl host_control = 38;
     A11yWatch a11y_watch = 39;
     A11yActOn a11y_act_on = 40;
+    Notify notify = 41;
+    CloseNotification close_notification = 42;
   }
 }
 
@@ -309,6 +313,24 @@ message A11yActOn {
   common.v0.A11yAction action = 2;
 }
 
+// --- Notifications (decision 8, capability NOTIFY; draft 23) ---
+
+// Shows a notification on the device the user is driving, numbered by the
+// app (the same id again replaces it). Needs the notify capability (else
+// NotificationClosed at once). It stays until the user clicks or dismisses
+// it, or the app closes it (NotificationClosed either way).
+message Notify {
+  uint32 id = 1;
+  string summary = 2;
+  string body = 3;
+  // 0 low, 1 normal, 2 critical.
+  uint32 urgency = 4;
+}
+
+message CloseNotification {
+  uint32 id = 1;
+}
+
 // --- The permission prompt (decision 8; draft 18) ---
 
 // A decision on an app's capability request, made by the user in a system
@@ -531,7 +553,17 @@ message HostMessage {
     HostControlReply host_control_reply = 31;
     A11yTreeOf a11y_tree_of = 32;
     A11yWatchEnded a11y_watch_ended = 33;
+    NotificationClosed notification_closed = 34;
   }
+}
+
+// The notification is gone (draft 23): `activated` if the user clicked it;
+// else dismissed, closed by the app, or never shown (`reason` then says why:
+// not granted, the limit).
+message NotificationClosed {
+  uint32 id = 1;
+  bool activated = 2;
+  string reason = 3;
 }
 
 // A window's tree, or its change, for an app watching (draft 22): the

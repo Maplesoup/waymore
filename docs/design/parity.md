@@ -16,6 +16,8 @@ Stage 2 asks for the workflow parity suite to run nightly through the bridges, s
 | app sound and the microphone | pass | `coexisting` |
 | one-command SSH remote | pass | `remote` |
 | keyboard grab (desktop mode) | pass | `coexisting`: the viewer grabs, and the bridge it runs under passes the grab to its host |
+| notifications (native apps) | pass | `coexisting`: an app granted notify sends one; the reference viewer shows it through the desktop's notification service (a stand-in on a private bus), a click reaches the app, and closing another takes it off the desktop |
+| notifications (bridged apps) | gap | Bridged apps call `org.freedesktop.Notifications` on the session bus they inherit: the host machine's desktop's, not the session's. |
 | pointer lock in games | pass | `coexisting`: an app's lock reaches the desktop, goes active when the desktop locks it, and relative motion comes back |
 | keyboard grab in VM clients | pass | `coexisting`: an app's grab reaches the viewer, which grabs the desktop's shortcuts for that window |
 | permission prompts | pass | `prompt` |
@@ -41,6 +43,13 @@ The control channel is open to apps (AP draft 21): `HostControl` carries the sam
 - **Each command needs its capability:** window control to list, focus, close, force-quit, move and resize windows and switch workspaces; input injection to send input; screen capture for screenshots and colours.
 - **Device, pairing and permission commands** stay with devices that control the session.
 - **Checked** by session tests, a conformance case and the end-to-end test above. libap has `host_control` and the `control` types.
+
+Notifications are in for native apps (AP/VP draft 23).
+- **Showing.** An app granted notify sends `Notify` (its own number, summary, body, urgency; the same number again replaces it). The host shows it on the device the user is driving (`Notification`) and moves it when another device drives.
+- **Answering.** It stays until the user clicks or dismisses it (`NotificationAnswered`) or the app closes it; the app hears `NotificationClosed`, with `activated` for a click.
+- **Limits.** Without the grant it's closed at once, with the reason. An app's 33rd drops its oldest, and revoking the grant takes them all down.
+- **The reference viewer** shows them through the desktop's own notification service (`org.freedesktop.Notifications`), so they look and read like the desktop's and its screen reader announces them. One that merely expires there stays up at the host. `--no-notifications` turns this off.
+- **Checked** by session tests, a conformance case and the end-to-end test above. libap has `notify` and `close_notification`.
 
 Assistive technology can be an app (AP draft 22; decisions 18 and 19), such as an in-session screen reader or switch access.
 - **Watching.** An app granted the capability watches (`A11yWatch`). It gets every window's tree whole, then each change, as `A11yTreeOf`, with the window's host id and its app's id. A window that goes comes as an empty tree.

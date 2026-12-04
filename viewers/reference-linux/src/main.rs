@@ -37,6 +37,10 @@ struct Args {
     /// an app granted the microphone listens (draft 17). Off unless given.
     #[arg(long)]
     microphone: bool,
+    /// Don't show apps' notifications through the desktop's notification
+    /// service (they wait at the host instead).
+    #[arg(long)]
+    no_notifications: bool,
     /// Pair this device with a code from `hostctl pair` on a device that
     /// controls the session (needed once, from another machine).
     #[arg(long)]
@@ -107,17 +111,25 @@ fn main() -> anyhow::Result<()> {
         (speaker, _) => speaker,
     };
     let appearance = ui_tx.clone();
+    let (notifier, notifications) = pw_desktop_window::notify::Notifier::new(ui_tx.clone());
+    let notify = !args.no_notifications;
     // Desktop mode: the native window's events pass through the canvas's
     // translator on their way to the shell.
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::unbounded_channel();
     let canvas = pw_desktop_window::desktop_mode::canvas(ui_tx.clone());
     let to_backend = if args.desktop { backend_tx } else { ui_tx };
-    pw_desktop_window::run(to_backend, move |presenter| {
+    pw_desktop_window::run(to_backend, move |mut presenter| {
+        if notify {
+            presenter.set_notifier(notifier);
+        }
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
             let quit = presenter.clone();
             // The desktop's light or dark, for a theme that follows the device.
             runtime.spawn(pw_desktop_window::appearance::watch(appearance));
+            if notify {
+                runtime.spawn(notifications);
+            }
             let result: anyhow::Result<()> = runtime.block_on(async {
                 // One client for every connection: reconnects resume with 0-RTT.
                 let client =

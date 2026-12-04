@@ -78,6 +78,16 @@ pub enum AppMessage {
     },
     /// A control-channel command (draft 21), each behind its capability.
     HostControl(crate::vp::ControlRequest),
+    /// A notification on the driving viewer's device (draft 23; needs notify).
+    Notify {
+        id: u32,
+        summary: String,
+        body: String,
+        urgency: u32,
+    },
+    CloseNotification {
+        id: u32,
+    },
     /// Watch every window's tree, or stop (draft 22; assistive technology).
     A11yWatch {
         on: bool,
@@ -445,7 +455,18 @@ pub enum HostMessage {
     A11yWatchEnded {
         reason: String,
     },
+    /// The notification is gone: clicked (`activated`), dismissed, closed,
+    /// or never shown (`reason`).
+    NotificationClosed {
+        id: u32,
+        activated: bool,
+        reason: String,
+    },
 }
+
+/// A notification's summary and body, at most (bytes).
+pub const MAX_SUMMARY: usize = 256;
+pub const MAX_BODY: usize = 4096;
 
 /// A window a capture may take.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,6 +593,13 @@ impl Message for AppMessage {
             Msg::UnregisterShortcut(u) => AppMessage::UnregisterShortcut { id: u.id },
             Msg::HostControl(c) => AppMessage::HostControl(c.request.ok_or(DecodeError::Missing("control request"))?),
             Msg::A11yWatch(w) => AppMessage::A11yWatch { on: w.on },
+            Msg::Notify(n) => {
+                if n.summary.len() > MAX_SUMMARY || n.body.len() > MAX_BODY || n.urgency > 2 {
+                    return Err(DecodeError::Invalid("a notification's summary, body or urgency"));
+                }
+                AppMessage::Notify { id: n.id, summary: n.summary, body: n.body, urgency: n.urgency }
+            }
+            Msg::CloseNotification(c) => AppMessage::CloseNotification { id: c.id },
             Msg::A11yActOn(a) => AppMessage::A11yActOn { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
             Msg::CaptureClose(c) => AppMessage::CaptureClose { stream: c.stream },
@@ -734,6 +762,10 @@ impl AppMessage {
             AppMessage::UnregisterShortcut { id } => Msg::UnregisterShortcut(w::UnregisterShortcut { id: *id }),
             AppMessage::HostControl(r) => Msg::HostControl(w::HostControl { request: Some(r.clone()) }),
             AppMessage::A11yWatch { on } => Msg::A11yWatch(w::A11yWatch { on: *on }),
+            AppMessage::Notify { id, summary, body, urgency } => {
+                Msg::Notify(w::Notify { id: *id, summary: summary.clone(), body: body.clone(), urgency: *urgency })
+            }
+            AppMessage::CloseNotification { id } => Msg::CloseNotification(w::CloseNotification { id: *id }),
             AppMessage::A11yActOn { window, action } => Msg::A11yActOn(w::A11yActOn { window: *window, action: Some(action.to_wire()) }),
             AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
             AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
@@ -869,6 +901,9 @@ impl Message for HostMessage {
                 update: A11yUpdate::from_wire(t.update)?,
             },
             Msg::A11yWatchEnded(e) => HostMessage::A11yWatchEnded { reason: records::name(e.reason, "watch end reason")? },
+            Msg::NotificationClosed(c) => {
+                HostMessage::NotificationClosed { id: c.id, activated: c.activated, reason: records::name(c.reason, "reason")? }
+            }
             Msg::CaptureFrame(f) => {
                 if !(1..=crate::MAX_DIMENSION).contains(&f.width)
                     || !(1..=crate::MAX_DIMENSION).contains(&f.height)
@@ -995,6 +1030,9 @@ impl HostMessage {
                 Msg::A11yTreeOf(w::A11yTreeOf { window: *window, app_id: app_id.clone(), update: Some(update.to_wire()) })
             }
             HostMessage::A11yWatchEnded { reason } => Msg::A11yWatchEnded(w::A11yWatchEnded { reason: reason.clone() }),
+            HostMessage::NotificationClosed { id, activated, reason } => {
+                Msg::NotificationClosed(w::NotificationClosed { id: *id, activated: *activated, reason: reason.clone() })
+            }
             HostMessage::CaptureFrame { stream, width, height, pixels } => {
                 Msg::CaptureFrame(w::CaptureFrame { stream: *stream, width: *width, height: *height, pixels: pixels.clone() })
             }
@@ -1139,6 +1177,8 @@ mod tests {
             AppMessage::CaptureClose { stream: 1 },
             AppMessage::CapturePicked { request: 2, window: 9 },
             AppMessage::A11yWatch { on: true },
+            AppMessage::Notify { id: 1, summary: "Build done".into(), body: "42 tests passed".into(), urgency: 1 },
+            AppMessage::CloseNotification { id: 1 },
             AppMessage::A11yActOn { window: 9, action: A11yAction::Click { node: 3 } },
             AppMessage::HostControl(crate::vp::ControlRequest {
                 id: 3,
@@ -1177,7 +1217,8 @@ mod tests {
             update: A11yUpdate { reset: true, ..Default::default() },
         };
         let unwatched = HostMessage::A11yWatchEnded { reason: "revoked".into() };
-        for m in [pick, started, frame, over, reply, tree, unwatched] {
+        let closed = HostMessage::NotificationClosed { id: 1, activated: true, reason: String::new() };
+        for m in [pick, started, frame, over, reply, tree, unwatched, closed] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
         for m in [
