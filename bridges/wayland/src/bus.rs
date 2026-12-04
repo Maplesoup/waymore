@@ -15,6 +15,11 @@
 //!   Portal requests answer at a path named for the caller, which differs
 //!   between the buses: replies and `Response` signals are moved to the path
 //!   the app expects.
+//! - **The global-shortcuts portal**, answered by the bridge itself while it
+//!   holds the portal's name (the desktop has a portal): a session's
+//!   shortcuts, bound with their preferred triggers, become its app's
+//!   session shortcuts, and pressing one anywhere in the session comes back
+//!   as `Activated` (then `Deactivated`: the session reports presses).
 //!
 //! The bus activates nothing (no service directories): an activated
 //! service would be the desktop's, started again here, and an accessibility
@@ -70,13 +75,50 @@ pub(crate) enum FromBus {
         pid: u32,
         id: u32,
     },
+    /// Global shortcuts the process `pid` bound in a portal session: each
+    /// its id, description and trigger (as the shortcuts spec writes one).
+    BindShortcuts {
+        pid: u32,
+        session: String,
+        shortcuts: Vec<(String, String, String)>,
+    },
+    /// A portal session ended (closed, or its caller left the bus).
+    CloseSession {
+        session: String,
+    },
 }
 
 /// What the bridge tells the bus.
 pub(crate) enum ToBus {
     /// The user clicked (activated) or dismissed a notification, or its app closed it.
     Closed { id: u32, activated: bool, reason: u32 },
+    /// A session's shortcut was pressed.
+    Activated { session: String, id: String },
 }
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+const SESSIONS: &str = "/org/freedesktop/portal/desktop/session/";
+/// Portal sessions at once; past it, a new one is refused.
+const MAX_SESSIONS: usize = 256;
+
+/// The global-shortcuts portal's sessions: each its caller's unique name.
+#[derive(Default)]
+struct Sessions {
+    /// Bound: MAX_SESSIONS (another is refused).
+    by_path: HashMap<String, Session>,
+    next: u64,
+}
+
+struct Session {
+    caller: String,
+    /// Bound: the shortcuts the caller bound (the session's limit is the host's, 32 an app).
+    /// Each its id, description and trigger described.
+    shortcuts: Vec<(String, String, String)>,
+}
+
+type Shared = std::sync::Arc<std::sync::Mutex<Sessions>>;
 
 /// Why a notification closed (the spec's reasons).
 pub(crate) const DISMISSED: u32 = 2;
@@ -176,6 +218,7 @@ async fn run(
     out: Sender<FromBus>,
     mut from_bridge: mpsc::UnboundedReceiver<ToBus>,
 ) -> zbus::Result<()> {
+    let out_for_portal = out.clone();
     let notifications = Notifications { out, next: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)) };
     let served = zbus::connection::Builder::address(address)?
         .name("org.freedesktop.Notifications")?
@@ -183,20 +226,35 @@ async fn run(
         .build()
         .await?;
     // The desktop's bus: what the bridge itself was started with.
+    let forwarding = zbus::connection::Builder::address(address)?.build().await?;
+    let sessions = Shared::default();
     match zbus::Connection::session().await {
         Ok(desktop) => {
-            let forwarding = zbus::connection::Builder::address(address)?.build().await?;
-            tokio::spawn(forward_all(forwarding, desktop, forward));
+            tokio::spawn(forward_all(forwarding.clone(), desktop, forward, sessions.clone(), out_for_portal));
         }
         Err(e) => warn!(error = %e, "bus: no desktop session bus to forward to"),
     }
     while let Some(msg) = from_bridge.recv().await {
-        let ToBus::Closed { id, activated, reason } = msg;
-        let iface = served.object_server().interface::<_, Notifications>("/org/freedesktop/Notifications").await?;
-        if activated {
-            Notifications::action_invoked(iface.signal_emitter(), id, "default").await?;
+        match msg {
+            ToBus::Closed { id, activated, reason } => {
+                let iface = served.object_server().interface::<_, Notifications>("/org/freedesktop/Notifications").await?;
+                if activated {
+                    Notifications::action_invoked(iface.signal_emitter(), id, "default").await?;
+                }
+                Notifications::notification_closed(iface.signal_emitter(), id, reason).await?;
+            }
+            ToBus::Activated { session, id } => {
+                let caller = sessions.lock().unwrap().by_path.get(&session).map(|s| s.caller.clone());
+                let Some(caller) = caller else { continue };
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                let path = ObjectPath::try_from(session.as_str())?;
+                for member in ["Activated", "Deactivated"] {
+                    let body = (path.clone(), id.as_str(), at, HashMap::<String, Value>::new());
+                    let signal = Message::signal(PORTAL_PATH, SHORTCUTS, member)?.destination(caller.as_str())?.build(&body)?;
+                    forwarding.send(&signal).await?;
+                }
+            }
         }
-        Notifications::notification_closed(iface.signal_emitter(), id, reason).await?;
     }
     Ok(())
 }
@@ -267,7 +325,8 @@ impl Notifications {
 /// the desktop's bus has it, so apps see the services the desktop has (one
 /// held without a service behind it would answer every call with an error,
 /// which apps take differently from its being absent).
-async fn forward_all(private: Connection, desktop: Connection, names: Vec<String>) {
+async fn forward_all(private: Connection, desktop: Connection, names: Vec<String>, sessions: Shared, out: Sender<FromBus>) {
+    tokio::spawn(follow_callers(private.clone(), sessions.clone(), out.clone()));
     match zbus::fdo::DBusProxy::new(&desktop).await {
         Ok(dbus) => {
             for name in &names {
@@ -299,12 +358,195 @@ async fn forward_all(private: Connection, desktop: Connection, names: Vec<String
         if !forwarded {
             continue;
         }
+        if header.destination().is_some_and(|d| d.as_str() == PORTAL) && portal_ours(&msg, &sessions) {
+            let (private, sessions, out) = (private.clone(), sessions.clone(), out.clone());
+            tokio::spawn(async move {
+                if let Err(e) = shortcuts(&private, &msg, &sessions, &out).await {
+                    debug!(error = %e, "bus: a global-shortcuts call failed");
+                }
+            });
+            continue;
+        }
         let (private, desktop, requests) = (private.clone(), desktop.clone(), requests.clone());
         tokio::spawn(async move {
             if let Err(e) = forward_call(&private, &desktop, &msg, &requests).await {
                 debug!(error = %e, "bus: a forwarded call failed");
             }
         });
+    }
+}
+
+/// Whether a call to the portal is the bridge's to answer: the
+/// global-shortcuts interface, its version, and its sessions' Close.
+fn portal_ours(msg: &Message, sessions: &Shared) -> bool {
+    let header = msg.header();
+    let iface = header.interface().map(|i| i.as_str().to_string()).unwrap_or_default();
+    match iface.as_str() {
+        SHORTCUTS => true,
+        "org.freedesktop.DBus.Properties" => {
+            msg.body().deserialize::<(String, String)>().map(|(i, _)| i == SHORTCUTS).unwrap_or(false)
+                || msg.body().deserialize::<(String,)>().map(|(i,)| i == SHORTCUTS).unwrap_or(false)
+        }
+        "org.freedesktop.portal.Session" => header.path().is_some_and(|p| sessions.lock().unwrap().by_path.contains_key(p.as_str())),
+        _ => false,
+    }
+}
+
+/// A token from a portal call's options, else one made up.
+fn token(options: &HashMap<String, OwnedValue>, key: &str, sessions: &Shared) -> String {
+    let given = options
+        .get(key)
+        .and_then(|v| <&str>::try_from(v).ok())
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    given.map(String::from).unwrap_or_else(|| {
+        let mut s = sessions.lock().unwrap();
+        s.next += 1;
+        format!("waymore{}", s.next)
+    })
+}
+
+/// A vardict, as portal options and shortcut properties are.
+type Vardict = HashMap<String, OwnedValue>;
+/// BindShortcuts' arguments: the session, each shortcut's id and
+/// properties, the parent window, the options.
+type BindArgs<'a> = (ObjectPath<'a>, Vec<(String, Vardict)>, String, Vardict);
+
+/// The caller's name as portal paths have it: ":1.5" as "1_5".
+fn path_name(caller: &str) -> String {
+    caller.trim_start_matches(':').replace('.', "_")
+}
+
+/// The global-shortcuts portal (version 1): sessions, binding, listing.
+async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: &Sender<FromBus>) -> zbus::Result<()> {
+    let header = msg.header();
+    let body = msg.body();
+    let caller = header.sender().map(|s| s.to_string()).unwrap_or_default();
+    let member = header.member().map(|m| m.as_str().to_string()).unwrap_or_default();
+    let iface = header.interface().map(|i| i.as_str().to_string()).unwrap_or_default();
+    let reply = |body: &dyn Fn(zbus::message::Builder<'static>) -> zbus::Result<Message>| -> zbus::Result<Message> {
+        body(Message::method_return(&header)?)
+    };
+    // The request object's path, and its Response sent once the reply is.
+    let respond = |request: &str, results: HashMap<&str, Value<'_>>| -> zbus::Result<Message> {
+        Message::signal(request, "org.freedesktop.portal.Request", "Response")?.destination(caller.as_str())?.build(&(0u32, results))
+    };
+    let described = |list: &[(String, String, String)]| -> Vec<(String, HashMap<String, OwnedValue>)> {
+        list.iter()
+            .map(|(id, description, trigger)| {
+                let mut props = HashMap::new();
+                props.insert("description".to_string(), OwnedValue::try_from(Value::from(description.as_str())).expect("a string"));
+                props.insert("trigger_description".to_string(), OwnedValue::try_from(Value::from(trigger.as_str())).expect("a string"));
+                (id.clone(), props)
+            })
+            .collect()
+    };
+    match (iface.as_str(), member.as_str()) {
+        ("org.freedesktop.DBus.Properties", "Get") => private.send(&reply(&|b| b.build(&(Value::from(1u32),)))?).await,
+        ("org.freedesktop.DBus.Properties", "GetAll") => {
+            let all = HashMap::from([("version", Value::from(1u32))]);
+            private.send(&reply(&|b| b.build(&(all.clone(),)))?).await
+        }
+        ("org.freedesktop.portal.Session", "Close") => {
+            let path = header.path().map(|p| p.to_string()).unwrap_or_default();
+            sessions.lock().unwrap().by_path.remove(&path);
+            let _ = out.send(FromBus::CloseSession { session: path });
+            private.send(&reply(&|b| b.build(&()))?).await
+        }
+        (SHORTCUTS, "CreateSession") => {
+            let (options,): (HashMap<String, OwnedValue>,) = body.deserialize()?;
+            let request = format!("{REQUESTS}{}/{}", path_name(&caller), token(&options, "handle_token", sessions));
+            let session = format!("{SESSIONS}{}/{}", path_name(&caller), token(&options, "session_handle_token", sessions));
+            let room = {
+                let mut s = sessions.lock().unwrap();
+                let room = s.by_path.len() < MAX_SESSIONS;
+                if room {
+                    s.by_path.insert(session.clone(), Session { caller: caller.clone(), shortcuts: Vec::new() });
+                }
+                room
+            };
+            if !room {
+                return private
+                    .send(&Message::error(&header, "org.freedesktop.portal.Error.Failed")?.build(&("too many sessions",))?)
+                    .await;
+            }
+            private.send(&reply(&|b| b.build(&(ObjectPath::try_from(request.as_str())?,)))?).await?;
+            private.send(&respond(&request, HashMap::from([("session_handle", Value::from(session.as_str()))]))?).await
+        }
+        (SHORTCUTS, "BindShortcuts") => {
+            let (session, asked, _parent, options): BindArgs = body.deserialize()?;
+            let request = format!("{REQUESTS}{}/{}", path_name(&caller), token(&options, "handle_token", sessions));
+            let text = |props: &HashMap<String, OwnedValue>, key: &str| {
+                props.get(key).and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string()
+            };
+            let bound: Vec<(String, String, String)> = asked
+                .iter()
+                .take(32)
+                .map(|(id, props)| {
+                    let trigger = text(props, "preferred_trigger");
+                    let described = pw_keymap::trigger(&trigger).map(|(code, mods)| pw_keymap::describe(code, mods)).unwrap_or_default();
+                    (id.clone(), text(props, "description"), described)
+                })
+                .collect();
+            let triggers: Vec<(String, String, String)> = asked
+                .iter()
+                .take(32)
+                .map(|(id, props)| (id.clone(), text(props, "description"), text(props, "preferred_trigger")))
+                .collect();
+            let known = {
+                let mut s = sessions.lock().unwrap();
+                match s.by_path.get_mut(session.as_str()).filter(|s| s.caller == caller) {
+                    Some(sess) => {
+                        sess.shortcuts.clone_from(&bound);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if !known {
+                return private
+                    .send(&Message::error(&header, "org.freedesktop.portal.Error.NotFound")?.build(&("no such session",))?)
+                    .await;
+            }
+            if let Some(pid) = pid_of(private, header.sender().cloned()).await {
+                let _ = out.send(FromBus::BindShortcuts { pid, session: session.to_string(), shortcuts: triggers });
+            }
+            private.send(&reply(&|b| b.build(&(ObjectPath::try_from(request.as_str())?,)))?).await?;
+            let list = described(&bound);
+            private.send(&respond(&request, HashMap::from([("shortcuts", Value::from(list))]))?).await
+        }
+        (SHORTCUTS, "ListShortcuts") => {
+            let (session, options): (ObjectPath, HashMap<String, OwnedValue>) = body.deserialize()?;
+            let request = format!("{REQUESTS}{}/{}", path_name(&caller), token(&options, "handle_token", sessions));
+            let bound = sessions.lock().unwrap().by_path.get(session.as_str()).map(|s| s.shortcuts.clone()).unwrap_or_default();
+            private.send(&reply(&|b| b.build(&(ObjectPath::try_from(request.as_str())?,)))?).await?;
+            let list = described(&bound);
+            private.send(&respond(&request, HashMap::from([("shortcuts", Value::from(list))]))?).await
+        }
+        _ => private.send(&Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")?.build(&(format!("no {member}"),))?).await,
+    }
+}
+
+/// A caller leaving the bus ends its portal sessions.
+async fn follow_callers(private: Connection, sessions: Shared, out: Sender<FromBus>) {
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(&private).await else { return };
+    let Ok(mut changes) = dbus.receive_name_owner_changed().await else { return };
+    while let Some(change) = changes.next().await {
+        let Ok(args) = change.args() else { continue };
+        if args.new_owner().is_some() || !args.name().as_str().starts_with(':') {
+            continue;
+        }
+        let gone: Vec<String> = {
+            let mut s = sessions.lock().unwrap();
+            let gone: Vec<String> =
+                s.by_path.iter().filter(|(_, sess)| sess.caller == args.name().as_str()).map(|(p, _)| p.clone()).collect();
+            for p in &gone {
+                s.by_path.remove(p);
+            }
+            gone
+        };
+        for session in gone {
+            let _ = out.send(FromBus::CloseSession { session });
+        }
     }
 }
 

@@ -240,6 +240,22 @@ struct App {
     in_flight: VecDeque<(ApWindow, Vec<BufferId>)>,
     /// Whether it may show notifications (from its bus), and one held while asked.
     notices: Notices,
+    /// Bound: 32 (the host's limit for an app's global shortcuts; more aren't bound).
+    /// Global shortcuts its portal sessions bound, registered with the host.
+    shortcuts: Vec<PortalShortcut>,
+    /// The global-shortcut capability was asked for.
+    shortcuts_asked: bool,
+    next_shortcut: u32,
+}
+
+/// A global shortcut a portal session bound (`bus`), as registered with the host.
+struct PortalShortcut {
+    ap_id: u32,
+    session: String,
+    id: String,
+    code: &'static str,
+    modifiers: u32,
+    description: String,
 }
 
 /// An app's notify capability, as far as the bridge knows.
@@ -779,6 +795,9 @@ impl Bridge {
                     shared: BTreeMap::new(),
                     in_flight: VecDeque::new(),
                     notices: Notices::default(),
+                    shortcuts: Vec::new(),
+                    shortcuts_asked: false,
+                    next_shortcut: 0,
                 };
                 self.apps.insert(client.clone(), app);
                 true
@@ -1038,7 +1057,8 @@ impl Bridge {
     /// for the notify capability first.
     fn bus_asked(&mut self, asked: bus::FromBus) {
         let pid = match &asked {
-            bus::FromBus::Notify { pid, .. } | bus::FromBus::Close { pid, .. } => *pid,
+            bus::FromBus::Notify { pid, .. } | bus::FromBus::Close { pid, .. } | bus::FromBus::BindShortcuts { pid, .. } => *pid,
+            bus::FromBus::CloseSession { session } => return self.portal_session_closed(session.clone()),
         };
         let Owner::App(client) = self.audio_owner(pid) else {
             if let (bus::FromBus::Notify { id, .. }, Some(bus)) = (&asked, &self.bus) {
@@ -1049,6 +1069,32 @@ impl Bridge {
         };
         let Some(app) = self.apps.get_mut(&client) else { return };
         let sent = match asked {
+            bus::FromBus::CloseSession { .. } => Ok(()),
+            bus::FromBus::BindShortcuts { session, shortcuts, .. } => (|| {
+                // Bound again: the session's earlier bindings go.
+                for old in app.shortcuts.iter().filter(|s| s.session == session) {
+                    app.conn.unregister_shortcut(old.ap_id)?;
+                }
+                app.shortcuts.retain(|s| s.session != session);
+                for (id, description, trigger) in shortcuts {
+                    let Some((code, modifiers)) = pw_keymap::trigger(&trigger) else {
+                        debug!(%id, %trigger, "bus: a global shortcut with no trigger the session knows");
+                        continue;
+                    };
+                    if app.shortcuts.len() >= 32 {
+                        break;
+                    }
+                    app.next_shortcut += 1;
+                    let ap_id = app.next_shortcut;
+                    app.conn.register_shortcut(ap_id, code, modifiers, &description)?;
+                    app.shortcuts.push(PortalShortcut { ap_id, session: session.clone(), id, code, modifiers, description });
+                }
+                if !app.shortcuts_asked {
+                    app.shortcuts_asked = true;
+                    app.conn.request_capability(pw_libap::Capability::GlobalShortcut, "for the keyboard shortcuts it asked for")?;
+                }
+                Ok(())
+            })(),
             bus::FromBus::Close { id, .. } => app.conn.close_notification(id),
             bus::FromBus::Notify { id, summary, body, urgency, .. } => match &mut app.notices {
                 Notices::Granted => app.conn.notify(id, &summary, &body, urgency),
@@ -1074,8 +1120,36 @@ impl Bridge {
         }
     }
 
-    /// A capability granted or refused: a notification held for it goes, or doesn't.
+    /// A portal session's shortcuts go (it closed, or its caller left).
+    fn portal_session_closed(&mut self, session: String) {
+        let mut failed = Vec::new();
+        for (client, app) in &mut self.apps {
+            for gone in app.shortcuts.iter().filter(|s| s.session == session) {
+                if app.conn.unregister_shortcut(gone.ap_id).is_err() {
+                    failed.push(client.clone());
+                }
+            }
+            app.shortcuts.retain(|s| s.session != session);
+        }
+        for client in failed {
+            self.app_failed(&client, "the host went");
+        }
+    }
+
+    /// A capability granted or refused: a notification held for it goes, or
+    /// doesn't; global shortcuts refused for want of it are bound again.
     fn capability_result(&mut self, client: &AppKey, capability: pw_libap::Capability, granted: bool) {
+        if capability == pw_libap::Capability::GlobalShortcut && granted {
+            let Some(app) = self.apps.get_mut(client) else { return };
+            let again: Vec<(u32, &'static str, u32, String)> =
+                app.shortcuts.iter().map(|s| (s.ap_id, s.code, s.modifiers, s.description.clone())).collect();
+            for (id, code, modifiers, description) in again {
+                if let Err(e) = app.conn.register_shortcut(id, code, modifiers, &description) {
+                    return self.app_failed(client, e);
+                }
+            }
+            return;
+        }
         if capability != pw_libap::Capability::Notify {
             return;
         }
@@ -1338,7 +1412,6 @@ impl Bridge {
             | ApEvent::MenuClosed { .. }
             | ApEvent::ActivationToken { .. }
             | ApEvent::CapabilitiesPending(_)
-            | ApEvent::ShortcutActivated { .. }
             | ApEvent::ShortcutRefused { .. }
             | ApEvent::CapturePick { .. }
             | ApEvent::CaptureStarted { .. }
@@ -1348,6 +1421,13 @@ impl Bridge {
             | ApEvent::A11yTreeOf { .. }
             | ApEvent::A11yWatchEnded { .. } => {}
             ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
+            // A portal session's shortcut pressed in the session: its app hears.
+            ApEvent::ShortcutActivated { id } => {
+                let pressed = self.apps.get(&client).and_then(|a| a.shortcuts.iter().find(|s| s.ap_id == id));
+                if let (Some(s), Some(bus)) = (pressed, &self.bus) {
+                    bus.tell(bus::ToBus::Activated { session: s.session.clone(), id: s.id.clone() });
+                }
+            }
             ApEvent::NotificationClosed { id, activated, reason } => {
                 if let Some(bus) = &self.bus {
                     let why = if reason.is_empty() { bus::DISMISSED } else { bus::CLOSED_BY_CALL };

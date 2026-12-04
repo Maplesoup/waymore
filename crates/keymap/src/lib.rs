@@ -154,6 +154,105 @@ pub fn evdev_button(button: u32) -> Option<u32> {
     }
 }
 
+/// Modifier bits as AP has them (`common.Modifiers`).
+pub const SHIFT: u32 = 1;
+pub const CONTROL: u32 = 2;
+pub const ALT: u32 = 4;
+pub const META: u32 = 8;
+
+/// A trigger as the shortcuts spec writes one (the GlobalShortcuts portal's
+/// `preferred_trigger`): modifiers (CTRL, ALT, SHIFT, LOGO; NUM ignored),
+/// then an xkb keysym name, joined by "+", e.g. "CTRL+ALT+Return" or
+/// "LOGO+k". Its W3C code and AP's modifier bits, or none if it isn't one.
+pub fn trigger(text: &str) -> Option<(&'static str, u32)> {
+    let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    let key = parts.pop().filter(|k| !k.is_empty())?;
+    let mut modifiers = 0;
+    for m in parts {
+        modifiers |= match m.to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" | "PRIMARY" => CONTROL,
+            "ALT" | "MOD1" => ALT,
+            "SHIFT" => SHIFT,
+            "LOGO" | "SUPER" | "META" | "MOD4" => META,
+            "NUM" | "MOD2" => 0,
+            _ => return None,
+        };
+    }
+    Some((code_from_keysym(key)?, modifiers))
+}
+
+/// The W3C code of the key an xkb keysym name names on a US layout (its
+/// unshifted symbol), for shortcuts: letters, digits, F-keys, the editing
+/// and arrow keys, punctuation.
+pub fn code_from_keysym(name: &str) -> Option<&'static str> {
+    const NAMED: [(&str, &str); 36] = [
+        ("Return", "Enter"),
+        ("KP_Enter", "NumpadEnter"),
+        ("space", "Space"),
+        ("Escape", "Escape"),
+        ("Tab", "Tab"),
+        ("BackSpace", "Backspace"),
+        ("Delete", "Delete"),
+        ("Insert", "Insert"),
+        ("Home", "Home"),
+        ("End", "End"),
+        ("Prior", "PageUp"),
+        ("Page_Up", "PageUp"),
+        ("Next", "PageDown"),
+        ("Page_Down", "PageDown"),
+        ("Left", "ArrowLeft"),
+        ("Right", "ArrowRight"),
+        ("Up", "ArrowUp"),
+        ("Down", "ArrowDown"),
+        ("Print", "PrintScreen"),
+        ("Pause", "Pause"),
+        ("Menu", "ContextMenu"),
+        ("minus", "Minus"),
+        ("equal", "Equal"),
+        ("bracketleft", "BracketLeft"),
+        ("bracketright", "BracketRight"),
+        ("backslash", "Backslash"),
+        ("semicolon", "Semicolon"),
+        ("apostrophe", "Quote"),
+        ("grave", "Backquote"),
+        ("comma", "Comma"),
+        ("period", "Period"),
+        ("slash", "Slash"),
+        ("XF86AudioPlay", "MediaPlayPause"),
+        ("XF86AudioMute", "AudioVolumeMute"),
+        ("XF86AudioLowerVolume", "AudioVolumeDown"),
+        ("XF86AudioRaiseVolume", "AudioVolumeUp"),
+    ];
+    if let Some((_, code)) = NAMED.iter().find(|(n, _)| *n == name) {
+        return Some(code);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphanumeric() => us_key(c.to_ascii_lowercase()).map(|(code, _)| code),
+        (Some('F'), Some(_)) => {
+            const F: [&str; 24] = [
+                "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19",
+                "F20", "F21", "F22", "F23", "F24",
+            ];
+            name[1..].parse::<usize>().ok().and_then(|n| F.get(n.checked_sub(1)?)).copied()
+        }
+        _ => None,
+    }
+}
+
+/// A shortcut in words, as people write one: "Ctrl+Alt+K".
+pub fn describe(code: &str, modifiers: u32) -> String {
+    let mut out = String::new();
+    for (bit, name) in [(CONTROL, "Ctrl+"), (ALT, "Alt+"), (SHIFT, "Shift+"), (META, "Super+")] {
+        if modifiers & bit != 0 {
+            out.push_str(name);
+        }
+    }
+    let key = code.strip_prefix("Key").or_else(|| code.strip_prefix("Digit")).unwrap_or(code);
+    out.push_str(key);
+    out
+}
+
 /// The W3C code of the key typing `ch` on a US keyboard, and whether Shift
 /// is held for it.
 pub fn us_key(ch: char) -> Option<(&'static str, bool)> {
@@ -219,6 +318,20 @@ mod tests {
         assert_eq!((us_key('!'), us_key('('), us_key(')')), (Some(("Digit1", true)), Some(("Digit9", true)), Some(("Digit0", true))));
         assert_eq!((us_key(' '), us_key('\n'), us_key('"')), (Some(("Space", false)), Some(("Enter", false)), Some(("Quote", true))));
         assert_eq!(us_key('é'), None);
+    }
+
+    #[test]
+    fn shortcut_triggers_read_as_the_spec_writes_them() {
+        assert_eq!(trigger("CTRL+ALT+k"), Some(("KeyK", CONTROL | ALT)));
+        assert_eq!(trigger("CTRL+SHIFT+a"), Some(("KeyA", CONTROL | SHIFT)));
+        assert_eq!(trigger("CTRL+ALT+Return"), Some(("Enter", CONTROL | ALT)));
+        assert_eq!(trigger("LOGO+F5"), Some(("F5", META)));
+        assert_eq!(trigger("a"), Some(("KeyA", 0)));
+        assert_eq!(trigger("ctrl+K"), Some(("KeyK", CONTROL)), "case of modifiers and letters");
+        assert_eq!(trigger("HYPER+k"), None);
+        assert_eq!(trigger("CTRL+"), None);
+        assert_eq!(trigger("CTRL+udiaeresis"), None, "not on a US layout");
+        assert_eq!(describe("KeyK", CONTROL | ALT), "Ctrl+Alt+K");
     }
 
     #[test]

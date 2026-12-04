@@ -456,3 +456,85 @@ fn an_agent_drives_a_bridged_app_through_mcp() {
     })();
     s.finish(outcome);
 }
+
+/// A stand-in desktop portal (only so the desktop has one: the bridge then
+/// holds the portal's name on its bus and answers global shortcuts itself).
+struct FakePortal;
+
+#[zbus::interface(name = "org.freedesktop.portal.Settings")]
+impl FakePortal {
+    fn read_all(
+        &self,
+        _namespaces: Vec<String>,
+    ) -> std::collections::HashMap<String, std::collections::HashMap<String, zbus::zvariant::OwnedValue>> {
+        Default::default()
+    }
+}
+
+/// Global hotkeys for bridged apps (the bridge's bus): a GTK app binds
+/// Ctrl+Alt+K through the GlobalShortcuts portal, as Chromium, OBS and
+/// Discord do; pressed in the session (another device driving it), the app
+/// hears Activated.
+#[test]
+fn a_bridged_app_binds_a_global_shortcut_through_the_portal() {
+    use pw_proto::common::{Capability, InputEvent, Key, Modifiers};
+    use pw_viewer_sdk::{Effect, Viewer};
+    let Some(s) = Setup::granting("pwps", "shortcuts", &[("org.waymore.ShortcutTest", Capability::GlobalShortcut)]) else { return };
+    let outcome = (|| {
+        // The desktop has a portal: the bridge holds its name for its apps.
+        let _portal = s
+            ._runtime
+            .block_on(async {
+                zbus::connection::Builder::address(s._bus.address())?
+                    .name("org.freedesktop.portal.Desktop")?
+                    .serve_at("/org/freedesktop/portal/desktop", FakePortal)?
+                    .build()
+                    .await
+            })
+            .map_err(|e| e.to_string())?;
+        if !s.wait_for("bound: Ctrl+Alt+K") {
+            return Err(format!("the app didn't bind its shortcut through the portal:\n{}", s.log()));
+        }
+        // Another device drives the session and presses Ctrl+Alt+K in the app's window.
+        s._runtime.block_on(async {
+            let mut host =
+                pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("pressing")).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let mut pressed = false;
+            while started.elapsed() < GIVE_UP && !pressed {
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                        if let Effect::Send(m) = effect {
+                            host.outgoing.send(m).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                let found = viewer.windows().find(|w| w.app_id == "org.waymore.ShortcutTest").map(|w| w.id);
+                if let Some(window) = found {
+                    let both = Modifiers(Modifiers::CONTROL | Modifiers::ALT);
+                    for down in [true, false] {
+                        let key = InputEvent::Key(Key {
+                            code: "KeyK".into(),
+                            key: "k".into(),
+                            pressed: down,
+                            modifiers: both,
+                            ..Default::default()
+                        });
+                        host.outgoing.send(viewer.input(window, key)).map_err(|e| e.to_string())?;
+                    }
+                    pressed = true;
+                }
+            }
+            if pressed { Ok(()) } else { Err("the app's window never showed".to_string()) }
+        })?;
+        if !s.wait_for("activated: talk") {
+            return Err(format!("the press didn't reach the app as Activated:\n{}", s.log()));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
