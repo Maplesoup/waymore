@@ -145,7 +145,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         viewporter: viewporter.zip(fractional),
         shapes,
         inhibitor,
-        shortcuts: None,
+        shortcuts: BTreeMap::new(),
         qh,
         tx,
         ui,
@@ -307,10 +307,11 @@ pub struct State {
     /// Both, for exact fractional scales.
     viewporter: Option<(WpViewporter, WpFractionalScaleManagerV1)>,
     shapes: Option<CursorShapeManager>,
-    /// keyboard-shortcuts-inhibit, and the full-screen window's grab
-    /// (desktop mode: the desktop's shortcuts go to the session instead).
+    /// keyboard-shortcuts-inhibit, and the windows grabbing the desktop's
+    /// shortcuts: desktop mode's canvas, and windows whose apps asked.
+    /// Bound: one per native window.
     inhibitor: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
-    shortcuts: Option<(WindowId, ZwpKeyboardShortcutsInhibitorV1)>,
+    shortcuts: BTreeMap<WindowId, ZwpKeyboardShortcutsInhibitorV1>,
     qh: QueueHandle<State>,
     tx: Sender,
     ui: mpsc::UnboundedSender<UiEvent>,
@@ -376,16 +377,10 @@ impl State {
                     // The keyboard grab: while it has the keyboard, the desktop's
                     // own shortcuts reach the session (the desktop may keep one
                     // to get out, and says when the grab is on).
-                    match (&self.inhibitor, &self.seat) {
-                        (Some(manager), Some(seat)) if self.shortcuts.is_none() => {
-                            let grab = manager.inhibit_shortcuts(w.wl_surface(), seat, &self.qh, ());
-                            self.shortcuts = Some((id, grab));
-                        }
-                        (None, _) => tracing::info!("the desktop has no keyboard-shortcuts-inhibit: its shortcuts stay its own"),
-                        _ => {}
-                    }
+                    self.grab(id, true);
                 }
             }
+            Command::Grab(id, on) => self.grab(id, on),
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
                     if let Shell::Window(w) = &n.shell {
@@ -626,9 +621,7 @@ impl State {
         for child in children {
             self.remove(child);
         }
-        if self.shortcuts.as_ref().is_some_and(|(w, _)| *w == id)
-            && let Some((_, grab)) = self.shortcuts.take()
-        {
+        if let Some(grab) = self.shortcuts.remove(&id) {
             grab.destroy();
         }
         if self.natives.remove(&id).is_some() {
@@ -723,6 +716,28 @@ impl State {
         } else if !n.dirty {
             // Drawn at this scale already: let the SDK have the picture back.
             n.shown = None;
+        }
+    }
+
+    /// Grabs (or lets go of) the desktop's keyboard shortcuts for a window.
+    fn grab(&mut self, id: WindowId, on: bool) {
+        if !on {
+            if let Some(grab) = self.shortcuts.remove(&id) {
+                grab.destroy();
+            }
+            return;
+        }
+        if self.shortcuts.contains_key(&id) {
+            return;
+        }
+        let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) else { return };
+        match (&self.inhibitor, &self.seat) {
+            (Some(manager), Some(seat)) => {
+                let grab = manager.inhibit_shortcuts(w.wl_surface(), seat, &self.qh, ());
+                self.shortcuts.insert(id, grab);
+            }
+            (None, _) => tracing::info!("the desktop has no keyboard-shortcuts-inhibit: its shortcuts stay its own"),
+            _ => {}
         }
     }
 

@@ -700,13 +700,17 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
     running.push(spawn(cmd, &dir.join("viewer.log")));
     // On the desktop: one window, the session's canvas, with the GPU app's colour in it.
     let (mut windows, mut coloured) = (0, false);
+    // The stand-in desktop is a bridge too: the canvas's keyboard grab
+    // reaches its host as the canvas window's.
+    let mut canvas_grabs = false;
     let desk_seen = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, _, _| {
         windows = viewer.windows().count();
         coloured = viewer.windows().any(|w| {
             w.app_id == "org.post-wayland.Desktop"
                 && w.picture.as_ref().is_some_and(|p| p.pixels.as_chunks::<4>().0.iter().any(|px| px[..3] == [90, 30, 200]))
         });
-        coloured
+        canvas_grabs = viewer.windows().any(|w| w.app_id == "org.post-wayland.Desktop" && w.inhibit_shortcuts);
+        coloured && canvas_grabs
     }));
     // In the session: the layout tiles both apps, and they were resized to their tiles.
     let mut tiled = None;
@@ -728,6 +732,7 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
         _ if !matches!(&tiled, Some((2, w)) if w.len() == 2 && w[0] == w[1]) => Err(format!("not tiled side by side: {tiled:?}")),
         // The keyboard grab: asked for by the viewer, granted by the desktop.
         _ if !grabbed(&dir.join("viewer.log")) => Err("the viewer didn't grab the desktop's keyboard shortcuts".into()),
+        _ if !canvas_grabs => Err("the bridge didn't pass the canvas's keyboard grab to its host".into()),
         _ => Ok(()),
     };
     drop(running);
@@ -978,4 +983,44 @@ fn legacy_apps_record_the_driving_viewers_microphone() {
         Ok(())
     });
     finish(outcome, &dir, &["bridge-mic.log", "parecord.log"]);
+}
+
+#[test]
+fn an_apps_keyboard_grab_reaches_the_desktop() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or the viewer isn't built: skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwk2");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "entry");
+    // A VM client's window, say: it wants every key while it has them.
+    let socket = dir.join("app.sock");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_stop = stop.clone();
+    let app = std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.GrabTest").unwrap();
+        let window = conn.create_window("Virtual machine", 64, 48).unwrap();
+        conn.commit(window, 64, 48, 1.0, &vec![0x40; 64 * 48 * 4], &[], 0).unwrap();
+        conn.inhibit_shortcuts(window, true).unwrap();
+        while !app_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = conn.wait_event(Duration::from_millis(100));
+        }
+    });
+    let mut grabs = false;
+    let seen = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, _, _| {
+        grabs = viewer.windows().any(|w| w.app_id == "org.waymore.GrabTest" && w.inhibit_shortcuts);
+        grabs
+    }));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = app.join();
+    let outcome = match seen {
+        Err(e) => Err(e),
+        Ok(_) if !grabs => Err("the app's keyboard grab didn't reach the desktop".into()),
+        Ok(_) => Ok(()),
+    };
+    drop(running);
+    finish(outcome, &dir, &["bridge-app.log", "bridge-desk.log", "viewer.log"]);
 }

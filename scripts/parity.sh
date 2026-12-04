@@ -30,7 +30,7 @@ workflows=(
     "global hotkeys|-|-|the capability is in the broker; no host delivers shortcuts to apps yet"
     "screen sharing (Zoom, Slack, OBS)|-|-|screen-capture is in the broker; no capture path or portal yet"
     "pointer lock in Wine games|-|-|AP has pointer constraints; the bridge doesn't offer pointer-constraints or relative-pointer"
-    "keyboard grab in VM clients|-|-|the bridge grants keyboard-shortcuts-inhibit but doesn't pass it to the host"
+    "keyboard grab in VM clients|coexisting|an_apps_keyboard_grab_reaches_the_desktop|"
 )
 
 results=()

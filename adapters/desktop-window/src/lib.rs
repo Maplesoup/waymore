@@ -110,6 +110,9 @@ enum Command {
     Remove(WindowId),
     /// Desktop mode's canvas covers the screen.
     Fullscreen(WindowId),
+    /// The window takes the desktop's keyboard shortcuts while it has the
+    /// keys (its app asked: a VM client's, a remote desktop's), or no longer.
+    Grab(WindowId, bool),
     Title(WindowId, String),
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),
@@ -203,6 +206,10 @@ impl Presenter for DesktopPresenter {
 
     fn microphone_in_use(&mut self, apps: &[String]) {
         *self.microphone.lock().unwrap() = apps.to_vec();
+    }
+
+    fn window_changed(&mut self, w: &RemoteWindow) {
+        self.sink.send(Command::Grab(w.id, w.inhibit_shortcuts));
     }
 
     fn present(&mut self, w: &RemoteWindow) {

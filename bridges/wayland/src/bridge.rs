@@ -338,6 +338,9 @@ pub struct Bridge {
     /// many), and the last microphone packet's stamp (each stream gets it).
     recording: HashMap<u32, (Owner, pw_libap::MicStream)>,
     mic_pts: u64,
+    /// Surfaces whose clients hold the keyboard's shortcuts (Bound: one
+    /// inhibitor per surface and seat, as the protocol allows; gone with it).
+    inhibited: Vec<WlSurface>,
 }
 
 pub fn run(options: Options, command: Vec<String>) -> Result<()> {
@@ -507,6 +510,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         alone: HashMap::new(),
         recording: HashMap::new(),
         mic_pts: 0,
+        inhibited: Vec::new(),
     };
     // Apps' audio, through a PipeWire of the bridge's own.
     if options.audio
@@ -1373,6 +1377,11 @@ impl Bridge {
         self.windows[index].ap = Some(ap);
         self.windows[index].handle = handle;
         self.windows[index].parent = (parent != 0).then_some(parent);
+        // Its app asked for the keyboard's shortcuts before it showed.
+        let surface = self.windows[index].surface().clone();
+        if self.inhibited.contains(&surface) {
+            self.shortcuts_inhibited(&surface, true);
+        }
         // Find a toplevel's accessibility tree by its process.
         let pid = match &self.windows[index].shell {
             Shell::Toplevel(t) => self
@@ -2017,6 +2026,35 @@ impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandl
     fn new_inhibitor(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
         info!("a client asked for the keyboard's shortcuts: it has them (the bridge has none of its own)");
         inhibitor.activate();
+        // The host is told, so the viewer grabs the keyboard for that window
+        // on its desktop (a VM client's, a remote desktop's); a window that
+        // hasn't shown yet tells it when it does.
+        let surface = inhibitor.wl_surface().clone();
+        if !self.inhibited.contains(&surface) {
+            self.inhibited.push(surface.clone());
+        }
+        self.shortcuts_inhibited(&surface, true);
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+        self.inhibited.retain(|s| s != inhibitor.wl_surface());
+        self.shortcuts_inhibited(inhibitor.wl_surface(), false);
+    }
+}
+
+impl Bridge {
+    /// A window's app wants the keyboard's shortcuts (or no longer does).
+    fn shortcuts_inhibited(&mut self, surface: &WlSurface, inhibit: bool) {
+        let Some((client, window)) =
+            self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap)))
+        else {
+            return;
+        };
+        if let Some(app) = self.apps.get_mut(&client)
+            && let Err(e) = app.conn.inhibit_shortcuts(window, inhibit)
+        {
+            self.app_failed(&client, e);
+        }
     }
 }
 
