@@ -48,6 +48,10 @@ use smithay_client_toolkit::{
                     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
                     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
                 },
+                keyboard_shortcuts_inhibit::zv1::client::{
+                    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+                    zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
+                },
                 viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
             },
             xdg::shell::client::{xdg_positioner, xdg_surface},
@@ -126,6 +130,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let viewporter = globals.bind::<WpViewporter, State, ()>(&qh, 1..=1, ()).ok();
     let fractional = globals.bind::<WpFractionalScaleManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let shapes = CursorShapeManager::bind(&globals, &qh).ok();
+    let inhibitor = globals.bind::<ZwpKeyboardShortcutsInhibitManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
     start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone() });
@@ -139,6 +144,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         pool,
         viewporter: viewporter.zip(fractional),
         shapes,
+        inhibitor,
+        shortcuts: None,
         qh,
         tx,
         ui,
@@ -291,6 +298,10 @@ pub struct State {
     /// Both, for exact fractional scales.
     viewporter: Option<(WpViewporter, WpFractionalScaleManagerV1)>,
     shapes: Option<CursorShapeManager>,
+    /// keyboard-shortcuts-inhibit, and the full-screen window's grab
+    /// (desktop mode: the desktop's shortcuts go to the session instead).
+    inhibitor: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    shortcuts: Option<(WindowId, ZwpKeyboardShortcutsInhibitorV1)>,
     qh: QueueHandle<State>,
     tx: Sender,
     ui: mpsc::UnboundedSender<UiEvent>,
@@ -353,6 +364,17 @@ impl State {
             Command::Fullscreen(id) => {
                 if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {
                     w.set_fullscreen(None);
+                    // The keyboard grab: while it has the keyboard, the desktop's
+                    // own shortcuts reach the session (the desktop may keep one
+                    // to get out, and says when the grab is on).
+                    match (&self.inhibitor, &self.seat) {
+                        (Some(manager), Some(seat)) if self.shortcuts.is_none() => {
+                            let grab = manager.inhibit_shortcuts(w.wl_surface(), seat, &self.qh, ());
+                            self.shortcuts = Some((id, grab));
+                        }
+                        (None, _) => tracing::info!("the desktop has no keyboard-shortcuts-inhibit: its shortcuts stay its own"),
+                        _ => {}
+                    }
                 }
             }
             Command::Title(id, title) => {
@@ -559,6 +581,11 @@ impl State {
             self.natives.values().filter(|n| n.parent == id && matches!(n.shell, Shell::Popup(_))).map(|n| n.remote).collect();
         for child in children {
             self.remove(child);
+        }
+        if self.shortcuts.as_ref().is_some_and(|(w, _)| *w == id)
+            && let Some((_, grab)) = self.shortcuts.take()
+        {
+            grab.destroy();
         }
         if self.natives.remove(&id).is_some() {
             if self.keyboard_focus == Some(id) {
@@ -1016,6 +1043,37 @@ impl ProvidesRegistryState for State {
         &mut self.registry
     }
     registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpKeyboardShortcutsInhibitManagerV1,
+        _: <ZwpKeyboardShortcutsInhibitManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => {
+                tracing::info!("keyboard grab on: the desktop's shortcuts go to the session")
+            }
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => tracing::info!("keyboard grab off"),
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<WpViewporter, ()> for State {

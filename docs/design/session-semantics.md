@@ -108,7 +108,6 @@ Before this, anyone who could reach the host's port and had its certificate (whi
 - **A local process of the same user** can read the proof and pair itself. Same-user processes are trusted, as everywhere on Linux desktops.
 - **Trust on first use.** A device on another machine trusts the host by the fingerprint typed from `hostctl pair` (below), as SSH users trust host keys. Typing it wrong, or a host whose key changed, fails the handshake.
 - **Stolen devices.** No passphrase protects a device's key.
-- **Rate limits per address** for connection attempts.
 - **The C viewer SDK** presents this device's certificate and the local proof from `pw_viewer_connect`, as the reference viewer does; `pw_viewer_connect_with_code` pairs from another machine. (Only compiled and unit-tested so far; no end-to-end C run against a host that checks devices.)
 
 ### Checked
@@ -122,6 +121,10 @@ Before this, anyone who could reach the host's port and had its certificate (whi
   - Revoking the phone ends its connection, and the spent code can't bring it back.
 - **The auth handshake is a fuzz target** (`handshake`): a session with an identity, a device key or none, and any bytes as the first message. Nothing may panic or be admitted without the proof or the code. It runs in CI's smoke test and under cargo-fuzz.
 - **Device store:** a contract test for the fake and the file adapter.
+
+### Connection attempts are limited per address (2026-12-04)
+
+The host's QUIC listener gives each address a bucket of 20 handshakes, refilled at one a second, and refuses attempts beyond it before any handshake. Pairing codes are voided after a few wrong guesses anyway; this also caps the handshake work someone on the network can force. Loopback isn't limited, since it's this machine. IPv6 addresses count by their /64. At most 4096 addresses are tracked, and past that the one heard from longest ago is forgotten. Checked by unit tests (burst and refill, loopback, the /64, the bound); not end to end, which needs an address other than loopback.
 
 ### The host's own key (2026-12-04)
 
@@ -215,8 +218,11 @@ Checked:
 - **Translator test:** tiling new windows, the canvas's halves, pointer and key routing, hiding.
 - **End to end** (`testkit/tests/coexisting.rs`): two GTK apps through the bridge, and the viewer in desktop mode on the stand-in desktop. The stand-in desktop has one window, the canvas, showing the app's colour. The session's layout holds both apps as tiles side by side, and the apps were resized to their tiles.
 
+The keyboard grab (2026-12-04): on a Wayland desktop, the full-screen canvas asks for keyboard-shortcuts-inhibit, so while it has the keyboard the desktop's own shortcuts (Super and the rest) go to the session. The desktop may keep a way out, and says when the grab is on. The bridge grants such requests from its own clients, since it has no shortcuts of its own. Checked in the desktop-mode test: the viewer asks the stand-in desktop and is granted.
+
 Not yet:
-- **Window management.** No moving, resizing or workspace switching from the viewer itself (hostctl's move and workspace commands work), and no keyboard grab (`zwp_keyboard_shortcuts_inhibit`), so the desktop's own shortcuts still go to the desktop.
+- **Window management.** No moving, resizing or workspace switching from the viewer itself (hostctl's move and workspace commands work).
+- **The keyboard grab under winit** (X11, other systems): winit has none, so there the desktop's shortcuts stay the desktop's.
 - **Accessibility.** The canvas has no accessibility tree; screen readers want per-window mode for now.
 - **Speed.** Composing redraws the whole canvas on the CPU for every picture. Damage-limited composing comes next.
 - **On a real full-screen desktop:** not tried here, since that means taking over your screen.

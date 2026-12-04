@@ -316,6 +316,7 @@ pub struct Bridge {
     seat_state: SeatState<Bridge>,
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
+    keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     /// Clients' pastes of the session's selection waiting on the host, by
     /// request (Bound: clipboard::MAX_PASTES; past it, a paste gets nothing).
     pastes: BTreeMap<u32, std::os::fd::OwnedFd>,
@@ -468,6 +469,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         shm_state: ShmState::new::<Bridge>(&dh, vec![]),
         data_device_state: DataDeviceState::new::<Bridge>(&dh),
         primary_selection_state: PrimarySelectionState::new::<Bridge>(&dh),
+        keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Bridge>(&dh),
         pastes: BTreeMap::new(),
         last_paste: 0,
         clipboard_reads,
@@ -1927,6 +1929,20 @@ delegate_viewporter!(Bridge);
 delegate_cursor_shape!(Bridge);
 delegate_fractional_scale!(Bridge);
 smithay::delegate_xwayland_shell!(Bridge);
+smithay::delegate_keyboard_shortcuts_inhibit!(Bridge);
+
+/// A client (a full-screen viewer, a VM's window) asking for every key: the
+/// bridge has no shortcuts of its own, so it always has them.
+impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler for Bridge {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+        info!("a client asked for the keyboard's shortcuts: it has them (the bridge has none of its own)");
+        inhibitor.activate();
+    }
+}
 
 impl GlobalDispatch<ZwpTextInputManagerV3, ()> for Bridge {
     fn bind(_: &mut Bridge, _: &DisplayHandle, _: &Client, resource: New<ZwpTextInputManagerV3>, _: &(), init: &mut DataInit<'_, Bridge>) {

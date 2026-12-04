@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod device;
+pub mod limit;
 pub mod server;
 pub mod trust;
 

@@ -488,7 +488,12 @@ fn each_wayland_client_is_an_app_of_its_own() {
         Err(e) => Err(e),
         Ok(_) if !both => Err("the two clients' windows didn't both show".into()),
         Ok(_) if !after => Err("the quitting client's window stayed, or the other's went".into()),
-        Ok(_) if apps.len() != 2 || !apps[0].contains("org.waymore.GpuTest") || !apps[1].contains("org.waymore.ClipboardTest") => {
+        // In either order: under load the second client may show first.
+        Ok(_)
+            if apps.len() != 2
+                || !apps.iter().any(|a| a.contains("org.waymore.GpuTest"))
+                || !apps.iter().any(|a| a.contains("org.waymore.ClipboardTest")) =>
+        {
             Err(format!("expected two apps, by app id: {apps:?}"))
         }
         Ok(_) => Ok(()),
@@ -708,6 +713,8 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
         _ if !coloured => Err(format!("the canvas didn't show the app ({windows} windows on the desktop)")),
         _ if windows != 1 => Err(format!("{windows} windows on the desktop, not one canvas")),
         _ if !matches!(&tiled, Some((2, w)) if w.len() == 2 && w[0] == w[1]) => Err(format!("not tiled side by side: {tiled:?}")),
+        // The keyboard grab: asked for by the viewer, granted by the desktop.
+        _ if !grabbed(&dir.join("viewer.log")) => Err("the viewer didn't grab the desktop's keyboard shortcuts".into()),
         _ => Ok(()),
     };
     drop(running);
@@ -840,4 +847,17 @@ fn legacy_apps_sound_reaches_the_session_as_theirs() {
         Ok::<_, String>(())
     });
     finish(outcome, &dir, &["bridge-tone.log", "paplay.log"]);
+}
+
+/// The viewer's log says the desktop granted its keyboard grab (it may come
+/// a moment after the canvas shows).
+fn grabbed(log: &Path) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if std::fs::read_to_string(log).is_ok_and(|l| l.contains("keyboard grab on")) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }

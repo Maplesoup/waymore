@@ -173,11 +173,18 @@ where
     let paths = Paths::default();
     let server = VpServer { connections: connections.clone(), arena: Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES) };
     let next_id = AtomicU64::new(1);
+    let mut attempts = crate::limit::Attempts::default();
     let accept = async move {
         while let Some(incoming) = endpoint.accept().await {
+            let ip = incoming.remote_address().ip();
+            // Handshakes per address are limited (not this machine's).
+            if !attempts.allow(ip, std::time::Instant::now()) {
+                tracing::info!(%ip, "too many connection attempts from there: refused");
+                incoming.refuse();
+                continue;
+            }
             let viewer = ViewerId(next_id.fetch_add(1, Ordering::Relaxed));
             let (sink, connections, paths) = (sink.clone(), connections.clone(), paths.clone());
-            let ip = incoming.remote_address().ip();
             let memory = paths.lock().unwrap().get(&ip).copied();
             let connecting = match memory {
                 Some(m) => {
