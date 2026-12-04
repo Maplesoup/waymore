@@ -393,7 +393,9 @@ fn an_agent_drives_a_bridged_app_through_mcp() {
     let Some(s) = Setup::granting("pwpm", "entry", &grants) else { return };
     let outcome = (|| {
         s.window("org.waymore.EntryTest")?;
-        let mut child = std::process::Command::new(&mcp)
+        // Through env, a wrapper: the host names pw-mcp for this test, behind it.
+        let mut child = std::process::Command::new("env")
+            .arg(&mcp)
             .args(["--app-id", agent, "--ask-timeout", "1", "--socket"])
             .arg(s.dir.join("host.sock"))
             .stdin(std::process::Stdio::piped())
@@ -441,6 +443,12 @@ fn an_agent_drives_a_bridged_app_through_mcp() {
         let (_, pending, _) = s.hostctl(&["permissions"]);
         if !pending.contains(agent) {
             return Err(format!("the request isn't waiting for the user: {pending}"));
+        }
+        // Asked by pw-mcp for the program behind it (B: grants for the agent, not the broker).
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let program = format!("(from {} for {})", mcp.display(), me.display());
+        if !pending.contains(&program) {
+            return Err(format!("the request doesn't name {program}: {pending}"));
         }
         drop(stdin);
         let _ = child.wait();
