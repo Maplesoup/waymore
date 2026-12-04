@@ -11,6 +11,7 @@
 //! tests every adapter of a port must pass, and an end-to-end run through the
 //! real adapters.
 
+pub mod bus;
 pub mod conformance;
 pub mod fakes;
 pub mod fuzz;

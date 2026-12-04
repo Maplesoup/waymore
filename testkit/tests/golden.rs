@@ -44,7 +44,9 @@ fn apps() -> Vec<App> {
         golden.join("text.sh").display().to_string(),
     ];
     let zenity = vec!["zenity".into(), "--info".into(), "--title=Golden".into(), "--text=A fixed dialog for golden images.".into()];
-    // GTK follows the user's theme: pin it.
+    // GTK follows the user's theme: pin it. (It also follows the desktop's
+    // light or dark and icons through the settings portal: the test's own
+    // bus has none, so it's GTK's defaults.)
     vec![("foot", foot, vec![]), ("zenity", zenity, vec![("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory")])]
 }
 
@@ -73,7 +75,10 @@ fn capture(bridge: &Path, command: &[String], env: &[(&str, &str)], dir: &Path) 
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });
+    // A bus of the test's own: zenity never reaches the desktop's.
+    let bus = pw_testkit::bus::PrivateBus::start(dir)?;
     let mut cmd = Command::new(bridge);
+    bus.apply(&mut cmd);
     cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--"]).args(command).envs(env.iter().copied());
     let _bridge = Running(cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?);
     runtime.block_on(async {

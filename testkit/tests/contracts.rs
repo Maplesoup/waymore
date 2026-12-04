@@ -14,7 +14,12 @@
 //! original (PSNR), IDR pictures when asked, predicted pictures after; a real
 //! codec makes an unchanged picture tiny and a raised QP smaller.
 
-use std::{io::Read, os::unix::net::UnixStream, path::PathBuf, time::Duration};
+use std::{
+    io::Read,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use pw_audio::{AudioCodec, AudioDecoder, AudioEncoder, FRAME_SAMPLES};
@@ -313,11 +318,27 @@ fn the_opus_adapter_meets_the_audio_codec_contract() {
 
 // --- The adapters --------------------------------------------------------
 
-fn temp_dir(name: &str) -> PathBuf {
+/// A test's directory, removed when it's dropped.
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!("pw-testkit-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 /// Waits for an event matching `f` from an adapter.
@@ -377,7 +398,8 @@ impl AppPortHarness for SocketApps {
 #[test]
 fn the_socket_adapter_meets_the_app_port_contract() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let path = temp_dir("ap").join("host.sock");
+    let _ap_dir = temp_dir("ap");
+    let path = _ap_dir.join("host.sock");
     let sink = VecSink::default();
     let (port, accept) = {
         let _guard = runtime.enter();
@@ -436,7 +458,8 @@ impl ViewerPortHarness for QuicViewers {
 #[test]
 fn the_quic_adapter_meets_the_viewer_port_contract() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let cert = temp_dir("vp").join("cert.der");
+    let _vp_dir = temp_dir("vp");
+    let cert = _vp_dir.join("cert.der");
     let sink = VecSink::default();
     let listening = {
         let _guard = runtime.enter();
@@ -468,7 +491,8 @@ fn the_socket_adapter_forgets_buffers_when_told() {
     use pw_session::SharedMemory;
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let path = temp_dir("ap-buffers").join("host.sock");
+    let _ap_buffers_dir = temp_dir("ap-buffers");
+    let path = _ap_buffers_dir.join("host.sock");
     let sink = VecSink::default();
     let (mut port, accept) = {
         let _guard = runtime.enter();
@@ -503,7 +527,8 @@ fn the_socket_adapter_takes_a_descriptor_per_gpu_plane() {
     use pw_session::SharedMemory;
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let path = temp_dir("ap-gpu").join("host.sock");
+    let _ap_gpu_dir = temp_dir("ap-gpu");
+    let path = _ap_gpu_dir.join("host.sock");
     let sink = VecSink::default();
     let (port, accept) = {
         let _guard = runtime.enter();
@@ -584,8 +609,10 @@ fn host_stores_keep_the_records() {
     let kept = memory.clone();
     records_contract(&mut memory.clone(), &move || kept.records.lock().unwrap().clone());
     let dir = temp_dir("host-records");
-    let read_dir = dir.clone();
-    records_contract(&mut pw_device_file::StateFiles::new(dir), &move || pw_device_file::load_records(&read_dir.join("records")));
+    let read_dir = dir.to_path_buf();
+    records_contract(&mut pw_device_file::StateFiles::new(dir.to_path_buf()), &move || {
+        pw_device_file::load_records(&read_dir.join("records"))
+    });
 }
 
 #[test]
@@ -594,8 +621,8 @@ fn host_stores_meet_the_contract() {
     let kept = memory.clone();
     host_store_contract(&mut memory.clone(), &move || (kept.devices.lock().unwrap().clone(), kept.grants.lock().unwrap().clone()));
     let dir = temp_dir("host-state");
-    let read_dir = dir.clone();
-    host_store_contract(&mut pw_device_file::StateFiles::new(dir), &move || {
+    let read_dir = dir.to_path_buf();
+    host_store_contract(&mut pw_device_file::StateFiles::new(dir.to_path_buf()), &move || {
         (pw_device_file::load(&read_dir.join("devices")), pw_device_file::load_grants(&read_dir.join("grants")))
     });
 }

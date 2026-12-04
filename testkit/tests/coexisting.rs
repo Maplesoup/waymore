@@ -96,7 +96,30 @@ impl Drop for Running {
 }
 
 /// Runs `cmd`, its output to `log`.
+/// Each test's own session and accessibility bus, by its directory: what a
+/// test runs never reaches the desktop's (`pw_testkit::bus`). Ended by
+/// [`finish`], or with the test's thread.
+static BUSES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, pw_testkit::bus::PrivateBus>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The bus of the test whose directory is `dir` (started on first use), by
+/// its address; None without dbus-daemon.
+fn bus_for(dir: &Path) -> Option<String> {
+    let mut buses = BUSES.lock().unwrap_or_else(|e| e.into_inner());
+    if !buses.contains_key(dir) {
+        buses.insert(dir.to_path_buf(), pw_testkit::bus::PrivateBus::start(dir)?);
+    }
+    Some(buses[dir].address().to_string())
+}
+
+/// Points `cmd` at the test's own bus; without one, at none.
+fn isolate(cmd: &mut Command, dir: &Path) {
+    let address = bus_for(dir).unwrap_or_else(|| "unix:path=/nonexistent".into());
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", &address).env("AT_SPI_BUS_ADDRESS", &address);
+}
+
 fn spawn(mut cmd: Command, log: &Path) -> Running {
+    isolate(&mut cmd, log.parent().expect("logs are in the test's directory"));
     let log = std::fs::File::create(log).unwrap();
     Running(cmd.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap())
 }
@@ -249,6 +272,7 @@ fn check_family(seen: &Seen) -> Result<(), String> {
 }
 
 fn finish(outcome: Result<(), String>, dir: &Path, logs: &[&str]) {
+    BUSES.lock().unwrap_or_else(|e| e.into_inner()).remove(dir);
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     if let Err(e) = outcome {
         let logs: String = logs.iter().map(|l| format!("\n--- {l} ---\n{}", read(l))).collect();
@@ -946,6 +970,7 @@ fn legacy_apps_record_the_driving_viewers_microphone() {
     let mut parecord = Command::new("parecord");
     parecord.args(["--raw", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=20"]);
     parecord.env("PULSE_SERVER", format!("unix:{}", pulse.display())).env("XDG_RUNTIME_DIR", &dir);
+    isolate(&mut parecord, &dir);
     let recorded = std::fs::File::create(dir.join("pulse.raw")).unwrap();
     let parecord = Running(parecord.stdout(recorded).stderr(std::fs::File::create(dir.join("parecord.log")).unwrap()).spawn().unwrap());
     // The viewer drives; once asked for both recorders, it sends 3 s of 440 Hz.
@@ -1163,20 +1188,13 @@ fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
     if !gtk4_python() {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
-    let Some(dbus) = binary("dbus-daemon").or_else(|| Some(PathBuf::from("/usr/bin/dbus-daemon")).filter(|p| p.exists())) else {
-        return println!("coexisting: no dbus-daemon: skipped");
-    };
     let dir = private_dir("pwn");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    // A session bus of the test's own: nothing reaches the real desktop's.
-    let bus = format!("unix:path={}", dir.join("bus").display());
-    let mut daemon = Command::new(dbus);
-    daemon.args(["--session", "--nofork", "--nopidfile"]).arg(format!("--address={bus}"));
-    let mut running = vec![spawn(daemon, &dir.join("dbus.log"))];
-    let started = Instant::now();
-    while !dir.join("bus").exists() && started.elapsed() < GIVE_UP {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The test's own bus (as for everything it runs): the stand-in serves on it.
+    let Some(bus) = bus_for(&dir) else {
+        return println!("coexisting: no dbus-daemon for a bus of the test's own: skipped");
+    };
+    let mut running = Vec::new();
     let fake = FakeNotifications::default();
     let service = runtime
         .block_on(async {
@@ -1188,9 +1206,7 @@ fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
         })
         .expect("the stand-in notification service");
     let grants = [("org.waymore.Notifier", Capability::Notify)];
-    let (desktop, _) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "entry", &grants, |v| {
-        v.env("DBUS_SESSION_BUS_ADDRESS", &bus);
-    });
+    let (desktop, _) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "entry", &grants, |_| {});
     running.extend(desktop);
     let outcome = (|| {
         let mut conn = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Notifier").map_err(|e| e.to_string())?;
@@ -1246,5 +1262,5 @@ fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
     })();
     drop(service);
     drop(running);
-    finish(outcome, &dir, &["viewer.log", "dbus.log"]);
+    finish(outcome, &dir, &["viewer.log"]);
 }

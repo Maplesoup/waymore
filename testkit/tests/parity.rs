@@ -70,6 +70,8 @@ struct Setup {
     hostctl: PathBuf,
     bridge: Option<Running>,
     _runtime: tokio::runtime::Runtime,
+    /// The test's own session and accessibility bus (dropped after the bridge).
+    _bus: pw_testkit::bus::PrivateBus,
 }
 
 impl Setup {
@@ -105,13 +107,18 @@ impl Setup {
             tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
             viewers.local_addr
         });
+        let Some(bus) = pw_testkit::bus::PrivateBus::start(&dir) else {
+            println!("parity: no dbus-daemon for a bus of the test's own: skipped");
+            return None;
+        };
         let mut cmd = Command::new(bridge);
+        bus.apply(&mut cmd);
         cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--audio", "off", "--"]);
         cmd.arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
         cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
         let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
         let bridge = Running(cmd.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
-        Some(Setup { dir, addr, hostctl, bridge: Some(bridge), _runtime: runtime })
+        Some(Setup { dir, addr, hostctl, bridge: Some(bridge), _runtime: runtime, _bus: bus })
     }
 
     fn hostctl(&self, args: &[&str]) -> (bool, String, String) {

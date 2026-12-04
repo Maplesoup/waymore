@@ -173,7 +173,12 @@ struct Reader {
 }
 
 async fn run(mut requests: mpsc::UnboundedReceiver<Request>, out: Sender<Output>) -> Result<(), atspi::AtspiError> {
-    let a11y = atspi::AccessibilityConnection::new().await?;
+    // AT_SPI_BUS_ADDRESS names the accessibility bus, as for GTK and
+    // libatspi; else the session bus is asked for it.
+    let a11y = match std::env::var("AT_SPI_BUS_ADDRESS") {
+        Ok(address) if !address.is_empty() => atspi::AccessibilityConnection::from_address(address.parse()?).await?,
+        _ => atspi::AccessibilityConnection::new().await?,
+    };
     a11y.register_event::<ObjectEvents>().await?;
     a11y.register_event::<FocusEvents>().await?;
     // Drain the event stream all the time, even while the reader awaits replies:
