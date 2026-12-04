@@ -217,3 +217,90 @@ fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
     let mean = energy / 13.0;
     assert!((0.09..0.16).contains(&mean), "a 0.5 sine has mean power 0.125, got {mean}");
 }
+
+/// The microphone end to end (draft 17): an app granted it opens a stream;
+/// the driving viewer is asked, sends 440 Hz as Opus datagrams, and the app
+/// hears 440 Hz.
+#[test]
+fn the_driving_viewers_microphone_reaches_an_app_granted_it() {
+    use pw_audio::{AudioCodec, AudioEncoder};
+
+    let dir = temp_dir().join("mic");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, server_options()).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let grants = [("org.post-wayland.MicTest".to_string(), pw_proto::common::Capability::Microphone)];
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_audio(pw_codec_opus::Opus)
+            .with_permissions(pw_session::Permissions::new(grants));
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let mut host =
+        runtime.block_on(pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)).unwrap();
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    host.outgoing.send(viewer.hello("mic test")).unwrap();
+
+    // The app opens the microphone and collects 60 packets' worth.
+    let app = std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&socket, "org.post-wayland.MicTest").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let stream = conn.open_microphone().unwrap();
+        let (mut heard, started) = (Vec::new(), std::time::Instant::now());
+        while heard.len() < 60 * 480 && started.elapsed() < WAIT {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Microphone { stream: s, samples, .. }) if s == stream => heard.extend(pw_libap::mic_samples(&samples)),
+                Some(AppEvent::MicrophoneEnded { reason, .. }) => panic!("the microphone was refused: {reason}"),
+                _ => {}
+            }
+        }
+        heard
+    });
+
+    // The viewer, once asked, sends 1 s of 440 Hz, a packet each 10 ms.
+    let mut encoder = pw_codec_opus::Opus.encoder(48_000, 1).unwrap();
+    let mut apps_told = None;
+    runtime.block_on(async {
+        let started = tokio::time::Instant::now();
+        let mut sent = 0u32;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while sent < 100 && started.elapsed() < WAIT {
+            tokio::select! {
+                msg = host.incoming.recv() => {
+                    for effect in viewer.handle(msg.expect("connected")).unwrap() {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                            Effect::Microphone { on: true, apps } => apps_told = Some(apps),
+                            _ => {}
+                        }
+                    }
+                }
+                _ = tick.tick(), if apps_told.is_some() => {
+                    let pcm: Vec<f32> = (0..480).map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (sent * 480 + i) as f32 / 48_000.0).sin()).collect();
+                    let mut packet = Vec::new();
+                    encoder.encode(&pcm, &mut packet).unwrap();
+                    // Once the app has enough it goes, and the host stops asking.
+                    let Some(msg) = viewer.microphone(bytes::Bytes::from(packet)) else { break };
+                    host.outgoing.send(msg).unwrap();
+                    sent += 1;
+                }
+            }
+        }
+    });
+    let heard = app.join().unwrap();
+    assert_eq!(apps_told.as_deref(), Some(&["org.post-wayland.MicTest".to_string()][..]), "the viewer was asked, for the app");
+    assert!(heard.len() >= 60 * 480, "the app heard {} samples", heard.len());
+    // Past Opus's ramp-in: the pitch and the level played.
+    let tail = &heard[10 * 480..];
+    let crossings = tail.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let pitch = crossings as f32 / (tail.len() as f32 / 48_000.0);
+    let level = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+    println!("microphone: the app heard {} samples, {pitch:.0} Hz, level {level:.3}", heard.len());
+    assert!((pitch - 440.0).abs() < 440.0 * 0.03 && level > 0.2, "the app heard {pitch:.0} Hz at {level:.3}");
+}

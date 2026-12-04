@@ -306,12 +306,13 @@ where
     result
 }
 
-/// Passes the viewer's input datagrams to the session, once it has the Hello.
+/// Passes the viewer's datagrams (input, the microphone) to the session, once it has the Hello.
 async fn read_datagrams<S: EventSink + 'static>(conn: quinn::Connection, viewer: ViewerId, sink: S, greeted: Arc<tokio::sync::Notify>) {
     greeted.notified().await;
     while let Ok(bytes) = conn.read_datagram().await {
         match vp::ViewerDatagram::decode(bytes) {
             Ok(vp::ViewerDatagram::Input(input)) => sink.push(Event::FromViewer(viewer, vp::ViewerMessage::Input(input))),
+            Ok(vp::ViewerDatagram::Microphone(packet)) => sink.push(Event::FromViewer(viewer, vp::ViewerMessage::Microphone(packet))),
             Err(e) => tracing::debug!(viewer = viewer.0, error = %e, "bad datagram"),
         }
     }

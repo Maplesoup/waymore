@@ -333,6 +333,11 @@ pub struct Bridge {
     audio: Option<audio::Daemon>,
     playing: HashMap<u32, Playing>,
     alone: HashMap<u32, Connection>,
+    /// Apps' recordings in the bridge's PipeWire, as microphone streams
+    /// (Bound: audio::STREAMS, as the PipeWire thread tracks at most that
+    /// many), and the last microphone packet's stamp (each stream gets it).
+    recording: HashMap<u32, (Owner, pw_libap::MicStream)>,
+    mic_pts: u64,
 }
 
 pub fn run(options: Options, command: Vec<String>) -> Result<()> {
@@ -500,6 +505,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         audio: None,
         playing: HashMap::new(),
         alone: HashMap::new(),
+        recording: HashMap::new(),
+        mic_pts: 0,
     };
     // Apps' audio, through a PipeWire of the bridge's own.
     if options.audio
@@ -552,6 +559,11 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     drop(bridge.audio.take());
     info!("the host went away");
     Ok(())
+}
+
+/// The host ended an app's microphone stream (not granted, most likely).
+fn microphone_refused(who: &str, reason: &str) {
+    warn!(app = %who, %reason, "audio: an app records but hears nothing (grant it: hostctl grant APP_ID microphone)");
 }
 
 /// A process's parent, from /proc.
@@ -724,18 +736,18 @@ impl Bridge {
             }
             audio::Output::Closed { node } => {
                 let Some(p) = self.playing.remove(&node) else { return };
-                let _ = match &p.owner {
-                    Owner::App(key) => self.apps.get_mut(key).map(|a| a.conn.close_audio(p.stream)),
-                    Owner::Alone(pid) => {
-                        let last = !self.playing.values().any(|q| q.owner == p.owner);
-                        let result = self.alone.get_mut(pid).map(|c| c.close_audio(p.stream));
-                        if last {
-                            // Its only sound ended: so does the app.
-                            self.alone.remove(pid);
-                        }
-                        result
-                    }
-                };
+                if let Some(conn) = self.audio_connection_open(&p.owner) {
+                    let _ = conn.close_audio(p.stream);
+                }
+                self.alone_done(&p.owner);
+            }
+            audio::Output::RecordOpened { node, pid, name } => self.record_opened(node, pid, &name),
+            audio::Output::RecordClosed { node } => {
+                let Some((owner, stream)) = self.recording.remove(&node) else { return };
+                if let Some(conn) = self.audio_connection_open(&owner) {
+                    let _ = conn.close_microphone(stream);
+                }
+                self.alone_done(&owner);
             }
         }
     }
@@ -747,12 +759,41 @@ impl Bridge {
     /// that only plays sound.
     fn audio_opened(&mut self, node: u32, pid: u32, name: &str) {
         let owner = self.audio_owner(pid);
-        let stream = match &owner {
-            Owner::App(key) => {
-                let window = self.windows.iter().find(|w| w.client == *key && w.parent.is_none()).and_then(|w| w.ap);
-                let Some(app) = self.apps.get_mut(key) else { return };
-                app.conn.open_audio(window, audio::RATE, audio::CHANNELS, name)
+        let window = match &owner {
+            Owner::App(key) => self.windows.iter().find(|w| w.client == *key && w.parent.is_none()).and_then(|w| w.ap),
+            Owner::Alone(_) => None,
+        };
+        let Some(conn) = self.audio_connection(&owner) else { return };
+        match conn.open_audio(window, audio::RATE, audio::CHANNELS, name) {
+            Ok(stream) => {
+                info!(node, pid, ?owner, %name, "audio: an app's stream reaches the session");
+                self.playing.insert(node, Playing { owner, stream, next_pts: 0 });
             }
+            Err(e) => warn!(node, error = %e, "audio: couldn't open the stream at the host"),
+        }
+    }
+
+    /// An app began recording in the bridge's PipeWire: a microphone stream
+    /// on its app's connection (as for its sound, by process), which the
+    /// host refuses unless that app id was granted the microphone.
+    fn record_opened(&mut self, node: u32, pid: u32, name: &str) {
+        let owner = self.audio_owner(pid);
+        let Some(conn) = self.audio_connection(&owner) else { return };
+        match conn.open_microphone() {
+            Ok(stream) => {
+                info!(node, pid, ?owner, %name, "audio: an app records: it hears the session's microphone if granted");
+                self.recording.insert(node, (owner, stream));
+            }
+            Err(e) => warn!(node, error = %e, "audio: couldn't open a microphone stream at the host"),
+        }
+    }
+
+    /// The connection audio of `owner` goes through: its app's, or for a
+    /// process that's no app here, one of its own (made on first use, named
+    /// by its process).
+    fn audio_connection(&mut self, owner: &Owner) -> Option<&mut Connection> {
+        match owner {
+            Owner::App(key) => self.apps.get_mut(key).map(|a| &mut a.conn),
             Owner::Alone(pid) => {
                 if !self.alone.contains_key(pid) {
                     let app_name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -765,21 +806,47 @@ impl Bridge {
                         let _ = events.send((source.clone(), e));
                     }) {
                         Ok(conn) => {
-                            info!(pid, app = %app_name, "audio: a process that only plays sound, as an app of its own");
+                            info!(pid, app = %app_name, "audio: a process with no window, as an app of its own (sound only)");
                             self.alone.insert(*pid, conn);
                         }
-                        Err(e) => return warn!(pid, error = %e, "audio: the host refused a sound-only app"),
+                        Err(e) => {
+                            warn!(pid, error = %e, "audio: the host refused a sound-only app");
+                            return None;
+                        }
                     }
                 }
-                self.alone.get_mut(pid).expect("connected").open_audio(None, audio::RATE, audio::CHANNELS, name)
+                self.alone.get_mut(pid)
             }
-        };
-        match stream {
-            Ok(stream) => {
-                info!(node, pid, ?owner, %name, "audio: an app's stream reaches the session");
-                self.playing.insert(node, Playing { owner, stream, next_pts: 0 });
-            }
-            Err(e) => warn!(node, error = %e, "audio: couldn't open the stream at the host"),
+        }
+    }
+
+    /// `owner`'s connection if it's open (never making one).
+    fn audio_connection_open(&mut self, owner: &Owner) -> Option<&mut Connection> {
+        match owner {
+            Owner::App(key) => self.apps.get_mut(key).map(|a| &mut a.conn),
+            Owner::Alone(pid) => self.alone.get_mut(pid),
+        }
+    }
+
+    /// A sound-only app with nothing open any more ends.
+    fn alone_done(&mut self, owner: &Owner) {
+        if let Owner::Alone(pid) = owner
+            && !self.playing.values().any(|p| p.owner == *owner)
+            && !self.recording.values().any(|(o, _)| o == owner)
+        {
+            self.alone.remove(pid);
+        }
+    }
+
+    /// What the session's microphone heard, from any of the apps' streams
+    /// (each gets the same packets, stamped alike): to the source, once.
+    fn microphone_heard(&mut self, pts_us: u64, samples: &[u8]) {
+        if pts_us == self.mic_pts {
+            return;
+        }
+        self.mic_pts = pts_us;
+        if let Some(daemon) = &self.audio {
+            daemon.heard(pw_libap::mic_samples(samples));
         }
     }
 
@@ -942,9 +1009,15 @@ impl Bridge {
             From::Bridge => return self.handle_bridge_event(event),
             From::App(client) => client,
             From::Alone(pid) => {
-                if matches!(event, ApEvent::Disconnected) {
-                    self.alone.remove(&pid);
-                    self.playing.retain(|_, p| p.owner != Owner::Alone(pid));
+                match event {
+                    ApEvent::Disconnected => {
+                        self.alone.remove(&pid);
+                        self.playing.retain(|_, p| p.owner != Owner::Alone(pid));
+                        self.recording.retain(|_, (o, _)| *o != Owner::Alone(pid));
+                    }
+                    ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
+                    ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("pid {pid}"), &reason),
+                    _ => {}
                 }
                 return;
             }
@@ -1040,6 +1113,8 @@ impl Bridge {
             | ApEvent::PointerConstraintChanged { .. }
             | ApEvent::ActivationToken { .. }
             | ApEvent::CapabilityResult { .. } => {}
+            ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
+            ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("{client:?}"), &reason),
         }
     }
 

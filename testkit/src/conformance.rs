@@ -205,6 +205,13 @@ impl Harness {
         self.event(Event::FromViewer(viewer, vp::ViewerMessage::Input(input)))
     }
 
+    /// The microphone sent as a datagram (as viewers send it).
+    pub fn microphone_datagram(&mut self, viewer: ViewerId, packet: vp::MicrophonePacket) -> Vec<Effect> {
+        let d = vp::ViewerDatagram::Microphone(packet.clone());
+        self.record("vp.ViewerDatagram", &d.encode());
+        self.event(Event::FromViewer(viewer, vp::ViewerMessage::Microphone(packet)))
+    }
+
     /// An app connects and says hello; checks the Welcome.
     pub fn app(&mut self, id: u64) -> Result<AppId, String> {
         let app = AppId(id);
@@ -361,6 +368,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
         Case { name: "accessibility: trees, actions, resync, geometry, announcements, focus datagrams", run: accessibility },
         Case { name: "audio: streams, packets to the driving viewer, routing, preference", run: audio },
+        Case { name: "microphone: the grant, the driving viewer asked and heard, the ask following the driver", run: microphone },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -779,6 +787,54 @@ fn audio(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AudioRouting { listening: true })), "always: {out:?}");
     let out = h.app_msg(app, ap::AppMessage::AudioClose { stream: 7 });
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AudioEnd { .. })), "ended: {out:?}");
+    Ok(())
+}
+
+fn microphone(h: &mut Harness) -> Verdict {
+    use pw_audio::{AudioCodec, AudioEncoder};
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    h.window(app, 1, v)?;
+    // Without the grant, the stream ends at once and nobody's asked.
+    let out = h.app_msg(app, ap::AppMessage::MicrophoneOpen { stream: 1 });
+    check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::MicrophoneEnded { stream: 1, .. })), "refused: {out:?}");
+    check!(!to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::MicrophoneWanted { .. })), "asked anyway: {out:?}");
+    let grant = vp::ControlRequest {
+        id: 1,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            app_id: "org.example.App1".into(),
+            capability: Capability::Microphone as i32,
+            granted: true,
+        })),
+    };
+    h.viewer_msg(v, vp::ViewerMessage::Control(grant));
+    let out = h.app_msg(app, ap::AppMessage::MicrophoneOpen { stream: 2 });
+    check!(
+        to_viewer(&out, v)
+            .iter()
+            .any(|m| matches!(m, vp::HostMessage::MicrophoneWanted { on: true, apps } if apps == &["org.example.App1"])),
+        "the driving viewer is asked: {out:?}"
+    );
+    let mut data = Vec::new();
+    pw_audio::Raw.encoder(48_000, 1).map_err(|e| e.to_string())?.encode(&[0.25; 480], &mut data).map_err(|e| e.to_string())?;
+    let packet = vp::MicrophonePacket { seq: 1, data: Bytes::from(data) };
+    let out = h.viewer_msg(v, vp::ViewerMessage::Microphone(packet.clone()));
+    check!(
+        to_app(&out, app)
+            .iter()
+            .any(|m| matches!(m, ap::HostMessage::MicrophoneData { stream: 2, samples, .. } if samples.len() == 480 * 4)),
+        "the app hears it: {out:?}"
+    );
+    // Another viewer drives: it's asked, the first stops and isn't heard.
+    let (v2, out) = h.attach(2);
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::MicrophoneWanted { on: false, .. })), "the first stops");
+    check!(to_viewer(&out, v2).iter().any(|m| matches!(m, vp::HostMessage::MicrophoneWanted { on: true, .. })), "the driver is asked");
+    let out = h.microphone_datagram(v, vp::MicrophonePacket { seq: 2, ..packet.clone() });
+    check!(to_app(&out, app).is_empty(), "a viewer not asked was heard: {out:?}");
+    let out = h.microphone_datagram(v2, packet);
+    check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::MicrophoneData { .. })), "the driver heard: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::MicrophoneClose { stream: 2 });
+    check!(to_viewer(&out, v2).iter().any(|m| matches!(m, vp::HostMessage::MicrophoneWanted { on: false, .. })), "stopped: {out:?}");
     Ok(())
 }
 

@@ -277,6 +277,13 @@ pub enum Effect {
     },
     /// A packet to play.
     AudioPacket(vp::AudioPacket),
+    /// Capture the microphone (draft 17) for these apps, or stop: send what
+    /// it hears with [`Viewer::microphone`], 10 ms Opus packets at 48 kHz
+    /// mono. While on, show that it's in use, and by whom (decision 8).
+    Microphone {
+        on: bool,
+        apps: Vec<String>,
+    },
     /// A window's menu bar, text field, scroll areas, constraint or shortcut
     /// inhibit changed (read them from [`RemoteWindow`]).
     WindowChanged(WindowId),
@@ -361,6 +368,9 @@ pub enum ViewerError {
 /// Something the user did, for the shell to pass on (sent by a platform adapter).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
+    /// 10 ms the microphone heard (Opus, 48 kHz mono), from the [`Speaker`]
+    /// while it captures.
+    Microphone(bytes::Bytes),
     Input {
         window: WindowId,
         event: InputEvent,
@@ -491,6 +501,12 @@ pub trait Speaker {
     fn listening(&mut self, listening: bool);
     /// A packet arrived (stamp its arrival on the clock the device plays by).
     fn packet(&mut self, packet: vp::AudioPacket);
+    /// Capture the microphone (draft 17) for `apps`, or stop: each 10 ms as
+    /// an Opus packet (48 kHz mono) through [`UiEvent::Microphone`]. While
+    /// on, show that it's in use, and by whom. A device without one ignores it.
+    fn microphone(&mut self, on: bool, apps: &[String]) {
+        let _ = (on, apps);
+    }
 }
 
 /// No speaker (None) plays nothing: for a viewer whose output didn't open.
@@ -513,6 +529,12 @@ impl<S: Speaker> Speaker for Option<S> {
     fn packet(&mut self, packet: vp::AudioPacket) {
         if let Some(s) = self {
             s.packet(packet);
+        }
+    }
+
+    fn microphone(&mut self, on: bool, apps: &[String]) {
+        if let Some(s) = self {
+            s.microphone(on, apps);
         }
     }
 }
@@ -563,6 +585,10 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     screen_reader: bool,
     /// Whether this viewer asked to play audio even when not driving.
     audio_always: bool,
+    /// The host asked this viewer to capture the microphone, and the last
+    /// packet sent this capture.
+    capturing: bool,
+    mic_seq: u64,
     /// Bound: one per window: within `limits.windows` (removed with the window).
     /// Windows the platform can't show now (draft 13), and whether it can
     /// show none (the whole viewer hidden): told to the host again on reattaching.
@@ -686,6 +712,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             listening: false,
             screen_reader: false,
             audio_always: false,
+            capturing: false,
+            mic_seq: 0,
             hidden: Default::default(),
             all_hidden: false,
             credentials: (Vec::new(), String::new()),
@@ -794,8 +822,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         self.early.clear();
         self.streams.clear();
         (self.max_announced, self.listening, self.welcomed) = (0, false, false);
-        // A new connection's input is numbered from 1 again.
+        // A new connection's input is numbered from 1 again; its host asks
+        // for the microphone afresh if it wants it (the shell stops capturing).
         self.last_input = 0;
+        self.capturing = false;
     }
 
     pub fn window(&self, id: WindowId) -> Option<&RemoteWindow> {
@@ -925,6 +955,14 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.listening = listening;
                 out.push(Effect::AudioRouting { listening });
             }
+            HostMessage::MicrophoneWanted { on, apps } => {
+                // Each capture counts its packets from 1.
+                if on && !self.capturing {
+                    self.mic_seq = 0;
+                }
+                self.capturing = on;
+                out.push(Effect::Microphone { on, apps });
+            }
             HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, out),
             HostMessage::TextField { window, field, input_seq } => {
                 if let Some(w) = self.windows.get_mut(&window) {
@@ -1032,6 +1070,16 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// Whether this viewer plays audio now.
     pub fn listening(&self) -> bool {
         self.listening
+    }
+
+    /// 10 ms of the microphone (Opus, 48 kHz mono) while the host asks for it
+    /// ([`Effect::Microphone`]); `None` when it doesn't.
+    pub fn microphone(&mut self, data: bytes::Bytes) -> Option<ViewerMessage> {
+        if !self.capturing {
+            return None;
+        }
+        self.mic_seq += 1;
+        Some(ViewerMessage::Microphone(vp::MicrophonePacket { seq: self.mic_seq, data }))
     }
 
     /// Ask to play audio even when not driving (or stop asking).

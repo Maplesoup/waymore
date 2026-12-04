@@ -110,6 +110,18 @@ fn host(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str) -> SocketAddr
 /// As [`host`]; with `gpu`, reading apps' GPU buffers if it can (and says
 /// whether it does).
 fn host_with(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str, gpu: bool) -> (SocketAddr, bool) {
+    host_granting(runtime, dir, name, gpu, &[])
+}
+
+/// As [`host_with`], with capabilities granted to app ids.
+fn host_granting(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    name: &str,
+    gpu: bool,
+    grants: &[(&str, pw_proto::common::Capability)],
+) -> (SocketAddr, bool) {
+    let grants: Vec<(String, pw_proto::common::Capability)> = grants.iter().map(|(a, c)| (a.to_string(), *c)).collect();
     let (socket, cert) = (dir.join(format!("{name}.sock")), dir.join(format!("{name}.der")));
     runtime.block_on(async {
         let (sink, events) = pw_session_shell::channel();
@@ -122,7 +134,8 @@ fn host_with(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str, gpu: boo
         tokio::spawn(viewers.accept);
         let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
             .with_gpu_formats(formats)
-            .with_audio(pw_codec_opus::Opus);
+            .with_audio(pw_codec_opus::Opus)
+            .with_permissions(pw_session::Permissions::new(grants));
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         (viewers.local_addr, reads_gpu)
     })
@@ -860,4 +873,109 @@ fn grabbed(log: &Path) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// The tone's pitch and level in raw 16-bit mono at 48 kHz: the pitch from
+/// the median period between upward zero crossings, the level over the 10 ms
+/// blocks that aren't silent (a recording has silence either side).
+fn raw_pitch_and_level(path: &Path) -> (f32, f32, usize) {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let samples: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
+    let ups: Vec<usize> = samples.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
+    let mut periods: Vec<usize> = ups.windows(2).map(|w| w[1] - w[0]).collect();
+    periods.sort_unstable();
+    let pitch = periods.get(periods.len() / 2).map_or(0.0, |&p| 48_000.0 / p as f32);
+    let blocks: Vec<f32> =
+        samples.as_chunks::<480>().0.iter().map(|b| (b.iter().map(|s| s * s).sum::<f32>() / 480.0).sqrt()).filter(|&r| r > 0.01).collect();
+    let level = if blocks.is_empty() { 0.0 } else { blocks.iter().sum::<f32>() / blocks.len() as f32 };
+    (pitch, level, samples.len())
+}
+
+#[test]
+fn legacy_apps_record_the_driving_viewers_microphone() {
+    use pw_audio::{AudioCodec, AudioEncoder};
+    use pw_proto::common::Capability;
+
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    let have = |p: &str| Command::new(p).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !have("pipewire") || !have("pw-record") || !have("parecord") {
+        return println!("coexisting: PipeWire, pw-record or parecord isn't installed: skipped");
+    }
+    let dir = private_dir("pwi");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    // The recorders are apps of their own (no windows), named by their processes.
+    let grants = [("pw-record", Capability::Microphone), ("parecord", Capability::Microphone)];
+    let (addr, _) = host_granting(&runtime, &dir, "mic", false, &grants);
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("mic.sock")).args(["--wayland-socket", "mic-0", "--x11", "off", "--"]);
+    cmd.args(["pw-record", "--raw", "--format", "s16", "--rate", "48000", "--channels", "1"]).arg(dir.join("native.raw"));
+    cmd.env("RUST_LOG", "debug,smithay=warn").env("XDG_RUNTIME_DIR", &dir);
+    let _bridge = spawn(cmd, &dir.join("bridge-mic.log"));
+    let pulse = dir.join("mic-0-pulse");
+    let started = Instant::now();
+    while !pulse.exists() && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut parecord = Command::new("parecord");
+    parecord.args(["--raw", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=20"]);
+    parecord.env("PULSE_SERVER", format!("unix:{}", pulse.display())).env("XDG_RUNTIME_DIR", &dir);
+    let recorded = std::fs::File::create(dir.join("pulse.raw")).unwrap();
+    let parecord = Running(parecord.stdout(recorded).stderr(std::fs::File::create(dir.join("parecord.log")).unwrap()).spawn().unwrap());
+    // The viewer drives; once asked for both recorders, it sends 3 s of 440 Hz.
+    let outcome = runtime.block_on(async {
+        let mut host = pw_quic::client::connect(addr, &std::fs::read(dir.join("mic.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut viewer = Core::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("talking")).map_err(|e| e.to_string())?;
+        let mut encoder = pw_codec_opus::Opus.encoder(48_000, 1).map_err(|e| e.to_string())?;
+        let (mut asked, mut sent) = (Vec::new(), 0u32);
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let started = Instant::now();
+        while sent < 300 && started.elapsed() < GIVE_UP {
+            tokio::select! {
+                msg = host.incoming.recv() => {
+                    for effect in viewer.handle(msg.ok_or("the host went away")?).map_err(|e| e.to_string())? {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).map_err(|e| e.to_string())?,
+                            Effect::Microphone { apps, .. } => {
+                                println!("microphone: asked for {apps:?}");
+                                asked = apps;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ = tick.tick(), if asked.len() == 2 => {
+                    let pcm: Vec<f32> = (0..480).map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (sent * 480 + i) as f32 / 48_000.0).sin()).collect();
+                    let mut packet = Vec::new();
+                    encoder.encode(&pcm, &mut packet).map_err(|e| e.to_string())?;
+                    if let Some(m) = viewer.microphone(bytes::Bytes::from(packet)) {
+                        host.outgoing.send(m).map_err(|e| e.to_string())?;
+                    }
+                    sent += 1;
+                }
+            }
+        }
+        if asked.len() != 2 {
+            return Err(format!("the viewer wasn't asked for both recorders: {asked:?}"));
+        }
+        Ok(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    drop(parecord);
+    drop(_bridge);
+    let outcome = outcome.and_then(|()| {
+        for (file, what) in [("native.raw", "pw-record"), ("pulse.raw", "parecord")] {
+            let (pitch, level, n) = raw_pitch_and_level(&dir.join(file));
+            println!("microphone: {what} recorded {n} samples, {pitch:.0} Hz, level {level:.3}");
+            if (pitch - 440.0).abs() > 440.0 * 0.03 || level < 0.2 {
+                return Err(format!("{what} recorded {pitch:.0} Hz at level {level:.3} ({n} samples), not the viewer's 440 Hz"));
+            }
+        }
+        Ok(())
+    });
+    finish(outcome, &dir, &["bridge-mic.log", "parecord.log"]);
 }

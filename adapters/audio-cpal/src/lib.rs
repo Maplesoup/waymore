@@ -1,5 +1,7 @@
 //! The viewer SDK's [`Speaker`] on cpal: ALSA's default device, so PipeWire
-//! or PulseAudio through their ALSA plugins.
+//! or PulseAudio through their ALSA plugins. With
+//! [`CpalSpeaker::with_microphone`], it also captures the default input
+//! while the session asks (draft 17), never otherwise.
 //!
 //! A device thread owns the output stream; its callback renders the pure
 //! [`Playout`] (jitter buffers, concealment, slip, mixing) for the instant
@@ -37,7 +39,23 @@ pub struct CpalSpeaker<C: AudioCodec> {
     epoch: Instant,
     /// Dropping it stops the device thread.
     _stop: mpsc::Sender<()>,
+    mic: Option<Microphone<C::Encoder>>,
 }
+
+/// Captures the default input while the session asks: 10 ms frames at 48 kHz
+/// mono, encoded and handed to `sink`.
+struct Microphone<E> {
+    encoder: Arc<Mutex<E>>,
+    sink: Arc<dyn Fn(bytes::Bytes) + Send + Sync>,
+    /// Dropping it stops the capture thread (and closes the device).
+    running: Option<mpsc::Sender<()>>,
+}
+
+/// Microphone samples waiting to be encoded at most (1 s; Bound: past it the
+/// oldest are dropped).
+const MIC_QUEUE: usize = PLAY_RATE as usize;
+/// One frame: 10 ms at 48 kHz mono.
+const MIC_FRAME: usize = PLAY_RATE as usize / 100;
 
 impl<C> CpalSpeaker<C>
 where
@@ -70,7 +88,15 @@ where
             drop(stream);
         })?;
         ready.recv().map_err(|_| SpeakerError::Open("the audio thread stopped".into()))??;
-        Ok(Self { playout, epoch, _stop: stop })
+        Ok(Self { playout, epoch, _stop: stop, mic: None })
+    }
+
+    /// Also captures the microphone while the session asks for it, each
+    /// 10 ms encoded by `encoder` (48 kHz mono) and handed to `sink` (as
+    /// `UiEvent::Microphone` for the shell).
+    pub fn with_microphone(mut self, encoder: C::Encoder, sink: impl Fn(bytes::Bytes) + Send + Sync + 'static) -> Self {
+        self.mic = Some(Microphone { encoder: Arc::new(Mutex::new(encoder)), sink: Arc::new(sink), running: None });
+        self
     }
 
     pub fn stats(&self) -> PlayoutStats {
@@ -128,4 +154,87 @@ impl<C: AudioCodec + Send + 'static> Speaker for CpalSpeaker<C> {
         let arrival = self.epoch.elapsed().as_micros() as u64;
         self.playout.lock().unwrap().packet(p.stream, p.seq, p.pts_us, p.data, arrival);
     }
+
+    fn microphone(&mut self, on: bool, apps: &[String]) {
+        let Some(mic) = &mut self.mic else {
+            if on {
+                tracing::info!(?apps, "the session asks for the microphone; this viewer doesn't capture (--microphone)");
+            }
+            return;
+        };
+        match (on, mic.running.is_some()) {
+            (true, false) => match capture(mic.encoder.clone(), mic.sink.clone()) {
+                Ok(stop) => {
+                    tracing::warn!(?apps, "MICROPHONE ON: the session hears this device's microphone");
+                    mic.running = Some(stop);
+                }
+                Err(e) => tracing::warn!(error = %e, "can't open the microphone"),
+            },
+            (true, true) => tracing::warn!(?apps, "MICROPHONE ON: now for these apps"),
+            (false, true) => {
+                mic.running = None;
+                tracing::warn!("microphone off");
+            }
+            (false, false) => {}
+        }
+    }
+}
+
+/// Opens the default input on a thread of its own; frames go to `sink`
+/// until the returned sender is dropped.
+fn capture<E: pw_audio::AudioEncoder + 'static>(
+    encoder: Arc<Mutex<E>>,
+    sink: Arc<dyn Fn(bytes::Bytes) + Send + Sync>,
+) -> Result<mpsc::Sender<()>, SpeakerError> {
+    let (stop, stopped) = mpsc::channel::<()>();
+    let (ready_tx, ready) = mpsc::channel();
+    std::thread::Builder::new().name("audio-in".into()).spawn(move || {
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::<f32>::with_capacity(MIC_QUEUE)));
+        let stream = match input(queue.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+        let _ = ready_tx.send(Ok(()));
+        let (mut frame, mut packet) = (vec![0.0f32; MIC_FRAME], Vec::new());
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(5)) {
+            loop {
+                {
+                    let mut q = queue.lock().unwrap();
+                    if q.len() < MIC_FRAME {
+                        break;
+                    }
+                    for (slot, sample) in frame.iter_mut().zip(q.drain(..MIC_FRAME)) {
+                        *slot = sample;
+                    }
+                }
+                if encoder.lock().unwrap().encode(&frame, &mut packet).is_ok() {
+                    sink(bytes::Bytes::copy_from_slice(&packet));
+                }
+            }
+        }
+        drop(stream);
+    })?;
+    ready.recv().map_err(|_| SpeakerError::Open("the microphone thread stopped".into()))??;
+    Ok(stop)
+}
+
+/// The default input at 48 kHz, its first channel queued as mono.
+fn input(queue: Arc<Mutex<std::collections::VecDeque<f32>>>) -> Result<cpal::Stream, SpeakerError> {
+    let device = cpal::default_host().default_input_device().ok_or(SpeakerError::NoDevice)?;
+    let channels = device.default_input_config().map(|c| c.channels()).unwrap_or(1).max(1);
+    let config = cpal::StreamConfig { channels, sample_rate: PLAY_RATE, buffer_size: cpal::BufferSize::Default };
+    let heard = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+        let mut q = queue.lock().unwrap();
+        q.extend(data.iter().step_by(channels as usize));
+        let over = q.len().saturating_sub(MIC_QUEUE);
+        q.drain(..over);
+    };
+    let stream = device
+        .build_input_stream(config, heard, |e| tracing::warn!(error = %e, "audio input"), None)
+        .map_err(|e| SpeakerError::Open(e.to_string()))?;
+    stream.play().map_err(|e| SpeakerError::Open(e.to_string()))?;
+    Ok(stream)
 }

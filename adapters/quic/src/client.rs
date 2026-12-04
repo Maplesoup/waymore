@@ -143,11 +143,18 @@ async fn start<E: ErasureCoder + Send + 'static>(
 
     // Writes; holds the endpoint so it lives as long as the connection.
     let repeater = crate::Repeater::new(conn.clone());
+    let once = conn.clone();
     tokio::spawn(async move {
         let _endpoint = endpoint;
         let mut out = Vec::new();
         let mut datagrams = Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES);
         while let Some(msg) = out_rx.recv().await {
+            // The microphone goes as datagrams only: late audio is worse than lost.
+            if let vp::ViewerMessage::Microphone(packet) = msg {
+                let datagram = vp::ViewerDatagram::Microphone(packet);
+                let _ = once.send_datagram(datagram.encode_sized(|len, encode| datagrams.write(len, |b| encode(b))));
+                continue;
+            }
             if let vp::ViewerMessage::Input(input) = &msg {
                 // Input goes as datagrams too, repeated (the control stream
                 // carries it as well; the host applies it once).

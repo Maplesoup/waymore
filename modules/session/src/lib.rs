@@ -20,8 +20,11 @@
 //! apps' shared buffers and the audio codec are ports passed in at
 //! construction. The ports adapters implement are in [`ports`].
 
+mod microphone;
 pub mod ports;
 mod v0;
+
+pub use microphone::MIC_STREAMS_PER_APP;
 
 use std::collections::BTreeMap;
 
@@ -271,6 +274,8 @@ pub struct Limits {
     pub streams_per_app: usize,
     /// Audio streams open in the session.
     pub streams: usize,
+    /// Microphone streams open in the session (per app: MIC_STREAMS_PER_APP).
+    pub mic_streams: usize,
     /// Menus shown and not yet answered, per window.
     pub menus_per_window: usize,
     /// Live activation tokens per app.
@@ -316,6 +321,7 @@ impl Default for Limits {
             windows: WindowLimits::default(),
             streams_per_app: STREAMS_PER_APP,
             streams: 256,
+            mic_streams: 64,
             menus_per_window: 16,
             tokens_per_app: 16,
             clipboard: pw_clipboard::ClipboardLimits::default(),
@@ -406,6 +412,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     identity: Option<Identity>,
     /// The capability broker (decision 8).
     permissions: Permissions,
+    /// Apps' microphone streams and the viewer asked to capture (draft 17).
+    mic: microphone::Mic<A::Decoder>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -459,6 +467,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             gpu_formats: Vec::new(),
             identity: None,
             permissions: Permissions::default(),
+            mic: Default::default(),
         }
     }
 }
@@ -509,6 +518,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             gpu_formats: self.gpu_formats,
             identity: self.identity,
             permissions: self.permissions,
+            mic: Default::default(),
         }
     }
 }
@@ -557,6 +567,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             gpu_formats: self.gpu_formats,
             identity: self.identity,
             permissions: self.permissions,
+            mic: Default::default(),
         }
     }
 }
@@ -640,6 +651,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.driver_changed(v, out);
             }
         }
+        // Whoever drives now, and whichever streams are open: who captures.
+        self.microphone_route(out);
         let next = self.next_refresh();
         if let Some(at) = next
             && next != self.wake
@@ -786,6 +799,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 .map_err(|e| e.to_string()),
             ap::AppMessage::AudioOpen(open) => self.audio_open(app, open, out),
             ap::AppMessage::AudioData { stream, pts_us, samples } => self.audio_data(app, stream, pts_us, &samples, out),
+            ap::AppMessage::MicrophoneOpen { stream } => self.microphone_open(app, stream, out),
+            ap::AppMessage::MicrophoneClose { stream } => {
+                self.microphone_close(app, stream);
+                Ok(())
+            }
             ap::AppMessage::AudioClose { stream } => match self.streams.iter().find(|(_, s)| s.app == app && s.local == stream) {
                 Some((&id, _)) => {
                     self.streams.remove(&id);
@@ -921,6 +939,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.apply_size(window, width, height, out);
                 }
             }
+            vp::ViewerMessage::Microphone(packet) => self.microphone_packet(viewer, packet, out),
             vp::ViewerMessage::DeviceAppearance { dark } => {
                 state.dark = Some(dark);
                 self.follow_device(viewer, out);
@@ -1287,6 +1306,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if self.apps.remove(&app).is_none() {
             return;
         }
+        self.microphone_app_gone(app);
         let gone: Vec<_> = self.streams.iter().filter(|(_, s)| s.app == app).map(|(&id, _)| id).collect();
         for id in gone {
             self.streams.remove(&id);

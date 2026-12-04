@@ -620,6 +620,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         for (&app, _) in self.apps.iter().filter(|(_, a)| a.greeted && a.app_id == p.app_id) {
                             out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: p.granted }));
                         }
+                        if !p.granted && capability == pw_proto::common::Capability::Microphone {
+                            self.microphone_revoked(&p.app_id, out);
+                        }
                         R::Ok(true)
                     }
                 }

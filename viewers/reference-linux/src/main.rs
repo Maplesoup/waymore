@@ -33,6 +33,10 @@ struct Args {
     /// or never (decision 20).
     #[arg(long, value_enum, default_value_t = Audio::Driving)]
     audio: Audio,
+    /// Let the session hear this device's microphone while you drive it and
+    /// an app granted the microphone listens (draft 17). Off unless given.
+    #[arg(long)]
+    microphone: bool,
     /// Pair this device with a code from `hostctl pair` on a device that
     /// controls the session (needed once, from another machine).
     #[arg(long)]
@@ -90,6 +94,17 @@ fn main() -> anyhow::Result<()> {
     let speaker = match args.audio {
         Audio::Off => None,
         _ => pw_audio_cpal::CpalSpeaker::open(pw_codec_opus::Opus).inspect_err(|e| tracing::warn!(error = %e, "no audio")).ok(),
+    };
+    // The microphone, only if asked for: its packets go through the UI channel.
+    let speaker = match (speaker, args.microphone) {
+        (Some(s), true) => {
+            use pw_audio::AudioCodec;
+            let mic = ui_tx.clone();
+            Some(s.with_microphone(pw_codec_opus::Opus.encoder(pw_audio::PLAY_RATE, 1)?, move |packet| {
+                let _ = mic.send(pw_viewer_sdk::UiEvent::Microphone(packet));
+            }))
+        }
+        (speaker, _) => speaker,
     };
     let appearance = ui_tx.clone();
     // Desktop mode: the native window's events pass through the canvas's

@@ -56,6 +56,8 @@ where
                     Err(ShellError::Disconnected) => {
                         tracing::warn!("the connection to the host dropped; reconnecting");
                         viewer.reattaching();
+                        // The next host asks for the microphone again if it wants it.
+                        speaker.microphone(false, &[]);
                         continue;
                     }
                     other => return other,
@@ -121,6 +123,10 @@ where
                         Effect::AudioEnded(stream) => speaker.stream_ended(stream),
                         Effect::AudioRouting { listening } => speaker.listening(listening),
                         Effect::AudioPacket(packet) => speaker.packet(packet),
+                        Effect::Microphone { on, apps } => {
+                            tracing::info!(on, ?apps, "the session asks for the microphone");
+                            speaker.microphone(on, &apps);
+                        }
                         Effect::WindowChanged(id) => if let Some(w) = viewer.window(id) { presenter.window_changed(w) },
                         Effect::ShowMenu { window, menu, items, anchor } => match viewer.window(window) {
                             Some(w) => presenter.show_menu(w, menu, &items, anchor),
@@ -160,7 +166,14 @@ where
             }
             event = ui.recv() => {
                 let Some(event) = event else { return Ok(()) };
+                if let UiEvent::Microphone(data) = event {
+                    if let Some(msg) = viewer.microphone(data) {
+                        send(msg)?;
+                    }
+                    continue;
+                }
                 send(match event {
+                    UiEvent::Microphone(_) => unreachable!("handled above"),
                     UiEvent::Input { window, event } => {
                         // Predictive echo shows at once: redraw if it changed.
                         let predicted = |v: &Viewer<D, V>| v.window(window).map(|w| (w.text_prediction.clone(), w.scroll_prediction));

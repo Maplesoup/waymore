@@ -48,6 +48,8 @@ message ViewerMessage {
     A11yGeometry a11y_geometry = 21;
     WindowShown window_shown = 22;
     DeviceAppearance device_appearance = 23;
+    // Sent as a datagram (draft 17); on the stream it's accepted the same.
+    MicrophonePacket microphone = 24;
   }
 }
 
@@ -314,7 +316,17 @@ message Screenshot {
 message ViewerDatagram {
   oneof datagram {
     Input input = 1;
+    MicrophonePacket microphone = 2;
   }
+}
+
+// 10 ms of this viewer's microphone (draft 17), while the host asks for it
+// (MicrophoneWanted): Opus, 48 kHz mono. `seq` counts packets from 1 per
+// capture; gaps are losses, which the host conceals. Packets from a viewer
+// the host hasn't asked are dropped.
+message MicrophonePacket {
+  uint64 seq = 1;
+  bytes data = 2;
 }
 
 // By default only the viewer the user is driving (the last to send input)
@@ -422,6 +434,7 @@ message HostMessage {
     WindowAppId window_app_id = 27;
     WindowCursor window_cursor = 28;
     WindowPositioner window_positioner = 29;
+    MicrophoneWanted microphone_wanted = 30;
   }
 }
 
@@ -688,6 +701,16 @@ message WindowCursor {
 message WindowPositioner {
   uint64 window = 1;
   common.v0.Positioner positioner = 2;
+}
+
+// Whether this viewer should capture its microphone (draft 17): only the
+// driving viewer is asked, while an app has a microphone stream open. `apps`
+// names them (app ids), for the indicator a viewer must show while it
+// captures (decision 8). Asked again with `on` false when that ends or the
+// user drives another viewer.
+message MicrophoneWanted {
+  bool on = 1;
+  repeated string apps = 2;
 }
 
 message WindowRemoved {

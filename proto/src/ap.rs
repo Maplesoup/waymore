@@ -59,6 +59,13 @@ pub enum AppMessage {
     AudioClose {
         stream: AudioStream,
     },
+    /// Opens a microphone stream (draft 12; needs the microphone capability).
+    MicrophoneOpen {
+        stream: u32,
+    },
+    MicrophoneClose {
+        stream: u32,
+    },
     /// The window's menu bar as data (empty: none).
     SetMenuBar {
         window: LocalWindow,
@@ -343,6 +350,18 @@ pub enum HostMessage {
         window: LocalWindow,
         nodes: Vec<u64>,
     },
+    /// The next 10 ms of a microphone stream: 480 f32 LE mono samples at
+    /// 48 kHz, received at `pts_us` on the host's clock (draft 12).
+    MicrophoneData {
+        stream: u32,
+        pts_us: u64,
+        samples: Bytes,
+    },
+    /// The stream is closed (not granted, revoked, the limit).
+    MicrophoneEnded {
+        stream: u32,
+        reason: String,
+    },
 }
 
 /// The longest announcement, in bytes.
@@ -436,6 +455,8 @@ impl Message for AppMessage {
             }
             Msg::AudioData(d) => AppMessage::AudioData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
             Msg::AudioClose(c) => AppMessage::AudioClose { stream: c.stream },
+            Msg::MicrophoneOpen(m) => AppMessage::MicrophoneOpen { stream: m.stream },
+            Msg::MicrophoneClose(m) => AppMessage::MicrophoneClose { stream: m.stream },
             Msg::SetMenuBar(m) => {
                 let menu = m.menu.unwrap_or_default();
                 records::menu(&menu)?;
@@ -575,6 +596,8 @@ impl AppMessage {
                 Msg::AudioData(w::AudioData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
             }
             AppMessage::AudioClose { stream } => Msg::AudioClose(w::AudioClose { stream: *stream }),
+            AppMessage::MicrophoneOpen { stream } => Msg::MicrophoneOpen(w::MicrophoneOpen { stream: *stream }),
+            AppMessage::MicrophoneClose { stream } => Msg::MicrophoneClose(w::MicrophoneClose { stream: *stream }),
             AppMessage::SetMenuBar { window, menu } => Msg::SetMenuBar(w::SetMenuBar { window: *window, menu: Some(menu.clone()) }),
             AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => Msg::ShowMenu(w::ShowMenu {
                 window: *window,
@@ -676,6 +699,10 @@ impl Message for HostMessage {
                 }
                 HostMessage::A11yGeometryRequest { window: g.window, nodes: g.nodes }
             }
+            Msg::MicrophoneData(d) => HostMessage::MicrophoneData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
+            Msg::MicrophoneEnded(e) => {
+                HostMessage::MicrophoneEnded { stream: e.stream, reason: records::name(e.reason, "microphone end reason")? }
+            }
         })
     }
 
@@ -747,6 +774,12 @@ impl HostMessage {
             }
             HostMessage::A11yGeometryRequest { window, nodes } => {
                 Msg::A11yGeometry(w::A11yGeometryRequest { window: *window, nodes: nodes.clone() })
+            }
+            HostMessage::MicrophoneData { stream, pts_us, samples } => {
+                Msg::MicrophoneData(w::MicrophoneData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
+            }
+            HostMessage::MicrophoneEnded { stream, reason } => {
+                Msg::MicrophoneEnded(w::MicrophoneEnded { stream: *stream, reason: reason.clone() })
             }
         };
         w::HostMessage { msg: Some(msg) }
@@ -869,6 +902,8 @@ mod tests {
             AppMessage::AudioOpen(AudioOpen { stream: 1, window: 1, rate: 48000, channels: 2, name: "Music".into() }),
             AppMessage::AudioData { stream: 1, pts_us: 5, samples: Bytes::from_static(&[0; 8]) },
             AppMessage::AudioClose { stream: 1 },
+            AppMessage::MicrophoneOpen { stream: 2 },
+            AppMessage::MicrophoneClose { stream: 2 },
         ];
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
@@ -877,7 +912,9 @@ mod tests {
             version: crate::VERSION,
             gpu_formats: vec![GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 0x0200_0000_0000_0001] }],
         };
-        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }, welcome] {
+        let data = HostMessage::MicrophoneData { stream: 2, pts_us: 9, samples: Bytes::from_static(&[0; 8]) };
+        let ended = HostMessage::MicrophoneEnded { stream: 2, reason: "not granted".into() };
+        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }, welcome, data, ended] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
     }

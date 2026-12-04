@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
 pw-audio.workspace = true
 pw-proto.workspace = true
 pw-viewer-sdk.workspace = true

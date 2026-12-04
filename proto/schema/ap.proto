@@ -10,6 +10,7 @@
 // - names and identifiers (app id, MIME types, stream names, fonts): 256
 //   bytes; window titles: 4096 bytes; MIME types per clipboard offer: 64;
 // - windows open at once: 256 per app; audio streams open: 64 per app;
+//   microphone streams open: 4 per app;
 // - buffer sizes: 1 to 16384 pixels a side; cursor pictures: 1 to 256;
 // - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
 //   64 MiB for all of an app's trees together (a session may also hold
@@ -56,6 +57,8 @@ message AppMessage {
     SetAppId set_app_id = 27;
     SetCursor set_cursor = 28;
     SetPositioner set_positioner = 29;
+    MicrophoneOpen microphone_open = 30;
+    MicrophoneClose microphone_close = 31;
   }
 }
 
@@ -202,6 +205,23 @@ message AudioData {
 }
 
 message AudioClose {
+  uint32 stream = 1;
+}
+
+// --- Microphone (decision 20; capability MICROPHONE) ---
+
+// Opens a microphone stream (numbered by the app): what the driving
+// viewer's microphone hears, 48 kHz mono, as MicrophoneData. Needs the
+// microphone capability granted to the app's id (RequestCapability first);
+// without it the host answers MicrophoneEnded at once. While any app has
+// one open, the driving viewer is asked to capture (and shows that the
+// microphone is in use); with no viewer, or none that captures, the stream
+// stays open and silent.
+message MicrophoneOpen {
+  uint32 stream = 1;
+}
+
+message MicrophoneClose {
   uint32 stream = 1;
 }
 
@@ -403,7 +423,25 @@ message HostMessage {
     ActivationToken activation_token = 19;
     CapabilityResult capability_result = 20;
     A11yGeometryRequest a11y_geometry = 21;
+    MicrophoneData microphone_data = 22;
+    MicrophoneEnded microphone_ended = 23;
   }
+}
+
+// The next 10 ms of a microphone stream: 480 samples, 32-bit float PCM,
+// little-endian, mono at 48 kHz. `pts_us`: when the host received it, on its
+// monotonic clock in microseconds (AudioData's clock). Lost packets come as
+// concealment; a stream with nothing to hear gets nothing.
+message MicrophoneData {
+  uint32 stream = 1;
+  uint64 pts_us = 2;
+  bytes samples = 3;
+}
+
+// The stream is closed: not granted, the capability revoked, or the limit.
+message MicrophoneEnded {
+  uint32 stream = 1;
+  string reason = 2;
 }
 
 // The session's theme (decision 12): sent after Welcome and on every change.

@@ -143,6 +143,19 @@ pub enum Event {
         window: Window,
         nodes: Vec<u64>,
     },
+    /// The next 10 ms of a microphone stream ([`Connection::open_microphone`]):
+    /// 480 samples, f32 little-endian, mono at 48 kHz ([`mic_samples`] reads
+    /// them), received at `pts_us` on the host's clock ([`now_us`]).
+    Microphone {
+        stream: MicStream,
+        pts_us: u64,
+        samples: bytes::Bytes,
+    },
+    /// A microphone stream ended: not granted, revoked, or the limit.
+    MicrophoneEnded {
+        stream: MicStream,
+        reason: String,
+    },
     /// The session's theme: after connecting, and on every change.
     Theme(Box<Theme>),
     /// The session's accessibility settings: after connecting, and on change.
@@ -230,6 +243,7 @@ pub struct Connection {
     last_window: Window,
     last_buffer: BufferId,
     last_stream: AudioStream,
+    last_mic: MicStream,
     /// Audio streams' channel counts, by stream.
     streams: Vec<(AudioStream, u32)>,
     /// The next commit's presentation time.
@@ -279,6 +293,7 @@ impl Connection {
                 last_window: 0,
                 last_buffer: 0,
                 last_stream: 0,
+                last_mic: 0,
                 streams: Vec::new(),
                 next_pts: 0,
                 out: Vec::new(),
@@ -388,6 +403,21 @@ impl Connection {
 
     pub fn request_capability(&mut self, capability: Capability, reason: &str) -> Result<(), Error> {
         self.send(&AppMessage::RequestCapability { capability, reason: reason.to_string() })
+    }
+
+    /// Opens a microphone stream: what the driving viewer's microphone hears
+    /// arrives as [`Event::Microphone`]. Needs [`Capability::Microphone`]
+    /// granted (ask with [`Connection::request_capability`]); without it the
+    /// host answers [`Event::MicrophoneEnded`]. At most 4 at once.
+    pub fn open_microphone(&mut self) -> Result<MicStream, Error> {
+        self.last_mic += 1;
+        let stream = self.last_mic;
+        self.send(&AppMessage::MicrophoneOpen { stream })?;
+        Ok(stream)
+    }
+
+    pub fn close_microphone(&mut self, stream: MicStream) -> Result<(), Error> {
+        self.send(&AppMessage::MicrophoneClose { stream })
     }
 
     /// Has screen readers say `text` now (UIA notifications and their
@@ -660,6 +690,14 @@ impl Drop for Connection {
     }
 }
 
+/// A microphone stream, numbered by this connection.
+pub type MicStream = u32;
+
+/// An [`Event::Microphone`]'s samples as floats.
+pub fn mic_samples(samples: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    samples.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))
+}
+
 /// Now on the host's monotonic clock, in microseconds: the clock audio and
 /// presentation times use.
 pub fn now_us() -> u64 {
@@ -720,6 +758,8 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::ActivationToken { request, token } => Event::ActivationToken { request, token },
                 ap::HostMessage::CapabilityResult { capability, granted } => Event::CapabilityResult { capability, granted },
                 ap::HostMessage::A11yGeometryRequest { window, nodes } => Event::A11yGeometryRequest { window, nodes },
+                ap::HostMessage::MicrophoneData { stream, pts_us, samples } => Event::Microphone { stream, pts_us, samples },
+                ap::HostMessage::MicrophoneEnded { stream, reason } => Event::MicrophoneEnded { stream, reason },
             };
             on_event(event);
         }

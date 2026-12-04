@@ -18,6 +18,7 @@ pw-codec-opus.workspace = true
 pw-quic.workspace = true
 pw-fec-rs.workspace = true
 pw-codec-ffmpeg.workspace = true
+pw-audio.workspace = true
 pw-audio-cpal.workspace = true
 pw-viewer-sdk.workspace = true
 pw-viewer-shell.workspace = true

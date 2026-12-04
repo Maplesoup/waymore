@@ -453,6 +453,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: a stable host key (2026-12-04).** The host keeps its key across restarts (in its state directory), so devices that trust it keep trusting it. Devices on other machines trust it by fingerprint, shown by `hostctl pair` with the command to run there, and remembered by address. Checked end to end with the real host restarted: same certificate, the paired device welcomed again, a wrong fingerprint refused. Connection attempts are limited per address too (a bucket of 20, one more a second; not loopback). Details in `docs/design/session-semantics.md`.
 
+**Progress: the microphone (2026-12-04, AP/VP draft 17).** Apps granted the microphone open streams; while any is open, the driving viewer is asked to capture (and told which apps listen, for its indicator), sends 10 ms Opus datagrams, and every open stream hears them decoded once. Revoking the grant ends the streams; view-only devices are never asked. The reference viewer captures only with `--microphone`. Legacy apps record from a source in the bridge's PipeWire fed by the session. Checked by session tests, a conformance case, a libap app over QUIC and Opus, and `pw-record` and `parecord` through the bridge, each hearing the viewer's 440 Hz. Left: a drawn indicator and the grant prompt, the C ABIs, echo cancellation. Details in `docs/design/audio.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

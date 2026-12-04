@@ -1563,3 +1563,120 @@ mod desktops {
         assert_eq!(authority(&out, DESK), None, "no change, no broadcast");
     }
 }
+
+mod microphone {
+    use super::*;
+    use pw_audio::{AudioCodec, AudioEncoder};
+    use pw_proto::common::Capability;
+
+    const OTHER: ViewerId = ViewerId(2);
+
+    /// A session whose app ("test") is granted the microphone (or not), a
+    /// window open, and a viewer attached.
+    fn session(granted: bool) -> Session<Uncompressed, NoSharedMemory, pw_audio::Raw> {
+        let grants = if granted { vec![("test".to_string(), Capability::Microphone)] } else { Vec::new() };
+        let mut s = audio_session().with_permissions(Permissions::new(grants));
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        s
+    }
+
+    fn wanted(effects: &[Effect]) -> Vec<(ViewerId, bool, Vec<String>)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ToViewer(v, V::MicrophoneWanted { on, apps }) => Some((*v, *on, apps.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn heard(effects: &[Effect]) -> Vec<(u32, Vec<f32>)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ToApp(APP, ap::HostMessage::MicrophoneData { stream, samples, .. }) => {
+                    Some((*stream, samples.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 10 ms of `value` from a viewer's microphone (Raw stands in for Opus).
+    fn packet(seq: u64, value: f32) -> ViewerMessage {
+        let mut data = Vec::new();
+        pw_audio::Raw.encoder(48_000, 1).unwrap().encode(&[value; 480], &mut data).unwrap();
+        ViewerMessage::Microphone(vp::MicrophonePacket { seq, data: Bytes::from(data) })
+    }
+
+    #[test]
+    fn an_app_without_the_grant_is_refused_and_no_viewer_is_asked() {
+        let mut s = session(false);
+        let out = s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream: 1 }));
+        assert!(matches!(&out[..], [Effect::ToApp(APP, ap::HostMessage::MicrophoneEnded { stream: 1, .. })]), "{out:?}");
+        assert!(heard(&s.handle(Event::FromViewer(VIEWER, packet(1, 0.5)))).is_empty());
+    }
+
+    #[test]
+    fn the_driving_viewer_is_asked_and_heard_by_every_open_stream() {
+        let mut s = session(true);
+        let out = s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream: 1 }));
+        assert_eq!(wanted(&out), [(VIEWER, true, vec!["test".to_string()])]);
+        assert!(s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream: 2 })).is_empty(), "already asked, same apps");
+        let got = heard(&s.handle(Event::FromViewer(VIEWER, packet(1, 0.5))));
+        assert_eq!(got.iter().map(|(stream, _)| *stream).collect::<Vec<_>>(), [1, 2]);
+        assert!(got.iter().all(|(_, samples)| samples.len() == 480 && samples.iter().all(|x| (x - 0.5).abs() < 1e-3)));
+        // A repeat is dropped; two lost packets are concealed.
+        assert!(heard(&s.handle(Event::FromViewer(VIEWER, packet(1, 0.5)))).is_empty());
+        assert_eq!(heard(&s.handle(Event::FromViewer(VIEWER, packet(4, 0.5)))).len(), 2 * 3);
+        // One stream closes; with the last, the viewer is told to stop.
+        s.handle(Event::FromApp(APP, AppMessage::MicrophoneClose { stream: 1 }));
+        assert_eq!(heard(&s.handle(Event::FromViewer(VIEWER, packet(5, 0.5)))).len(), 1);
+        let out = s.handle(Event::FromApp(APP, AppMessage::MicrophoneClose { stream: 2 }));
+        assert_eq!(wanted(&out), [(VIEWER, false, vec![])]);
+    }
+
+    #[test]
+    fn the_ask_follows_the_driver_and_others_arent_heard() {
+        let mut s = session(true);
+        s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream: 1 }));
+        // Another viewer attaches: it drives now, so it's asked instead.
+        let out = attach(&mut s, OTHER);
+        assert_eq!(wanted(&out), [(VIEWER, false, vec![]), (OTHER, true, vec!["test".to_string()])]);
+        assert!(heard(&s.handle(Event::FromViewer(VIEWER, packet(1, 0.5)))).is_empty(), "the old driver isn't heard");
+        assert_eq!(heard(&s.handle(Event::FromViewer(OTHER, packet(1, 0.25)))).len(), 1);
+        // It leaves: the first is asked again, from its own packet 1.
+        let out = s.handle(Event::ViewerGone(OTHER));
+        assert_eq!(wanted(&out), [(VIEWER, true, vec!["test".to_string()])]);
+        assert_eq!(heard(&s.handle(Event::FromViewer(VIEWER, packet(1, 0.5)))).len(), 1);
+    }
+
+    #[test]
+    fn revoking_the_grant_ends_the_streams_and_the_ask() {
+        let mut s = session(true);
+        s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream: 1 }));
+        let revoke = vp::ControlRequest {
+            id: 1,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "test".into(),
+                capability: Capability::Microphone as i32,
+                granted: false,
+            })),
+        };
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(revoke)));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(APP, ap::HostMessage::MicrophoneEnded { stream: 1, .. }))), "{out:?}");
+        assert_eq!(wanted(&out), [(VIEWER, false, vec![])]);
+    }
+
+    #[test]
+    fn streams_are_bounded_per_app_and_go_with_their_app() {
+        let mut s = session(true);
+        for stream in 0..MIC_STREAMS_PER_APP as u32 {
+            s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream }));
+        }
+        let out = s.handle(Event::FromApp(APP, AppMessage::MicrophoneOpen { stream: 99 }));
+        assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "one past the floor is a protocol error");
+        assert_eq!(wanted(&out), [(VIEWER, false, vec![])], "the app went, and its streams");
+    }
+}

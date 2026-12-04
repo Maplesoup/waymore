@@ -63,18 +63,38 @@ Checked (`testkit/tests/coexisting.rs`, `legacy_apps_sound_reaches_the_session_a
 
 Not yet:
 - **Latency through the bridge** isn't measured. The graph runs 10 ms quanta, and apps add their own buffering (`paplay` asks PulseAudio for 2 s).
-- **Microphones.** The daemon has no sources; capture waits for its capability.
 - **Sound before a window.** A stream opened before its app's first window counts as a sound-only app, and stays one.
 - **Untested:** ALSA apps through pipewire-alsa (which should follow `PIPEWIRE_REMOTE`), and JACK apps.
 - **Apps started outside the bridge and hostrun** keep the desktop's audio.
 
+## The microphone (draft 17, 2026-12-04)
+
+Decision 20: microphone input is a capability. It follows the driving viewer, as audio does.
+
+- **Apps** open microphone streams (AP's `MicrophoneOpen`; libap's `open_microphone`) once their app id has been granted the microphone (`hostctl grant APP_ID microphone`, or a request a controlling device approves). Without the grant, the host answers `MicrophoneEnded` at once. Revoking the grant ends running streams.
+- **The driving viewer is asked.** While any stream is open, the host sends the driving viewer `MicrophoneWanted` with the apps listening, and takes it back when the last stream closes or the user drives another viewer. View-only devices are never asked.
+- **The viewer sends** 10 ms Opus packets (48 kHz mono) as QUIC datagrams, numbered from 1 per capture; late audio is worse than lost. The session hears only the viewer it asked. It decodes each packet once, conceals up to 5 lost in a row, and sends every open stream the same 480 mono f32 samples, stamped with when it received them (`MicrophoneData`).
+- **The reference viewer** captures only with `--microphone`, and only while asked. It logs `MICROPHONE ON` with the apps while it captures; that log line is the in-use indicator for now. The capture is cpal's default input, its first channel at 48 kHz.
+- **Legacy apps** record from the bridge's PipeWire. A source there, "The session's microphone", plays what the session hears (at most 200 ms queued, silence when there's nothing). The bridge links it to each recording stream, native or PulseAudio, and opens a microphone stream on the recording app's connection (by process, as for its sound). The host refuses that unless the app id has the grant; the bridge then logs how to grant it.
+
+Checked:
+- **Session tests:** refused without the grant; the driving viewer asked and heard by every open stream; repeats dropped and losses concealed; the ask follows the driver; revoking ends the streams; the per-app bound.
+- **Conformance case**, covering every new message, including the microphone datagram.
+- **End to end through QUIC and Opus** (`testkit/tests/stack.rs`): a viewer core, once asked, sends 440 Hz; a libap app granted the microphone hears 440 Hz at the level sent.
+- **Legacy recorders** (`testkit/tests/coexisting.rs`): `pw-record` launched by the bridge and a separate `parecord`, both granted, record the viewer's 440 Hz at the level sent. The viewer was asked for both apps.
+
+Not yet:
+- **An indicator drawn by the viewer** (beyond its log) and a prompt for the grant.
+- **The C ABIs:** libap's and the viewer SDK's C functions don't have the microphone.
+- **Echo cancellation** in the viewer SDK.
+- **Real capture** isn't run in tests: the end-to-end tests stand in for the device, so the user's microphone is never opened.
+
 ## Still to do
 
 - **Pictures held until their timestamp:** the viewer maps `pts` with the stream's offset, for sync under ±10 ms.
-- **The audio bridge's latency**, its microphone path, and ALSA and JACK apps (see above).
+- **The audio bridge's latency**, and ALSA and JACK apps (see above).
 - **Audio across reattach:** streams resume when a viewer reattaches, but nothing is remembered between connections.
 - **Audio follows the active viewer:** it does in the session, but 0-RTT reattach isn't ported yet.
-- **Microphone capture** behind its capability.
 - **Screen-reader speech** as an audio stream tagged assistive (decision 19).
 - **Later work:** Opus in-band FEC or redundancy under loss, after BBR; PCM for viewers on the host's machine.
 - **A listening test** for clicks on re-timing.

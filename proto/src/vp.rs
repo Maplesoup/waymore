@@ -99,6 +99,8 @@ pub enum ViewerMessage {
     DeviceAppearance {
         dark: bool,
     },
+    /// 10 ms of this viewer's microphone (draft 17; sent as a datagram).
+    Microphone(MicrophonePacket),
     Control(ControlRequest),
     /// Per-character geometry wanted for these text runs (the geometry tier).
     A11yGeometry {
@@ -229,7 +231,22 @@ pub enum HostMessage {
         window: WindowId,
         positioner: Positioner,
     },
+    /// Capture the microphone, for these apps (draft 17), or stop.
+    MicrophoneWanted {
+        on: bool,
+        apps: Vec<String>,
+    },
 }
+
+/// 10 ms of a viewer's microphone: Opus, 48 kHz mono (draft 17).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MicrophonePacket {
+    pub seq: u64,
+    pub data: Bytes,
+}
+
+/// Apps named in one MicrophoneWanted, at most.
+pub const MAX_MICROPHONE_APPS: usize = 64;
 
 /// A window announced to a viewer (see `schema/vp.proto`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -303,6 +320,8 @@ pub enum AudioCodec {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewerDatagram {
     Input(Input),
+    /// The microphone, while the host asks for it (draft 17).
+    Microphone(MicrophonePacket),
 }
 
 impl Message for ViewerDatagram {
@@ -317,6 +336,7 @@ impl Message for ViewerDatagram {
                 }
                 ViewerDatagram::Input(Input { seq: i.seq, window: i.window, event: InputEvent::from_wire(i.event)? })
             }
+            Datagram::Microphone(m) => ViewerDatagram::Microphone(MicrophonePacket { seq: m.seq, data: m.data }),
         })
     }
 
@@ -343,6 +363,7 @@ impl ViewerDatagram {
         use w::viewer_datagram::Datagram;
         let datagram = match self {
             ViewerDatagram::Input(i) => Datagram::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
+            ViewerDatagram::Microphone(m) => Datagram::Microphone(w::MicrophonePacket { seq: m.seq, data: m.data.clone() }),
         };
         w::ViewerDatagram { datagram: Some(datagram) }
     }
@@ -635,6 +656,7 @@ impl Message for ViewerMessage {
             Msg::ClaimLayout(_) => ViewerMessage::ClaimLayout,
             Msg::WindowShown(w) => ViewerMessage::WindowShown { window: w.window, shown: w.shown },
             Msg::DeviceAppearance(a) => ViewerMessage::DeviceAppearance { dark: a.dark },
+            Msg::Microphone(m) => ViewerMessage::Microphone(MicrophonePacket { seq: m.seq, data: m.data }),
             Msg::Control(c) => {
                 records::control(&c)?;
                 ViewerMessage::Control(c)
@@ -717,6 +739,7 @@ impl ViewerMessage {
             ViewerMessage::ClaimLayout => Msg::ClaimLayout(w::ClaimLayout {}),
             ViewerMessage::WindowShown { window, shown } => Msg::WindowShown(w::WindowShown { window: *window, shown: *shown }),
             ViewerMessage::DeviceAppearance { dark } => Msg::DeviceAppearance(w::DeviceAppearance { dark: *dark }),
+            ViewerMessage::Microphone(m) => Msg::Microphone(w::MicrophonePacket { seq: m.seq, data: m.data.clone() }),
             ViewerMessage::Control(c) => Msg::Control(c.clone()),
             ViewerMessage::A11yGeometry { window, nodes } => Msg::A11yGeometry(w::A11yGeometry { window: *window, nodes: nodes.clone() }),
         };
@@ -838,6 +861,13 @@ impl Message for HostMessage {
                 records::positioner(&positioner)?;
                 HostMessage::WindowPositioner { window: p.window, positioner }
             }
+            Msg::MicrophoneWanted(m) => {
+                if m.apps.len() > MAX_MICROPHONE_APPS {
+                    return Err(DecodeError::Invalid("too many apps using the microphone"));
+                }
+                let apps = m.apps.into_iter().map(|a| records::name(a, "app id")).collect::<Result<_, _>>()?;
+                HostMessage::MicrophoneWanted { on: m.on, apps }
+            }
         })
     }
 
@@ -944,6 +974,7 @@ impl HostMessage {
             HostMessage::WindowPositioner { window, positioner } => {
                 Msg::WindowPositioner(w::WindowPositioner { window: *window, positioner: Some(*positioner) })
             }
+            HostMessage::MicrophoneWanted { on, apps } => Msg::MicrophoneWanted(w::MicrophoneWanted { on: *on, apps: apps.clone() }),
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -1285,6 +1316,12 @@ mod tests {
         round_trip(HostMessage::AudioRouting { listening: true });
         round_trip(HostDatagram::Audio(AudioPacket { stream: 4, seq: 1, pts_us: 99, data: Bytes::from_static(b"opus") }));
         round_trip(ViewerDatagram::Input(Input { seq: 3, window: 1, event: InputEvent::PointerLeave }));
+        let packet = MicrophonePacket { seq: 4, data: Bytes::from_static(&[1, 2, 3]) };
+        round_trip(ViewerDatagram::Microphone(packet.clone()));
+        round_trip(ViewerMessage::Microphone(packet));
+        round_trip(HostMessage::MicrophoneWanted { on: true, apps: vec!["org.example.Call".into()] });
+        let crowd = HostMessage::MicrophoneWanted { on: true, apps: vec!["a".into(); MAX_MICROPHONE_APPS + 1] };
+        assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps named are bounded");
         round_trip(HostDatagram::Symbol(FrameSymbol {
             window: 1,
             seq: 2,
