@@ -91,14 +91,14 @@ pub fn key_of(cert: &[u8]) -> [u8; 32] {
     Sha256::digest(cert).into()
 }
 
-fn private_dir(dir: &Path) -> Result<(), QuicError> {
+pub(crate) fn private_dir(dir: &Path) -> Result<(), QuicError> {
     std::fs::create_dir_all(dir)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), QuicError> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), QuicError> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(path)?;
     file.write_all(bytes)?;

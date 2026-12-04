@@ -4,7 +4,8 @@
 //! configuration and wiring.
 //!
 //!     pw-viewer                                    # the host on this machine
-//!     pw-viewer --connect 192.0.2.5:4433 --cert host-cert.der
+//!     pw-viewer --connect 192.0.2.5:4433 --fingerprint 3f2a-… --pair CODE   # once, from another machine
+//!     pw-viewer --connect 192.0.2.5:4433                                     # from then on
 //!     pw-viewer --desktop
 
 use std::{net::SocketAddr, path::PathBuf};
@@ -17,9 +18,14 @@ struct Args {
     /// The host's VP address.
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
     connect: SocketAddr,
-    /// The host's certificate (DER) [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
+    /// The host's certificate (DER) [default: the fingerprint given or
+    /// remembered for this address, else $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
     #[arg(long)]
     cert: Option<PathBuf>,
+    /// The host's fingerprint, as `hostctl pair` shows it there (remembered
+    /// for this address from then on).
+    #[arg(long, conflicts_with = "cert")]
+    fingerprint: Option<String>,
     /// This viewer's name, shown to the host.
     #[arg(long, default_value = "reference-linux")]
     name: String,
@@ -65,11 +71,11 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     // Held shared while this viewer runs, so a launcher (hostrun) can tell one is.
     let _running = viewer_lock();
-    let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
-    let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
-    // This device's own certificate (made on first use), and the host's local
-    // proof if it runs here as this user.
+    // This device's own certificate (made on first use), the host it trusts,
+    // and the host's local proof if it runs here as this user.
     let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
+    let known_hosts = pw_quic::trust::known_hosts_path(&device_dir);
+    let trust = pw_quic::trust::resolve(args.connect, args.cert.as_deref(), args.fingerprint.as_deref(), Some(&known_hosts))?;
     let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
     let proof = args
         .proof_file
@@ -100,7 +106,7 @@ fn main() -> anyhow::Result<()> {
             let result: anyhow::Result<()> = runtime.block_on(async {
                 // One client for every connection: reconnects resume with 0-RTT.
                 let client =
-                    std::sync::Arc::new(pw_quic::client::Client::with_device(&cert, Some(&device), pw_fec_rs::ReedSolomon::default)?);
+                    std::sync::Arc::new(pw_quic::client::Client::trusting(&trust, Some(&device), pw_fec_rs::ReedSolomon::default)?);
                 let addr = args.connect;
                 let connect = move || {
                     let client = client.clone();

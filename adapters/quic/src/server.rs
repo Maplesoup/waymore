@@ -17,10 +17,9 @@ use pw_session::{
     ports::{EventSink, ViewerPort},
 };
 use pw_transport::{ErasureCoder, FrameSender, Outbound, PathStats, SenderConfig};
-use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::{io::AsyncReadExt, sync::mpsc};
 
-use crate::{QuicError, SERVER_NAME};
+use crate::QuicError;
 
 enum Outgoing {
     Msg(vp::HostMessage),
@@ -124,8 +123,8 @@ pub struct ServerOptions<E> {
     pub sender: SenderConfig,
 }
 
-/// Listens on `addr` with a fresh self-signed certificate, written (DER) to
-/// `cert_path` for viewers to pin.
+/// Listens on `addr` with a fresh self-signed certificate (for this run
+/// only), written (DER) to `cert_path` for viewers to pin.
 pub fn listen<S, E>(
     addr: SocketAddr,
     cert_path: &Path,
@@ -136,9 +135,23 @@ where
     S: EventSink + Clone + 'static,
     E: ErasureCoder + Send + 'static,
 {
-    let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).map_err(|e| QuicError::Certificate(e.to_string()))?;
-    let cert = CertificateDer::from(certified.cert.der().to_vec());
-    let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+    listen_with(addr, &crate::trust::HostKey::ephemeral()?, cert_path, sink, options)
+}
+
+/// Listens on `addr` as `host` (its kept key), its certificate written
+/// (DER) to `cert_path` for this machine's viewers to pin.
+pub fn listen_with<S, E>(
+    addr: SocketAddr,
+    host: &crate::trust::HostKey,
+    cert_path: &Path,
+    sink: S,
+    options: ServerOptions<E>,
+) -> Result<Listening<impl Future<Output = ()> + use<S, E>>, QuicError>
+where
+    S: EventSink + Clone + 'static,
+    E: ErasureCoder + Send + 'static,
+{
+    let (cert, key) = (host.cert.clone(), host.key.clone_key());
     if let Some(dir) = cert_path.parent() {
         std::fs::create_dir_all(dir)?;
     }

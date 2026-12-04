@@ -188,3 +188,104 @@ fn only_paired_devices_attach_watchers_cannot_act_and_revoked_ones_are_cut_off()
     drop(kept);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A host process, killed when dropped.
+struct Host(std::process::Child);
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The real host, in `dir`'s runtime, state and config directories,
+/// listening on loopback; returns it and where viewers reach it.
+fn real_host(host: &Path, dir: &Path) -> (Host, SocketAddr) {
+    let listen = dir.join("run/post-wayland/host-listen");
+    let _ = std::fs::remove_file(&listen);
+    let child = Host(
+        Command::new(host)
+            .args(["--listen", "127.0.0.1:0"])
+            .envs([("XDG_RUNTIME_DIR", dir.join("run")), ("XDG_STATE_HOME", dir.join("state")), ("XDG_CONFIG_HOME", dir.join("config"))])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(dir.join("host.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(addr) = std::fs::read_to_string(&listen).ok().and_then(|a| a.trim().parse().ok()) {
+            return (child, addr);
+        }
+        if started.elapsed() > WAIT {
+            drop(child);
+            panic!("the host didn't start: {}", std::fs::read_to_string(dir.join("host.log")).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Connects as the device in `device_dir`, trusting `trust`, with a pairing
+/// code (or none): whether the host welcomes it (Err if the handshake fails).
+async fn welcomed(addr: SocketAddr, trust: &pw_quic::trust::Trust, device_dir: &Path, code: &str) -> Result<bool, String> {
+    let device = pw_quic::device::DeviceCert::load_or_create(device_dir).unwrap();
+    let client = pw_quic::client::Client::trusting(trust, Some(&device), pw_fec_rs::ReedSolomon::default).unwrap();
+    let mut host = client.connect(addr).await.map_err(|e| e.to_string())?;
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    viewer.set_credentials(Vec::new(), code.into());
+    host.outgoing.send(viewer.hello("phone")).unwrap();
+    let first = tokio::time::timeout(WAIT, host.incoming.recv()).await.map_err(|_| "no answer")?;
+    Ok(matches!(first, Some(pw_proto::vp::HostMessage::Welcome { .. })))
+}
+
+#[test]
+fn a_restarted_host_keeps_its_key_and_its_paired_devices() {
+    let host = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-host")).find(|p| p.exists());
+    let (Some(host), Some(hostctl)) = (host, hostctl()) else {
+        return println!("devices: pw-host or hostctl isn't built: skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwk{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, addr) = real_host(&host, &dir);
+    // hostctl, on the host's machine, makes a code and shows the fingerprint.
+    let out = Command::new(&hostctl)
+        .args(["--connect", &addr.to_string(), "pair", "--name", "phone"])
+        .envs([("XDG_RUNTIME_DIR", dir.join("run")), ("XDG_CONFIG_HOME", dir.join("config"))])
+        .output()
+        .unwrap();
+    let (code, said) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).to_string());
+    let fingerprint = said.split_whitespace().skip_while(|w| *w != "--fingerprint").nth(1).unwrap_or_default().to_string();
+    println!("devices: hostctl pair said: {said}");
+    let fingerprint = pw_quic::trust::parse_fingerprint(&fingerprint).expect("hostctl pair shows the fingerprint");
+    let cert = std::fs::read(dir.join("run/post-wayland/host-cert.der")).unwrap();
+    assert_eq!(fingerprint, pw_quic::device::key_of(&cert), "the fingerprint is the host certificate's");
+    let trust = pw_quic::trust::Trust::Fingerprint(fingerprint);
+    let phone = dir.join("phone");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let outcome = runtime.block_on(async {
+        // Another machine, with only the fingerprint and the code.
+        if !welcomed(addr, &trust, &phone, &code).await? {
+            return Err("the phone wasn't paired by fingerprint and code".to_string());
+        }
+        // A host with another key isn't trusted.
+        let wrong = pw_quic::trust::Trust::Fingerprint([7; 32]);
+        if welcomed(addr, &wrong, &dir.join("other"), "").await.is_ok() {
+            return Err("a device trusted a host by the wrong fingerprint".into());
+        }
+        Ok(())
+    });
+    drop(first);
+    if let Err(e) = outcome {
+        panic!("{e}\n{}", std::fs::read_to_string(dir.join("host.log")).unwrap_or_default());
+    }
+    // The host restarts: same key, the phone still paired, no code needed.
+    let (second, addr) = real_host(&host, &dir);
+    let again = std::fs::read(dir.join("run/post-wayland/host-cert.der")).unwrap();
+    let outcome = runtime.block_on(welcomed(addr, &trust, &phone, ""));
+    drop(second);
+    assert_eq!(cert, again, "the host's certificate changed across a restart");
+    assert_eq!(outcome, Ok(true), "the paired phone wasn't welcomed after the restart");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -451,6 +451,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: the audio bridge (2026-12-04).** The Wayland bridge runs a PipeWire of its own (native and PulseAudio protocols, no devices, a timer-driven graph and a silent sink), as it runs its own Xwayland. Apps it or `hostrun` launch play to it, never to the desktop's speakers. The bridge acts as its session manager: it gives streams ports, links each to a capture stream of its own and to the sink, and sends what it hears on the AP connection of the app whose process plays it (or the nearest ancestor that's an app, so a browser's helper counts as the browser), tied to that app's window. A process that's no app plays as a sound-only app. Checked end to end: a GTK app's helper process and a PulseAudio player, each decoded at its own pitch at the viewer. Left: latency through the bridge, microphones, ALSA and JACK apps. Details in `docs/design/audio.md`.
 
+**Progress: a stable host key (2026-12-04).** The host keeps its key across restarts (in its state directory), so devices that trust it keep trusting it. Devices on other machines trust it by fingerprint, shown by `hostctl pair` with the command to run there, and remembered by address. Checked end to end with the real host restarted: same certificate, the paired device welcomed again, a wrong fingerprint refused. Details in `docs/design/session-semantics.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     let records = pw_device_file::load_records(&state.join("records"));
-    let store = pw_device_file::StateFiles::new(state);
+    let store = pw_device_file::StateFiles::new(state.clone());
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")
         .with_context(|| format!("listening on {}", socket.display()))?;
@@ -97,8 +97,11 @@ async fn main() -> anyhow::Result<()> {
         new_coder: pw_fec_rs::ReedSolomon::default,
         sender: pw_transport::SenderConfig { fec: args.fec == "on", rate_control: args.rate_control == "on", ..Default::default() },
     };
-    let viewers = pw_quic::server::listen(args.listen, &cert, sink, options).context("listening for viewers")?;
-    tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), "host ready");
+    // The host's own key, kept across restarts: devices that trust it keep trusting it.
+    let key = pw_quic::trust::HostKey::load_or_create(&state).context("the host's key")?;
+    let fingerprint = pw_quic::trust::fingerprint_text(&key.fingerprint());
+    let viewers = pw_quic::server::listen_with(args.listen, &key, &cert, sink, options).context("listening for viewers")?;
+    tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), %fingerprint, "host ready");
     // Where viewers reach it, beside the certificate, for launchers (hostrun --ssh).
     if let Some(dir) = cert.parent() {
         let _ = std::fs::write(dir.join("host-listen"), viewers.local_addr.to_string());

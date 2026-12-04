@@ -106,7 +106,7 @@ Before this, anyone who could reach the host's port and had its certificate (whi
 ### Threats this doesn't cover yet
 
 - **A local process of the same user** can read the proof and pair itself. Same-user processes are trusted, as everywhere on Linux desktops.
-- **Host keys aren't stable.** A per-run host certificate means a remote device must fetch the new one after a host restart. A stable host key, and showing its fingerprint while pairing, are left.
+- **Trust on first use.** A device on another machine trusts the host by the fingerprint typed from `hostctl pair` (below), as SSH users trust host keys. Typing it wrong, or a host whose key changed, fails the handshake.
 - **Stolen devices.** No passphrase protects a device's key.
 - **Rate limits per address** for connection attempts.
 - **The C viewer SDK** presents this device's certificate and the local proof from `pw_viewer_connect`, as the reference viewer does; `pw_viewer_connect_with_code` pairs from another machine. (Only compiled and unit-tested so far; no end-to-end C run against a host that checks devices.)
@@ -122,6 +122,25 @@ Before this, anyone who could reach the host's port and had its certificate (whi
   - Revoking the phone ends its connection, and the spent code can't bring it back.
 - **The auth handshake is a fuzz target** (`handshake`): a session with an identity, a device key or none, and any bytes as the first message. Nothing may panic or be admitted without the proof or the code. It runs in CI's smoke test and under cargo-fuzz.
 - **Device store:** a contract test for the fake and the file adapter.
+
+### The host's own key (2026-12-04)
+
+Until now the host made a new certificate each run, so a device on another machine had to fetch the new one after every restart.
+
+- **Kept across restarts.** `pw-host` keeps its key pair and certificate in its state directory (`host.der`, `host.key`, 0600, beside the pairings). It still writes the certificate to `$XDG_RUNTIME_DIR/post-wayland/host-cert.der` for this machine's viewers, and logs its fingerprint at startup. In-process test hosts keep using a key for the run only.
+- **Trusted by fingerprint.** A device can trust the host by its certificate's SHA-256 instead of the certificate file. The handshake then accepts that certificate only, once TLS proves the host holds its key. Fingerprints read as 64 hex digits in groups of four; dashes, colons and spaces are ignored when typed.
+- **Pairing shows it.** `hostctl pair` prints the code, and on stderr the command to run on the new device: `pw-viewer --connect <this machine>:PORT --fingerprint … --pair CODE`. If the host listens only on loopback, it says how to listen on the network.
+- **Remembered by address.** The viewer and hostctl keep fingerprints they were given in `hosts` in the device's directory (one line per address, at most 256). Later, `pw-viewer --connect HOST:PORT` needs nothing else. What a device trusts, in order: `--cert`, `--fingerprint`, a remembered fingerprint, this machine's host certificate.
+
+Checked:
+- **Unit tests:** fingerprints read back however they're typed; the key survives a reload (and is 0600); known hosts are kept by address and bounded.
+- **End to end** (`testkit/tests/devices.rs`, the real `pw-host` and `hostctl`):
+  - `hostctl pair` shows the host certificate's fingerprint.
+  - A device with only that fingerprint and the code is paired.
+  - A device trusting another fingerprint fails the handshake.
+  - After the host restarts, its certificate is the same and the paired device is welcomed with no code.
+
+Not yet: the C viewer SDK trusts by certificate file only.
 
 ## The capability broker (VP draft 15, 2026-12-03)
 

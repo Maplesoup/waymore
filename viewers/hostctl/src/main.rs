@@ -31,9 +31,14 @@ struct Args {
     /// The host's viewer address.
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
     connect: SocketAddr,
-    /// The host's certificate [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
+    /// The host's certificate [default: the fingerprint given or remembered
+    /// for this address, else $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
     #[arg(long)]
     cert: Option<PathBuf>,
+    /// The host's fingerprint, as `hostctl pair` shows it there (remembered
+    /// for this address from then on).
+    #[arg(long, conflicts_with = "cert")]
+    fingerprint: Option<String>,
     /// Pair this device first, with a code from `hostctl pair` on a device
     /// that controls the session.
     #[arg(long)]
@@ -116,13 +121,13 @@ fn request(command: &Command) -> Request {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let cert_path = args.cert.or_else(pw_quic::default_cert_path).context("no certificate: pass --cert or set XDG_RUNTIME_DIR")?;
-    let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
-    let device = pw_quic::device::DeviceCert::load_or_create(
-        &pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?,
-    )?;
+    let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
+    let known_hosts = pw_quic::trust::known_hosts_path(&device_dir);
+    let trust = pw_quic::trust::resolve(args.connect, args.cert.as_deref(), args.fingerprint.as_deref(), Some(&known_hosts))?;
+    let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
     let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
-    let mut host = pw_quic::client::connect_as(args.connect, &cert, &device, pw_fec_rs::ReedSolomon::default)
+    let mut host = pw_quic::client::Client::trusting(&trust, Some(&device), pw_fec_rs::ReedSolomon::default)?
+        .connect(args.connect)
         .await
         .with_context(|| format!("connecting to the host at {}", args.connect))?;
     let hello = vp::ViewerMessage::Hello {
@@ -165,8 +170,21 @@ async fn main() -> Result<()> {
         }
         Some(Reply::Color(c)) => println!("{c:08x}"),
         Some(Reply::PairingCode(code)) => {
+            let fingerprint = match &trust {
+                pw_quic::trust::Trust::Cert(cert) => pw_quic::device::key_of(cert),
+                pw_quic::trust::Trust::Fingerprint(f) => *f,
+            };
+            let fingerprint = pw_quic::trust::fingerprint_text(&fingerprint);
             println!("{}", code.code);
-            eprintln!("good for {} s: on the new device, run its viewer (or hostctl) with --pair {}", code.expires_in_s, code.code);
+            eprintln!("good for {} s, once. On the new device, run its viewer (or hostctl) with:", code.expires_in_s);
+            eprintln!("  pw-viewer --connect <this machine>:{} --fingerprint {fingerprint} --pair {}", args.connect.port(), code.code);
+            eprintln!("(the fingerprint is this host's; it stays the same across restarts)");
+            let listening = pw_quic::default_cert_path()
+                .and_then(|c| std::fs::read_to_string(c.with_file_name("host-listen")).ok())
+                .and_then(|a| a.trim().parse::<SocketAddr>().ok());
+            if listening.is_some_and(|a| a.ip().is_loopback()) {
+                eprintln!("note: the host listens only on this machine; start it with --listen 0.0.0.0:{}", pw_quic::DEFAULT_PORT);
+            }
         }
         Some(Reply::Permissions(p)) => {
             println!("granted:");

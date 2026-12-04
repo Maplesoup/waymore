@@ -9,7 +9,7 @@ use pw_transport::{ErasureCoder, FrameReceiver, TICK_US};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
 use tokio::{io::AsyncReadExt, sync::mpsc};
 
-use crate::{QuicError, SERVER_NAME};
+use crate::{QuicError, SERVER_NAME, trust::Trust};
 
 /// A connected host: send viewer messages, receive host messages. The
 /// receiver closes when the connection does. Frames arrive in order per
@@ -50,12 +50,25 @@ impl<E: ErasureCoder + Send + 'static> Client<E> {
 
     /// As [`Client::new`], presenting `device`'s certificate (draft 14).
     pub fn with_device(cert_der: &[u8], device: Option<&crate::device::DeviceCert>, new_coder: fn() -> E) -> Result<Self, QuicError> {
-        let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from(cert_der.to_vec()))?;
+        Self::trusting(&Trust::Cert(cert_der.to_vec()), device, new_coder)
+    }
+
+    /// Trusts the host `trust` names (its certificate, or its fingerprint),
+    /// presenting `device`'s certificate if given.
+    pub fn trusting(trust: &Trust, device: Option<&crate::device::DeviceCert>, new_coder: fn() -> E) -> Result<Self, QuicError> {
         let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
-        let builder = quinn::rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
-            .with_root_certificates(roots);
+        let versions = quinn::rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])?;
+        let builder = match trust {
+            Trust::Cert(cert_der) => {
+                let mut roots = RootCertStore::empty();
+                roots.add(CertificateDer::from(cert_der.clone()))?;
+                versions.with_root_certificates(roots)
+            }
+            Trust::Fingerprint(fingerprint) => {
+                versions.dangerous().with_custom_certificate_verifier(crate::trust::Pinned::new(*fingerprint, &provider))
+            }
+        };
         let mut tls = match device {
             Some(device) => {
                 let (chain, key) = device.chain_and_key();

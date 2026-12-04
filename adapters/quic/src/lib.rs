@@ -13,6 +13,7 @@
 pub mod client;
 pub mod device;
 pub mod server;
+pub mod trust;
 
 use std::{sync::Arc, time::Duration};
 
