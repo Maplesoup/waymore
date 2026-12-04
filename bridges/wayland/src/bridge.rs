@@ -35,8 +35,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use pw_libap::{
-    BufferId, Connection, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, Positioner, Region, Source, TextCaret,
-    TextField, Window as ApWindow, WindowRole,
+    BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, Positioner, Region, Source,
+    TextCaret, TextField, Window as ApWindow, WindowRole,
 };
 
 use crate::{
@@ -317,6 +317,12 @@ pub struct Bridge {
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
     keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
+    _pointer_constraints_state: smithay::wayland::pointer_constraints::PointerConstraintsState,
+    _relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState,
+    /// Surfaces whose clients lock or confine the pointer, and how (Bound:
+    /// one constraint per surface and pointer, as the protocol allows; one
+    /// gone is noticed at its surface's next commit).
+    constrained: Vec<(WlSurface, ConstraintKind)>,
     /// Clients' pastes of the session's selection waiting on the host, by
     /// request (Bound: clipboard::MAX_PASTES; past it, a paste gets nothing).
     pastes: BTreeMap<u32, std::os::fd::OwnedFd>,
@@ -478,6 +484,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         data_device_state: DataDeviceState::new::<Bridge>(&dh),
         primary_selection_state: PrimarySelectionState::new::<Bridge>(&dh),
         keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Bridge>(&dh),
+        _pointer_constraints_state: smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Bridge>(&dh),
+        _relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState::new::<Bridge>(&dh),
+        constrained: Vec::new(),
         pastes: BTreeMap::new(),
         last_paste: 0,
         clipboard_reads,
@@ -1047,6 +1056,16 @@ impl Bridge {
                     let _ = popup.send_configure();
                 }
             }
+            // The viewer locked (or let go of) the pointer: so does the constraint here.
+            ApEvent::PointerConstraintChanged { window, active } => {
+                let Some(surface) = self.by_ap(&client, window).map(|w| w.surface().clone()) else { return };
+                let pointer = self.seat.get_pointer().expect("the seat has a pointer");
+                smithay::wayland::pointer_constraints::with_pointer_constraint(&surface, &pointer, |c| match c {
+                    Some(c) if active => c.activate(),
+                    Some(c) if c.is_active() => c.deactivate(),
+                    _ => {}
+                });
+            }
             ApEvent::FrameDone { window } => {
                 let Some(surface) = self.by_ap(&client, window).map(|w| w.surface().clone()) else { return };
                 self.send_frames(&surface);
@@ -1114,7 +1133,6 @@ impl Bridge {
             | ApEvent::KeyboardLayout(_)
             | ApEvent::MenuChosen { .. }
             | ApEvent::MenuClosed { .. }
-            | ApEvent::PointerConstraintChanged { .. }
             | ApEvent::ActivationToken { .. }
             | ApEvent::CapabilityResult { .. }
             | ApEvent::CapabilitiesPending(_) => {}
@@ -1204,8 +1222,28 @@ impl Bridge {
                 keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, serial, time, |_, _, _| FilterResult::Forward);
             }
             // Text input (zwp_text_input_v3) comes in a later slice; keys carry
-            // typing meanwhile. Relative motion needs pointer constraints.
-            InputEvent::Text(_) | InputEvent::PointerRelative { .. } => {}
+            // typing meanwhile.
+            InputEvent::Text(_) => {}
+            // Unaccelerated motion, while the pointer's locked (a game's look).
+            InputEvent::PointerRelative { dx, dy } => {
+                // Relative motion goes where the pointer is: into the window
+                // first if it isn't there (a lock means it is, at the viewer).
+                if pointer.current_focus().as_ref() != Some(&surface) {
+                    let location = (f64::from(origin.0), f64::from(origin.1));
+                    pointer.motion(
+                        self,
+                        Some((surface.clone(), (0.0, 0.0).into())),
+                        &MotionEvent { location: location.into(), serial, time },
+                    );
+                }
+                let event = smithay::input::pointer::RelativeMotionEvent {
+                    delta: (dx, dy).into(),
+                    delta_unaccel: (dx, dy).into(),
+                    utime: u64::from(time) * 1000,
+                };
+                pointer.relative_motion(self, Some((surface, (0.0, 0.0).into())), &event);
+                pointer.frame(self);
+            }
             InputEvent::PointerMotion { x, y } => {
                 self.pointer_window = Some((client.clone(), window));
                 // Each window's surface is its own space: (0, 0) at its surface's origin.
@@ -1377,10 +1415,14 @@ impl Bridge {
         self.windows[index].ap = Some(ap);
         self.windows[index].handle = handle;
         self.windows[index].parent = (parent != 0).then_some(parent);
-        // Its app asked for the keyboard's shortcuts before it showed.
+        // Its app asked for the keyboard's shortcuts, or constrained the
+        // pointer, before it showed.
         let surface = self.windows[index].surface().clone();
         if self.inhibited.contains(&surface) {
             self.shortcuts_inhibited(&surface, true);
+        }
+        if let Some(&(_, kind)) = self.constrained.iter().find(|(s, _)| *s == surface) {
+            self.pointer_constrained(&surface, kind);
         }
         // Find a toplevel's accessibility tree by its process.
         let pid = match &self.windows[index].shell {
@@ -1608,6 +1650,7 @@ impl CompositorHandler for Bridge {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.constraints_dropped(surface);
         if let Some(i) = self.window_index(surface) {
             match &self.windows[i].shell {
                 Shell::Toplevel(t) if !t.is_initial_configure_sent() => {
@@ -2015,6 +2058,36 @@ delegate_cursor_shape!(Bridge);
 delegate_fractional_scale!(Bridge);
 smithay::delegate_xwayland_shell!(Bridge);
 smithay::delegate_keyboard_shortcuts_inhibit!(Bridge);
+smithay::delegate_pointer_constraints!(Bridge);
+smithay::delegate_relative_pointer!(Bridge);
+
+/// A client locking or confining the pointer (a game, a VM client): the host
+/// is told, the viewer locks it on its desktop, and when it has, the host
+/// says so and the constraint goes active here.
+impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Bridge {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &smithay::input::pointer::PointerHandle<Self>) {
+        use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
+        let kind = with_pointer_constraint(surface, pointer, |c| {
+            c.map(|c| match &*c {
+                PointerConstraint::Locked(_) => ConstraintKind::Lock,
+                PointerConstraint::Confined(_) => ConstraintKind::Confine,
+            })
+        });
+        let Some(kind) = kind else { return };
+        info!(?kind, "a client constrains the pointer");
+        self.constrained.retain(|(s, _)| s != surface);
+        self.constrained.push((surface.clone(), kind));
+        self.pointer_constrained(surface, kind);
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        _: &WlSurface,
+        _: &smithay::input::pointer::PointerHandle<Self>,
+        _: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {
+    }
+}
 
 /// A client (a full-screen viewer, a VM's window) asking for every key: the
 /// bridge has no shortcuts of its own, so it always has them.
@@ -2043,6 +2116,31 @@ impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandl
 }
 
 impl Bridge {
+    /// A window's app constrains the pointer (or no longer does): the host is told.
+    fn pointer_constrained(&mut self, surface: &WlSurface, kind: ConstraintKind) {
+        let Some((client, window)) =
+            self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap)))
+        else {
+            return;
+        };
+        if let Some(app) = self.apps.get_mut(&client)
+            && let Err(e) = app.conn.constrain_pointer(window, kind, None)
+        {
+            self.app_failed(&client, e);
+        }
+    }
+
+    /// A constraint its client dropped: the host is told there's none.
+    fn constraints_dropped(&mut self, surface: &WlSurface) {
+        let Some(i) = self.constrained.iter().position(|(s, _)| s == surface) else { return };
+        let pointer = self.seat.get_pointer().expect("the seat has a pointer");
+        let held = smithay::wayland::pointer_constraints::with_pointer_constraint(surface, &pointer, |c| c.is_some());
+        if !held {
+            self.constrained.remove(i);
+            self.pointer_constrained(surface, ConstraintKind::None);
+        }
+    }
+
     /// A window's app wants the keyboard's shortcuts (or no longer does).
     fn shortcuts_inhibited(&mut self, surface: &WlSurface, inhibit: bool) {
         let Some((client, window)) =

@@ -1024,3 +1024,67 @@ fn an_apps_keyboard_grab_reaches_the_desktop() {
     drop(running);
     finish(outcome, &dir, &["bridge-app.log", "bridge-desk.log", "viewer.log"]);
 }
+
+#[test]
+fn an_apps_pointer_lock_reaches_the_desktop_and_relative_motion_comes_back() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or the viewer isn't built: skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwl");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "entry");
+    // A game's window, say: it locks the pointer and looks around by relative motion.
+    let socket = dir.join("app.sock");
+    let (heard, hears) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_stop = stop.clone();
+    let app = std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.PointerTest").unwrap();
+        let window = conn.create_window("Game", 64, 48).unwrap();
+        conn.commit(window, 64, 48, 1.0, &vec![0x40; 64 * 48 * 4], &[], 0).unwrap();
+        conn.constrain_pointer(window, pw_libap::ConstraintKind::Lock, None).unwrap();
+        while !app_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(pw_libap::Event::PointerConstraintChanged { active, .. }) => heard.send(format!("active {active}")).unwrap(),
+                Some(pw_libap::Event::Input { event: InputEvent::PointerRelative { dx, dy }, .. }) => {
+                    heard.send(format!("relative {dx} {dy}")).unwrap()
+                }
+                _ => {}
+            }
+        }
+    });
+    // The desktop's own viewer: it sees the lock on the viewer's window, says
+    // the desktop locked it, and moves the pointer relatively.
+    let (mut locked_on_desktop, mut active, mut relative) = (false, false, false);
+    let seen = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, _, out| {
+        let Some(w) = viewer.windows().find(|w| w.app_id == "org.waymore.PointerTest").map(|w| (w.id, w.constraint.0)) else {
+            return false;
+        };
+        if w.1 == pw_proto::common::ConstraintKind::Lock {
+            if !locked_on_desktop {
+                locked_on_desktop = true;
+                out.push(viewer.constraint_changed(w.0, true));
+            }
+            out.push(viewer.input(w.0, InputEvent::PointerRelative { dx: 5.0, dy: 3.0 }));
+        }
+        while let Ok(h) = hears.try_recv() {
+            active |= h == "active true";
+            relative |= h == "relative 5 3";
+        }
+        active && relative
+    }));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = app.join();
+    let outcome = match seen {
+        Err(e) => Err(e),
+        Ok(_) if !locked_on_desktop => Err("the app's lock didn't reach the desktop".into()),
+        Ok(_) if !active => Err("the app didn't hear its lock went active".into()),
+        Ok(_) if !relative => Err("relative motion didn't come back to the app".into()),
+        Ok(_) => Ok(()),
+    };
+    drop(running);
+    finish(outcome, &dir, &["bridge-app.log", "bridge-desk.log", "viewer.log"]);
+}

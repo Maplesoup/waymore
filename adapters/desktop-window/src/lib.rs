@@ -113,6 +113,8 @@ enum Command {
     /// The window takes the desktop's keyboard shortcuts while it has the
     /// keys (its app asked: a VM client's, a remote desktop's), or no longer.
     Grab(WindowId, bool),
+    /// The window's app locks or confines the pointer (or lets it go).
+    Constrain(WindowId, pw_proto::common::ConstraintKind),
     Title(WindowId, String),
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),
@@ -210,6 +212,7 @@ impl Presenter for DesktopPresenter {
 
     fn window_changed(&mut self, w: &RemoteWindow) {
         self.sink.send(Command::Grab(w.id, w.inhibit_shortcuts));
+        self.sink.send(Command::Constrain(w.id, w.constraint.0));
     }
 
     fn present(&mut self, w: &RemoteWindow) {

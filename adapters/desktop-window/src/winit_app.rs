@@ -414,6 +414,7 @@ impl ApplicationHandler<Command> for App {
             // winit has no clipboard: the session's isn't carried to the device.
             // winit has no keyboard grab: the desktop keeps its shortcuts.
             Command::Grab(..)
+            | Command::Constrain(..)
             | Command::Accessibility(..)
             | Command::ClipboardOffered(..)
             | Command::ClipboardRequest(..)

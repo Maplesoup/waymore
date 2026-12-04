@@ -52,6 +52,15 @@ use smithay_client_toolkit::{
                     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
                     zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
                 },
+                pointer_constraints::zv1::client::{
+                    zwp_confined_pointer_v1::{self, ZwpConfinedPointerV1},
+                    zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
+                    zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
+                },
+                relative_pointer::zv1::client::{
+                    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+                    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
+                },
                 viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
             },
             xdg::shell::client::{xdg_positioner, xdg_surface},
@@ -131,6 +140,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let fractional = globals.bind::<WpFractionalScaleManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let shapes = CursorShapeManager::bind(&globals, &qh).ok();
     let inhibitor = globals.bind::<ZwpKeyboardShortcutsInhibitManagerV1, State, ()>(&qh, 1..=1, ()).ok();
+    let constraints = globals.bind::<ZwpPointerConstraintsV1, State, ()>(&qh, 1..=1, ()).ok();
+    let relative = globals.bind::<ZwpRelativePointerManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
     start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone(), microphone: Default::default() });
@@ -146,6 +157,10 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         shapes,
         inhibitor,
         shortcuts: BTreeMap::new(),
+        constraints,
+        relative,
+        relative_pointer: None,
+        constrained: None,
         qh,
         tx,
         ui,
@@ -312,6 +327,13 @@ pub struct State {
     /// Bound: one per native window.
     inhibitor: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     shortcuts: BTreeMap<WindowId, ZwpKeyboardShortcutsInhibitorV1>,
+    /// pointer-constraints and relative-pointer: the window whose app locks
+    /// or confines the pointer (one at a time, as the protocol has it), whether
+    /// the desktop has done it, and relative motion for it while it has.
+    constraints: Option<ZwpPointerConstraintsV1>,
+    relative: Option<ZwpRelativePointerManagerV1>,
+    relative_pointer: Option<ZwpRelativePointerV1>,
+    constrained: Option<Constrained>,
     qh: QueueHandle<State>,
     tx: Sender,
     ui: mpsc::UnboundedSender<UiEvent>,
@@ -381,6 +403,7 @@ impl State {
                 }
             }
             Command::Grab(id, on) => self.grab(id, on),
+            Command::Constrain(id, kind) => self.constrain(id, kind),
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
                     if let Shell::Window(w) = &n.shell {
@@ -624,6 +647,11 @@ impl State {
         if let Some(grab) = self.shortcuts.remove(&id) {
             grab.destroy();
         }
+        if self.constrained.as_ref().is_some_and(|c| c.window == id)
+            && let Some(c) = self.constrained.take()
+        {
+            c.handle.destroy();
+        }
         if self.natives.remove(&id).is_some() {
             if self.keyboard_focus == Some(id) {
                 self.keyboard_focus = None;
@@ -717,6 +745,36 @@ impl State {
             // Drawn at this scale already: let the SDK have the picture back.
             n.shown = None;
         }
+    }
+
+    /// Locks or confines the pointer to a window (or lets it go), as its app asked.
+    fn constrain(&mut self, id: WindowId, kind: pw_proto::common::ConstraintKind) {
+        use pw_proto::common::ConstraintKind as K;
+        let wanted = kind != K::None;
+        match &self.constrained {
+            Some(c) if c.window == id && c.kind == kind => return,
+            Some(c) if c.window != id && !wanted => return,
+            _ => {}
+        }
+        if let Some(c) = self.constrained.take() {
+            c.handle.destroy();
+            if c.active {
+                self.send(UiEvent::ConstraintChanged { window: c.window, active: false });
+            }
+        }
+        if !wanted {
+            return;
+        }
+        let (Some(manager), Some(pointer)) = (&self.constraints, &self.pointer) else {
+            return tracing::info!("the desktop has no pointer-constraints: the pointer stays free");
+        };
+        let Some(n) = self.natives.get(&id) else { return };
+        let surface = n.surface().clone();
+        let handle = match kind {
+            K::Lock => ConstraintHandle::Locked(manager.lock_pointer(&surface, pointer, None, Lifetime::Persistent, &self.qh, id)),
+            _ => ConstraintHandle::Confined(manager.confine_pointer(&surface, pointer, None, Lifetime::Persistent, &self.qh, id)),
+        };
+        self.constrained = Some(Constrained { window: id, kind, handle, active: false });
     }
 
     /// Grabs (or lets go of) the desktop's keyboard shortcuts for a window.
@@ -1003,6 +1061,7 @@ impl SeatHandler for State {
             match self.seats.get_pointer(qh, &seat) {
                 Ok(p) => {
                     self.shape_device = self.shapes.as_ref().map(|s| s.get_shape_device(&p, qh));
+                    self.relative_pointer = self.relative.as_ref().map(|r| r.get_relative_pointer(&p, qh, ()));
                     self.pointer = Some(p);
                 }
                 Err(e) => tracing::warn!(error = %e, "no pointer"),
@@ -1127,6 +1186,118 @@ impl ProvidesRegistryState for State {
         &mut self.registry
     }
     registry_handlers![OutputState, SeatState];
+}
+
+/// A window's pointer constraint on the desktop.
+struct Constrained {
+    window: WindowId,
+    kind: pw_proto::common::ConstraintKind,
+    handle: ConstraintHandle,
+    /// The desktop has locked or confined it.
+    active: bool,
+}
+
+enum ConstraintHandle {
+    Locked(ZwpLockedPointerV1),
+    Confined(ZwpConfinedPointerV1),
+}
+
+impl ConstraintHandle {
+    fn destroy(self) {
+        match self {
+            ConstraintHandle::Locked(l) => l.destroy(),
+            ConstraintHandle::Confined(c) => c.destroy(),
+        }
+    }
+}
+
+impl State {
+    /// The desktop locked or confined the pointer (or let it go): the session hears.
+    fn constraint_active(&mut self, window: WindowId, active: bool) {
+        let Some(c) = self.constrained.as_mut().filter(|c| c.window == window) else { return };
+        if c.active != active {
+            c.active = active;
+            tracing::info!(window, active, "pointer constraint");
+            self.send(UiEvent::ConstraintChanged { window, active });
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerConstraintsV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpPointerConstraintsV1,
+        _: <ZwpPointerConstraintsV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, WindowId> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        window: &WindowId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => state.constraint_active(*window, true),
+            zwp_locked_pointer_v1::Event::Unlocked => state.constraint_active(*window, false),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, WindowId> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        window: &WindowId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_confined_pointer_v1::Event::Confined => state.constraint_active(*window, true),
+            zwp_confined_pointer_v1::Event::Unconfined => state.constraint_active(*window, false),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpRelativePointerManagerV1,
+        _: <ZwpRelativePointerManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for State {
+    /// Unaccelerated motion goes to the window whose pointer is locked, while it is.
+    fn event(
+        state: &mut Self,
+        _: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx_unaccel, dy_unaccel, .. } = event
+            && let Some(c) = state.constrained.as_ref().filter(|c| c.active)
+        {
+            let window = c.window;
+            state.send(UiEvent::Input { window, event: pw_proto::common::InputEvent::PointerRelative { dx: dx_unaccel, dy: dy_unaccel } });
+        }
+    }
 }
 
 impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
