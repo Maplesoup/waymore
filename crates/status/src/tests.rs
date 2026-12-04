@@ -84,6 +84,20 @@ fn the_scanner_finds_queries_and_prompts_and_ignores_other_sequences() {
 }
 
 #[test]
+fn osc_9_4_progress_is_the_root_record_until_osc_7501_speaks() {
+    let working = |progress| StatusRecord { state: WorkState::Working as i32, progress, ..Default::default() };
+    assert_eq!(scan(b"\x1b]9;4;1;40\x07"), [Found::Report(working(Some(40)))]);
+    assert_eq!(scan(b"\x1b]9;4;3\x1b\\"), [Found::Report(working(None))], "indeterminate");
+    assert_eq!(scan(b"\x1b]9;4;2;70\x07"), [Found::Report(record("", WorkState::Error))]);
+    assert_eq!(scan(b"\x1b]9;4;0;0\x07"), [Found::Report(StatusRecord::default())], "0 clears");
+    assert!(scan(b"\x1b]9;4;9;1\x07").is_empty(), "no such state");
+    assert!(scan(b"\x1b]9;Build done\x07").is_empty(), "OSC 9 alone is a notification, not progress");
+    // Once a program speaks OSC 7501, 9;4 is ignored.
+    let both = scan(b"\x1b]7501;state=idle\x07\x1b]9;4;1;50\x07");
+    assert_eq!(both, [Found::Report(record("", WorkState::Idle))]);
+}
+
+#[test]
 fn records_replace_clear_their_subtrees_and_say_what_they_were() {
     let mut r = Records::new(8);
     assert_eq!(r.apply(record("a", WorkState::Working)), Applied::Changed { before: None, evicted: vec![] });

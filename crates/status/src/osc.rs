@@ -5,6 +5,12 @@
 //! working and blocked records end), and a parser that turns a report into a
 //! [`StatusRecord`] the protocol accepts, or nothing, as the spec says.
 //!
+//! OSC 9;4, the progress many tools already report (ConEmu's, which
+//! Windows Terminal, Ghostty and others show), is read as the root record
+//! until the output has an OSC 7501 report, after which it's ignored, as
+//! the spec says: 0 clears, 1 is working with progress, 2 failed, 3
+//! working without, 4 (paused) working.
+//!
 //! The bytes themselves pass on untouched: the scanner only watches.
 
 use pw_proto::{
@@ -54,11 +60,13 @@ pub struct Scanner {
     mode: Mode,
     /// Bound: MAX_SEQUENCE bytes (allocated at construction); a longer sequence is skipped.
     body: Vec<u8>,
+    /// An OSC 7501 report came: OSC 9;4 is no longer read.
+    reported: bool,
 }
 
 impl Default for Scanner {
     fn default() -> Self {
-        Scanner { mode: Mode::Text, body: Vec::with_capacity(MAX_SEQUENCE) }
+        Scanner { mode: Mode::Text, body: Vec::with_capacity(MAX_SEQUENCE), reported: false }
     }
 }
 
@@ -99,9 +107,8 @@ impl Scanner {
             (Mode::Collect, BEL) => return self.end(),
             (Mode::Collect, ESC) => self.mode = Mode::CollectEscape,
             (Mode::Collect, _) => {
-                // Only OSC 7501 and 133 are wanted: give up on others early.
-                let wanted =
-                    |p: &[u8]| b"7501;".starts_with(p) || b"133;".starts_with(p) || p.starts_with(b"7501;") || p.starts_with(b"133;");
+                // Only OSC 7501, 133 and 9;4 are wanted: give up on others early.
+                let wanted = |p: &[u8]| [b"7501;".as_slice(), b"133;", b"9;4;"].iter().any(|w| w.starts_with(p) || p.starts_with(w));
                 self.body.push(b);
                 if self.body.len() > MAX_SEQUENCE || !wanted(&self.body) {
                     self.mode = Mode::Skip;
@@ -126,7 +133,14 @@ impl Scanner {
     fn end(&mut self) -> Option<Found> {
         self.mode = Mode::Text;
         if let Some(rest) = self.body.strip_prefix(b"7501;") {
-            return if rest.trim_ascii() == b"?" { Some(Found::Query) } else { parse(rest).map(Found::Report) };
+            if rest.trim_ascii() == b"?" {
+                return Some(Found::Query);
+            }
+            self.reported = true;
+            return parse(rest).map(Found::Report);
+        }
+        if let Some(rest) = self.body.strip_prefix(b"9;4;") {
+            return if self.reported { None } else { progress(rest).map(Found::Report) };
         }
         let prompt = self.body.strip_prefix(b"133;").is_some_and(|rest| rest == b"A" || rest.starts_with(b"A;"));
         prompt.then_some(Found::Prompt)
@@ -204,6 +218,22 @@ pub fn parse(pairs: &[u8]) -> Option<StatusRecord> {
     let title = text(title, MAX_TITLE_ENCODED, records::MAX_STATUS_TITLE)?;
     let message = text(msg, MAX_MESSAGE_ENCODED, records::MAX_STATUS_MESSAGE)?;
     Some(StatusRecord { id: id.into(), state: state as i32, kind: kind as i32, progress, app: app.into(), title, message })
+}
+
+/// OSC 9;4's `state;progress` as the root record, or none if it isn't one.
+pub fn progress(rest: &[u8]) -> Option<StatusRecord> {
+    let text = std::str::from_utf8(rest).ok()?;
+    let mut fields = text.split(';');
+    let state: u32 = fields.next()?.trim().parse().ok()?;
+    let value = fields.next().and_then(|p| p.trim().parse::<u32>().ok()).filter(|&p| p <= 100);
+    let (state, progress) = match state {
+        0 => return Some(StatusRecord::default()),
+        1 | 4 => (WorkState::Working, value),
+        2 => (WorkState::Error, None),
+        3 => (WorkState::Working, None),
+        _ => return None,
+    };
+    Some(StatusRecord { state: state as i32, progress, ..Default::default() })
 }
 
 /// Standard base64, padding optional.
