@@ -224,17 +224,6 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
     // SAFETY: as documented.
     let (address, cert_path, name, code) = unsafe { (text(address), text(cert_path), text(name), text(code)) };
     let code = code.unwrap_or_default().to_string();
-    let device = match pw_quic::device::default_device_dir().map(|d| pw_quic::device::DeviceCert::load_or_create(&d)) {
-        Some(Ok(device)) => device,
-        Some(Err(e)) => {
-            fail(format!("this device's certificate: {e}"));
-            return std::ptr::null_mut();
-        }
-        None => {
-            fail("no place for this device's certificate: set HOME");
-            return std::ptr::null_mut();
-        }
-    };
     let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
     let Some(addr) = address.and_then(|a| a.parse::<SocketAddr>().ok()) else {
         fail("not an address (host:port)");
@@ -248,6 +237,18 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
         }
         None => {
             fail("no certificate path");
+            return std::ptr::null_mut();
+        }
+    };
+    // The device's certificate last: bad arguments touch nothing.
+    let device = match pw_quic::device::default_device_dir().map(|d| pw_quic::device::DeviceCert::load_or_create(&d)) {
+        Some(Ok(device)) => device,
+        Some(Err(e)) => {
+            fail(format!("this device's certificate: {e}"));
+            return std::ptr::null_mut();
+        }
+        None => {
+            fail("no place for this device's certificate: set HOME");
             return std::ptr::null_mut();
         }
     };
