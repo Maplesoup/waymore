@@ -32,6 +32,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !granted && capability == Capability::ScreenCapture {
             self.captures_revoked(app_id, out);
         }
+        if !granted && capability == Capability::AssistiveTechnology {
+            self.watch_revoked(app_id, out);
+        }
         Ok(())
     }
 

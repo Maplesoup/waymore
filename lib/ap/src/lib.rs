@@ -182,6 +182,18 @@ pub enum Event {
     },
     /// The answer to [`Connection::host_control`], by its id.
     HostControlReply(control::ControlReply),
+    /// A window's accessibility tree, whole or its change, while watching
+    /// ([`Connection::watch_trees`]): the window's host id and its app's id.
+    /// An empty tree (reset, root 0): the window went.
+    A11yTreeOf {
+        window: u64,
+        app_id: String,
+        update: A11yUpdate,
+    },
+    /// Watching is over: not granted, or revoked.
+    A11yWatchEnded {
+        reason: String,
+    },
     /// Your global shortcut `id` was pressed ([`Connection::register_shortcut`]).
     ShortcutActivated {
         id: u32,
@@ -474,6 +486,19 @@ impl Connection {
 
     pub fn unregister_shortcut(&mut self, id: u32) -> Result<(), Error> {
         self.send(&AppMessage::UnregisterShortcut { id })
+    }
+
+    /// Watch every window's accessibility tree (or stop), as an in-session
+    /// screen reader would: [`Event::A11yTreeOf`] for each, whole, then each
+    /// change. Needs [`Capability::AssistiveTechnology`].
+    pub fn watch_trees(&mut self, on: bool) -> Result<(), Error> {
+        self.send(&AppMessage::A11yWatch { on })
+    }
+
+    /// Acts on a node of another app's window while watching (focus it,
+    /// press it, set its value); its app hears it as [`Event::A11yAction`].
+    pub fn act_on(&mut self, window: u64, action: A11yAction) -> Result<(), Error> {
+        self.send(&AppMessage::A11yActOn { window, action })
     }
 
     /// A control-channel command, the same as hostctl's: list, focus, close,
@@ -867,6 +892,8 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::ShortcutActivated { id } => Event::ShortcutActivated { id },
                 ap::HostMessage::CapturePick { request, app_id, windows } => Event::CapturePick { request, app_id, windows },
                 ap::HostMessage::HostControlReply(reply) => Event::HostControlReply(reply),
+                ap::HostMessage::A11yTreeOf { window, app_id, update } => Event::A11yTreeOf { window, app_id, update },
+                ap::HostMessage::A11yWatchEnded { reason } => Event::A11yWatchEnded { reason },
                 ap::HostMessage::CaptureStarted { stream, title } => Event::CaptureStarted { stream, title },
                 ap::HostMessage::CaptureFrame { stream, width, height, pixels } => Event::CaptureFrame { stream, width, height, pixels },
                 ap::HostMessage::CaptureEnded { stream, reason } => Event::CaptureEnded { stream, reason },

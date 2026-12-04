@@ -373,6 +373,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "global shortcuts: the grant, a shortcut's key to its app, unregistering", run: global_shortcuts },
         Case { name: "screen capture: the grant, the prompt's pick, frames, closing", run: screen_capture },
         Case { name: "the control channel for apps: each command behind its capability", run: app_control },
+        Case { name: "assistive apps: the grant, every tree, acting on a node", run: assistive_apps },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -1174,6 +1175,36 @@ fn app_control(h: &mut Harness) -> Verdict {
     let event = InputEvent::PointerButton { button: 0, pressed: true }.to_wire();
     let out = ask(h, 3, vp::control_request::Command::Input(vp::ScriptedInput { window: w, event: Some(event) }));
     check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { .. })), "the input reached the window's app: {out:?}");
+    Ok(())
+}
+
+fn assistive_apps(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let reader = h.app(2)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let tree = A11yUpdate { nodes: vec![pw_a11y::whole(&node(1, "Button", vec![]))], removed: vec![], root: 1, focus: 1, reset: true };
+    h.app_msg(app, ap::AppMessage::A11yUpdate { window: 1, update: tree, input_serial: 0 });
+    let out = h.app_msg(reader, ap::AppMessage::A11yWatch { on: true });
+    check!(to_app(&out, reader).iter().any(|m| matches!(m, ap::HostMessage::A11yWatchEnded { .. })), "refused without the grant: {out:?}");
+    let grant = vp::ControlRequest {
+        id: 1,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            app_id: "org.example.App2".into(),
+            capability: Capability::AssistiveTechnology as i32,
+            granted: true,
+        })),
+    };
+    h.viewer_msg(v, vp::ViewerMessage::Control(grant));
+    let out = h.app_msg(reader, ap::AppMessage::A11yWatch { on: true });
+    check!(
+        to_app(&out, reader)
+            .iter()
+            .any(|m| matches!(m, ap::HostMessage::A11yTreeOf { window, update, .. } if *window == w && update.nodes.len() == 1)),
+        "the window's tree: {out:?}"
+    );
+    let out = h.app_msg(reader, ap::AppMessage::A11yActOn { window: w, action: A11yAction::Click { node: 1 } });
+    check!(to_app(&out, app) == [&ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 1 } }], "acted: {out:?}");
     Ok(())
 }
 

@@ -78,6 +78,15 @@ pub enum AppMessage {
     },
     /// A control-channel command (draft 21), each behind its capability.
     HostControl(crate::vp::ControlRequest),
+    /// Watch every window's tree, or stop (draft 22; assistive technology).
+    A11yWatch {
+        on: bool,
+    },
+    /// Act on a node of another app's window (draft 22; assistive technology).
+    A11yActOn {
+        window: u64,
+        action: A11yAction,
+    },
     /// Asks to capture a window the user picks (draft 20; needs screen capture).
     CaptureOpen {
         stream: u32,
@@ -426,6 +435,16 @@ pub enum HostMessage {
     },
     /// The answer to a HostControl (draft 21).
     HostControlReply(crate::vp::ControlReply),
+    /// A window's tree or its change, for an app watching (draft 22); an
+    /// empty tree: the window went.
+    A11yTreeOf {
+        window: u64,
+        app_id: String,
+        update: A11yUpdate,
+    },
+    A11yWatchEnded {
+        reason: String,
+    },
 }
 
 /// A window a capture may take.
@@ -552,6 +571,8 @@ impl Message for AppMessage {
             },
             Msg::UnregisterShortcut(u) => AppMessage::UnregisterShortcut { id: u.id },
             Msg::HostControl(c) => AppMessage::HostControl(c.request.ok_or(DecodeError::Missing("control request"))?),
+            Msg::A11yWatch(w) => AppMessage::A11yWatch { on: w.on },
+            Msg::A11yActOn(a) => AppMessage::A11yActOn { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
             Msg::CaptureClose(c) => AppMessage::CaptureClose { stream: c.stream },
             Msg::CapturePicked(p) => AppMessage::CapturePicked { request: p.request, window: p.window },
@@ -712,6 +733,8 @@ impl AppMessage {
             }),
             AppMessage::UnregisterShortcut { id } => Msg::UnregisterShortcut(w::UnregisterShortcut { id: *id }),
             AppMessage::HostControl(r) => Msg::HostControl(w::HostControl { request: Some(r.clone()) }),
+            AppMessage::A11yWatch { on } => Msg::A11yWatch(w::A11yWatch { on: *on }),
+            AppMessage::A11yActOn { window, action } => Msg::A11yActOn(w::A11yActOn { window: *window, action: Some(action.to_wire()) }),
             AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
             AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
             AppMessage::CapturePicked { request, window } => Msg::CapturePicked(w::CapturePicked { request: *request, window: *window }),
@@ -840,6 +863,12 @@ impl Message for HostMessage {
             }
             Msg::CaptureStarted(c) => HostMessage::CaptureStarted { stream: c.stream, title: records::title(c.title)? },
             Msg::HostControlReply(r) => HostMessage::HostControlReply(r.reply.ok_or(DecodeError::Missing("control reply"))?),
+            Msg::A11yTreeOf(t) => HostMessage::A11yTreeOf {
+                window: t.window,
+                app_id: records::name(t.app_id, "app id")?,
+                update: A11yUpdate::from_wire(t.update)?,
+            },
+            Msg::A11yWatchEnded(e) => HostMessage::A11yWatchEnded { reason: records::name(e.reason, "watch end reason")? },
             Msg::CaptureFrame(f) => {
                 if !(1..=crate::MAX_DIMENSION).contains(&f.width)
                     || !(1..=crate::MAX_DIMENSION).contains(&f.height)
@@ -962,6 +991,10 @@ impl HostMessage {
                 Msg::CaptureStarted(w::CaptureStarted { stream: *stream, title: title.clone() })
             }
             HostMessage::HostControlReply(r) => Msg::HostControlReply(w::HostControlReply { reply: Some(r.clone()) }),
+            HostMessage::A11yTreeOf { window, app_id, update } => {
+                Msg::A11yTreeOf(w::A11yTreeOf { window: *window, app_id: app_id.clone(), update: Some(update.to_wire()) })
+            }
+            HostMessage::A11yWatchEnded { reason } => Msg::A11yWatchEnded(w::A11yWatchEnded { reason: reason.clone() }),
             HostMessage::CaptureFrame { stream, width, height, pixels } => {
                 Msg::CaptureFrame(w::CaptureFrame { stream: *stream, width: *width, height: *height, pixels: pixels.clone() })
             }
@@ -1105,6 +1138,8 @@ mod tests {
             AppMessage::CaptureOpen { stream: 1 },
             AppMessage::CaptureClose { stream: 1 },
             AppMessage::CapturePicked { request: 2, window: 9 },
+            AppMessage::A11yWatch { on: true },
+            AppMessage::A11yActOn { window: 9, action: A11yAction::Click { node: 3 } },
             AppMessage::HostControl(crate::vp::ControlRequest {
                 id: 3,
                 command: Some(crate::vp::control_request::Command::ListWindows(crate::vp::ListWindows {})),
@@ -1136,7 +1171,13 @@ mod tests {
         let over = HostMessage::CaptureEnded { stream: 1, reason: "closed".into() };
         let reply =
             HostMessage::HostControlReply(crate::vp::ControlReply { id: 3, result: Some(crate::vp::control_reply::Result::Ok(true)) });
-        for m in [pick, started, frame, over, reply] {
+        let tree = HostMessage::A11yTreeOf {
+            window: 9,
+            app_id: "org.example.Notes".into(),
+            update: A11yUpdate { reset: true, ..Default::default() },
+        };
+        let unwatched = HostMessage::A11yWatchEnded { reason: "revoked".into() };
+        for m in [pick, started, frame, over, reply, tree, unwatched] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
         for m in [

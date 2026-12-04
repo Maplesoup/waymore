@@ -1980,3 +1980,81 @@ mod app_control {
         assert!(matches!(&reply, Some(R::Error(e)) if e.contains("screen-capture")), "{reply:?}");
     }
 }
+
+mod watch {
+    use super::*;
+    use pw_proto::common::{A11yAction, A11yNode, A11yUpdate, Capability};
+
+    const READER: AppId = AppId(2);
+
+    fn button_tree() -> A11yUpdate {
+        let button = A11yNode { id: 2, role: "Button".into(), label: "Save".into(), actions: A11yNode::CAN_CLICK, ..Default::default() };
+        let root = A11yNode { id: 1, role: "Window".into(), children: vec![2], ..Default::default() };
+        A11yUpdate { nodes: [root, button].iter().map(pw_a11y::whole).collect(), removed: vec![], root: 1, focus: 2, reset: true }
+    }
+
+    fn session(granted: bool) -> Session<Uncompressed> {
+        let grants = if granted { vec![("reader".to_string(), Capability::AssistiveTechnology)] } else { Vec::new() };
+        let mut s = super::session().with_permissions(Permissions::new(grants));
+        app_with_window(&mut s);
+        s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: button_tree(), input_serial: 0 }));
+        s.handle(Event::AppConnected(READER));
+        s.handle(Event::FromApp(READER, AppMessage::Hello { version: VERSION, app_id: "reader".into() }));
+        s
+    }
+
+    fn trees(out: &[Effect]) -> Vec<(u64, String, usize)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToApp(READER, ap::HostMessage::A11yTreeOf { window, app_id, update }) => {
+                    Some((*window, app_id.clone(), update.nodes.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_watcher_gets_every_tree_and_its_changes_and_acts_on_nodes() {
+        let mut s = session(true);
+        let out = s.handle(Event::FromApp(READER, AppMessage::A11yWatch { on: true }));
+        assert_eq!(trees(&out), [(1, "test".to_string(), 2)], "the window's tree, whole");
+        // A change reaches it.
+        let relabel = A11yUpdate {
+            nodes: vec![pw_a11y::whole(&A11yNode { id: 2, role: "Button".into(), label: "Saved".into(), ..Default::default() })],
+            root: 1,
+            focus: 2,
+            ..Default::default()
+        };
+        let out = s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: relabel, input_serial: 0 }));
+        assert_eq!(trees(&out), [(1, "test".to_string(), 1)]);
+        // It presses the button: the window's app hears.
+        let out = s.handle(Event::FromApp(READER, AppMessage::A11yActOn { window: 1, action: A11yAction::Click { node: 2 } }));
+        assert_eq!(out, [Effect::ToApp(APP, ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 2 } })]);
+        // The window goes: an empty tree.
+        let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+        assert_eq!(trees(&out), [(1, "test".to_string(), 0)]);
+    }
+
+    #[test]
+    fn without_the_grant_theres_no_watching_and_revoking_ends_it() {
+        let mut s = session(false);
+        let out = s.handle(Event::FromApp(READER, AppMessage::A11yWatch { on: true }));
+        assert!(matches!(&out[..], [Effect::ToApp(READER, ap::HostMessage::A11yWatchEnded { .. })]), "{out:?}");
+        let out = s.handle(Event::FromApp(READER, AppMessage::A11yActOn { window: 1, action: A11yAction::Click { node: 2 } }));
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(APP, _))), "acted without watching: {out:?}");
+        let mut s = session(true);
+        s.handle(Event::FromApp(READER, AppMessage::A11yWatch { on: true }));
+        attach(&mut s, VIEWER);
+        let revoke = vp::ControlRequest {
+            id: 1,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "reader".into(),
+                capability: Capability::AssistiveTechnology as i32,
+                granted: false,
+            })),
+        };
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(revoke)));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(READER, ap::HostMessage::A11yWatchEnded { .. }))), "{out:?}");
+    }
+}

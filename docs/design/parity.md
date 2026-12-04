@@ -9,6 +9,7 @@ Stage 2 asks for the workflow parity suite to run nightly through the bridges, s
 | force-quit | pass | `parity`: `hostctl kill` ends a bridged app at once |
 | colour pick, screenshots | pass | `parity`: `hostctl pick` and `screenshot` read a bridged GTK window's colour |
 | screen readers (bridged app) | pass | `parity`: a viewer whose screen reader runs gets the GTK entry's tree, its text input included |
+| assistive technology as an app | pass | `parity`: an app granted assistive technology watches every window's tree and gets the bridged GTK entry's, its text input included |
 | multi-window apps | pass | `coexisting`: popups and dialogs as windows of their parent, and on the desktop as its own |
 | X11 apps, X11 desktops (rootful) | pass | `coexisting` |
 | the clipboard both ways | pass | `coexisting` |
@@ -40,6 +41,12 @@ The control channel is open to apps (AP draft 21): `HostControl` carries the sam
 - **Each command needs its capability:** window control to list, focus, close, force-quit, move and resize windows and switch workspaces; input injection to send input; screen capture for screenshots and colours.
 - **Device, pairing and permission commands** stay with devices that control the session.
 - **Checked** by session tests, a conformance case and the end-to-end test above. libap has `host_control` and the `control` types.
+
+Assistive technology can be an app (AP draft 22; decisions 18 and 19), such as an in-session screen reader or switch access.
+- **Watching.** An app granted the capability watches (`A11yWatch`). It gets every window's tree whole, then each change, as `A11yTreeOf`, with the window's host id and its app's id. A window that goes comes as an empty tree.
+- **Acting.** While watching, it can act on any node (`A11yActOn`: focus, press, set a value), which the window's app hears as `A11yAction`.
+- **Limits.** Without the grant there's no watching, and revoking it ends the watch. At most 16 apps watch at once.
+- **Checked** by session tests, a conformance case and the end-to-end test above. libap has `watch_trees` and `act_on`.
 
 Screen capture (AP draft 20) is in for native apps, the user picking the window in the host's prompt.
 - **Asking.** An app granted screen capture opens a capture stream. Without the grant it ends at once.

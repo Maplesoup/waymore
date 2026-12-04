@@ -1142,7 +1142,9 @@ impl Bridge {
             | ApEvent::CaptureStarted { .. }
             | ApEvent::CaptureFrame { .. }
             | ApEvent::CaptureEnded { .. }
-            | ApEvent::HostControlReply(_) => {}
+            | ApEvent::HostControlReply(_)
+            | ApEvent::A11yTreeOf { .. }
+            | ApEvent::A11yWatchEnded { .. } => {}
             ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
             ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("{client:?}"), &reason),
         }

@@ -19,6 +19,7 @@ workflows=(
     "force-quit|parity|force_quit_ends_a_bridged_app_at_once|"
     "colour pick, screenshots|parity|colour_pick_and_screenshots_read_a_bridged_apps_pixels|"
     "screen readers (bridged app)|parity|a_screen_reader_reads_a_bridged_apps_tree|"
+    "assistive technology as an app|parity|an_assistive_app_reads_a_bridged_apps_tree|"
     "multi-window apps (popups, dialogs)|coexisting|popups_and_dialogs_are_windows_of_their_parent|"
     "multi-window apps on the desktop|coexisting|the_viewer_shows_them_as_the_desktops_own_popups_and_dialogs|"
     "X11 apps as windows|coexisting|x11_apps_get_windows_of_their_own|"

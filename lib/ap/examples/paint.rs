@@ -111,7 +111,9 @@ fn main() -> Result<(), pw_libap::Error> {
             | Event::CaptureStarted { .. }
             | Event::CaptureFrame { .. }
             | Event::CaptureEnded { .. }
-            | Event::HostControlReply(_) => {}
+            | Event::HostControlReply(_)
+            | Event::A11yTreeOf { .. }
+            | Event::A11yWatchEnded { .. } => {}
             // It offers nothing, so a request is answered empty.
             Event::ClipboardRequest { request, .. } => conn.clipboard_data(request, None)?,
             Event::Configure { width, height, .. } => {

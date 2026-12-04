@@ -26,6 +26,7 @@ pub mod ports;
 mod prompt;
 mod shortcuts;
 mod v0;
+mod watch;
 
 pub use capture::CAPTURES_PER_APP;
 pub use microphone::MIC_STREAMS_PER_APP;
@@ -432,6 +433,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     shortcuts: shortcuts::Shortcuts,
     /// Apps' screen captures (draft 20).
     captures: capture::Captures,
+    /// Bound: watch::WATCHERS (one more is refused).
+    /// Apps watching every window's tree (draft 22).
+    watchers: Vec<AppId>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -489,6 +493,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             prompted: Vec::new(),
             shortcuts: Default::default(),
             captures: Default::default(),
+            watchers: Vec::new(),
         }
     }
 }
@@ -543,6 +548,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             prompted: Vec::new(),
             shortcuts: Default::default(),
             captures: Default::default(),
+            watchers: Vec::new(),
         }
     }
 }
@@ -595,6 +601,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             prompted: Vec::new(),
             shortcuts: Default::default(),
             captures: Default::default(),
+            watchers: Vec::new(),
         }
     }
 }
@@ -851,6 +858,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Ok(())
             }
             ap::AppMessage::CaptureOpen { stream } => self.capture_open(app, stream, out),
+            ap::AppMessage::A11yWatch { on } => {
+                self.a11y_watch(app, on, out);
+                Ok(())
+            }
+            ap::AppMessage::A11yActOn { window, action } => {
+                self.a11y_act_on(app, window, action, out);
+                Ok(())
+            }
             ap::AppMessage::HostControl(request) => {
                 self.app_control(app, request, out);
                 Ok(())
@@ -1333,6 +1348,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let seq = self.tree_seq.entry(id).or_default();
         *seq += 1;
         let seq = *seq;
+        // Apps watching trees get it too.
+        self.a11y_watched(id, &update, out);
         // Each reader gets a copy, the last the update itself.
         let mut readers = self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader).peekable();
         let mut update = Some(update);
@@ -1350,6 +1367,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         self.captures_window_gone(id, out);
+        // Watchers hear it went: an empty tree.
+        if self.trees.contains_key(&id) {
+            self.a11y_watched(id, &pw_proto::common::A11yUpdate { reset: true, ..Default::default() }, out);
+        }
         self.taken.remove(&id);
         self.trees.remove(&id);
         self.a11y.remove(id);
@@ -1381,6 +1402,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.microphone_app_gone(app);
         self.shortcuts_app_gone(app);
         self.captures_app_gone(app);
+        self.watchers.retain(|&w| w != app);
         let gone: Vec<_> = self.streams.iter().filter(|(_, s)| s.app == app).map(|(&id, _)| id).collect();
         for id in gone {
             self.streams.remove(&id);

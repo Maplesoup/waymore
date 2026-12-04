@@ -341,3 +341,34 @@ fn an_automation_app_finds_and_types_into_a_bridged_app() {
     })();
     s.finish(outcome);
 }
+
+#[test]
+fn an_assistive_app_reads_a_bridged_apps_tree() {
+    use pw_proto::common::Capability;
+    let Some(s) = Setup::granting("pwpr", "entry", &[("org.waymore.Reader", Capability::AssistiveTechnology)]) else { return };
+    let outcome = (|| {
+        s.window("org.waymore.EntryTest")?;
+        // An in-session screen reader, say: it watches every window's tree.
+        let mut conn = pw_libap::Connection::connect_to(&s.dir.join("host.sock"), "org.waymore.Reader").map_err(|e| e.to_string())?;
+        conn.watch_trees(true).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(pw_libap::Event::A11yTreeOf { app_id, update, .. }) if app_id == "org.waymore.EntryTest" => {
+                    if update
+                        .nodes
+                        .iter()
+                        .any(|n| n.set.iter().any(|p| matches!(p, pw_proto::common::A11yProperty::Role(r) if r == "TextInput")))
+                    {
+                        println!("parity: the reader got the entry's tree ({} nodes)", update.nodes.len());
+                        return Ok(());
+                    }
+                }
+                Some(pw_libap::Event::A11yWatchEnded { reason }) => return Err(format!("not watching: {reason}")),
+                _ => {}
+            }
+        }
+        Err("no tree with the entry's text input reached the reader".into())
+    })();
+    s.finish(outcome);
+}

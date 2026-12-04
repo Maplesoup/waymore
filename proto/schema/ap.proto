@@ -68,6 +68,8 @@ message AppMessage {
     CaptureClose capture_close = 36;
     CapturePicked capture_picked = 37;
     HostControl host_control = 38;
+    A11yWatch a11y_watch = 39;
+    A11yActOn a11y_act_on = 40;
   }
 }
 
@@ -290,6 +292,23 @@ message HostControl {
   vp.v0.ControlRequest request = 1;
 }
 
+// --- Assistive technology as an app (decisions 18 and 19; draft 22) ---
+
+// Watch every window's accessibility tree (or stop), as an in-session
+// screen reader or switch-access tool would. Needs the assistive-technology
+// capability (else A11yWatchEnded at once). Each window's tree comes whole,
+// then each change, as A11yTreeOf; a window that goes comes as an empty tree.
+message A11yWatch {
+  bool on = 1;
+}
+
+// Act on a node of another app's window (focus it, press it, set its value):
+// passed to that window's app as A11yAction. Needs the capability.
+message A11yActOn {
+  uint64 window = 1;
+  common.v0.A11yAction action = 2;
+}
+
 // --- The permission prompt (decision 8; draft 18) ---
 
 // A decision on an app's capability request, made by the user in a system
@@ -510,7 +529,23 @@ message HostMessage {
     CaptureFrame capture_frame = 29;
     CaptureEnded capture_ended = 30;
     HostControlReply host_control_reply = 31;
+    A11yTreeOf a11y_tree_of = 32;
+    A11yWatchEnded a11y_watch_ended = 33;
   }
+}
+
+// A window's tree, or its change, for an app watching (draft 22): the
+// window's host id and its app's id. An empty tree (reset, root 0): the
+// window went.
+message A11yTreeOf {
+  uint64 window = 1;
+  string app_id = 2;
+  common.v0.A11yUpdate update = 3;
+}
+
+// The watch is over (not granted, or revoked).
+message A11yWatchEnded {
+  string reason = 1;
 }
 
 // The answer to HostControl (draft 21).

@@ -45,8 +45,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// decisions); draft 19 global shortcuts (session-wide, behind the
 /// capability); draft 20 screen capture (a window the user picks in the
 /// host's prompt, its pictures to the app); draft 21 the control channel for
-/// apps (each command behind its capability).
-pub const VERSION: u32 = 21;
+/// apps (each command behind its capability); draft 22 assistive technology
+/// as an app (watching every window's tree, acting on its nodes).
+pub const VERSION: u32 = 22;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'
