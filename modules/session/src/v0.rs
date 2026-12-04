@@ -430,8 +430,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             // The broker: a remembered grant is answered at once; anything
             // else waits for a controlling device to decide (SetPermission).
             ap::AppMessage::RequestCapability { capability, reason, scope } => {
-                let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
-                if self.permissions.ask(&app_id, capability, &scope, &reason, self.now) == pw_permissions::Asked::Granted {
+                if self.permissions.ask(asker(&self.apps, app), capability, &scope, &reason, self.now) == pw_permissions::Asked::Granted {
                     out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: true }));
                 }
             }
@@ -618,22 +617,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Some(Command::Input(i)) => Some(i.window),
             _ => None,
         };
-        let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
         let result = match needs {
             None => R::Error("only devices that control the session may do that".into()),
-            Some(c) if !self.permissions.granted(&app_id, c) => {
+            Some(c) if !self.permissions.granted(asker(&self.apps, app), c) => {
                 R::Error(format!("{} isn't granted to this app (RequestCapability first)", pw_permissions::name(c)))
             }
             // A grant scoped to some apps reaches only their windows.
-            Some(c) if target.is_some_and(|w| !self.permissions.reaches(&app_id, c, self.window_app_id(w))) => R::Error(format!(
-                "{} isn't granted for that window's app ({})",
-                pw_permissions::name(c),
-                self.window_app_id(target.unwrap_or(0))
-            )),
+            Some(c) if target.is_some_and(|w| !self.permissions.reaches(asker(&self.apps, app), c, self.window_app_id(w))) => R::Error(
+                format!("{} isn't granted for that window's app ({})", pw_permissions::name(c), self.window_app_id(target.unwrap_or(0))),
+            ),
             // Listing shows only the windows the grant reaches.
             Some(c) if matches!(request.command, Some(Command::ListWindows(_))) => match self.control(ViewerId(0), request.command, out) {
                 R::Windows(mut list) => {
-                    list.windows.retain(|w| self.permissions.reaches(&app_id, c, &w.app_id));
+                    list.windows.retain(|w| self.permissions.reaches(asker(&self.apps, app), c, &w.app_id));
                     R::Windows(list)
                 }
                 other => other,
@@ -706,6 +702,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     .into_iter()
                     .map(|g| vp::AppCapability {
                         scope: Some(g.scope.to_wire(self.now)),
+                        program: g.scope.program.clone(),
                         app_id: g.app_id,
                         capability: g.capability as i32,
                     })
@@ -719,6 +716,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         capability: p.capability as i32,
                         reason: p.reason.clone(),
                         scope: Some(p.scope.clone()),
+                        program: p.program.clone(),
+                        allowed_for: p.allowed_for.clone(),
                     })
                     .collect(),
                 log: self.permissions.log().cloned().collect(),
@@ -729,7 +728,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if pw_proto::records::grant_scope(&scope).is_err() {
                     return err("a grant names at most 16 apps");
                 }
-                match self.decide(&p.app_id, capability, p.granted, &scope, out) {
+                // Granted by app id from a controlling device: any program.
+                match self.decide(&p.app_id, capability, p.granted, &scope, "", out) {
                     Err(e) => err(e),
                     Ok(()) => R::Ok(true),
                 }

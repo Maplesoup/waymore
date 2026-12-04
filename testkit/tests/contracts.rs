@@ -580,6 +580,7 @@ fn host_store_contract(store: &mut dyn pw_session::ports::HostStore, read: &dyn 
     assert!(read().0.is_empty());
     let mut scoped = pw_session::Grant::lasting("org.example.B", Capability::InputInjection);
     scoped.scope.apps = vec!["org.mozilla.firefox".into(), "org.gnome.TextEditor".into()];
+    scoped.scope.program = "/usr/bin/pw-mcp for claude".into();
     let grants = vec![pw_session::Grant::lasting("org.example.A", Capability::ScreenCapture), scoped];
     store.store_grants(&grants);
     assert_eq!(read().1, grants);

@@ -16,21 +16,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !on {
             return;
         }
-        let app_id = self.apps.get(&app).map(|a| a.app_id.as_str()).unwrap_or_default();
         let ended = |reason: &str| Effect::ToApp(app, ap::HostMessage::A11yWatchEnded { reason: reason.into() });
-        if !self.permissions.granted(app_id, Capability::AssistiveTechnology) {
+        if !self.permissions.granted(asker(&self.apps, app), Capability::AssistiveTechnology) {
             return out.push(ended("assistive technology isn't granted to this app (RequestCapability first)"));
         }
         if self.watchers.len() >= WATCHERS {
             return out.push(ended("as many apps watch as the session allows"));
         }
         self.watchers.push(app);
-        let watcher = app_id.to_string();
         // Every window's tree its grant reaches, whole.
         for w in self.windows.iter() {
             let Some(tree) = self.trees.get(&w.id) else { continue };
             let app_id = self.apps.get(&w.app).map(|a| a.app_id.clone()).unwrap_or_default();
-            if self.permissions.reaches(&watcher, Capability::AssistiveTechnology, &app_id) {
+            if self.permissions.reaches(asker(&self.apps, app), Capability::AssistiveTechnology, &app_id) {
                 out.push(Effect::ToApp(app, ap::HostMessage::A11yTreeOf { window: w.id, app_id, update: tree.snapshot() }));
             }
         }
@@ -45,8 +43,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let owner = self.windows.get(window).map(|w| w.app).or_else(|| self.a11y.windows.get(&window).map(|(app, _)| *app));
         let app_id = owner.and_then(|a| self.apps.get(&a)).map(|a| a.app_id.clone()).unwrap_or_default();
         for &watcher in self.watchers.iter().filter(|&&w| Some(w) != owner) {
-            let reaches =
-                self.apps.get(&watcher).is_some_and(|a| self.permissions.reaches(&a.app_id, Capability::AssistiveTechnology, &app_id));
+            let reaches = self.permissions.reaches(asker(&self.apps, watcher), Capability::AssistiveTechnology, &app_id);
             if reaches {
                 out.push(Effect::ToApp(watcher, ap::HostMessage::A11yTreeOf { window, app_id: app_id.clone(), update: update.clone() }));
             }
@@ -66,7 +63,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         // A grant scoped to some apps acts only on their windows.
         let target = self.window_app_id(window).to_string();
-        if !self.apps.get(&app).is_some_and(|a| self.permissions.reaches(&a.app_id, Capability::AssistiveTechnology, &target)) {
+        if !self.permissions.reaches(asker(&self.apps, app), Capability::AssistiveTechnology, &target) {
             return;
         }
         if let Some(w) = self.windows.get(window) {

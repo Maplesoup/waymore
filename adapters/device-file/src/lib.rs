@@ -4,9 +4,9 @@
 //!   role (`control` or `view`), when it was paired (µs on the host's clock
 //!   then) and its name, separated by tabs.
 //! - `grants`: capability grants until revoked, one per line: the app id,
-//!   the capability's name (`screen-capture`) and, if the grant reaches only
-//!   some apps (draft 25), their ids joined by commas, separated by tabs.
-//!   Grants for a while aren't kept.
+//!   the capability's name (`screen-capture`), the apps it reaches if only
+//!   some (draft 25; their ids joined by commas) and the program it's for if
+//!   one (draft 26), separated by tabs. Grants for a while aren't kept.
 //! - `records`: the session's theme and accessibility settings, as their
 //!   protobuf encodings, each after its length (4 bytes, little-endian).
 //!
@@ -53,10 +53,11 @@ pub fn load_grants(path: &Path) -> Vec<pw_permissions::Grant> {
     text.lines()
         .filter_map(|l| {
             let mut fields = l.split('\t');
-            let (app, cap, apps) = (fields.next()?, fields.next()?, fields.next().unwrap_or(""));
+            let (app, cap, apps, program) = (fields.next()?, fields.next()?, fields.next().unwrap_or(""), fields.next().unwrap_or(""));
             let capability = pw_permissions::by_name(cap)?;
             let mut grant = pw_permissions::Grant::lasting(app, capability);
             grant.scope.apps = apps.split(',').filter(|a| !a.is_empty()).take(pw_permissions::MAX_SCOPE_APPS).map(String::from).collect();
+            grant.scope.program = program.chars().take(pw_permissions::MAX_PROGRAM).collect();
             (!app.is_empty()).then_some(grant)
         })
         .collect()
@@ -131,7 +132,8 @@ impl HostStore for StateFiles {
         let clean = |s: &str| s.replace(['\t', '\n', ','], " ");
         let lines = grants.iter().map(|g| {
             let apps: Vec<String> = g.scope.apps.iter().map(|a| clean(a)).collect();
-            format!("{}\t{}\t{}\n", clean(&g.app_id), pw_permissions::name(g.capability), apps.join(","))
+            let program = g.scope.program.replace(['\t', '\n'], " ");
+            format!("{}\t{}\t{}\t{program}\n", clean(&g.app_id), pw_permissions::name(g.capability), apps.join(","))
         });
         if let Err(e) = self.write("grants", lines) {
             tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the capability grants");

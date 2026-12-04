@@ -59,9 +59,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if mic.streams.iter().filter(|(a, _)| *a == app).count() >= MIC_STREAMS_PER_APP {
             return Err(format!("this app already has {MIC_STREAMS_PER_APP} microphone streams open"));
         }
-        let app_id = self.apps.get(&app).map(|a| a.app_id.as_str()).unwrap_or_default();
         let ended = |reason: &str| Effect::ToApp(app, ap::HostMessage::MicrophoneEnded { stream, reason: reason.into() });
-        if !self.permissions.granted(app_id, pw_proto::common::Capability::Microphone) {
+        if !self.permissions.granted(asker(&self.apps, app), pw_proto::common::Capability::Microphone) {
             out.push(ended("the microphone isn't granted to this app (RequestCapability first)"));
             return Ok(());
         }

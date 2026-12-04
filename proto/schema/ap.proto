@@ -667,6 +667,14 @@ message PendingCapability {
   string reason = 3;
   // What it asks to cover (draft 25).
   common.v0.GrantScope scope = 4;
+  // Who is asking, as the host knows it from the kernel (draft 26): for
+  // the user to read, not to parse (an executable's path, "flatpak" and a
+  // sandboxed app's id; empty: not known). At most 512 bytes. Allow grants
+  // the capability to this program alone.
+  string program = 5;
+  // The app id's grant is for another program already: this one (empty:
+  // none). Say so: it may be another program passing itself off.
+  string allowed_for = 6;
 }
 
 // The next 10 ms of a microphone stream: 480 samples, 32-bit float PCM,

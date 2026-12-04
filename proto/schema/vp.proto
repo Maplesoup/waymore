@@ -267,6 +267,8 @@ message AppCapability {
   common.v0.Capability capability = 2;
   // What it covers (draft 25); for_seconds: how long it has left (0: until revoked).
   common.v0.GrantScope scope = 3;
+  // The program it's for (draft 26; empty: any claiming the app id).
+  string program = 4;
 }
 
 message PendingCapability {
@@ -275,6 +277,10 @@ message PendingCapability {
   string reason = 3;
   // What it asks to cover (draft 25).
   common.v0.GrantScope scope = 4;
+  // Who is asking and who the app id's grant is for already (draft 26; as
+  // ap.v0.PendingCapability).
+  string program = 5;
+  string allowed_for = 6;
 }
 
 message PairingCode {

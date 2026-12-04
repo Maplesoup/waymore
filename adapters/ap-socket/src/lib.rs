@@ -21,6 +21,7 @@
 //! `$XDG_RUNTIME_DIR/post-wayland/host.sock`).
 
 mod gpu;
+mod program;
 mod shared_file;
 
 pub use gpu::render_node;
@@ -303,7 +304,8 @@ fn listen<S: EventSink + Clone + 'static>(
                     // The kernel's word for who connected, not the app's.
                     let pid = stream.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
                     let system = pid.is_some_and(|p| shared.system.contains(p));
-                    tokio::spawn(serve(stream, app, system, sink.clone(), shared.clone()));
+                    let program = pid.and_then(program::of);
+                    tokio::spawn(serve(stream, app, system, program, sink.clone(), shared.clone()));
                 }
                 Err(e) => tracing::warn!(error = %e, "accepting an app connection"),
             }
@@ -312,12 +314,15 @@ fn listen<S: EventSink + Clone + 'static>(
     Ok((server, accept))
 }
 
-async fn serve<S: EventSink>(stream: UnixStream, app: AppId, system: bool, sink: S, server: ApServer) {
+async fn serve<S: EventSink>(stream: UnixStream, app: AppId, system: bool, program: Option<String>, sink: S, server: ApServer) {
     let (read, mut write) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (closed_tx, mut closed) = tokio::sync::oneshot::channel::<()>();
     server.connections.lock().unwrap().insert(app, tx);
     sink.push(if system { Event::SystemAppConnected(app) } else { Event::AppConnected(app) });
+    if let Some(program) = program {
+        sink.push(Event::AppProgram(app, program));
+    }
     let writer = tokio::spawn(async move {
         // One buffer for every message: nothing allocated per message.
         let mut out = Vec::new();

@@ -58,11 +58,11 @@ impl Shortcuts {
 impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
     pub(crate) fn register_shortcut(&mut self, app: AppId, id: u32, code: String, modifiers: u32, out: &mut Vec<Effect>) {
         let refuse = |reason: &str| Effect::ToApp(app, ap::HostMessage::ShortcutRefused { id, reason: reason.into() });
-        let app_id = self.apps.get(&app).map(|a| a.app_id.as_str()).unwrap_or_default();
+        let who = asker(&self.apps, app);
         let s = &mut self.shortcuts;
         let modifiers = modifiers & MODIFIERS;
         s.registered.retain(|r| !(r.app == app && r.id == id));
-        if !self.permissions.granted(app_id, Capability::GlobalShortcut) {
+        if !self.permissions.granted(who, Capability::GlobalShortcut) {
             out.push(refuse("global shortcuts aren't granted to this app (RequestCapability first)"));
         } else if code.is_empty() {
             out.push(refuse("no key"));

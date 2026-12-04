@@ -76,6 +76,10 @@ pub enum Event {
     /// A client the host itself runs (a permission prompt, the lock screen):
     /// its windows are marked `system`, which no app can claim (decision 18).
     SystemAppConnected(AppId),
+    /// The program a connection is, as the host knows it from the kernel
+    /// (draft 26): an executable's path, a sandboxed app's id. Comes before
+    /// its Hello; capability grants are for the program that asked.
+    AppProgram(AppId, String),
     FromApp(AppId, ap::AppMessage),
     AppGone(AppId),
     ViewerConnected(ViewerId),
@@ -177,6 +181,13 @@ struct App {
     app_id: String,
     /// Run by the host itself (see [`Event::SystemAppConnected`]).
     system: bool,
+    /// The program it is, as the host knows it ([`Event::AppProgram`]; empty: not known).
+    program: String,
+}
+
+/// Who an app is, to the broker: its app id and its program.
+pub(crate) fn asker(apps: &BTreeMap<AppId, App>, app: AppId) -> pw_permissions::Asker<'_> {
+    apps.get(&app).map_or(pw_permissions::Asker::new("", ""), |a| pw_permissions::Asker::new(&a.app_id, &a.program))
 }
 
 #[derive(Debug)]
@@ -754,6 +765,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             Event::SystemAppConnected(app) => {
                 self.apps.insert(app, App { system: true, ..App::default() });
+            }
+            Event::AppProgram(app, program) => {
+                if let Some(a) = self.apps.get_mut(&app).filter(|a| !a.greeted) {
+                    a.program = program.chars().take(pw_permissions::MAX_PROGRAM).collect();
+                }
             }
             Event::FromApp(app, msg) => self.on_app(app, msg, out),
             Event::AppGone(app) => self.drop_app(app, out),

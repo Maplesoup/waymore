@@ -8,17 +8,19 @@ use pw_proto::common::Capability;
 use super::*;
 
 impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
-    /// Grants, covering `scope`, or refuses a capability to an app id:
-    /// stored (lasting grants), and apps of that id running now hear of it.
+    /// Grants, covering `scope` and for `program` (empty: any), or refuses
+    /// a capability to an app id: stored (lasting grants), and apps of that
+    /// id running now hear of it (a grant, those of that program).
     pub(crate) fn decide(
         &mut self,
         app_id: &str,
         capability: Capability,
         granted: bool,
         scope: &pw_permissions::GrantScope,
+        program: &str,
         out: &mut Vec<Effect>,
     ) -> Result<(), &'static str> {
-        self.permissions.set(app_id, capability, granted, scope, self.now)?;
+        self.permissions.set(app_id, capability, granted, scope, program, self.now)?;
         out.push(Effect::StoreGrants(self.permissions.lasting()));
         self.grant_changed(app_id, capability, granted, out);
         Ok(())
@@ -34,8 +36,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Apps of `app_id` hear their grant changed; a grant gone ends what it allowed.
     fn grant_changed(&mut self, app_id: &str, capability: Capability, granted: bool, out: &mut Vec<Effect>) {
         // An answer to their request, or a grant gone.
-        for (&app, _) in self.apps.iter().filter(|(_, a)| a.greeted && a.app_id == app_id) {
-            out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted }));
+        for (&app, a) in self.apps.iter().filter(|(_, a)| a.greeted && a.app_id == app_id) {
+            // A grant reaches only the program it's for; a revocation, all.
+            let holds = self.permissions.granted(pw_permissions::Asker::new(&a.app_id, &a.program), capability);
+            if !granted || holds {
+                out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted }));
+            }
         }
         if !granted && capability == Capability::Microphone {
             self.microphone_revoked(app_id, out);
@@ -67,8 +73,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !self.apps.get(&app).is_some_and(|a| a.system) {
             return Err("only the host's own clients decide capabilities".into());
         }
+        // The grant is for the program that asked.
+        let program = self
+            .permissions
+            .pending()
+            .iter()
+            .find(|p| p.app_id == app_id && p.capability == capability)
+            .map(|p| p.program.clone())
+            .unwrap_or_default();
         // A request that went meanwhile (decided elsewhere) needs nothing.
-        let _ = self.decide(app_id, capability, granted, scope, out);
+        let _ = self.decide(app_id, capability, granted, scope, &program, out);
         Ok(())
     }
 
@@ -92,6 +106,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 capability: p.capability,
                 reason: p.reason.clone(),
                 scope: p.scope.clone(),
+                program: p.program.clone(),
+                allowed_for: p.allowed_for.clone(),
             })
             .collect();
         let targets: Vec<AppId> = match to {

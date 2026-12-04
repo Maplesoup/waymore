@@ -2492,3 +2492,71 @@ mod scoped_grants {
         assert!(matches!(click(&mut s, test_window), Some(vp::control_reply::Result::Error(_))));
     }
 }
+
+/// Grants are for the program that asked (draft 26): another program
+/// claiming the same app id isn't granted, and asking, the prompt hears
+/// who it is and whom the app id was allowed for.
+mod programs {
+    use super::*;
+    use pw_proto::common::Capability;
+
+    const PROMPT: AppId = AppId(9);
+    const REAL: AppId = AppId(2);
+    const FAKE: AppId = AppId(3);
+
+    fn connect(s: &mut Session<Uncompressed>, app: AppId, program: &str) {
+        s.handle(Event::AppConnected(app));
+        s.handle(Event::AppProgram(app, program.into()));
+        s.handle(Event::FromApp(app, AppMessage::Hello { version: VERSION, app_id: "org.waymore.claude".into() }));
+    }
+
+    fn ask(s: &mut Session<Uncompressed>, app: AppId) -> Vec<Effect> {
+        s.handle(Event::FromApp(
+            app,
+            AppMessage::RequestCapability { capability: Capability::Notify, reason: String::new(), scope: Default::default() },
+        ))
+    }
+
+    fn told(out: &[Effect], app: AppId) -> Option<bool> {
+        out.iter().find_map(|e| match e {
+            Effect::ToApp(a, ap::HostMessage::CapabilityResult { granted, .. }) if *a == app => Some(*granted),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_grant_is_for_the_program_that_asked() {
+        let mut s = session();
+        s.handle(Event::SystemAppConnected(PROMPT));
+        s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.permissions".into() }));
+        connect(&mut s, REAL, "/usr/bin/pw-mcp for claude");
+        let out = ask(&mut s, REAL);
+        let pending = out.iter().find_map(|e| match e {
+            Effect::ToApp(PROMPT, ap::HostMessage::CapabilitiesPending(p)) => p.first().cloned(),
+            _ => None,
+        });
+        assert_eq!(pending.map(|p| p.program), Some("/usr/bin/pw-mcp for claude".to_string()), "the prompt hears who asks");
+        let decide = AppMessage::DecideCapability {
+            app_id: "org.waymore.claude".into(),
+            capability: Capability::Notify,
+            granted: true,
+            scope: Default::default(),
+        };
+        // Another program connects claiming the same app id meanwhile: the grant isn't its.
+        connect(&mut s, FAKE, "/tmp/not-claude.sh");
+        let out = s.handle(Event::FromApp(PROMPT, decide));
+        assert_eq!(told(&out, REAL), Some(true));
+        assert_eq!(told(&out, FAKE), None, "the grant reaches only the program it's for");
+        let out = ask(&mut s, FAKE);
+        assert_eq!(told(&out, FAKE), None, "asked again");
+        let pending = out.iter().find_map(|e| match e {
+            Effect::ToApp(PROMPT, ap::HostMessage::CapabilitiesPending(p)) => p.first().cloned(),
+            _ => None,
+        });
+        let pending = pending.expect("the prompt hears of it");
+        assert_eq!((pending.program.as_str(), pending.allowed_for.as_str()), ("/tmp/not-claude.sh", "/usr/bin/pw-mcp for claude"));
+        // A program can't be named after Hello.
+        s.handle(Event::AppProgram(FAKE, "/usr/bin/pw-mcp for claude".into()));
+        assert_eq!(told(&ask(&mut s, FAKE), FAKE), None);
+    }
+}

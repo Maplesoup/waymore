@@ -20,7 +20,7 @@ use pw_libap::{
 };
 
 const W: u32 = 480;
-const H: u32 = 170;
+const H: u32 = 230;
 /// The picker's height, its rows, and how many show at once.
 const PICK_H: u32 = 320;
 const ROW_H: i32 = 30;
@@ -193,6 +193,19 @@ fn row(i: usize) -> (i32, i32, i32, i32) {
 }
 
 impl Prompt {
+    /// Its reason, who is asking (draft 26), and a warning when the app id
+    /// was allowed for another program: it may be one passing itself off.
+    fn details(p: &PendingCapability) -> String {
+        let mut d = if p.reason.is_empty() { "It gave no reason.".to_string() } else { format!("Its reason: {}", p.reason) };
+        if !p.program.is_empty() {
+            d.push_str(&format!(" Program: {}.", p.program));
+        }
+        if !p.allowed_for.is_empty() {
+            d = format!("Careful: {} was allowed for another program ({}). {d}", p.app_id, p.allowed_for);
+        }
+        d
+    }
+
     /// The question, with what the request covers (draft 25): "claude wants
     /// to type and click for you in org.mozilla.firefox, for 1 h". Allow
     /// grants just that.
@@ -244,8 +257,8 @@ impl Prompt {
             c.text(self.bold.as_ref().or(self.regular.as_ref()), 18.0, MARGIN, y, &line, TEXT);
             y += 24;
         }
-        let reason = if p.reason.is_empty() { "It gave no reason.".to_string() } else { format!("Its reason: {}", p.reason) };
-        for line in wrap(self.regular.as_ref(), 14.0, &reason, (W as i32 - 2 * MARGIN) as f32, 2) {
+        let reason = Self::details(&p);
+        for line in wrap(self.regular.as_ref(), 14.0, &reason, (W as i32 - 2 * MARGIN) as f32, 5) {
             c.text(self.regular.as_ref(), 14.0, MARGIN, y, &line, MUTED);
             y += 19;
         }
@@ -569,9 +582,16 @@ mod tests {
             capability: Capability::InputInjection,
             reason: String::new(),
             scope: Default::default(),
+            program: "/usr/bin/pw-mcp".into(),
+            allowed_for: String::new(),
         };
         assert_eq!(Prompt::question(&p), "org.waymore.claude wants to type and click for you");
         p.scope = pw_libap::GrantScope { apps: vec!["org.mozilla.firefox".into()], for_seconds: 3600 };
         assert_eq!(Prompt::question(&p), "org.waymore.claude wants to type and click for you in org.mozilla.firefox, for 1 h");
+        assert_eq!(Prompt::details(&p), "It gave no reason. Program: /usr/bin/pw-mcp.");
+        p.allowed_for = "/usr/bin/pw-mcp for claude".into();
+        assert!(
+            Prompt::details(&p).starts_with("Careful: org.waymore.claude was allowed for another program (/usr/bin/pw-mcp for claude).")
+        );
     }
 }

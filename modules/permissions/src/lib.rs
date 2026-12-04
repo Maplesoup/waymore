@@ -11,6 +11,13 @@
 //! it expires on its own and isn't kept across restarts). An agent asks for
 //! the scope it needs; the user grants that or more.
 //!
+//! A grant is for the program that asked (draft 26), as the host knows it
+//! from the kernel (an executable's path, a sandboxed app's id), since app
+//! ids are self-declared: another program claiming the same app id is asked
+//! again, and the prompt says who it is. A grant for no program in
+//! particular (one given by app id with hostctl, or kept from before) holds
+//! for any.
+//!
 //! Pure: apps are named by their app id; the session maps its connections
 //! to them, keeps the lasting grants through its store port, and brings the
 //! time in as values.
@@ -28,6 +35,22 @@ pub const MAX_PENDING: usize = 64;
 pub const MAX_LOG: usize = 256;
 /// The longest app id kept (the protocol's names).
 pub const MAX_APP_ID: usize = pw_proto::records::MAX_NAME;
+/// The longest program kept (as the host names it).
+pub const MAX_PROGRAM: usize = 512;
+
+/// Who asks or uses a capability: the app id it claims, and the program the
+/// host knows it to be (empty: not known).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Asker<'a> {
+    pub app_id: &'a str,
+    pub program: &'a str,
+}
+
+impl<'a> Asker<'a> {
+    pub fn new(app_id: &'a str, program: &'a str) -> Asker<'a> {
+        Asker { app_id, program }
+    }
+}
 
 /// A request waiting for a decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +60,10 @@ pub struct Pending {
     pub reason: String,
     /// What it asks to cover, as asked.
     pub scope: GrantScope,
+    /// The program asking, and the one a grant of it is for already if
+    /// that's another (the prompt says so).
+    pub program: String,
+    pub allowed_for: String,
     pub at: u64,
 }
 
@@ -48,11 +75,13 @@ pub struct Scope {
     pub apps: Vec<String>,
     /// When it ends, on the session's clock (µs); none: until revoked.
     pub until: Option<u64>,
+    /// The program it's for (empty: any program claiming the app id).
+    pub program: String,
 }
 
 impl Scope {
     /// Any app, until revoked.
-    pub const ANY: Scope = Scope { apps: Vec::new(), until: None };
+    pub const ANY: Scope = Scope { apps: Vec::new(), until: None, program: String::new() };
 
     /// A scope from the wire, decided at `now`.
     pub fn decided(s: &GrantScope, now: u64) -> Scope {
@@ -60,7 +89,12 @@ impl Scope {
         apps.sort();
         apps.dedup();
         let until = (s.for_seconds > 0).then(|| now.saturating_add(u64::from(s.for_seconds) * 1_000_000));
-        Scope { apps, until }
+        Scope { apps, until, program: String::new() }
+    }
+
+    /// Whether it holds for `program`.
+    pub fn for_program(&self, program: &str) -> bool {
+        self.program.is_empty() || self.program == program
     }
 
     /// As the wire has it at `now`: for_seconds is the time left (rounded up).
@@ -153,19 +187,25 @@ impl Permissions {
         self.grants.keys().any(|(a, _)| a == app_id)
     }
 
-    /// Whether the app id holds the capability (at all: see [`Permissions::reaches`]).
-    /// Grants that ended go at [`Permissions::expire`], which the session
-    /// calls as time passes.
-    pub fn granted(&self, app_id: &str, capability: Capability) -> bool {
-        self.grants.contains_key(&(app_id.to_string(), capability as i32))
+    /// Whether the asker holds the capability (at all: see
+    /// [`Permissions::reaches`]): its app id's grant, if that's for its
+    /// program or any. Grants that ended go at [`Permissions::expire`],
+    /// which the session calls as time passes.
+    pub fn granted(&self, who: Asker, capability: Capability) -> bool {
+        self.held(who, capability).is_some()
     }
 
-    /// Whether the app id holds the capability for the windows of `target`.
-    pub fn reaches(&self, app_id: &str, capability: Capability, target: &str) -> bool {
-        self.scope(app_id, capability).is_some_and(|s| s.reaches(target))
+    /// Whether the asker holds the capability for the windows of `target`.
+    pub fn reaches(&self, who: Asker, capability: Capability, target: &str) -> bool {
+        self.held(who, capability).is_some_and(|s| s.reaches(target))
     }
 
-    /// What the app id's grant of the capability covers.
+    /// The asker's grant of the capability, if it holds it.
+    pub fn held(&self, who: Asker, capability: Capability) -> Option<&Scope> {
+        self.scope(who.app_id, capability).filter(|s| s.for_program(who.program))
+    }
+
+    /// What the app id's grant of the capability covers (whichever program it's for).
     pub fn scope(&self, app_id: &str, capability: Capability) -> Option<&Scope> {
         self.grants.get(&(app_id.to_string(), capability as i32))
     }
@@ -230,8 +270,9 @@ impl Permissions {
     /// An app asks for a capability, covering `asked` (the apps it names;
     /// how long it asks for is the user's to weigh). A grant covering it
     /// answers at once.
-    pub fn ask(&mut self, app_id: &str, capability: Capability, asked: &GrantScope, reason: &str, now: u64) -> Asked {
-        if self.scope(app_id, capability).is_some_and(|s| s.covers(asked)) {
+    pub fn ask(&mut self, who: Asker, capability: Capability, asked: &GrantScope, reason: &str, now: u64) -> Asked {
+        let app_id = who.app_id;
+        if self.held(who, capability).is_some_and(|s| s.covers(asked)) {
             self.note(now, format!("{app_id} uses {}", name(capability)));
             return Asked::Granted;
         }
@@ -243,21 +284,27 @@ impl Permissions {
             let reason: String = reason.chars().take(512).collect();
             let scope =
                 GrantScope { apps: asked.apps.iter().take(MAX_SCOPE_APPS).map(|a| truncate(a)).collect(), for_seconds: asked.for_seconds };
-            self.note(now, format!("{app_id} asks for {}{} ({reason})", name(capability), describe(&scope)));
-            self.pending.push(Pending { app_id: truncate(app_id), capability, reason, scope, at: now });
+            let program = truncate_to(who.program, MAX_PROGRAM);
+            let allowed_for =
+                self.scope(app_id, capability).map(|s| s.program.clone()).filter(|p| !p.is_empty() && *p != program).unwrap_or_default();
+            let by = if program.is_empty() { String::new() } else { format!(" ({program})") };
+            self.note(now, format!("{app_id}{by} asks for {}{} ({reason})", name(capability), describe(&scope)));
+            self.pending.push(Pending { app_id: truncate(app_id), capability, reason, scope, program, allowed_for, at: now });
         }
         Asked::Pending
     }
 
-    /// Grants, covering `scope` (decided at `now`), or with `granted` false
-    /// revokes or refuses, a capability to an app. A grant replaces the one
-    /// before. Err if granting would pass MAX_APPS.
+    /// Grants, covering `scope` (decided at `now`) and for `program` (empty:
+    /// any), or with `granted` false revokes or refuses, a capability to an
+    /// app id. A grant replaces the one before. Err if granting would pass
+    /// MAX_APPS.
     pub fn set(
         &mut self,
         app_id: &str,
         capability: Capability,
         granted: bool,
         scope: &GrantScope,
+        program: &str,
         now: u64,
     ) -> Result<Settled, &'static str> {
         if app_id.is_empty() || capability == Capability::Unspecified {
@@ -268,7 +315,7 @@ impl Permissions {
             if !self.has_app(&app_id) && self.apps() >= MAX_APPS {
                 return Err("too many apps with grants");
             }
-            let decided = Scope::decided(scope, now);
+            let decided = Scope { program: truncate_to(program, MAX_PROGRAM), ..Scope::decided(scope, now) };
             if let Some(u) = decided.until {
                 self.next_end = Some(self.next_end.map_or(u, |n| n.min(u)));
             }
@@ -278,7 +325,8 @@ impl Permissions {
         }
         let before = self.pending.len();
         self.pending.retain(|p| !(p.app_id == app_id && p.capability == capability));
-        let verb = if granted { format!("granted{}", describe(scope)) } else { "refused or revoked".to_string() };
+        let to = if granted && !program.is_empty() { format!(" to {program}") } else { String::new() };
+        let verb = if granted { format!("granted{}{to}", describe(scope)) } else { "refused or revoked".to_string() };
         self.note(now, format!("{} for {app_id}: {verb}", name(capability)));
         let answered = if self.pending.len() < before { vec![(app_id, capability)] } else { Vec::new() };
         Ok(Settled { answered })
@@ -306,7 +354,11 @@ pub fn describe(s: &GrantScope) -> String {
 }
 
 fn truncate(s: &str) -> String {
-    let mut end = s.len().min(MAX_APP_ID);
+    truncate_to(s, MAX_APP_ID)
+}
+
+fn truncate_to(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
     }
@@ -360,62 +412,85 @@ mod tests {
     #[test]
     fn asking_waits_until_granted_and_grants_are_remembered() {
         let mut p = Permissions::default();
-        assert_eq!(p.ask("org.example.Recorder", Capability::ScreenCapture, &ANY, "record a tutorial", 1), Asked::Pending);
-        assert_eq!(p.ask("org.example.Recorder", Capability::ScreenCapture, &ANY, "again", 2), Asked::Pending);
+        assert_eq!(p.ask(Asker::new("org.example.Recorder", ""), Capability::ScreenCapture, &ANY, "record a tutorial", 1), Asked::Pending);
+        assert_eq!(p.ask(Asker::new("org.example.Recorder", ""), Capability::ScreenCapture, &ANY, "again", 2), Asked::Pending);
         assert_eq!(p.pending().len(), 1, "asked twice, one request");
-        let settled = p.set("org.example.Recorder", Capability::ScreenCapture, true, &ANY, 3).unwrap();
+        let settled = p.set("org.example.Recorder", Capability::ScreenCapture, true, &ANY, "", 3).unwrap();
         assert_eq!(settled.answered, [("org.example.Recorder".to_string(), Capability::ScreenCapture)]);
         assert!(p.pending().is_empty());
-        assert_eq!(p.ask("org.example.Recorder", Capability::ScreenCapture, &ANY, "", 4), Asked::Granted);
+        assert_eq!(p.ask(Asker::new("org.example.Recorder", ""), Capability::ScreenCapture, &ANY, "", 4), Asked::Granted);
         let restarted = Permissions::new(p.lasting());
-        assert!(restarted.granted("org.example.Recorder", Capability::ScreenCapture), "kept across restarts");
-        assert!(!restarted.granted("org.example.Other", Capability::ScreenCapture), "per app");
+        assert!(restarted.granted(Asker::new("org.example.Recorder", ""), Capability::ScreenCapture), "kept across restarts");
+        assert!(!restarted.granted(Asker::new("org.example.Other", ""), Capability::ScreenCapture), "per app");
         assert_eq!(p.log().count(), 3, "asked, granted, used (asking twice logs once)");
     }
 
     #[test]
     fn revoking_and_refusing() {
         let mut p = Permissions::new([Grant::lasting("a", Capability::Microphone)]);
-        p.set("a", Capability::Microphone, false, &ANY, 1).unwrap();
-        assert!(!p.granted("a", Capability::Microphone));
-        p.ask("b", Capability::InputInjection, &ANY, "", 2);
-        let settled = p.set("b", Capability::InputInjection, false, &ANY, 3).unwrap();
+        p.set("a", Capability::Microphone, false, &ANY, "", 1).unwrap();
+        assert!(!p.granted(Asker::new("a", ""), Capability::Microphone));
+        p.ask(Asker::new("b", ""), Capability::InputInjection, &ANY, "", 2);
+        let settled = p.set("b", Capability::InputInjection, false, &ANY, "", 3).unwrap();
         assert_eq!(settled.answered.len(), 1, "a refusal answers the request");
-        assert!(!p.granted("b", Capability::InputInjection));
-        assert!(p.set("", Capability::Notify, true, &ANY, 4).is_err());
+        assert!(!p.granted(Asker::new("b", ""), Capability::InputInjection));
+        assert!(p.set("", Capability::Notify, true, &ANY, "", 4).is_err());
     }
 
     #[test]
     fn a_scoped_grant_reaches_only_its_apps_and_covers_only_what_it_names() {
         let mut p = Permissions::default();
         let firefox = only(&["org.mozilla.firefox"], 0);
-        p.ask("agent", Capability::InputInjection, &firefox, "fill a form", 1);
+        p.ask(Asker::new("agent", ""), Capability::InputInjection, &firefox, "fill a form", 1);
         assert_eq!(p.pending()[0].scope, firefox, "the request says what it asks to cover");
-        p.set("agent", Capability::InputInjection, true, &firefox, 2).unwrap();
-        assert!(p.reaches("agent", Capability::InputInjection, "org.mozilla.firefox"));
-        assert!(!p.reaches("agent", Capability::InputInjection, "org.keepassxc.KeePassXC"), "not the password manager");
-        assert_eq!(p.ask("agent", Capability::InputInjection, &firefox, "", 3), Asked::Granted);
-        assert_eq!(p.ask("agent", Capability::InputInjection, &ANY, "", 4), Asked::Pending, "any app needs a grant for any app");
-        assert_eq!(p.ask("agent", Capability::InputInjection, &only(&["org.gnome.Nautilus"], 0), "", 5), Asked::Pending);
+        p.set("agent", Capability::InputInjection, true, &firefox, "", 2).unwrap();
+        assert!(p.reaches(Asker::new("agent", ""), Capability::InputInjection, "org.mozilla.firefox"));
+        assert!(!p.reaches(Asker::new("agent", ""), Capability::InputInjection, "org.keepassxc.KeePassXC"), "not the password manager");
+        assert_eq!(p.ask(Asker::new("agent", ""), Capability::InputInjection, &firefox, "", 3), Asked::Granted);
+        assert_eq!(
+            p.ask(Asker::new("agent", ""), Capability::InputInjection, &ANY, "", 4),
+            Asked::Pending,
+            "any app needs a grant for any app"
+        );
+        assert_eq!(p.ask(Asker::new("agent", ""), Capability::InputInjection, &only(&["org.gnome.Nautilus"], 0), "", 5), Asked::Pending);
         // A grant for any app covers every request.
-        p.set("agent", Capability::InputInjection, true, &ANY, 6).unwrap();
-        assert!(p.reaches("agent", Capability::InputInjection, "anything"));
-        assert_eq!(p.ask("agent", Capability::InputInjection, &firefox, "", 7), Asked::Granted);
+        p.set("agent", Capability::InputInjection, true, &ANY, "", 6).unwrap();
+        assert!(p.reaches(Asker::new("agent", ""), Capability::InputInjection, "anything"));
+        assert_eq!(p.ask(Asker::new("agent", ""), Capability::InputInjection, &firefox, "", 7), Asked::Granted);
     }
 
     #[test]
     fn a_grant_for_a_while_ends_on_time_and_isnt_kept() {
         let mut p = Permissions::default();
-        p.set("agent", Capability::AssistiveTechnology, true, &only(&[], 60), 1_000_000).unwrap();
-        p.set("other", Capability::Notify, true, &ANY, 1_000_000).unwrap();
+        p.set("agent", Capability::AssistiveTechnology, true, &only(&[], 60), "", 1_000_000).unwrap();
+        p.set("other", Capability::Notify, true, &ANY, "", 1_000_000).unwrap();
         assert!(p.lasting().iter().all(|g| g.app_id == "other"), "only lasting grants are kept");
         assert_eq!(p.scope("agent", Capability::AssistiveTechnology).unwrap().to_wire(31_000_000).for_seconds, 30, "the time left");
         assert!(p.expire(60_999_999).is_empty(), "not yet");
         assert_eq!(p.expire(61_000_000), [("agent".to_string(), Capability::AssistiveTechnology)]);
-        assert!(!p.granted("agent", Capability::AssistiveTechnology));
-        assert!(p.granted("other", Capability::Notify));
+        assert!(!p.granted(Asker::new("agent", ""), Capability::AssistiveTechnology));
+        assert!(p.granted(Asker::new("other", ""), Capability::Notify));
         assert!(p.expire(u64::MAX).is_empty(), "nothing else ends");
         assert!(p.log().any(|l| l.contains("its time is up")));
+    }
+
+    #[test]
+    fn a_grant_is_for_the_program_that_asked_and_another_is_asked_again() {
+        let mut p = Permissions::default();
+        let real = Asker::new("org.waymore.claude", "/usr/bin/pw-mcp for claude");
+        let other = Asker::new("org.waymore.claude", "/tmp/not-claude.sh");
+        p.ask(real, Capability::InputInjection, &ANY, "", 1);
+        assert_eq!(p.pending()[0].program, "/usr/bin/pw-mcp for claude");
+        p.set("org.waymore.claude", Capability::InputInjection, true, &ANY, real.program, 2).unwrap();
+        assert!(p.granted(real, Capability::InputInjection));
+        assert!(!p.granted(other, Capability::InputInjection), "another program claiming the app id");
+        assert_eq!(p.ask(other, Capability::InputInjection, &ANY, "", 3), Asked::Pending, "asked again");
+        assert_eq!(p.pending()[0].allowed_for, "/usr/bin/pw-mcp for claude", "the prompt says who it was allowed for");
+        // A grant by app id (hostctl), or kept from before: any program.
+        p.set("org.example.Tool", Capability::Notify, true, &ANY, "", 4).unwrap();
+        assert!(p.granted(Asker::new("org.example.Tool", "/anything"), Capability::Notify));
+        let kept = Permissions::new(p.lasting());
+        assert!(!kept.granted(other, Capability::InputInjection), "kept with its program");
     }
 
     #[test]
@@ -429,22 +504,22 @@ mod tests {
     fn everything_is_bounded() {
         let mut p = Permissions::default();
         for i in 0..MAX_PENDING + 3 {
-            p.ask(&format!("app{i}"), Capability::Notify, &ANY, "", i as u64);
+            p.ask(Asker::new(&format!("app{i}"), ""), Capability::Notify, &ANY, "", i as u64);
         }
         assert_eq!(p.pending().len(), MAX_PENDING);
         assert_eq!(p.pending()[0].app_id, "app3", "the oldest dropped");
         for i in 0..MAX_APPS {
-            p.set(&format!("granted{i}"), Capability::Notify, true, &ANY, 0).unwrap();
+            p.set(&format!("granted{i}"), Capability::Notify, true, &ANY, "", 0).unwrap();
         }
-        assert!(p.set("one more", Capability::Notify, true, &ANY, 0).is_err());
-        assert!(p.set("granted0", Capability::Microphone, true, &ANY, 0).is_ok(), "another capability for a known app");
+        assert!(p.set("one more", Capability::Notify, true, &ANY, "", 0).is_err());
+        assert!(p.set("granted0", Capability::Microphone, true, &ANY, "", 0).is_ok(), "another capability for a known app");
         assert_eq!(p.log().count(), MAX_LOG);
         let long = "x".repeat(1000);
-        p.set("granted0", Capability::Microphone, false, &ANY, 0).unwrap();
-        p.ask(&long, Capability::Notify, &ANY, &long, 0);
+        p.set("granted0", Capability::Microphone, false, &ANY, "", 0).unwrap();
+        p.ask(Asker::new(&long, ""), Capability::Notify, &ANY, &long, 0);
         assert!(p.pending().iter().all(|r| r.app_id.len() <= MAX_APP_ID && r.reason.len() <= 512));
         let many = GrantScope { apps: (0..40).map(|i| format!("a{i}")).collect(), for_seconds: 0 };
-        p.set("granted1", Capability::InputInjection, true, &many, 0).unwrap();
+        p.set("granted1", Capability::InputInjection, true, &many, "", 0).unwrap();
         assert_eq!(p.scope("granted1", Capability::InputInjection).unwrap().apps.len(), MAX_SCOPE_APPS);
     }
 

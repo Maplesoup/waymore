@@ -57,7 +57,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
         let ended = |reason: &str| Effect::ToApp(app, ap::HostMessage::CaptureEnded { stream, reason: reason.into() });
-        if !self.permissions.granted(&app_id, Capability::ScreenCapture) {
+        if !self.permissions.granted(asker(&self.apps, app), Capability::ScreenCapture) {
             out.push(ended("screen capture isn't granted to this app (RequestCapability first)"));
             return Ok(());
         }

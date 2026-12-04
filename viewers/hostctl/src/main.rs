@@ -306,11 +306,22 @@ async fn main() -> Result<()> {
         Some(Reply::Permissions(p)) => {
             println!("granted:");
             for g in &p.grants {
-                println!("  {:<40} {}{}", g.app_id, capability_name(g.capability), scope_words(g.scope.as_ref()));
+                let program = if g.program.is_empty() { String::new() } else { format!(" (to {})", g.program) };
+                println!("  {:<40} {}{}{program}", g.app_id, capability_name(g.capability), scope_words(g.scope.as_ref()));
             }
             println!("waiting for a decision (hostctl grant / deny):");
             for r in &p.pending {
-                println!("  {:<40} {}{}  \"{}\"", r.app_id, capability_name(r.capability), scope_words(r.scope.as_ref()), r.reason);
+                let program = if r.program.is_empty() { String::new() } else { format!(" (from {})", r.program) };
+                println!(
+                    "  {:<40} {}{}{program}  \"{}\"",
+                    r.app_id,
+                    capability_name(r.capability),
+                    scope_words(r.scope.as_ref()),
+                    r.reason
+                );
+                if !r.allowed_for.is_empty() {
+                    println!("  {:<40} careful: allowed before for another program ({})", "", r.allowed_for);
+                }
             }
             println!("log:");
             for l in &p.log {

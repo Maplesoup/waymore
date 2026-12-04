@@ -473,6 +473,11 @@ pub enum HostMessage {
     },
 }
 
+/// A program's name from the wire, within [`MAX_PROGRAM`].
+fn program(s: String) -> Result<String, DecodeError> {
+    if s.len() > MAX_PROGRAM { Err(DecodeError::Invalid("a program's name")) } else { Ok(s) }
+}
+
 /// A grant's scope from the wire (absent: any app, until revoked), checked.
 fn scope(s: Option<common::GrantScope>) -> Result<common::GrantScope, DecodeError> {
     let s = s.unwrap_or_default();
@@ -503,7 +508,14 @@ pub struct PendingCapability {
     pub reason: String,
     /// What it asks to cover (draft 25).
     pub scope: common::GrantScope,
+    /// Who is asking, and who the app id's grant is for already (draft 26;
+    /// display strings, at most [`MAX_PROGRAM`] bytes).
+    pub program: String,
+    pub allowed_for: String,
 }
+
+/// The longest program name in a PendingCapability.
+pub const MAX_PROGRAM: usize = 512;
 
 /// Requests in one CapabilitiesPending at most, and a reason's length.
 pub const MAX_PENDING: usize = 64;
@@ -964,6 +976,8 @@ impl Message for HostMessage {
                             capability: Capability::try_from(p.capability).map_err(|_| DecodeError::Invalid("capability"))?,
                             reason: p.reason,
                             scope: scope(p.scope)?,
+                            program: program(p.program)?,
+                            allowed_for: program(p.allowed_for)?,
                         })
                     })
                     .collect::<Result<_, _>>()?;
@@ -1080,6 +1094,8 @@ impl HostMessage {
                         capability: p.capability as i32,
                         reason: p.reason.clone(),
                         scope: Some(p.scope.clone()),
+                        program: p.program.clone(),
+                        allowed_for: p.allowed_for.clone(),
                     })
                     .collect(),
             }),
@@ -1255,6 +1271,8 @@ mod tests {
             capability: Capability::Microphone,
             reason: "calls".into(),
             scope: common::GrantScope { apps: vec![], for_seconds: 60 },
+            program: "/usr/bin/call".into(),
+            allowed_for: "/usr/bin/old-call".into(),
         }]);
         let shortcut = HostMessage::ShortcutActivated { id: 1 };
         let refused = HostMessage::ShortcutRefused { id: 1, reason: "taken".into() };

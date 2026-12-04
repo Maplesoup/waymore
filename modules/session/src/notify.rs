@@ -35,7 +35,7 @@ pub(crate) struct Notices {
 impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
     pub(crate) fn notify(&mut self, app: AppId, local: u32, summary: String, body: String, urgency: u32, out: &mut Vec<Effect>) {
         let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
-        if !self.permissions.granted(&app_id, Capability::Notify) {
+        if !self.permissions.granted(asker(&self.apps, app), Capability::Notify) {
             let reason = "notify isn't granted to this app (RequestCapability first)".into();
             return out.push(Effect::ToApp(app, ap::HostMessage::NotificationClosed { id: local, activated: false, reason }));
         }
