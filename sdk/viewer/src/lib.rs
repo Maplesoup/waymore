@@ -249,6 +249,10 @@ pub struct Picture {
     /// Shared with the presenter, which should drop it once drawn: the next
     /// delta then changes it in place.
     pub pixels: Arc<Vec<u8>>,
+    /// What this picture changed from the one before it (x, y, width,
+    /// height in picture pixels: rows a delta touched, the whole width);
+    /// None: anything may have (a keyframe, video, a new size).
+    pub damage: Option<[u32; 4]>,
 }
 
 /// What the viewer must do after a host message.
@@ -1278,6 +1282,18 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         let mut scrolled = None;
         // A delta's cached tiles to put in place, and new ones to keep.
         let mut tile_ops = None;
+        // Rows changed from the picture before (first, last), for the
+        // presenter's damage; None: all of it.
+        let mut changed_rows: Option<(u32, u32)> = None;
+        let rows_of = |zones: &[vp::Zone], rows: &[vp::RowRun], tiles: &[vp::TileRef]| -> Option<(u32, u32)> {
+            let spans = zones
+                .iter()
+                .filter(|z| z.shift != 0)
+                .map(|z| (z.first, z.last))
+                .chain(rows.iter().map(|r| (r.first, r.last)))
+                .chain(tiles.iter().map(|t| (t.y, t.y + pw_frame::tiles::TILE as u32 - 1)));
+            spans.fold(None, |acc: Option<(u32, u32)>, (a, b)| Some(acc.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
+        };
         if !matches!(frame.update, Update::Delta(_) | Update::Refresh { .. }) {
             window.predict.rows.forget();
         }
@@ -1304,6 +1320,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                     tile_ops = Some((d.tiles, d.store));
                     target
                 } else {
+                    // Nothing changed at all: an empty span (first past last).
+                    changed_rows = Some(rows_of(&d.zones, &d.rows, &d.tiles).unwrap_or((1, 0)));
                     tile_ops = Some((std::mem::take(&mut d.tiles), std::mem::take(&mut d.store)));
                     // Rows this delta scrolls out are remembered first: it's applied in place.
                     let mut kept = left_lossy.and_then(|v| v.lossless);
@@ -1312,6 +1330,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                         None => window.predict.rows.forget(),
                     }
                     scrolled = Some(predict::delta_scroll(&d.zones).map_or(0, |z| z.shift));
+                    if kept.is_some() || !prev.as_ref().is_some_and(same_size) {
+                        changed_rows = None;
+                    }
                     if let Some(mut lossless) = kept.take().filter(|l| l.len() == len) {
                         // Lossless again: the delta is against the picture kept through lossy mode.
                         apply_delta(&mut lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
@@ -1380,6 +1401,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 decompressor.decompress_into(d.compression, &d.data, xor).map_err(err)?;
                 apply_delta(lossless, scratch, width, height, &d.zones, &d.rows, xor).map_err(err)?;
                 // The lossy picture, with the band's rows made lossless.
+                changed_rows = Some((first, last));
                 let mut target = pictures.writable(prev.pixels);
                 let buf = Arc::get_mut(&mut target).expect("unshared");
                 let rows = first as usize * stride..(last as usize + 1) * stride;
@@ -1406,7 +1428,14 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         if scrolled.is_some() {
             window.predict.rows.after_delta(&pixels);
         }
-        window.picture = Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels });
+        let damage = changed_rows.map(|(first, last)| {
+            if first > last {
+                return [0, 0, 0, 0];
+            }
+            let last = last.min(height.saturating_sub(1));
+            [0, first.min(last), width, last.saturating_sub(first) + 1]
+        });
+        window.picture = Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels, damage });
         window.predict.scroll.frame(frame.input_seq, scrolled);
         window.show_caret(measure.as_ref());
         window.predict(measure.as_ref());
@@ -1909,6 +1938,14 @@ mod tests {
         });
         v.handle(frame(2, delta)).unwrap();
         assert_eq!(&v.window(7).unwrap().picture.as_ref().unwrap().pixels[..], &[5, 6, 7, 8, 9, 9, 9, 9]);
+        // Its damage: the rows it moved and changed, the whole width; a keyframe's is all of it.
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().damage, Some([0, 0, 1, 2]));
+        let still = Update::Delta(Delta { zones: vec![Zone { first: 0, last: 1, shift: 0 }], ..Default::default() });
+        v.handle(frame(3, still)).unwrap();
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().damage, Some([0, 0, 0, 0]), "nothing changed");
+        let key = Update::Keyframe { compression: Compression::None, pixels: Bytes::from_static(&[1; 8]) };
+        v.handle(frame(4, key)).unwrap();
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().damage, None);
     }
 
     #[test]

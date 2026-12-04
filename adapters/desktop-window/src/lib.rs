@@ -221,7 +221,8 @@ impl Presenter for DesktopPresenter {
                 pixels: p.pixels.clone(),
                 text: w.text_prediction.clone(),
                 scroll,
-                damage: None,
+                // The frame's changed rows (a repeat for a prediction-only redraw: harmless).
+                damage: p.damage,
             };
             self.sink.send(Command::Present(w.id, shown));
         }

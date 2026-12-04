@@ -223,8 +223,10 @@ struct Native {
     /// What changed (picture pixels) since the buffer was last drawn: None
     /// nothing, Some(None) anything, Some(Some(rect)) that rectangle.
     damage: Option<Option<[u32; 4]>>,
-    /// The buffer size and scale last drawn at (a change repaints it all).
+    /// The buffer size and scale last drawn at (a change repaints it all),
+    /// and whether predictions were drawn over it (the next paint covers them).
     drawn_at: (i32, i32, u64),
+    overlaid: bool,
 }
 
 impl Native {
@@ -545,6 +547,7 @@ impl State {
                 grafts: None,
                 damage: Some(None),
                 drawn_at: (0, 0, 0),
+                overlaid: false,
                 announcer: Default::default(),
             },
         );
@@ -666,10 +669,11 @@ impl State {
         // frame drawn last: only what changed since needs painting; a new one
         // needs everything.
         let mut damage = n.damage.take().unwrap_or(Some([0, 0, 0, 0]));
-        if n.buffer.is_none() || n.drawn_at != (bw, bh, scale.to_bits()) {
+        if n.buffer.is_none() || n.drawn_at != (bw, bh, scale.to_bits()) || n.overlaid {
             damage = None;
         }
         n.drawn_at = (bw, bh, scale.to_bits());
+        n.overlaid = n.shown.as_ref().is_some_and(|s| s.text.is_some() || s.scroll.is_some());
         if n.buffer.is_none() {
             match pool.create_buffer(bw, bh, stride, wl_shm::Format::Xrgb8888) {
                 Ok((b, _)) => n.buffer = Some(b),
