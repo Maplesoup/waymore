@@ -20,12 +20,14 @@
 //! apps' shared buffers and the audio codec are ports passed in at
 //! construction. The ports adapters implement are in [`ports`].
 
+mod capture;
 mod microphone;
 pub mod ports;
 mod prompt;
 mod shortcuts;
 mod v0;
 
+pub use capture::CAPTURES_PER_APP;
 pub use microphone::MIC_STREAMS_PER_APP;
 pub use shortcuts::SHORTCUTS_PER_APP;
 
@@ -281,6 +283,8 @@ pub struct Limits {
     pub mic_streams: usize,
     /// Global shortcuts registered in the session (per app: SHORTCUTS_PER_APP).
     pub shortcuts: usize,
+    /// Captures open in the session (per app: CAPTURES_PER_APP).
+    pub captures: usize,
     /// Menus shown and not yet answered, per window.
     pub menus_per_window: usize,
     /// Live activation tokens per app.
@@ -328,6 +332,7 @@ impl Default for Limits {
             streams: 256,
             mic_streams: 64,
             shortcuts: 256,
+            captures: 16,
             menus_per_window: 16,
             tokens_per_app: 16,
             clipboard: pw_clipboard::ClipboardLimits::default(),
@@ -425,6 +430,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     prompted: Vec<(String, pw_proto::common::Capability)>,
     /// Apps' global shortcuts (draft 19).
     shortcuts: shortcuts::Shortcuts,
+    /// Apps' screen captures (draft 20).
+    captures: capture::Captures,
 }
 
 impl<C: Compressor> Session<C> {
@@ -481,6 +488,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             mic: Default::default(),
             prompted: Vec::new(),
             shortcuts: Default::default(),
+            captures: Default::default(),
         }
     }
 }
@@ -534,6 +542,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             mic: Default::default(),
             prompted: Vec::new(),
             shortcuts: Default::default(),
+            captures: Default::default(),
         }
     }
 }
@@ -585,6 +594,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             mic: Default::default(),
             prompted: Vec::new(),
             shortcuts: Default::default(),
+            captures: Default::default(),
         }
     }
 }
@@ -683,7 +693,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     /// The earliest refresh band due later than now.
     fn next_refresh(&self) -> Option<u64> {
-        self.viewers.values().flat_map(|v| v.windows.values()).filter_map(|w| w.encoder.refresh_at()).filter(|&at| at > self.now).min()
+        let refresh = self.viewers.values().flat_map(|v| v.windows.values()).filter_map(|w| w.encoder.refresh_at());
+        refresh.chain(self.captures.next_due()).filter(|&at| at > self.now).min()
     }
 
     fn on_event(&mut self, event: Event, out: &mut Vec<Effect>) {
@@ -753,7 +764,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     v.path = path;
                 }
             }
-            Event::Wake => self.pump(out),
+            Event::Wake => {
+                self.captures_due(out);
+                self.pump(out);
+            }
         }
     }
 
@@ -768,6 +782,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.app_greeted(app, out);
                     if self.apps.get(&app).is_some_and(|a| a.system) {
                         self.prompt_update(Some(app), out);
+                        self.capture_picks_to(app, out);
                     }
                 }
                 ap::AppMessage::Hello { version, .. } => self.close_app(app, format!("protocol draft {version} isn't {VERSION}"), out),
@@ -792,6 +807,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Ok(_) => {
                     if commit.regions.iter().any(|r| matches!(r.source, ap::Source::Shared { .. } | ap::Source::Gpu { .. })) {
                         out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: commit.window }));
+                    }
+                    let changed = if self.captures.idle() {
+                        None
+                    } else {
+                        self.windows.iter().find(|w| w.app == app && w.local == commit.window).map(|w| w.id)
+                    };
+                    if let Some(id) = changed {
+                        self.captured_window_changed(id, out);
                     }
                     self.pump(out);
                     Ok(())
@@ -827,6 +850,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.register_shortcut(app, id, code, modifiers, out);
                 Ok(())
             }
+            ap::AppMessage::CaptureOpen { stream } => self.capture_open(app, stream, out),
+            ap::AppMessage::CaptureClose { stream } => {
+                self.capture_close(app, stream);
+                Ok(())
+            }
+            ap::AppMessage::CapturePicked { request, window } => self.capture_picked(app, request, window, out),
             ap::AppMessage::UnregisterShortcut { id } => {
                 self.unregister_shortcut(app, id);
                 Ok(())
@@ -1316,6 +1345,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     }
 
     fn window_removed(&mut self, id: WindowId, out: &mut Vec<Effect>) {
+        self.captures_window_gone(id, out);
         self.taken.remove(&id);
         self.trees.remove(&id);
         self.a11y.remove(id);
@@ -1346,6 +1376,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         self.microphone_app_gone(app);
         self.shortcuts_app_gone(app);
+        self.captures_app_gone(app);
         let gone: Vec<_> = self.streams.iter().filter(|(_, s)| s.app == app).map(|(&id, _)| id).collect();
         for id in gone {
             self.streams.remove(&id);

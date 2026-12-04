@@ -106,7 +106,11 @@ fn main() -> Result<(), pw_libap::Error> {
             | Event::MicrophoneEnded { .. }
             | Event::CapabilitiesPending(_)
             | Event::ShortcutActivated { .. }
-            | Event::ShortcutRefused { .. } => {}
+            | Event::ShortcutRefused { .. }
+            | Event::CapturePick { .. }
+            | Event::CaptureStarted { .. }
+            | Event::CaptureFrame { .. }
+            | Event::CaptureEnded { .. } => {}
             // It offers nothing, so a request is answered empty.
             Event::ClipboardRequest { request, .. } => conn.clipboard_data(request, None)?,
             Event::Configure { width, height, .. } => {

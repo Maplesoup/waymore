@@ -1,5 +1,7 @@
-//! The permission prompt (decision 8, AP draft 18): a system client the host
-//! runs itself. The host tells it the capability requests waiting for a
+//! The permission prompt (decision 8, AP drafts 18 and 20): a system client
+//! the host runs itself. It also picks windows for screen capture: when an
+//! app asks to capture, it lists the session's windows and the user picks
+//! one to share, or none (Up and Down choose, Enter shares, Escape doesn't). The host tells it the capability requests waiting for a
 //! decision; it shows the oldest in a window of its own, marked system so
 //! viewers can tell no app drew it, and sends the user's decision back.
 //!
@@ -13,11 +15,21 @@
 use std::time::Duration;
 
 use pw_libap::{
-    A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yUpdate, Capability, Connection, Event, InputEvent, PendingCapability, Window,
+    A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yUpdate, Capability, CaptureCandidate, Connection, Event, InputEvent,
+    PendingCapability, Window,
 };
 
 const W: u32 = 480;
 const H: u32 = 170;
+/// The picker's height, its rows, and how many show at once.
+const PICK_H: u32 = 320;
+const ROW_H: i32 = 30;
+const ROWS: usize = 6;
+/// Capture picks waiting at most (the oldest goes past it).
+const PICKS: usize = 16;
+/// The picker's list and its rows' first accessibility id.
+const LIST: u64 = 5;
+const ROW_NODE: u64 = 100;
 const MARGIN: i32 = 20;
 const BUTTON_W: i32 = 140;
 const BUTTON_H: i32 = 36;
@@ -59,17 +71,22 @@ fn font(pattern: &str) -> Option<fontdue::Font> {
 /// A BGRX picture being drawn.
 struct Canvas {
     pixels: Vec<u8>,
+    height: u32,
 }
 
 impl Canvas {
     fn new() -> Self {
-        let mut c = Canvas { pixels: vec![0; (W * H * 4) as usize] };
-        c.fill(0, 0, W as i32, H as i32, BACKGROUND);
+        Self::new_sized(H)
+    }
+
+    fn new_sized(height: u32) -> Self {
+        let mut c = Canvas { pixels: vec![0; (W * height * 4) as usize], height };
+        c.fill(0, 0, W as i32, height as i32, BACKGROUND);
         c
     }
 
     fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, [r, g, b]: [u8; 3]) {
-        for row in y.max(0)..(y + h).min(H as i32) {
+        for row in y.max(0)..(y + h).min(self.height as i32) {
             for col in x.max(0)..(x + w).min(W as i32) {
                 let i = ((row as u32 * W + col as u32) * 4) as usize;
                 self.pixels[i..i + 4].copy_from_slice(&[b, g, r, 0xff]);
@@ -97,7 +114,7 @@ impl Canvas {
                 for gx in 0..m.width {
                     let a = u32::from(coverage[gy * m.width + gx]);
                     let (px, py) = (left + gx as i32, top + gy as i32);
-                    if a == 0 || px < 0 || py < 0 || px >= W as i32 || py >= H as i32 {
+                    if a == 0 || px < 0 || py < 0 || px >= W as i32 || py >= self.height as i32 {
                         continue;
                     }
                     let i = ((py as u32 * W + px as u32) * 4) as usize;
@@ -135,10 +152,21 @@ fn wrap(font: Option<&fontdue::Font>, size: f32, text: &str, width: f32, lines: 
     out
 }
 
+/// A capture asking which window to share.
+#[derive(Clone)]
+struct Pick {
+    request: u32,
+    app_id: String,
+    windows: Vec<CaptureCandidate>,
+}
+
 struct Prompt {
     conn: Connection,
     window: Option<Window>,
     pending: Vec<PendingCapability>,
+    /// Bound: PICKS. Captures waiting for the user's pick, and the row chosen.
+    picks: Vec<Pick>,
+    selected: usize,
     /// The button with focus: false "Don't allow", true "Allow".
     allow_focused: bool,
     pointer: (f64, f64),
@@ -147,11 +175,21 @@ struct Prompt {
     bold: Option<fontdue::Font>,
 }
 
-/// The buttons' rectangles: "Don't allow", then "Allow".
-fn buttons() -> [(i32, i32, i32, i32); 2] {
-    let y = H as i32 - MARGIN - BUTTON_H;
+/// The buttons' rectangles in a window `height` tall: "Don't allow" (or
+/// "Don't share"), then "Allow" (or "Share").
+fn buttons_at(height: u32) -> [(i32, i32, i32, i32); 2] {
+    let y = height as i32 - MARGIN - BUTTON_H;
     let allow_x = W as i32 - MARGIN - BUTTON_W;
     [(allow_x - 12 - BUTTON_W, y, BUTTON_W, BUTTON_H), (allow_x, y, BUTTON_W, BUTTON_H)]
+}
+
+fn buttons() -> [(i32, i32, i32, i32); 2] {
+    buttons_at(H)
+}
+
+/// The picker's row `i` of those shown (x, y, width, height).
+fn row(i: usize) -> (i32, i32, i32, i32) {
+    (MARGIN, 64 + i as i32 * ROW_H, W as i32 - 2 * MARGIN, ROW_H - 4)
 }
 
 impl Prompt {
@@ -159,8 +197,12 @@ impl Prompt {
         format!("{} wants to {}", p.app_id, wants(p.capability))
     }
 
-    /// Shows the oldest request (opening the window), or closes the window.
+    /// Shows what waits: a capability request first, else a capture pick;
+    /// with nothing waiting, the window closes.
     fn show(&mut self, announce: bool) -> Result<(), pw_libap::Error> {
+        if self.pending.is_empty() && !self.picks.is_empty() {
+            return self.show_pick(announce);
+        }
         let Some(p) = self.pending.first().cloned() else {
             if let Some(w) = self.window.take() {
                 self.conn.destroy_window(w)?;
@@ -207,6 +249,113 @@ impl Prompt {
             self.conn.announce(window, &format!("Permission request: {question}"), true)?;
         }
         Ok(())
+    }
+
+    /// The oldest capture pick: the windows to share, one chosen.
+    fn show_pick(&mut self, announce: bool) -> Result<(), pw_libap::Error> {
+        let Some(p) = self.picks.first().cloned() else { return Ok(()) };
+        let window = match self.window {
+            Some(w) => w,
+            None => {
+                let w = self.conn.create_window("Share a window?", W, PICK_H)?;
+                self.window = Some(w);
+                w
+            }
+        };
+        self.selected = self.selected.min(p.windows.len().saturating_sub(1));
+        let question = format!("{} wants to capture a window", p.app_id);
+        self.conn.set_title(window, &format!("Share a window? {question}"))?;
+        let mut c = Canvas::new_sized(PICK_H);
+        let font = self.bold.as_ref().or(self.regular.as_ref());
+        c.text(font, 18.0, MARGIN, MARGIN + 18, &question, TEXT);
+        let hint = if p.windows.is_empty() { "There's no window to share." } else { "Pick one to share:" };
+        c.text(self.regular.as_ref(), 14.0, MARGIN, MARGIN + 38, hint, MUTED);
+        let first = self.selected.saturating_sub(ROWS - 1);
+        for (i, w) in p.windows.iter().enumerate().skip(first).take(ROWS) {
+            let (x, y, rw, rh) = row(i - first);
+            c.fill(x, y, rw, rh, if i == self.selected { ALLOW } else { BUTTON });
+            let label = format!("{}  ({})", w.title, w.app_id);
+            c.text(self.regular.as_ref(), 14.0, x + 8, y + 18, &label, TEXT);
+        }
+        for (i, (label, color)) in [("Don't share", BUTTON), ("Share", ALLOW)].into_iter().enumerate() {
+            let (x, by, w, h) = buttons_at(PICK_H)[i];
+            c.fill(x, by, w, h, color);
+            let width = self.regular.as_ref().map_or(0.0, |f| label.chars().map(|ch| f.metrics(ch, 15.0).advance_width).sum());
+            c.text(self.regular.as_ref(), 15.0, x + (w - width as i32) / 2, by + 24, label, TEXT);
+        }
+        self.conn.commit(window, W, PICK_H, 1.0, &c.pixels, &[], self.serial)?;
+        self.conn.a11y_update(window, self.pick_tree(&p, &question, first), self.serial)?;
+        if announce {
+            self.conn.announce(window, &format!("Screen capture request: {question}"), true)?;
+        }
+        Ok(())
+    }
+
+    /// The picker for screen readers: a dialog with a list of the windows
+    /// (each pressable to share it) and the two buttons.
+    fn pick_tree(&self, p: &Pick, question: &str, first: usize) -> A11yUpdate {
+        let node = |id, role: &str, label: &str, bounds: [f64; 4], states, actions, children: Vec<u64>| A11yNodeChange {
+            id,
+            set: vec![
+                A11yProperty::Role(role.into()),
+                A11yProperty::Label(label.into()),
+                A11yProperty::Bounds(bounds),
+                A11yProperty::States(states),
+                A11yProperty::Actions(actions),
+                A11yProperty::Children(children),
+            ],
+            cleared: Vec::new(),
+        };
+        let rect = |(x, y, w, h): (i32, i32, i32, i32)| [f64::from(x), f64::from(y), f64::from(w), f64::from(h)];
+        let press = A11yNode::CAN_FOCUS | A11yNode::CAN_CLICK;
+        let rows: Vec<u64> = (0..p.windows.len() as u64).map(|i| ROW_NODE + i).collect();
+        let mut nodes = vec![
+            node(
+                DIALOG,
+                "AlertDialog",
+                &format!("Share a window? {question}"),
+                [0.0, 0.0, f64::from(W), f64::from(PICK_H)],
+                0,
+                0,
+                vec![LIST, DENY, GRANT],
+            ),
+            node(LIST, "List", "Windows", [20.0, 64.0, f64::from(W) - 40.0, f64::from(ROW_H) * ROWS as f64], 0, 0, rows),
+        ];
+        for (i, w) in p.windows.iter().enumerate() {
+            let shown = i >= first && i < first + ROWS;
+            let bounds = if shown { rect(row(i - first)) } else { [0.0; 4] };
+            let mut states = A11yNode::FOCUSABLE;
+            if i == self.selected {
+                states |= A11yNode::SELECTED;
+            }
+            if !shown {
+                states |= A11yNode::OFFSCREEN;
+            }
+            nodes.push(node(ROW_NODE + i as u64, "ListItem", &format!("{} ({})", w.title, w.app_id), bounds, states, press, vec![]));
+        }
+        let [deny, share] = buttons_at(PICK_H);
+        nodes.push(node(DENY, "Button", "Don't share", rect(deny), A11yNode::FOCUSABLE, press, vec![]));
+        nodes.push(node(GRANT, "Button", "Share", rect(share), A11yNode::FOCUSABLE, press, vec![]));
+        let focus = if p.windows.is_empty() { DENY } else { ROW_NODE + self.selected as u64 };
+        A11yUpdate { nodes, root: DIALOG, focus, reset: true, ..Default::default() }
+    }
+
+    /// Answers the oldest pick: the window chosen, or none.
+    fn pick(&mut self, share: Option<usize>) -> Result<(), pw_libap::Error> {
+        if self.picks.is_empty() {
+            return Ok(());
+        }
+        let p = self.picks.remove(0);
+        let window = share.and_then(|i| p.windows.get(i)).map_or(0, |w| w.window);
+        tracing::info!(app = %p.app_id, window, "capture picked");
+        self.conn.capture_picked(p.request, window)?;
+        self.selected = 0;
+        self.show(!self.picks.is_empty())
+    }
+
+    /// Whether the window shows a pick now (no capability request first).
+    fn picking(&self) -> bool {
+        self.pending.is_empty() && !self.picks.is_empty()
     }
 
     /// The dialog for screen readers: its question, reason and buttons.
@@ -262,6 +411,60 @@ impl Prompt {
                 self.pending = pending;
                 self.show(new)?;
             }
+            Event::CapturePick { request, app_id, windows } => {
+                if self.picks.len() == PICKS {
+                    self.picks.remove(0);
+                }
+                self.picks.push(Pick { request, app_id, windows });
+                let first = self.picks.len() == 1;
+                self.show(first && self.pending.is_empty())?;
+            }
+            Event::Input { serial, event, .. } if self.picking() => {
+                self.serial = serial;
+                let count = self.picks[0].windows.len();
+                match event {
+                    InputEvent::PointerMotion { x, y } => self.pointer = (x, y),
+                    InputEvent::PointerButton { button: 0, pressed: true } => {
+                        let (px, py) = (self.pointer.0 as i32, self.pointer.1 as i32);
+                        let inside = |(x, y, w, h): (i32, i32, i32, i32)| px >= x && px < x + w && py >= y && py < y + h;
+                        let [deny, share] = buttons_at(PICK_H);
+                        let first = self.selected.saturating_sub(ROWS - 1);
+                        if inside(deny) {
+                            self.pick(None)?;
+                        } else if inside(share) {
+                            self.pick(Some(self.selected))?;
+                        } else if let Some(i) = (0..ROWS).find(|&i| inside(row(i))).map(|i| first + i).filter(|&i| i < count) {
+                            self.selected = i;
+                            self.show(false)?;
+                        }
+                    }
+                    InputEvent::Key(k) if k.pressed => match k.code.as_str() {
+                        "ArrowDown" if self.selected + 1 < count => {
+                            self.selected += 1;
+                            self.show(false)?;
+                        }
+                        "ArrowUp" if self.selected > 0 => {
+                            self.selected -= 1;
+                            self.show(false)?;
+                        }
+                        "Enter" | "NumpadEnter" if count > 0 => self.pick(Some(self.selected))?,
+                        "Escape" => self.pick(None)?,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Event::A11yAction { action, .. } if self.picking() => match action {
+                A11yAction::Click { node: DENY } => self.pick(None)?,
+                A11yAction::Click { node: GRANT } => self.pick(Some(self.selected))?,
+                A11yAction::Click { node } if node >= ROW_NODE => self.pick(Some((node - ROW_NODE) as usize))?,
+                A11yAction::Focus { node } if node >= ROW_NODE => {
+                    self.selected = (node - ROW_NODE) as usize;
+                    self.show(false)?;
+                }
+                _ => {}
+            },
+            Event::CloseRequested { .. } if self.picking() => self.pick(None)?,
             Event::Input { serial, event, .. } => {
                 self.serial = serial;
                 match event {
@@ -317,6 +520,8 @@ fn main() -> Result<(), pw_libap::Error> {
         conn,
         window: None,
         pending: Vec::new(),
+        picks: Vec::new(),
+        selected: 0,
         allow_focused: false,
         pointer: (0.0, 0.0),
         serial: 0,

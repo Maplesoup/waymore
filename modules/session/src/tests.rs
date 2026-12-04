@@ -1822,3 +1822,104 @@ mod shortcuts {
         assert!(out.iter().any(|e| matches!(e, Effect::ToApp(OTHER, ap::HostMessage::ShortcutRefused { id: 99, .. }))), "{out:?}");
     }
 }
+
+mod capture {
+    use super::*;
+    use pw_proto::common::Capability;
+
+    const CALLER: AppId = AppId(2);
+    const PROMPT: AppId = AppId(9);
+
+    /// "test" (APP) with a drawn window, "caller" granted screen capture, and the prompt.
+    fn session() -> Session<Uncompressed> {
+        let mut s = super::session().with_permissions(Permissions::new([("caller".to_string(), Capability::ScreenCapture)]));
+        app_with_window(&mut s);
+        s.handle(Event::FromApp(APP, full_commit(7, 0)));
+        s.handle(Event::AppConnected(CALLER));
+        s.handle(Event::FromApp(CALLER, AppMessage::Hello { version: VERSION, app_id: "caller".into() }));
+        s.handle(Event::SystemAppConnected(PROMPT));
+        s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() }));
+        s
+    }
+
+    fn pick(out: &[Effect]) -> Option<(u32, Vec<u64>)> {
+        out.iter().find_map(|e| match e {
+            Effect::ToApp(PROMPT, ap::HostMessage::CapturePick { request, windows, .. }) => {
+                Some((*request, windows.iter().map(|w| w.window).collect()))
+            }
+            _ => None,
+        })
+    }
+
+    fn frames(out: &[Effect]) -> Vec<(u32, u32, u8)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToApp(CALLER, ap::HostMessage::CaptureFrame { width, height, pixels, .. }) => Some((*width, *height, pixels[0])),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_user_picks_a_window_and_its_pictures_reach_the_app_at_most_15_a_second() {
+        let mut s = session();
+        let out = s.handle_at(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1 }), 1_000_000);
+        let (request, windows) = pick(&out).expect("the prompt asked to pick");
+        assert_eq!(windows, [1], "the session's window (not the prompt's)");
+        let out = s.handle_at(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1 }), 1_010_000);
+        assert!(out.contains(&Effect::ToApp(CALLER, ap::HostMessage::CaptureStarted { stream: 1, title: "T".into() })));
+        assert_eq!(frames(&out), [(4, 4, 7)], "the first frame at once");
+        // A new picture 10 ms later waits; the wake sends it when due.
+        let out = s.handle_at(Event::FromApp(APP, full_commit(9, 0)), 1_020_000);
+        assert!(frames(&out).is_empty(), "too soon");
+        assert!(out.iter().any(|e| matches!(e, Effect::WakeAt(at) if *at == 1_010_000 + 66_666)), "{out:?}");
+        let out = s.handle_at(Event::Wake, 1_080_000);
+        assert_eq!(frames(&out), [(4, 4, 9)]);
+        // The window goes: so does the capture.
+        let out = s.handle_at(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }), 1_200_000);
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: 1, .. }))), "{out:?}");
+    }
+
+    #[test]
+    fn refusals_not_granted_and_only_the_prompt_picks() {
+        let mut s = session();
+        // Not granted: ended at once, no pick.
+        let out = s.handle(Event::FromApp(APP, AppMessage::CaptureOpen { stream: 1 }));
+        assert!(matches!(&out[..], [Effect::ToApp(APP, ap::HostMessage::CaptureEnded { stream: 1, .. })]), "{out:?}");
+        // The user doesn't share.
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 2 }));
+        let (request, _) = pick(&out).unwrap();
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 0 }));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: 2, .. }))), "{out:?}");
+        // An app that isn't the host's own can't pick.
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 3 }));
+        let (request, _) = pick(&out).unwrap();
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CapturePicked { request, window: 1 }));
+        assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(CALLER, _))), "{out:?}");
+    }
+
+    #[test]
+    fn revoking_ends_the_capture_and_a_late_prompt_hears_waiting_picks() {
+        let mut s = super::session().with_permissions(Permissions::new([("caller".to_string(), Capability::ScreenCapture)]));
+        app_with_window(&mut s);
+        s.handle(Event::AppConnected(CALLER));
+        s.handle(Event::FromApp(CALLER, AppMessage::Hello { version: VERSION, app_id: "caller".into() }));
+        s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1 }));
+        // The prompt comes later: it hears the pick waiting.
+        s.handle(Event::SystemAppConnected(PROMPT));
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() }));
+        let (request, _) = pick(&out).expect("the waiting pick");
+        s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1 }));
+        attach(&mut s, VIEWER);
+        let revoke = vp::ControlRequest {
+            id: 1,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "caller".into(),
+                capability: Capability::ScreenCapture as i32,
+                granted: false,
+            })),
+        };
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(revoke)));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: 1, .. }))), "{out:?}");
+    }
+}

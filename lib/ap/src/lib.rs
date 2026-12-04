@@ -61,8 +61,8 @@ pub mod capi;
 
 pub use pw_proto::{
     ap::{
-        AUDIO_RATES, AudioStream, BufferId, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES, NewWindow,
-        PendingCapability, Region, Source,
+        AUDIO_RATES, AudioStream, BufferId, CaptureCandidate, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES,
+        NewWindow, PendingCapability, Region, Source,
     },
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
@@ -154,6 +154,30 @@ pub enum Event {
     /// A microphone stream ended: not granted, revoked, or the limit.
     MicrophoneEnded {
         stream: MicStream,
+        reason: String,
+    },
+    /// System clients only: an app wants to capture a window; offer the user
+    /// `windows` and answer with [`Connection::capture_picked`].
+    CapturePick {
+        request: u32,
+        app_id: String,
+        windows: Vec<CaptureCandidate>,
+    },
+    /// The capture ([`Connection::open_capture`]) is on: the window's title.
+    CaptureStarted {
+        stream: u32,
+        title: String,
+    },
+    /// The captured window's picture: `width` x `height`, packed BGRX.
+    CaptureFrame {
+        stream: u32,
+        width: u32,
+        height: u32,
+        pixels: bytes::Bytes,
+    },
+    /// The capture is over (refused, not granted, the window gone, revoked).
+    CaptureEnded {
+        stream: u32,
         reason: String,
     },
     /// Your global shortcut `id` was pressed ([`Connection::register_shortcut`]).
@@ -259,6 +283,7 @@ pub struct Connection {
     last_buffer: BufferId,
     last_stream: AudioStream,
     last_mic: MicStream,
+    last_capture: u32,
     /// Audio streams' channel counts, by stream.
     streams: Vec<(AudioStream, u32)>,
     /// The next commit's presentation time.
@@ -309,6 +334,7 @@ impl Connection {
                 last_buffer: 0,
                 last_stream: 0,
                 last_mic: 0,
+                last_capture: 0,
                 streams: Vec::new(),
                 next_pts: 0,
                 out: Vec::new(),
@@ -446,6 +472,27 @@ impl Connection {
 
     pub fn unregister_shortcut(&mut self, id: u32) -> Result<(), Error> {
         self.send(&AppMessage::UnregisterShortcut { id })
+    }
+
+    /// Asks to capture a window, which the user picks in the host's prompt:
+    /// [`Event::CaptureStarted`], then [`Event::CaptureFrame`]s (at most 15 a
+    /// second), until [`Event::CaptureEnded`]. Needs
+    /// [`Capability::ScreenCapture`]. At most 4 at once.
+    pub fn open_capture(&mut self) -> Result<u32, Error> {
+        self.last_capture += 1;
+        let stream = self.last_capture;
+        self.send(&AppMessage::CaptureOpen { stream })?;
+        Ok(stream)
+    }
+
+    pub fn close_capture(&mut self, stream: u32) -> Result<(), Error> {
+        self.send(&AppMessage::CaptureClose { stream })
+    }
+
+    /// System clients only: the window the user picked for
+    /// [`Event::CapturePick`] `request`, or 0 if they didn't share.
+    pub fn capture_picked(&mut self, request: u32, window: u64) -> Result<(), Error> {
+        self.send(&AppMessage::CapturePicked { request, window })
     }
 
     /// The user's decision on a capability request ([`Event::CapabilitiesPending`]):
@@ -797,6 +844,10 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::MicrophoneEnded { stream, reason } => Event::MicrophoneEnded { stream, reason },
                 ap::HostMessage::CapabilitiesPending(pending) => Event::CapabilitiesPending(pending),
                 ap::HostMessage::ShortcutActivated { id } => Event::ShortcutActivated { id },
+                ap::HostMessage::CapturePick { request, app_id, windows } => Event::CapturePick { request, app_id, windows },
+                ap::HostMessage::CaptureStarted { stream, title } => Event::CaptureStarted { stream, title },
+                ap::HostMessage::CaptureFrame { stream, width, height, pixels } => Event::CaptureFrame { stream, width, height, pixels },
+                ap::HostMessage::CaptureEnded { stream, reason } => Event::CaptureEnded { stream, reason },
                 ap::HostMessage::ShortcutRefused { id, reason } => Event::ShortcutRefused { id, reason },
             };
             on_event(event);

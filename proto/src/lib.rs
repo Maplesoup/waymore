@@ -42,8 +42,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// draft 17 the microphone (apps' microphone streams behind the capability,
 /// the driving viewer asked to capture, its packets as datagrams); draft 18
 /// the permission prompt (pending requests to system clients, their
-/// decisions); draft 19 global shortcuts (session-wide, behind the capability).
-pub const VERSION: u32 = 19;
+/// decisions); draft 19 global shortcuts (session-wide, behind the
+/// capability); draft 20 screen capture (a window the user picks in the
+/// host's prompt, its pictures to the app).
+pub const VERSION: u32 = 20;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

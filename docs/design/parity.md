@@ -19,7 +19,8 @@ Stage 2 asks for the workflow parity suite to run nightly through the bridges, s
 | permission prompts | pass | `prompt` |
 | global hotkeys (native apps, in the session) | pass | `stack`: an app granted them registers Ctrl+Alt+K; pressed in another app's window, it reaches the app and not the window |
 | global hotkeys (bridged apps, outside the session) | gap | Bridged apps ask the desktop portal (GlobalShortcuts); the bridge offers none, and the viewer doesn't register them on its desktop. |
-| screen sharing (Zoom, Slack, OBS) | gap | screen-capture is in the broker; there's no capture path or portal yet. |
+| screen sharing (native apps, a window) | pass | `prompt`: an app granted screen capture asks; the prompt lists the session's windows; the user picks one through the screen reader's tree; the app gets its pixels. Escape shares none |
+| screen sharing (bridged apps: Zoom, Slack, OBS) | gap | Bridged apps ask the desktop portal (ScreenCast) and PipeWire for video; the bridge offers neither. |
 
 xdotool-style scripts are new with the suite. `hostctl type WINDOW TEXT` sends a key press and release per character, as typed on a US keyboard (Shift for capitals and symbols; a character no key types is refused). `hostctl key WINDOW CODE --with control,shift` presses a key with modifiers held, and `hostctl click WINDOW X Y` moves, presses and releases. The session already accepted scripted input from devices that control it; view-only devices can't send it.
 
@@ -33,3 +34,15 @@ Global shortcuts (AP draft 19) are in for native apps.
 - **Registering.** An app granted the global-shortcut capability registers key combinations: a W3C code and the modifiers held, at most 32 per app and 256 in the session. Without the grant, or when another app already holds the combination, the shortcut is refused. Revoking the grant drops the app's shortcuts.
 - **Pressing.** When the driving viewer presses one in any session window, the session sends the owner `ShortcutActivated` instead of delivering the key, and takes its release and repeats too.
 - **Checked** by session tests, a conformance case and the end-to-end test above.
+
+Screen capture (AP draft 20) is in for native apps, the user picking the window in the host's prompt.
+- **Asking.** An app granted screen capture opens a capture stream. Without the grant it ends at once.
+- **Picking.** The host asks its prompt to pick: system clients get `CapturePick` with the session's windows, newest first, none of the host's own. A prompt that connects later hears the picks still waiting.
+- **The picker** lists the windows. Up and Down choose, Enter or Share shares, and Escape, Don't share or closing it shares none. Its tree is a dialog with a list whose items a screen reader can press, and each request is announced.
+- **Frames.** The app gets `CaptureStarted` with the window's title, then the window's picture, packed BGRX, at most 15 a second (a newer picture waits for the session's next wake). That goes on until it closes the stream, the window goes, or the grant is revoked.
+- **Limits.** A non-system app picking is a protocol error. Captures are limited to 4 per app and 16 in the session.
+- **Checked** by session tests (the pick, rate-limited frames and the wake, a closed window, refusals, revocation, a late prompt), a conformance case, and the end-to-end test above with the real `pw-prompt`.
+- **Not yet:**
+  - capturing the whole session (the host doesn't composite);
+  - frames in shared memory rather than the socket;
+  - the bridge's portal and PipeWire video for legacy apps.

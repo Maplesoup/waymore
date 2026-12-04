@@ -11,6 +11,7 @@
 //   bytes; window titles: 4096 bytes; MIME types per clipboard offer: 64;
 // - windows open at once: 256 per app; audio streams open: 64 per app;
 //   microphone streams open: 4 per app; global shortcuts: 32 per app;
+//   capture streams open: 4 per app; windows offered in a CapturePick: 64;
 // - buffer sizes: 1 to 16384 pixels a side; cursor pictures: 1 to 256;
 // - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
 //   64 MiB for all of an app's trees together (a session may also hold
@@ -62,6 +63,9 @@ message AppMessage {
     DecideCapability decide_capability = 32;
     RegisterShortcut register_shortcut = 33;
     UnregisterShortcut unregister_shortcut = 34;
+    CaptureOpen capture_open = 35;
+    CaptureClose capture_close = 36;
+    CapturePicked capture_picked = 37;
   }
 }
 
@@ -247,6 +251,29 @@ message RegisterShortcut {
 
 message UnregisterShortcut {
   uint32 id = 1;
+}
+
+// --- Screen capture (decision 8, capability SCREEN_CAPTURE; draft 20) ---
+
+// Asks to capture a window, the stream numbered by the app. Needs the
+// screen-capture capability (else CaptureEnded at once). The user picks the
+// window each time in the host's prompt (CapturePick to system clients);
+// then CaptureStarted, and CaptureFrame whenever the window's picture
+// changes, at most 15 a second, until CaptureClose, the window goes, the
+// user refuses, or the grant is revoked (CaptureEnded).
+message CaptureOpen {
+  uint32 stream = 1;
+}
+
+message CaptureClose {
+  uint32 stream = 1;
+}
+
+// A system client's answer to CapturePick: the window the user picked, or
+// 0 if they didn't share. Only system clients may send it.
+message CapturePicked {
+  uint32 request = 1;
+  uint64 window = 2;
 }
 
 // --- The permission prompt (decision 8; draft 18) ---
@@ -464,7 +491,46 @@ message HostMessage {
     CapabilitiesPending capabilities_pending = 24;
     ShortcutActivated shortcut_activated = 25;
     ShortcutRefused shortcut_refused = 26;
+    CapturePick capture_pick = 27;
+    CaptureStarted capture_started = 28;
+    CaptureFrame capture_frame = 29;
+    CaptureEnded capture_ended = 30;
   }
+}
+
+// To system clients (draft 20): an app wants to capture a window; offer the
+// user these (the session's windows, the newest first) and answer with
+// CapturePicked. A request not answered stays open; a newer one may follow.
+message CapturePick {
+  uint32 request = 1;
+  string app_id = 2;
+  repeated CaptureCandidate windows = 3;
+}
+
+message CaptureCandidate {
+  uint64 window = 1;
+  string title = 2;
+  string app_id = 3;
+}
+
+// The capture is on: the window's title, then frames.
+message CaptureStarted {
+  uint32 stream = 1;
+  string title = 2;
+}
+
+// The captured window's picture: `width` x `height` pixels, packed BGRX.
+message CaptureFrame {
+  uint32 stream = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  bytes pixels = 4;
+}
+
+// The capture is over: refused, not granted, the window gone, revoked.
+message CaptureEnded {
+  uint32 stream = 1;
+  string reason = 2;
 }
 
 // The app's global shortcut `id` was pressed (draft 19).

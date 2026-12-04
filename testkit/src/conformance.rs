@@ -371,6 +371,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "audio: streams, packets to the driving viewer, routing, preference", run: audio },
         Case { name: "microphone: the grant, the driving viewer asked and heard, the ask following the driver", run: microphone },
         Case { name: "global shortcuts: the grant, a shortcut's key to its app, unregistering", run: global_shortcuts },
+        Case { name: "screen capture: the grant, the prompt's pick, frames, closing", run: screen_capture },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -1103,6 +1104,38 @@ fn system_windows(h: &mut Harness) -> Verdict {
     );
     let out = h.app_msg(app, decide);
     check!(closed_app(&out, app), "an app decided: {out:?}");
+    Ok(())
+}
+
+fn screen_capture(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let caller = h.app(2)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let prompt = AppId(9);
+    h.event(Event::SystemAppConnected(prompt));
+    h.app_msg(prompt, ap::AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() });
+    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 1 });
+    check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureEnded { stream: 1, .. })), "refused without the grant");
+    let grant = vp::ControlRequest {
+        id: 1,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            app_id: "org.example.App2".into(),
+            capability: Capability::ScreenCapture as i32,
+            granted: true,
+        })),
+    };
+    h.viewer_msg(v, vp::ViewerMessage::Control(grant));
+    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 2 });
+    let request = to_app(&out, prompt).iter().find_map(|m| match m {
+        ap::HostMessage::CapturePick { request, windows, .. } if windows.iter().any(|c| c.window == w) => Some(*request),
+        _ => None,
+    });
+    let request = request.ok_or_else(|| format!("the prompt was asked to pick, offering the window: {out:?}"))?;
+    let out = h.app_msg(prompt, ap::AppMessage::CapturePicked { request, window: w });
+    check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureStarted { stream: 2, .. })), "started: {out:?}");
+    check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureFrame { stream: 2, .. })), "a frame: {out:?}");
+    check!(h.app_msg(caller, ap::AppMessage::CaptureClose { stream: 2 }).is_empty(), "closed quietly");
     Ok(())
 }
 

@@ -76,6 +76,18 @@ pub enum AppMessage {
     UnregisterShortcut {
         id: u32,
     },
+    /// Asks to capture a window the user picks (draft 20; needs screen capture).
+    CaptureOpen {
+        stream: u32,
+    },
+    CaptureClose {
+        stream: u32,
+    },
+    /// The window the user picked for a capture (0: none; system clients only).
+    CapturePicked {
+        request: u32,
+        window: u64,
+    },
     /// The user's decision on a capability request (draft 18; system clients only).
     DecideCapability {
         app_id: String,
@@ -389,7 +401,39 @@ pub enum HostMessage {
         id: u32,
         reason: String,
     },
+    /// To system clients: offer the user these windows to capture (draft 20).
+    CapturePick {
+        request: u32,
+        app_id: String,
+        windows: Vec<CaptureCandidate>,
+    },
+    CaptureStarted {
+        stream: u32,
+        title: String,
+    },
+    /// The captured window's picture, packed BGRX.
+    CaptureFrame {
+        stream: u32,
+        width: u32,
+        height: u32,
+        pixels: Bytes,
+    },
+    CaptureEnded {
+        stream: u32,
+        reason: String,
+    },
 }
+
+/// A window a capture may take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureCandidate {
+    pub window: u64,
+    pub title: String,
+    pub app_id: String,
+}
+
+/// Windows offered in one CapturePick at most.
+pub const MAX_CAPTURE_CANDIDATES: usize = 64;
 
 /// A capability request waiting for the user's decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,6 +547,9 @@ impl Message for AppMessage {
                 description: records::name(r.description, "shortcut description")?,
             },
             Msg::UnregisterShortcut(u) => AppMessage::UnregisterShortcut { id: u.id },
+            Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
+            Msg::CaptureClose(c) => AppMessage::CaptureClose { stream: c.stream },
+            Msg::CapturePicked(p) => AppMessage::CapturePicked { request: p.request, window: p.window },
             Msg::DecideCapability(d) => AppMessage::DecideCapability {
                 app_id: records::name(d.app_id, "app id")?,
                 capability: Capability::try_from(d.capability)
@@ -659,6 +706,9 @@ impl AppMessage {
                 description: description.clone(),
             }),
             AppMessage::UnregisterShortcut { id } => Msg::UnregisterShortcut(w::UnregisterShortcut { id: *id }),
+            AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
+            AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
+            AppMessage::CapturePicked { request, window } => Msg::CapturePicked(w::CapturePicked { request: *request, window: *window }),
             AppMessage::DecideCapability { app_id, capability, granted } => {
                 Msg::DecideCapability(w::DecideCapability { app_id: app_id.clone(), capability: *capability as i32, granted: *granted })
             }
@@ -765,6 +815,34 @@ impl Message for HostMessage {
             }
             Msg::MicrophoneData(d) => HostMessage::MicrophoneData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
             Msg::ShortcutActivated(a) => HostMessage::ShortcutActivated { id: a.id },
+            Msg::CapturePick(p) => {
+                if p.windows.len() > MAX_CAPTURE_CANDIDATES {
+                    return Err(DecodeError::Invalid("too many windows to pick from"));
+                }
+                let windows = p
+                    .windows
+                    .into_iter()
+                    .map(|c| {
+                        Ok(CaptureCandidate {
+                            window: c.window,
+                            title: records::title(c.title)?,
+                            app_id: records::name(c.app_id, "app id")?,
+                        })
+                    })
+                    .collect::<Result<_, DecodeError>>()?;
+                HostMessage::CapturePick { request: p.request, app_id: records::name(p.app_id, "app id")?, windows }
+            }
+            Msg::CaptureStarted(c) => HostMessage::CaptureStarted { stream: c.stream, title: records::title(c.title)? },
+            Msg::CaptureFrame(f) => {
+                if !(1..=crate::MAX_DIMENSION).contains(&f.width)
+                    || !(1..=crate::MAX_DIMENSION).contains(&f.height)
+                    || f.pixels.len() != f.width as usize * f.height as usize * 4
+                {
+                    return Err(DecodeError::Invalid("a capture frame's size"));
+                }
+                HostMessage::CaptureFrame { stream: f.stream, width: f.width, height: f.height, pixels: f.pixels }
+            }
+            Msg::CaptureEnded(e) => HostMessage::CaptureEnded { stream: e.stream, reason: records::name(e.reason, "capture end reason")? },
             Msg::ShortcutRefused(r) => HostMessage::ShortcutRefused { id: r.id, reason: records::name(r.reason, "refusal reason")? },
             Msg::CapabilitiesPending(c) => {
                 if c.pending.len() > MAX_PENDING {
@@ -865,6 +943,21 @@ impl HostMessage {
                 Msg::MicrophoneData(w::MicrophoneData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
             }
             HostMessage::ShortcutActivated { id } => Msg::ShortcutActivated(w::ShortcutActivated { id: *id }),
+            HostMessage::CapturePick { request, app_id, windows } => Msg::CapturePick(w::CapturePick {
+                request: *request,
+                app_id: app_id.clone(),
+                windows: windows
+                    .iter()
+                    .map(|c| w::CaptureCandidate { window: c.window, title: c.title.clone(), app_id: c.app_id.clone() })
+                    .collect(),
+            }),
+            HostMessage::CaptureStarted { stream, title } => {
+                Msg::CaptureStarted(w::CaptureStarted { stream: *stream, title: title.clone() })
+            }
+            HostMessage::CaptureFrame { stream, width, height, pixels } => {
+                Msg::CaptureFrame(w::CaptureFrame { stream: *stream, width: *width, height: *height, pixels: pixels.clone() })
+            }
+            HostMessage::CaptureEnded { stream, reason } => Msg::CaptureEnded(w::CaptureEnded { stream: *stream, reason: reason.clone() }),
             HostMessage::ShortcutRefused { id, reason } => Msg::ShortcutRefused(w::ShortcutRefused { id: *id, reason: reason.clone() }),
             HostMessage::CapabilitiesPending(pending) => Msg::CapabilitiesPending(w::CapabilitiesPending {
                 pending: pending
@@ -1001,6 +1094,9 @@ mod tests {
             AppMessage::DecideCapability { app_id: "org.example.App".into(), capability: Capability::Microphone, granted: true },
             AppMessage::RegisterShortcut { id: 1, code: "KeyK".into(), modifiers: 6, description: "Push to talk".into() },
             AppMessage::UnregisterShortcut { id: 1 },
+            AppMessage::CaptureOpen { stream: 1 },
+            AppMessage::CaptureClose { stream: 1 },
+            AppMessage::CapturePicked { request: 2, window: 9 },
         ];
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
@@ -1018,6 +1114,17 @@ mod tests {
         }]);
         let shortcut = HostMessage::ShortcutActivated { id: 1 };
         let refused = HostMessage::ShortcutRefused { id: 1, reason: "taken".into() };
+        let pick = HostMessage::CapturePick {
+            request: 2,
+            app_id: "org.example.Call".into(),
+            windows: vec![CaptureCandidate { window: 9, title: "Notes".into(), app_id: "org.example.Notes".into() }],
+        };
+        let started = HostMessage::CaptureStarted { stream: 1, title: "Notes".into() };
+        let frame = HostMessage::CaptureFrame { stream: 1, width: 1, height: 1, pixels: Bytes::from_static(&[1, 2, 3, 0]) };
+        let over = HostMessage::CaptureEnded { stream: 1, reason: "closed".into() };
+        for m in [pick, started, frame, over] {
+            assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
+        }
         for m in [
             HostMessage::CommitCopied { window: 1 },
             HostMessage::FrameDone { window: 1 },
