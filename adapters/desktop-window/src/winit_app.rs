@@ -36,7 +36,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let fonts = echo::Fonts::default();
-    start(DesktopPresenter { sink: Sink::Winit(proxy.clone()), fonts: fonts.clone() });
+    start(DesktopPresenter { sink: Sink::Winit(proxy.clone()), fonts: fonts.clone(), microphone: Default::default() });
     let mut app = App {
         fonts,
         ui,

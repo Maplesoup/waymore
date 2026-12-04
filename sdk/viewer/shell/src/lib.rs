@@ -58,6 +58,7 @@ where
                         viewer.reattaching();
                         // The next host asks for the microphone again if it wants it.
                         speaker.microphone(false, &[]);
+                        presenter.microphone_in_use(&[]);
                         continue;
                     }
                     other => return other,
@@ -126,6 +127,10 @@ where
                         Effect::Microphone { on, apps } => {
                             tracing::info!(on, ?apps, "the session asks for the microphone");
                             speaker.microphone(on, &apps);
+                            presenter.microphone_in_use(if on { &apps } else { &[] });
+                            for w in viewer.windows() {
+                                presenter.title_changed(w);
+                            }
                         }
                         Effect::WindowChanged(id) => if let Some(w) = viewer.window(id) { presenter.window_changed(w) },
                         Effect::ShowMenu { window, menu, items, anchor } => match viewer.window(window) {

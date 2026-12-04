@@ -320,6 +320,12 @@ impl Presenter for DesktopMode {
 
     fn title_changed(&mut self, _: &RemoteWindow) {}
 
+    /// The canvas's own title says so while this device's microphone is on.
+    fn microphone_in_use(&mut self, apps: &[String]) {
+        let title = if apps.is_empty() { "Session".to_string() } else { format!("[Microphone on: {}] Session", apps.join(", ")) };
+        self.inner.sink.send(Command::Title(CANVAS, title));
+    }
+
     fn present(&mut self, w: &RemoteWindow) {
         let relayout = {
             let mut c = self.canvas.lock().unwrap();

@@ -74,7 +74,7 @@ Decision 20: microphone input is a capability. It follows the driving viewer, as
 - **Apps** open microphone streams (AP's `MicrophoneOpen`; libap's `open_microphone`) once their app id has been granted the microphone (`hostctl grant APP_ID microphone`, or a request a controlling device approves). Without the grant, the host answers `MicrophoneEnded` at once. Revoking the grant ends running streams.
 - **The driving viewer is asked.** While any stream is open, the host sends the driving viewer `MicrophoneWanted` with the apps listening, and takes it back when the last stream closes or the user drives another viewer. View-only devices are never asked.
 - **The viewer sends** 10 ms Opus packets (48 kHz mono) as QUIC datagrams, numbered from 1 per capture; late audio is worse than lost. The session hears only the viewer it asked. It decodes each packet once, conceals up to 5 lost in a row, and sends every open stream the same 480 mono f32 samples, stamped with when it received them (`MicrophoneData`).
-- **The reference viewer** captures only with `--microphone`, and only while asked. It logs `MICROPHONE ON` with the apps while it captures; that log line is the in-use indicator for now. The capture is cpal's default input, its first channel at 48 kHz.
+- **The reference viewer** captures only with `--microphone`, and only while asked. While it captures, every window's title starts with `[Microphone on: <apps>]` (in desktop mode, the canvas's), which the desktop's window list and screen readers both see, and it logs `MICROPHONE ON`. The capture is cpal's default input, its first channel at 48 kHz.
 - **Legacy apps** record from the bridge's PipeWire. A source there, "The session's microphone", plays what the session hears (at most 200 ms queued, silence when there's nothing). The bridge links it to each recording stream, native or PulseAudio, and opens a microphone stream on the recording app's connection (by process, as for its sound). The host refuses that unless the app id has the grant; the bridge then logs how to grant it.
 
 Checked:
@@ -84,7 +84,7 @@ Checked:
 - **Legacy recorders** (`testkit/tests/coexisting.rs`): `pw-record` launched by the bridge and a separate `parecord`, both granted, record the viewer's 440 Hz at the level sent. The viewer was asked for both apps.
 
 Not yet:
-- **An indicator drawn by the viewer** (beyond its log) and a prompt for the grant.
+- **An indicator of the viewer's own** beyond window titles (a tray icon, an overlay). The grant's prompt is in (`docs/design/session-semantics.md`, AP draft 18).
 - **The C ABIs:** libap's and the viewer SDK's C functions don't have the microphone.
 - **Echo cancellation** in the viewer SDK.
 - **Real capture** isn't run in tests: the end-to-end tests stand in for the device, so the user's microphone is never opened.

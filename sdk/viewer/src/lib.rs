@@ -478,6 +478,10 @@ pub trait Presenter {
     /// The session layout record changed (and whether this viewer is its
     /// authority): desktop mode lays the windows out by it.
     fn layout_changed(&mut self, _record: &vp::LayoutRecord, _authority: bool) {}
+    /// This viewer captures the microphone for these apps (empty: it
+    /// doesn't): show it, plainly (decision 8). The shell then re-announces
+    /// every window's title, for presenters that mark them.
+    fn microphone_in_use(&mut self, _apps: &[String]) {}
     /// The session's selection changed: make it the device's (the types are
     /// read when something on the device pastes, through
     /// [`UiEvent::ClipboardRead`]).

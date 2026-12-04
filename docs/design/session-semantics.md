@@ -155,7 +155,7 @@ Decision 8: capabilities are a fixed list per version, and grants are per app, r
 - **Grants persist** in `$XDG_STATE_HOME/post-wayland/grants`. The device-store port became a host-store port for devices and grants, and its file adapter (`adapters/device-file`) keeps both.
 
 Not yet:
-- **The in-use indicator**, drawn (the reference viewer logs while the microphone is on).
+- **In-use indicators** for the capabilities nothing uses yet. The microphone's is in: the reference viewer marks every window's title while it captures.
 - **Anything that uses a granted capability.** The host has no screen capture, global shortcuts or microphone path yet. The broker is the gate they'll go through.
 - **App ids are what apps say they are** (AP's Hello; a bridged app's own app id). An app can claim another's id and inherit its grants. Stronger app identity (sandbox ids, executable paths) is for later stages; for now, grant only what's safe for anything that can claim the id.
 

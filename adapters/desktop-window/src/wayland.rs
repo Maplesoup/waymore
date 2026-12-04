@@ -133,7 +133,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let inhibitor = globals.bind::<ZwpKeyboardShortcutsInhibitManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
-    start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone() });
+    start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone(), microphone: Default::default() });
     let mut state = State {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),

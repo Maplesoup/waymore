@@ -149,6 +149,9 @@ impl Sink {
 pub struct DesktopPresenter {
     sink: Sink,
     fonts: echo::Fonts,
+    /// The apps hearing this device's microphone (empty: none), marked in
+    /// every window's title while it's on. Shared by the clones.
+    microphone: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl DesktopPresenter {
@@ -168,7 +171,7 @@ impl Presenter for DesktopPresenter {
     fn window_added(&mut self, w: &RemoteWindow) {
         self.sink.send(Command::Add(NewNative {
             id: w.id,
-            title: shown_title(w),
+            title: self.shown_title(w),
             app_id: w.app_id.clone(),
             width: w.width,
             height: w.height,
@@ -185,7 +188,11 @@ impl Presenter for DesktopPresenter {
     }
 
     fn title_changed(&mut self, w: &RemoteWindow) {
-        self.sink.send(Command::Title(w.id, shown_title(w)));
+        self.sink.send(Command::Title(w.id, self.shown_title(w)));
+    }
+
+    fn microphone_in_use(&mut self, apps: &[String]) {
+        *self.microphone.lock().unwrap() = apps.to_vec();
     }
 
     fn present(&mut self, w: &RemoteWindow) {
@@ -252,8 +259,29 @@ impl Presenter for DesktopPresenter {
 
 /// A host-made window's title says so, in the title bar and to screen readers
 /// (decision 18: apps can't pass for a system prompt).
-fn shown_title(w: &RemoteWindow) -> String {
-    if w.system { format!("System: {}", w.title) } else { w.title.clone() }
+impl DesktopPresenter {
+    /// A window's title as shown: a host-made window's marked system, and
+    /// every one marked while the microphone is on.
+    fn shown_title(&self, w: &RemoteWindow) -> String {
+        marked_title(&w.title, w.system, &self.microphone.lock().unwrap())
+    }
+}
+
+/// A title marked as a host-made window's, and while the microphone is on.
+fn marked_title(title: &str, system: bool, microphone: &[String]) -> String {
+    let title = if system { format!("System: {title}") } else { title.to_string() };
+    if microphone.is_empty() { title } else { format!("[Microphone on: {}] {title}", microphone.join(", ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn titles_say_when_the_microphone_is_on_and_which_windows_the_host_made() {
+        assert_eq!(super::marked_title("foot", false, &[]), "foot");
+        assert_eq!(super::marked_title("Allow?", true, &[]), "System: Allow?");
+        let apps = ["org.example.Call".to_string(), "pw-record".to_string()];
+        assert_eq!(super::marked_title("foot", false, &apps), "[Microphone on: org.example.Call, pw-record] foot");
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
