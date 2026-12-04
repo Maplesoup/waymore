@@ -32,6 +32,10 @@ typedef enum PwViewerEventKind {
   // isn't 0, a `width` x `height` picture at `scale` pointing from
   // (`hotspot_x`, `hotspot_y`); read it with `pw_viewer_cursor_picture`.
   PwViewerEventCursor = 8,
+  // Capture the microphone (`on`) for the apps named in `title`, or stop:
+  // send what it hears with `pw_viewer_microphone`, and show that it's in
+  // use while it's on.
+  PwViewerEventMicrophone = 9,
 } PwViewerEventKind;
 
 // A viewer attached to a host (opaque).
@@ -54,6 +58,8 @@ typedef struct PwViewerEvent {
   uint32_t cursor_shape;
   uint32_t hotspot_x;
   uint32_t hotspot_y;
+  // The microphone wanted.
+  bool on;
 } PwViewerEvent;
 
 #ifdef __cplusplus
@@ -129,6 +135,14 @@ int pw_viewer_cursor_picture(struct PwViewer *viewer,
                              const uint8_t **pixels,
                              uint32_t *width,
                              uint32_t *height);
+
+// What the microphone heard: `count` samples, mono at 48 kHz, any number
+// at a time. While the session asks (`PwViewerEventMicrophone`, on) they go
+// to it, 10 ms at a time; otherwise they're dropped. 0, or -1 on failure.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; `samples` points to `count` floats.
+int pw_viewer_microphone(struct PwViewer *viewer, const float *samples, uintptr_t count);
 
 // A key went down or up: `code` as W3C KeyboardEvent.code ("KeyA"), `key`
 // as the layout has it ("a"), `modifiers` (bits: 1 shift, 2 control, 4

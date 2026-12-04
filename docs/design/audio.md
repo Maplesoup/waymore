@@ -85,7 +85,10 @@ Checked:
 
 Not yet:
 - **An indicator of the viewer's own** beyond window titles (a tray icon, an overlay). The grant's prompt is in (`docs/design/session-semantics.md`, AP draft 18).
-- **The C ABIs:** libap's and the viewer SDK's C functions don't have the microphone.
+- **C programs end to end.** The C ABIs have the microphone (2026-12-04), but no C program has used it against a host yet:
+  - libap: `pw_ap_request_capability`, `pw_ap_open_microphone` and `pw_ap_close_microphone`, with events for the capability's answer, 10 ms of samples (480 floats in the event) and the stream's end.
+  - The viewer SDK: `PwViewerEventMicrophone` (on or off, and the apps), and `pw_viewer_microphone`, which takes samples in any amount and sends them as 10 ms Opus packets while the session asks.
+  - Checked: unit tests of the events and refusals, both headers regenerated, and the C examples and headers built as C11 and C++17 with every warning an error.
 - **Echo cancellation** in the viewer SDK.
 - **Real capture** isn't run in tests: the end-to-end tests stand in for the device, so the user's microphone is never opened.
 

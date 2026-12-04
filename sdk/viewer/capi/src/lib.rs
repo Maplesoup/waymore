@@ -26,7 +26,7 @@ use pw_proto::{
     common::{InputEvent, Key, Modifiers, TextEdit},
     vp::WindowId,
 };
-use pw_viewer_sdk::{NoSpeaker, Presenter, RemoteWindow, UiEvent, Viewer};
+use pw_viewer_sdk::{Presenter, RemoteWindow, Speaker, UiEvent, Viewer};
 
 /// A viewer attached to a host (opaque).
 pub struct PwViewer {
@@ -36,6 +36,10 @@ pub struct PwViewer {
     pictures: BTreeMap<WindowId, (u32, u32, Arc<Vec<u8>>)>,
     /// Each window's cursor picture handed to C, while it has one.
     cursors: BTreeMap<WindowId, pw_proto::common::CursorImage>,
+    /// The microphone: its encoder, and samples short of a whole 10 ms
+    /// (Bound: under 480).
+    mic: Option<<pw_codec_opus::Opus as pw_audio::AudioCodec>::Encoder>,
+    mic_pending: Vec<f32>,
 }
 
 /// What the viewer's thread reports.
@@ -47,7 +51,21 @@ enum Happened {
     Title(WindowId, String),
     Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>> },
     Announce { window: WindowId, text: String, assertive: bool },
+    Microphone { on: bool, apps: Vec<String> },
     Stopped(String),
+}
+
+/// Plays nothing; reports when the session wants the microphone.
+struct MicReporter(mpsc::Sender<Happened>);
+
+impl Speaker for MicReporter {
+    fn stream_started(&mut self, _: &pw_proto::vp::AudioStart) {}
+    fn stream_ended(&mut self, _: pw_proto::vp::AudioStreamId) {}
+    fn listening(&mut self, _: bool) {}
+    fn packet(&mut self, _: pw_proto::vp::AudioPacket) {}
+    fn microphone(&mut self, on: bool, apps: &[String]) {
+        let _ = self.0.send(Happened::Microphone { on, apps: apps.to_vec() });
+    }
 }
 
 /// What an event is.
@@ -77,6 +95,10 @@ pub enum PwViewerEventKind {
     /// isn't 0, a `width` x `height` picture at `scale` pointing from
     /// (`hotspot_x`, `hotspot_y`); read it with `pw_viewer_cursor_picture`.
     PwViewerEventCursor = 8,
+    /// Capture the microphone (`on`) for the apps named in `title`, or stop:
+    /// send what it hears with `pw_viewer_microphone`, and show that it's in
+    /// use while it's on.
+    PwViewerEventMicrophone = 9,
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
@@ -98,6 +120,8 @@ pub struct PwViewerEvent {
     pub cursor_shape: u32,
     pub hotspot_x: u32,
     pub hotspot_y: u32,
+    /// The microphone wanted.
+    pub on: bool,
 }
 
 /// Reports what the SDK's shell presents (on the viewer's thread).
@@ -278,7 +302,8 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
                 let zstd = pw_codec_zstd::Zstd::new(1).map_err(|e| e.to_string())?;
                 let mut viewer = Viewer::with_video(zstd, pw_codec_ffmpeg::FfmpegH264::default());
                 viewer.set_credentials(proof, code);
-                pw_viewer_shell::run_reconnecting(viewer, &name, connect, ui_rx, Reporter(tx), NoSpeaker).await.map_err(|e| e.to_string())
+                let speaker = MicReporter(tx.clone());
+                pw_viewer_shell::run_reconnecting(viewer, &name, connect, ui_rx, Reporter(tx), speaker).await.map_err(|e| e.to_string())
             })
         })();
         let _ = stopped.send(Happened::Stopped(result.err().unwrap_or_else(|| "disconnected".into())));
@@ -287,7 +312,18 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
         fail(e);
         return std::ptr::null_mut();
     }
-    Box::into_raw(Box::new(PwViewer { ui, events, pictures: BTreeMap::new(), cursors: BTreeMap::new() }))
+    let mic = {
+        use pw_audio::AudioCodec;
+        pw_codec_opus::Opus.encoder(pw_audio::PLAY_RATE, 1).ok()
+    };
+    Box::into_raw(Box::new(PwViewer {
+        ui,
+        events,
+        pictures: BTreeMap::new(),
+        cursors: BTreeMap::new(),
+        mic,
+        mic_pending: Vec::with_capacity(480),
+    }))
 }
 
 /// Detaches and frees the viewer (its pictures with it).
@@ -329,6 +365,7 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
         cursor_shape: 0,
         hotspot_x: 0,
         hotspot_y: 0,
+        on: false,
     };
     use PwViewerEventKind as K;
     let got = match next {
@@ -380,6 +417,10 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                 Happened::Announce { window, text, assertive } => {
                     (e.kind, e.window, e.assertive) = (K::PwViewerEventAnnounce, window, assertive);
                     copy_into(&text, &mut e.title);
+                }
+                Happened::Microphone { on, apps } => {
+                    (e.kind, e.on) = (K::PwViewerEventMicrophone, on);
+                    copy_into(&apps.join(", "), &mut e.title);
                 }
                 Happened::Stopped(why) => {
                     e.kind = K::PwViewerEventStopped;
@@ -461,6 +502,38 @@ unsafe fn send(viewer: *mut PwViewer, event: UiEvent) -> c_int {
         Some(v) => v.ui.send(event).map_or_else(|_| fail("the viewer stopped"), |()| 0),
         None => fail("no viewer"),
     }
+}
+
+/// What the microphone heard: `count` samples, mono at 48 kHz, any number
+/// at a time. While the session asks (`PwViewerEventMicrophone`, on) they go
+/// to it, 10 ms at a time; otherwise they're dropped. 0, or -1 on failure.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; `samples` points to `count` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_microphone(viewer: *mut PwViewer, samples: *const f32, count: usize) -> c_int {
+    use pw_audio::AudioEncoder;
+    // SAFETY: as documented.
+    let Some(v) = (unsafe { viewer.as_mut() }) else { return fail("no viewer") };
+    if samples.is_null() && count > 0 {
+        return fail("no samples");
+    }
+    // SAFETY: as documented.
+    let samples = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(samples, count) } };
+    let Some(encoder) = v.mic.as_mut() else { return fail("no Opus encoder") };
+    let mut packet = Vec::new();
+    for &s in samples {
+        v.mic_pending.push(s);
+        if v.mic_pending.len() == 480 {
+            if encoder.encode(&v.mic_pending, &mut packet).is_ok()
+                && v.ui.send(UiEvent::Microphone(bytes::Bytes::copy_from_slice(&packet))).is_err()
+            {
+                return fail("the viewer stopped");
+            }
+            v.mic_pending.clear();
+        }
+    }
+    0
 }
 
 fn input(window: u64, event: InputEvent) -> UiEvent {

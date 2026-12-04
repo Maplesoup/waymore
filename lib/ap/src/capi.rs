@@ -50,6 +50,14 @@ pub enum PwApEventKind {
     PwApEventDisconnected = 5,
     /// Something this ABI doesn't describe yet (the Rust API does).
     PwApEventOther = 6,
+    /// The answer to `pw_ap_request_capability` (or a grant revoked):
+    /// `capability`, `granted`.
+    PwApEventCapability = 7,
+    /// 10 ms of the microphone on stream `stream`: `samples` (480, mono at
+    /// 48 kHz), heard at `serial` microseconds on the host's clock.
+    PwApEventMicrophone = 8,
+    /// Microphone stream `stream` ended (not granted, revoked): `text` says why.
+    PwApEventMicrophoneEnded = 9,
 }
 
 /// What an input event is.
@@ -94,6 +102,12 @@ pub struct PwApEvent {
     pub code: [c_char; 32],
     pub key: [c_char; 32],
     pub text: [c_char; 256],
+    /// Capabilities: the schema's `Capability` (8 the microphone).
+    pub capability: u32,
+    pub granted: bool,
+    /// The microphone.
+    pub stream: u32,
+    pub samples: [f32; 480],
 }
 
 impl PwApEvent {
@@ -114,6 +128,10 @@ impl PwApEvent {
             code: [0; 32],
             key: [0; 32],
             text: [0; 256],
+            capability: 0,
+            granted: false,
+            stream: 0,
+            samples: [0.0; 480],
         }
     }
 }
@@ -402,6 +420,48 @@ pub unsafe extern "C" fn pw_ap_set_caret(
     c.set_text_field(window, field, input_serial).map_or_else(fail, |()| 0)
 }
 
+/// Asks for a capability (the schema's `Capability`: 1 screen capture, 8 the
+/// microphone, ...), `reason` shown to the user: the answer comes as a
+/// `PwApEventCapability`, now if it was granted before, else when the user
+/// decides. 0, or -1 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `reason` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_request_capability(conn: *mut PwApConnection, capability: u32, reason: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    let (c, reason) = (unsafe { connection(conn) }, unsafe { text(reason) }.unwrap_or_default());
+    let Ok(c) = c else { return -1 };
+    let Some(capability) = i32::try_from(capability).ok().and_then(|c| crate::Capability::try_from(c).ok()) else {
+        return fail("no such capability");
+    };
+    c.request_capability(capability, reason).map_or_else(fail, |()| 0)
+}
+
+/// Opens a microphone stream (granted the microphone first): its audio
+/// comes as `PwApEventMicrophone`. The stream's number, or 0 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_open_microphone(conn: *mut PwApConnection) -> u32 {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return 0 };
+    c.open_microphone().unwrap_or_else(|e| {
+        fail(e);
+        0
+    })
+}
+
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_close_microphone(conn: *mut PwApConnection, stream: u32) -> c_int {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return -1 };
+    c.close_microphone(stream).map_or_else(fail, |()| 0)
+}
+
 /// Waits up to `timeout_ms` (negative: forever) for an event into `out`:
 /// 1 if one came, 0 on timeout, -1 if disconnected.
 ///
@@ -459,6 +519,19 @@ fn to_c(event: Event) -> PwApEvent {
                 InputEvent::Text(TextEdit::Preedit { .. }) => e.input = I::PwApInputNone,
             }
         }
+        Event::CapabilityResult { capability, granted } => {
+            (e.kind, e.capability, e.granted) = (K::PwApEventCapability, capability as u32, granted)
+        }
+        Event::Microphone { stream, pts_us, samples } => {
+            (e.kind, e.stream, e.serial) = (K::PwApEventMicrophone, stream, pts_us);
+            for (slot, s) in e.samples.iter_mut().zip(crate::mic_samples(&samples)) {
+                *slot = s;
+            }
+        }
+        Event::MicrophoneEnded { stream, reason } => {
+            (e.kind, e.stream) = (K::PwApEventMicrophoneEnded, stream);
+            copy_into(&reason, &mut e.text);
+        }
         _ => e.kind = K::PwApEventOther,
     }
     e
@@ -467,6 +540,21 @@ fn to_c(event: Event) -> PwApEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_microphone_and_capability_answers_reach_c() {
+        let samples: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 480.0).to_le_bytes()).collect();
+        let e = to_c(Event::Microphone { stream: 3, pts_us: 99, samples: bytes::Bytes::from(samples) });
+        assert_eq!((e.kind, e.stream, e.serial), (PwApEventKind::PwApEventMicrophone, 3, 99));
+        assert_eq!((e.samples[0], e.samples[240]), (0.0, 0.5));
+        let e = to_c(Event::CapabilityResult { capability: crate::Capability::Microphone, granted: true });
+        assert_eq!((e.kind, e.capability, e.granted), (PwApEventKind::PwApEventCapability, 8, true));
+        let e = to_c(Event::MicrophoneEnded { stream: 3, reason: "not granted".into() });
+        assert_eq!(e.kind, PwApEventKind::PwApEventMicrophoneEnded);
+        // SAFETY: a NUL-terminated literal and a null connection, which is refused.
+        assert_eq!(unsafe { pw_ap_request_capability(std::ptr::null_mut(), 8, c"calls".as_ptr()) }, -1);
+        assert_eq!(unsafe { pw_ap_open_microphone(std::ptr::null_mut()) }, 0);
+    }
 
     #[test]
     fn strings_are_cut_at_characters_and_terminated() {

@@ -10,6 +10,9 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+pw-codec-opus.workspace = true
+pw-audio.workspace = true
+bytes.workspace = true
 pw-viewer-sdk.workspace = true
 pw-viewer-shell.workspace = true
 pw-proto.workspace = true

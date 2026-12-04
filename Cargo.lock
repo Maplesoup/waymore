@@ -3304,8 +3304,11 @@ dependencies = [
 name = "pw-viewer-capi"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "cbindgen",
+ "pw-audio",
  "pw-codec-ffmpeg",
+ "pw-codec-opus",
  "pw-codec-zstd",
  "pw-fec-rs",
  "pw-proto",

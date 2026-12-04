@@ -23,6 +23,14 @@ typedef enum PwApEventKind {
   PwApEventDisconnected = 5,
   // Something this ABI doesn't describe yet (the Rust API does).
   PwApEventOther = 6,
+  // The answer to `pw_ap_request_capability` (or a grant revoked):
+  // `capability`, `granted`.
+  PwApEventCapability = 7,
+  // 10 ms of the microphone on stream `stream`: `samples` (480, mono at
+  // 48 kHz), heard at `serial` microseconds on the host's clock.
+  PwApEventMicrophone = 8,
+  // Microphone stream `stream` ended (not granted, revoked): `text` says why.
+  PwApEventMicrophoneEnded = 9,
 } PwApEventKind;
 
 // What an input event is.
@@ -74,6 +82,12 @@ typedef struct PwApEvent {
   char code[32];
   char key[32];
   char text[256];
+  // Capabilities: the schema's `Capability` (8 the microphone).
+  uint32_t capability;
+  bool granted;
+  // The microphone.
+  uint32_t stream;
+  float samples[480];
 } PwApEvent;
 
 #ifdef __cplusplus
@@ -187,6 +201,26 @@ int pw_ap_set_caret(struct PwApConnection *conn,
                     double width,
                     double height,
                     uint64_t input_serial);
+
+// Asks for a capability (the schema's `Capability`: 1 screen capture, 8 the
+// microphone, ...), `reason` shown to the user: the answer comes as a
+// `PwApEventCapability`, now if it was granted before, else when the user
+// decides. 0, or -1 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `reason` is NUL-terminated.
+int pw_ap_request_capability(struct PwApConnection *conn, uint32_t capability, const char *reason);
+
+// Opens a microphone stream (granted the microphone first): its audio
+// comes as `PwApEventMicrophone`. The stream's number, or 0 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+uint32_t pw_ap_open_microphone(struct PwApConnection *conn);
+
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_close_microphone(struct PwApConnection *conn, uint32_t stream);
 
 // Waits up to `timeout_ms` (negative: forever) for an event into `out`:
 // 1 if one came, 0 on timeout, -1 if disconnected.
