@@ -236,6 +236,8 @@ Checked:
 - **Translator test:** tiling new windows, the canvas's halves, pointer and key routing, hiding.
 - **End to end** (`testkit/tests/coexisting.rs`): two GTK apps through the bridge, and the viewer in desktop mode on the stand-in desktop. The stand-in desktop has one window, the canvas, showing the app's colour. The session's layout holds both apps as tiles side by side, and the apps were resized to their tiles.
 
+Damage to the surface (2026-12-04). Each canvas picture says what changed since the one before. The Wayland backend gathers that over pictures it hasn't drawn yet, and when it draws into the buffer it keeps, it paints and damages only that region of the surface. That buffer is free again only once the compositor is done with it, so it still holds the frame drawn last. A new buffer, or a new size or scale, is painted whole, as is anything with predictive echo drawn over it. Checked by a paint test: the damage painted over the last frame at a fractional scale equals a whole paint. The coexisting tests pass unchanged with the real viewer drawing on the stand-in desktop.
+
 The canvas's accessibility tree (2026-12-04). The canvas has no tree of its own, so every placed window's tree is grafted under it as an AccessKit subtree (AccessKit 0.25's grafts).
 - **Where it sits.** Each graft node's transform puts the window's coordinates where the window is drawn: its place on the canvas, and the scale a tile gives its picture.
 - **Focus.** The canvas's focus is the focused window's graft, so the screen reader follows the window that has the keys.
@@ -265,7 +267,7 @@ Not yet:
 - **More window management**: closing, fullscreen and focus moves by key, and tiles resized by dragging their edges. What there is is above.
 - **The keyboard grab under winit** (X11, other systems): winit has none, so there the desktop's shortcuts stay the desktop's.
 - **Accessibility, checked by a screen reader.** The canvas's tree is checked through AccessKit's own consumer, not yet with Orca over AT-SPI.
-- **Speed, the rest.** The backend still copies the whole canvas into its surface and damages all of it for each picture, and composing scales on the CPU (nearest neighbour).
+- **Speed, the rest.** Composing and painting scale on the CPU (nearest neighbour). The winit backend (softbuffer) still paints whole pictures, and per-window mode's pictures don't carry their frames' damage yet.
 - **On a real full-screen desktop:** not tried here, since that means taking over your screen.
 
 ## The soak (2026-12-03)

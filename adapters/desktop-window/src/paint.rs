@@ -20,6 +20,36 @@ pub fn paint(
     fonts: &Fonts,
     columns: &mut Vec<Option<usize>>,
 ) {
+    paint_rows(buffer, width, height, scale, shown, fonts, columns, None);
+}
+
+/// Where the buffer must be repainted for `damage` (picture pixels), in
+/// buffer pixels (x0, y0, x1, y1), rounded outward; None: all of it (no
+/// damage known, or something predicted is drawn over the picture).
+pub fn damaged(shown: &Shown, damage: Option<[u32; 4]>, width: usize, height: usize, scale: f64) -> Option<[usize; 4]> {
+    let [x, y, w, h] = damage?;
+    if shown.text.is_some() || shown.scroll.is_some() {
+        return None;
+    }
+    let ratio = scale / shown.scale;
+    let lo = |v: u32| ((f64::from(v) * ratio).floor().max(0.0)) as usize;
+    let hi = |v: u32, limit: usize| ((f64::from(v) * ratio).ceil() as usize + 1).min(limit);
+    Some([lo(x).min(width), lo(y).min(height), hi(x + w, width), hi(y + h, height)])
+}
+
+/// As [`paint`], only within `region` (buffer pixels x0, y0, x1, y1) if given.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_rows(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    scale: f64,
+    shown: Option<&Shown>,
+    fonts: &Fonts,
+    columns: &mut Vec<Option<usize>>,
+    region: Option<[usize; 4]>,
+) {
+    let [rx0, ry0, rx1, ry1] = region.unwrap_or([0, 0, width, height]);
     let Some(shown) = shown else {
         buffer.fill(BACKGROUND);
         return;
@@ -41,14 +71,14 @@ pub fn paint(
             _ => picture(sy),
         }
     };
-    for y in 0..height {
-        let row = &mut buffer[y * width..][..width];
+    for y in ry0..ry1 {
+        let row = &mut buffer[y * width..][rx0..rx1];
         let sy = (y as f64 * ratio) as usize;
         let Some(src) = source(sy).filter(|_| sy < shown.height as usize) else {
             row.fill(BACKGROUND);
             continue;
         };
-        for (dst, sx) in row.iter_mut().zip(columns.iter()) {
+        for (dst, sx) in row.iter_mut().zip(columns[rx0..rx1].iter()) {
             *dst = match sx {
                 Some(sx) => u32::from_le_bytes(src[sx * 4..sx * 4 + 4].try_into().expect("4 bytes")) & 0x00ff_ffff,
                 None => BACKGROUND,
@@ -70,12 +100,38 @@ mod tests {
     fn a_picture_at_twice_the_windows_scale_is_halved_and_the_rest_is_background() {
         // 4 x 2 picture at scale 2 (2 x 1 logical), drawn into 3 x 2 at scale 1.
         let pixels: Vec<u8> = (0..8u8).flat_map(|i| [i, 0, 0, 0xff]).collect();
-        let shown = Shown { width: 4, height: 2, scale: 2.0, pixels: Arc::new(pixels), text: None, scroll: None };
+        let shown = Shown { width: 4, height: 2, scale: 2.0, pixels: Arc::new(pixels), text: None, scroll: None, damage: None };
         let mut buffer = vec![0; 6];
         paint(&mut buffer, 3, 2, 1.0, Some(&shown), &Fonts::default(), &mut Vec::new());
         // Columns 0, 2 of row 0; the third column and the second row are past the picture.
         assert_eq!(buffer, [0, 2, BACKGROUND, BACKGROUND, BACKGROUND, BACKGROUND]);
         paint(&mut buffer, 3, 2, 1.0, None, &Fonts::default(), &mut Vec::new());
         assert!(buffer.iter().all(|&p| p == BACKGROUND));
+    }
+
+    #[test]
+    fn painting_only_the_damage_over_the_last_frame_equals_painting_it_all() {
+        // A 40 x 30 picture at scale 1, drawn at 1.5 (60 x 45): a band changes.
+        let picture = |band: u8| -> Shown {
+            let pixels: Vec<u8> = (0..30u32)
+                .flat_map(|y| {
+                    (0..40u32).flat_map(move |x| {
+                        let v = if (10..20).contains(&y) && (5..25).contains(&x) { band } else { (x * 3 + y) as u8 };
+                        [v, v, v, 0xff]
+                    })
+                })
+                .collect();
+            Shown { width: 40, height: 30, scale: 1.0, pixels: Arc::new(pixels), text: None, scroll: None, damage: Some([5, 10, 20, 10]) }
+        };
+        let (fonts, mut columns) = (Fonts::default(), Vec::new());
+        let (before, after) = (picture(7), picture(200));
+        let mut kept = vec![0; 60 * 45];
+        paint(&mut kept, 60, 45, 1.5, Some(&before), &fonts, &mut columns);
+        let region = damaged(&after, after.damage, 60, 45, 1.5).expect("a region");
+        assert!(region[2] - region[0] < 60 && region[3] - region[1] < 45, "only part: {region:?}");
+        paint_rows(&mut kept, 60, 45, 1.5, Some(&after), &fonts, &mut columns, Some(region));
+        let mut whole = vec![0; 60 * 45];
+        paint(&mut whole, 60, 45, 1.5, Some(&after), &fonts, &mut columns);
+        assert!(kept == whole, "the damage painted over the last frame differs from a whole paint");
     }
 }

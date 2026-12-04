@@ -55,6 +55,9 @@ struct Shown {
     pixels: Arc<Vec<u8>>,
     text: Option<pw_viewer_sdk::predict::TextOverlay>,
     scroll: Option<Scroll>,
+    /// What changed since the picture before it, in picture pixels (x, y,
+    /// width, height); None: anything may have.
+    damage: Option<[u32; 4]>,
 }
 
 /// A predicted scroll: the region's rows shifted up `offset` picture rows
@@ -218,6 +221,7 @@ impl Presenter for DesktopPresenter {
                 pixels: p.pixels.clone(),
                 text: w.text_prediction.clone(),
                 scroll,
+                damage: None,
             };
             self.sink.send(Command::Present(w.id, shown));
         }

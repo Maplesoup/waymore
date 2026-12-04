@@ -220,6 +220,11 @@ struct Native {
     announcer: a11y::Announcer,
     /// Desktop mode's canvas: the windows grafted under it.
     grafts: Option<a11y::Grafts>,
+    /// What changed (picture pixels) since the buffer was last drawn: None
+    /// nothing, Some(None) anything, Some(Some(rect)) that rectangle.
+    damage: Option<Option<[u32; 4]>>,
+    /// The buffer size and scale last drawn at (a change repaints it all).
+    drawn_at: (i32, i32, u64),
 }
 
 impl Native {
@@ -389,6 +394,12 @@ impl State {
             }
             Command::Present(id, shown) => {
                 if let Some(n) = self.natives.get_mut(&id) {
+                    // Pictures not drawn yet add up.
+                    n.damage = match (n.damage, shown.damage) {
+                        (None, d) => Some(d),
+                        (Some(Some(a)), Some(b)) => Some(Some(union(a, b))),
+                        _ => Some(None),
+                    };
                     n.shown = Some(shown);
                     n.dirty = true;
                     self.draw(id);
@@ -532,6 +543,8 @@ impl State {
                 accesskit,
                 tree: pw_a11y::Tree::default(),
                 grafts: None,
+                damage: Some(None),
+                drawn_at: (0, 0, 0),
                 announcer: Default::default(),
             },
         );
@@ -649,6 +662,14 @@ impl State {
         if n.buffer.as_ref().is_some_and(|b| (b.height(), b.stride()) != (bh, stride) || b.canvas(pool).is_none()) {
             n.buffer = None;
         }
+        // The buffer kept (free again, the compositor done with it) holds the
+        // frame drawn last: only what changed since needs painting; a new one
+        // needs everything.
+        let mut damage = n.damage.take().unwrap_or(Some([0, 0, 0, 0]));
+        if n.buffer.is_none() || n.drawn_at != (bw, bh, scale.to_bits()) {
+            damage = None;
+        }
+        n.drawn_at = (bw, bh, scale.to_bits());
         if n.buffer.is_none() {
             match pool.create_buffer(bw, bh, stride, wl_shm::Format::Xrgb8888) {
                 Ok((b, _)) => n.buffer = Some(b),
@@ -660,9 +681,13 @@ impl State {
         let Ok(pixels) = bytemuck::try_cast_slice_mut::<u8, u32>(canvas) else {
             return tracing::warn!("a misaligned shared-memory buffer");
         };
-        paint::paint(pixels, bw as usize, bh as usize, scale, n.shown.as_ref(), &self.fonts, &mut self.columns);
+        let region = n.shown.as_ref().and_then(|s| paint::damaged(s, damage, bw as usize, bh as usize, scale));
+        paint::paint_rows(pixels, bw as usize, bh as usize, scale, n.shown.as_ref(), &self.fonts, &mut self.columns, region);
         let surface = n.surface().clone();
-        surface.damage_buffer(0, 0, bw, bh);
+        match region {
+            Some([x0, y0, x1, y1]) => surface.damage_buffer(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32),
+            None => surface.damage_buffer(0, 0, bw, bh),
+        }
         match &n.viewport {
             Some(v) => v.set_destination(lw as i32, lh as i32),
             None => surface.set_buffer_scale(scale as i32),
@@ -1162,6 +1187,13 @@ delegate_xdg_shell!(State);
 delegate_xdg_window!(State);
 delegate_xdg_popup!(State);
 delegate_registry!(State);
+
+/// The smallest rectangle (x, y, width, height) holding both.
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    let (x1, y1) = ((a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3]));
+    [x0, y0, x1 - x0, y1 - y0]
+}
 
 #[cfg(test)]
 mod tests {

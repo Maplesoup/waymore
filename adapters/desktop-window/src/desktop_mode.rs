@@ -228,7 +228,13 @@ impl Canvas {
         };
         self.current = next;
         let b = &self.buffers[next];
-        Shown { width: b.size.0, height: b.size.1, scale: self.scale, pixels: b.pixels.clone(), text: None, scroll: None }
+        // What differs from the canvas shown before: the place that changed.
+        let damage = changed.filter(|_| size == self.buffers[1 - next].size).map(|(x, y, w, h)| {
+            let (x0, y0) = (x.clamp(0, i64::from(size.0)), y.clamp(0, i64::from(size.1)));
+            let (x1, y1) = ((x + w).clamp(0, i64::from(size.0)), (y + h).clamp(0, i64::from(size.1)));
+            [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
+        });
+        Shown { width: b.size.0, height: b.size.1, scale: self.scale, pixels: b.pixels.clone(), text: None, scroll: None, damage }
     }
 
     /// Composes canvas `buffer` within `clip` (buffer pixels; None: all of it).
