@@ -171,8 +171,11 @@ fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
 
     let (mut window, mut stream, mut frame_pts, mut packets) = (None, None, None, Vec::new());
     runtime.block_on(async {
+        // Given up on even while nothing comes from the host.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while packets.len() < 20 || frame_pts.is_none() {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
                 msg = host.incoming.recv() => {
                     let msg = msg.expect("connected");
                     if let vp::HostMessage::Frame(f) = &msg {
@@ -272,6 +275,7 @@ fn the_driving_viewers_microphone_reaches_an_app_granted_it() {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         while sent < 100 && started.elapsed() < WAIT {
             tokio::select! {
+                _ = tokio::time::sleep_until(started + WAIT) => break,
                 msg = host.incoming.recv() => {
                     for effect in viewer.handle(msg.expect("connected")).unwrap() {
                         match effect {

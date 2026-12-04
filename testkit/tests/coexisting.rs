@@ -833,9 +833,11 @@ fn legacy_apps_sound_reaches_the_session_as_theirs() {
         paplay.arg(dir.join("high.wav")).env("PULSE_SERVER", format!("unix:{}", pulse.display())).env("XDG_RUNTIME_DIR", &dir);
         let _paplay = spawn(paplay, &dir.join("paplay.log"));
         let (mut tone_window, mut streams, mut packets) = (None, Vec::new(), std::collections::BTreeMap::<u64, Vec<_>>::new());
-        let started = Instant::now();
-        while started.elapsed() < GIVE_UP {
+        // Given up on even while nothing comes from the host.
+        let deadline = tokio::time::Instant::now() + GIVE_UP;
+        loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
                 msg = host.incoming.recv() => {
                     for effect in viewer.handle(msg.ok_or("the host went away")?).map_err(|e| e.to_string())? {
                         match effect {
@@ -956,9 +958,11 @@ fn legacy_apps_record_the_driving_viewers_microphone() {
         let mut encoder = pw_codec_opus::Opus.encoder(48_000, 1).map_err(|e| e.to_string())?;
         let (mut asked, mut sent) = (Vec::new(), 0u32);
         let mut tick = tokio::time::interval(Duration::from_millis(10));
-        let started = Instant::now();
-        while sent < 300 && started.elapsed() < GIVE_UP {
+        // Given up on even while nothing comes from the host.
+        let deadline = tokio::time::Instant::now() + GIVE_UP;
+        while sent < 300 {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
                 msg = host.incoming.recv() => {
                     for effect in viewer.handle(msg.ok_or("the host went away")?).map_err(|e| e.to_string())? {
                         match effect {

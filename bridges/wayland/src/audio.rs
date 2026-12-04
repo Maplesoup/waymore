@@ -95,6 +95,9 @@ pub(crate) struct Daemon {
     mic: Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>,
 }
 
+/// How long the bridge waits for its PipeWire to take connections.
+const READY_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Daemon {
     /// Starts the daemon for the bridge on Wayland socket `socket_name`
     /// (its sockets beside it in `runtime`), and the thread managing it.
@@ -114,7 +117,21 @@ impl Daemon {
         };
         // Its PulseAudio server connects to the daemon it's in, never the desktop's.
         cmd.arg("-c").arg(&conf).env("PIPEWIRE_REMOTE", &remote).env_remove("PIPEWIRE_PROPS");
-        let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+        // Apps launched next connect at once: wait until it takes connections
+        // (else an early one fails: "Host is down").
+        let started = std::time::Instant::now();
+        let listening = |path: &Path| std::os::unix::net::UnixStream::connect(path).is_ok();
+        while !(listening(&runtime.join(&remote)) && listening(&pulse)) {
+            if let Some(status) = child.try_wait()? {
+                return Err(std::io::Error::other(format!("the bridge's PipeWire exited at once ({status})")));
+            }
+            if started.elapsed() > READY_WITHIN {
+                warn!("audio: the bridge's PipeWire isn't taking connections yet; going on");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         info!(pid = child.id(), %remote, pulse = %pulse.display(), "audio: the bridge's PipeWire started");
         let (quit, quit_rx) = pw::channel::channel();
         let (recycle, recycled) = mpsc::channel();
