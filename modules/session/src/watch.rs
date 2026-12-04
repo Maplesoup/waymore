@@ -51,6 +51,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !self.watchers.contains(&app) {
             return out.push(Effect::ToApp(app, ap::HostMessage::A11yWatchEnded { reason: "act on trees while watching them".into() }));
         }
+        // The host's own windows (the permission prompt) are read but never
+        // acted on by apps: one that could press Allow could grant itself
+        // anything. The user acts on them through their device's screen reader.
+        if self.system_window(window) {
+            return;
+        }
         if let Some(w) = self.windows.get(window) {
             out.push(Effect::ToApp(w.app, ap::HostMessage::A11yAction { window: w.local, action }));
         }

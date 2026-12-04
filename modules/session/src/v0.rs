@@ -604,12 +604,25 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Some(Command::Screenshot(_) | Command::PickColor(_)) => Some(Capability::ScreenCapture),
             _ => None,
         };
+        // The window it acts on, if one.
+        let target = match &request.command {
+            Some(Command::Focus(c) | Command::Close(c) | Command::ForceQuit(c) | Command::Screenshot(c)) => Some(c.window),
+            Some(Command::Move(m)) => Some(m.window),
+            Some(Command::Resize(r)) => Some(r.window),
+            Some(Command::PickColor(p)) => Some(p.window),
+            Some(Command::Input(i)) => Some(i.window),
+            _ => None,
+        };
         let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
         let result = match needs {
             None => R::Error("only devices that control the session may do that".into()),
             Some(c) if !self.permissions.granted(&app_id, c) => {
                 R::Error(format!("{} isn't granted to this app (RequestCapability first)", pw_permissions::name(c)))
             }
+            // The host's own windows (the permission prompt, the lock screen)
+            // answer only the user's devices: an app that could click the
+            // prompt could grant itself anything.
+            Some(_) if target.is_some_and(|w| self.system_window(w)) => R::Error("the host's own windows answer only the user".into()),
             // Apps aren't devices: the commands that care which viewer asked don't reach here.
             Some(_) => self.control(ViewerId(0), request.command, out),
         };
@@ -797,4 +810,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 /// text, and a fixed amount each.
 fn status_bytes(records: &pw_status::Records) -> usize {
     records.iter().map(|r| 64 + r.id.len() + r.app.len() + r.title.len() + r.message.len()).sum()
+}
+
+impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
+    /// Whether the window is the host's own (a system client's: the
+    /// permission prompt, the lock screen).
+    pub(crate) fn system_window(&self, id: WindowId) -> bool {
+        self.windows.get(id).is_some_and(|w| self.apps.get(&w.app).is_some_and(|a| a.system))
+    }
 }

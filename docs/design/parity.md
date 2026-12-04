@@ -44,6 +44,7 @@ Global shortcuts (AP draft 19) are in for native apps.
 The control channel is open to apps (AP draft 21): `HostControl` carries the same commands as hostctl (VP's `ControlRequest`), answered by `HostControlReply`.
 - **Each command needs its capability:** window control to list, focus, close, force-quit, move and resize windows and switch workspaces; input injection to send input; screen capture for screenshots and colours.
 - **Device, pairing and permission commands** stay with devices that control the session.
+- **The host's own windows answer only the user.** No app can send input to, focus, close, force-quit, move, resize, screenshot or colour-pick a system client's window (the permission prompt, later the lock screen), whatever it's granted. Assistive technology apps may read such a window's tree but not act on it. Otherwise an app granted input injection or assistive technology could press Allow on its own request and grant itself anything. The user operates the prompt from their own device, with its screen reader if they use one.
 - **Checked** by session tests, a conformance case and the end-to-end test above. libap has `host_control` and the `control` types.
 
 Notifications are in for native apps (AP/VP draft 23).

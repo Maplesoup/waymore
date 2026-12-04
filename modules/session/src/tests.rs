@@ -2240,3 +2240,62 @@ mod status {
         assert!(matches!(&out[..], [Effect::CloseApp(APP, _), ..]), "an unknown window is a protocol error: {out:?}");
     }
 }
+
+/// The host's own windows answer only the user: an app granted every
+/// capability can't click, type into, act on, close or move the permission
+/// prompt, which would let it grant itself anything.
+mod system_windows {
+    use super::*;
+    use pw_proto::common::{A11yAction, Capability, InputEvent};
+
+    const AGENT: AppId = AppId(2);
+    const PROMPT: AppId = AppId(9);
+
+    #[test]
+    fn apps_cant_control_the_hosts_own_windows() {
+        let all = [Capability::InputInjection, Capability::WindowControl, Capability::ScreenCapture, Capability::AssistiveTechnology];
+        let mut s = super::session().with_permissions(Permissions::new(all.iter().map(|&c| ("agent".to_string(), c)).collect::<Vec<_>>()));
+        attach(&mut s, VIEWER);
+        s.handle(Event::SystemAppConnected(PROMPT));
+        s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.permissions".into() }));
+        let new = ap::NewWindow { window: 1, title: "Allow?".into(), width: 300, height: 100, ..Default::default() };
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CreateWindow(new)));
+        let prompt = out.iter().find_map(|e| if let Effect::ToViewer(_, V::WindowAdded(a)) = e { Some(a.window) } else { None }).unwrap();
+        s.handle(Event::AppConnected(AGENT));
+        s.handle(Event::FromApp(AGENT, AppMessage::Hello { version: VERSION, app_id: "agent".into() }));
+        use vp::control_request::Command;
+        let commands = [
+            Command::Input(vp::ScriptedInput {
+                window: prompt,
+                event: Some(InputEvent::PointerButton { button: 0, pressed: true }.to_wire()),
+            }),
+            Command::Focus(vp::WindowCommand { window: prompt }),
+            Command::Close(vp::WindowCommand { window: prompt }),
+            Command::ForceQuit(vp::WindowCommand { window: prompt }),
+            Command::Move(vp::MoveWindow { window: prompt, ..Default::default() }),
+            Command::Screenshot(vp::WindowCommand { window: prompt }),
+        ];
+        for (id, command) in commands.into_iter().enumerate() {
+            let request = vp::ControlRequest { id: id as u64, command: Some(command.clone()) };
+            let out = s.handle(Event::FromApp(AGENT, AppMessage::HostControl(request)));
+            assert!(
+                out.iter().any(|e| matches!(
+                    e,
+                    Effect::ToApp(
+                        AGENT,
+                        ap::HostMessage::HostControlReply(vp::ControlReply { result: Some(vp::control_reply::Result::Error(_)), .. })
+                    )
+                )),
+                "{command:?} refused: {out:?}"
+            );
+            assert!(
+                !out.iter().any(|e| matches!(e, Effect::ToApp(PROMPT, _) | Effect::CloseApp(PROMPT, _))),
+                "{command:?} never reached the prompt: {out:?}"
+            );
+        }
+        // Watching may read it, never act on it.
+        s.handle(Event::FromApp(AGENT, AppMessage::A11yWatch { on: true }));
+        let out = s.handle(Event::FromApp(AGENT, AppMessage::A11yActOn { window: prompt, action: A11yAction::Click { node: 1 } }));
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(PROMPT, _))), "the press never reached the prompt: {out:?}");
+    }
+}
