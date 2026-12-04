@@ -13,7 +13,9 @@
 //! - While this viewer is the layout's authority (it is while the user
 //!   drives it), a new toplevel joins the active workspace's tiles, side by
 //!   side (a first window manager policy); popups are placed by their rules
-//!   and told to the host.
+//!   and told to the host. Super+1 to 9 switches workspace, Super+Shift+1 to
+//!   9 moves the focused window to one, Super+drag floats a window and moves
+//!   it, Super+right-drag resizes it; those keys and clicks go no further.
 //!
 //! The composed canvas has no accessibility tree of its own yet; screen
 //! readers want per-window mode for now.
@@ -61,6 +63,14 @@ pub struct Canvas {
     /// The window under the pointer, and the one keys go to.
     pointer: Option<WindowId>,
     focus: Option<WindowId>,
+    /// Window management (as the authority): where the pointer is on the
+    /// canvas, whether Super is held, a move or resize under way, and the
+    /// keys whose presses it took (their releases are taken too).
+    at: (f64, f64),
+    super_held: bool,
+    drag: Option<Drag>,
+    /// Bound: SWALLOWED; the oldest goes past it.
+    swallowed: Vec<String>,
     shell: UnboundedSender<UiEvent>,
     /// Two composed canvases, kept so a window's new picture recomposes
     /// only its place: the one shown last (which the backend may still be
@@ -89,6 +99,20 @@ impl Default for Composed {
     }
 }
 
+/// A window being moved (or resized) with the pointer.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    window: WindowId,
+    resize: bool,
+    from: (f64, f64),
+    rect: Rect,
+}
+
+/// Keys window management took, remembered for their releases, at most.
+const SWALLOWED: usize = 8;
+/// The smallest a window is resized to, in logical pixels.
+const MIN_SIZE: f64 = 50.0;
+
 /// The canvas, shared by [`DesktopMode`] and the translator.
 pub type Shared = Arc<Mutex<Canvas>>;
 
@@ -104,6 +128,10 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         scene: Vec::new(),
         pointer: None,
         focus: None,
+        at: (0.0, 0.0),
+        super_held: false,
+        drag: None,
+        swallowed: Vec::new(),
         shell,
         buffers: Default::default(),
         current: 0,
@@ -273,22 +301,7 @@ impl Canvas {
         let active = record.active_workspace;
         let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == active).or(None) else { return };
         for id in new {
-            let leaf = vp::LayoutNode { node: Some(Node::Window(id)) };
-            ws.tiles = Some(match ws.tiles.take().and_then(|t| t.node) {
-                None => leaf,
-                Some(Node::Split(mut s)) if !s.vertical => {
-                    s.children.push(leaf);
-                    s.sizes = vec![1.0; s.children.len()];
-                    vp::LayoutNode { node: Some(Node::Split(s)) }
-                }
-                Some(other) => vp::LayoutNode {
-                    node: Some(Node::Split(vp::Split {
-                        vertical: false,
-                        sizes: vec![1.0, 1.0],
-                        children: vec![vp::LayoutNode { node: Some(other) }, leaf],
-                    })),
-                },
-            });
+            add_tile(ws, id);
         }
         if record != self.layout {
             self.layout = record.clone();
@@ -296,9 +309,119 @@ impl Canvas {
         }
     }
 
+    /// Window management's keys and drags; true when it took the event.
+    fn manage_input(&mut self, event: &pw_proto::common::InputEvent) -> bool {
+        use pw_proto::common::{InputEvent as E, Modifiers};
+        match event {
+            E::Key(k) => {
+                // Super itself, or the modifiers other keys carry.
+                self.super_held = if k.code.starts_with("Meta") { k.pressed } else { k.modifiers.contains(Modifiers::META) };
+                if !k.pressed {
+                    if let Some(i) = self.swallowed.iter().position(|c| *c == k.code) {
+                        self.swallowed.remove(i);
+                        return true;
+                    }
+                    return false;
+                }
+                let digit = k.code.strip_prefix("Digit").and_then(|d| d.parse::<u32>().ok()).filter(|d| (1..=9).contains(d));
+                let (Some(n), true, true) = (digit, self.super_held, self.authority) else { return false };
+                if k.modifiers.contains(Modifiers::SHIFT) {
+                    if let Some(w) = self.focus {
+                        self.send_to_workspace(w, n);
+                    }
+                } else {
+                    self.switch_workspace(n);
+                }
+                if self.swallowed.len() == SWALLOWED {
+                    self.swallowed.remove(0);
+                }
+                self.swallowed.push(k.code.clone());
+                true
+            }
+            E::PointerMotion { x, y } => {
+                self.at = (*x, *y);
+                let Some(d) = self.drag else { return false };
+                let (dx, dy) = (x - d.from.0, y - d.from.1);
+                let rect = if d.resize {
+                    Rect { width: (d.rect.width + dx).max(MIN_SIZE), height: (d.rect.height + dy).max(MIN_SIZE), ..d.rect }
+                } else {
+                    Rect { x: d.rect.x + dx, y: d.rect.y + dy, ..d.rect }
+                };
+                self.set_floating(d.window, rect);
+                true
+            }
+            E::PointerButton { button, pressed } if *button == 0 || *button == 2 => {
+                if !pressed {
+                    return self.drag.take().is_some();
+                }
+                if !self.super_held || !self.authority {
+                    return false;
+                }
+                let Some((window, _, _)) = desktop::hit(&self.scene, self.at.0, self.at.1) else { return false };
+                // A child moves with its toplevel: only toplevels are dragged.
+                let Some(k) = self.windows.get(&window).filter(|k| k.info.parent == 0) else { return false };
+                let Some(placed) = self.scene.iter().find(|p| p.id == k.info.id) else { return false };
+                self.drag = Some(Drag { window, resize: *button == 2, from: self.at, rect: placed.rect });
+                self.focus = Some(window);
+                self.set_floating(window, placed.rect);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Shows workspace `n` (made if it's new), and tells the host.
+    fn switch_workspace(&mut self, n: u32) {
+        let mut record = self.layout.clone();
+        if !record.workspaces.iter().any(|w| w.id == n) {
+            record.workspaces.push(vp::Workspace { id: n, name: n.to_string(), tiles: None, floating: Vec::new() });
+        }
+        record.active_workspace = n;
+        self.publish(record);
+    }
+
+    /// Moves `window` to workspace `n`'s tiles.
+    fn send_to_workspace(&mut self, window: WindowId, n: u32) {
+        let mut record = self.layout.clone();
+        unplace(&mut record, window);
+        if !record.workspaces.iter().any(|w| w.id == n) {
+            record.workspaces.push(vp::Workspace { id: n, name: n.to_string(), tiles: None, floating: Vec::new() });
+        }
+        if let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == n) {
+            add_tile(ws, window);
+        }
+        self.publish(record);
+    }
+
+    /// Floats `window` at `rect` on the active workspace.
+    fn set_floating(&mut self, window: WindowId, rect: Rect) {
+        let mut record = self.layout.clone();
+        let active = record.active_workspace;
+        unplace(&mut record, window);
+        if let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == active).or(None) {
+            ws.floating.push(vp::FloatingWindow { window, rect: Some(rect) });
+        }
+        record.focus = window;
+        self.publish(record);
+    }
+
+    /// A new layout: laid out here at once, and sent to the host.
+    fn publish(&mut self, record: LayoutRecord) {
+        if record != self.layout {
+            self.layout = record.clone();
+            self.rescene();
+            let _ = self.shell.send(UiEvent::SetLayout(record));
+        }
+    }
+
     /// The native window's events, as the session's windows' (see the module docs).
     pub fn translate(&mut self, event: UiEvent) -> Vec<UiEvent> {
         use pw_proto::common::InputEvent as E;
+        if let UiEvent::Input { window: CANVAS, event } = &event
+            && self.manage_input(event)
+        {
+            return Vec::new();
+        }
         match event {
             UiEvent::Input { window: CANVAS, event } => match event {
                 E::PointerMotion { x, y } => {
@@ -341,6 +464,56 @@ impl Canvas {
             other => vec![other],
         }
     }
+}
+
+/// `window` out of every workspace's tiles and floating windows.
+fn unplace(record: &mut LayoutRecord, window: WindowId) {
+    fn prune(node: Option<vp::LayoutNode>, window: WindowId) -> Option<vp::LayoutNode> {
+        match node?.node? {
+            Node::Window(w) if w == window => None,
+            Node::Split(mut s) => {
+                let (children, sizes): (Vec<_>, Vec<_>) = s
+                    .children
+                    .into_iter()
+                    .zip(s.sizes.iter().copied().chain(std::iter::repeat(1.0)))
+                    .filter_map(|(c, size)| prune(Some(c), window).map(|c| (c, size)))
+                    .unzip();
+                match children.len() {
+                    0 => None,
+                    1 => children.into_iter().next(),
+                    _ => {
+                        (s.children, s.sizes) = (children, sizes);
+                        Some(vp::LayoutNode { node: Some(Node::Split(s)) })
+                    }
+                }
+            }
+            other => Some(vp::LayoutNode { node: Some(other) }),
+        }
+    }
+    for ws in &mut record.workspaces {
+        ws.tiles = prune(ws.tiles.take(), window);
+        ws.floating.retain(|f| f.window != window);
+    }
+}
+
+/// `window` joins a workspace's tiles, side by side.
+fn add_tile(ws: &mut vp::Workspace, window: WindowId) {
+    let leaf = vp::LayoutNode { node: Some(Node::Window(window)) };
+    ws.tiles = Some(match ws.tiles.take().and_then(|t| t.node) {
+        None => leaf,
+        Some(Node::Split(mut s)) if !s.vertical => {
+            s.children.push(leaf);
+            s.sizes = vec![1.0; s.children.len()];
+            vp::LayoutNode { node: Some(Node::Split(s)) }
+        }
+        Some(other) => vp::LayoutNode {
+            node: Some(Node::Split(vp::Split {
+                vertical: false,
+                sizes: vec![1.0, 1.0],
+                children: vec![vp::LayoutNode { node: Some(other) }, leaf],
+            })),
+        },
+    });
 }
 
 fn tiles_hold(node: Option<&vp::LayoutNode>, id: WindowId) -> bool {
@@ -501,6 +674,65 @@ mod tests {
             info: desktop::Shown { id, width: w, height: h, role: WindowRole::Toplevel, parent: 0, positioner: None },
             picture: Some((w, h, Arc::new(vec![id as u8; (w * h * 4) as usize]))),
         }
+    }
+
+    #[test]
+    fn super_keys_and_drags_manage_windows_and_go_no_further() {
+        use pw_proto::common::{Key, Modifiers};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        c.size = (200, 100);
+        c.authority = true;
+        c.windows.insert(1, known(1, 10, 10));
+        c.windows.insert(2, known(2, 10, 10));
+        c.manage();
+        c.rescene();
+        while rx.try_recv().is_ok() {}
+        let key = |code: &str, pressed, modifiers| UiEvent::Input {
+            window: CANVAS,
+            event: E::Key(Key { code: code.into(), pressed, modifiers: Modifiers(modifiers), ..Default::default() }),
+        };
+        let layouts = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|e| if let UiEvent::SetLayout(r) = e { Some(r) } else { None })
+                .collect::<Vec<_>>()
+        };
+        // Click window 2 for focus, then Super+Shift+2 sends it to workspace 2.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 150.0, y: 20.0 } });
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: true } });
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: false } });
+        assert!(c.translate(key("MetaLeft", true, 0)).len() == 1, "Super alone still reaches the session");
+        let meta_shift = Modifiers::META | Modifiers::SHIFT;
+        assert!(c.translate(key("Digit2", true, meta_shift)).is_empty(), "taken");
+        assert!(c.translate(key("Digit2", false, meta_shift)).is_empty(), "its release too");
+        let record = layouts(&mut rx).pop().expect("the layout sent");
+        let ws2 = record.workspaces.iter().find(|w| w.id == 2).expect("workspace 2 made");
+        assert!(tiles_hold(ws2.tiles.as_ref(), 2) && !tiles_hold(record.workspaces[0].tiles.as_ref(), 2), "{record:?}");
+        assert!(c.scene.iter().all(|p| p.id != 2), "off the screen");
+        // Super+2 shows workspace 2.
+        c.translate(key("Digit2", true, Modifiers::META));
+        assert_eq!(layouts(&mut rx).pop().map(|r| r.active_workspace), Some(2));
+        assert!(c.scene.iter().any(|p| p.id == 2) && c.scene.iter().all(|p| p.id != 1));
+        // Super+drag floats window 2 and moves it; Super+right-drag resizes it.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 50.0, y: 50.0 } });
+        assert!(c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: true } }).is_empty());
+        assert!(c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 60.0, y: 55.0 } }).is_empty());
+        assert!(c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: false } }).is_empty());
+        let floated = |c: &Canvas| c.layout.workspaces.iter().flat_map(|w| &w.floating).find(|f| f.window == 2).and_then(|f| f.rect);
+        assert_eq!(floated(&c), Some(Rect { x: 10.0, y: 5.0, width: 200.0, height: 100.0 }), "moved by (10, 5)");
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 2, pressed: true } });
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 0.0, y: 0.0 } });
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 2, pressed: false } });
+        assert_eq!(
+            floated(&c).map(|r| (r.width, r.height)),
+            Some((140.0, 50.0)),
+            "resized by the drag (-60, -55), no shorter than the least"
+        );
+        // Without Super, clicks reach the window.
+        c.translate(key("MetaLeft", false, 0));
+        let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: true } });
+        assert_eq!(out, [UiEvent::Input { window: 2, event: E::PointerButton { button: 0, pressed: true } }]);
     }
 
     #[test]

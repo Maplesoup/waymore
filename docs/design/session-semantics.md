@@ -236,12 +236,21 @@ Checked:
 - **Translator test:** tiling new windows, the canvas's halves, pointer and key routing, hiding.
 - **End to end** (`testkit/tests/coexisting.rs`): two GTK apps through the bridge, and the viewer in desktop mode on the stand-in desktop. The stand-in desktop has one window, the canvas, showing the app's colour. The session's layout holds both apps as tiles side by side, and the apps were resized to their tiles.
 
+Window management (2026-12-04), while this viewer is the layout's authority. The keys and clicks it uses go no further, nor do their releases.
+- **Super+1 to 9** shows that workspace, making it if it's new.
+- **Super+Shift+1 to 9** sends the focused window to that workspace's tiles.
+- **Super+drag** floats a toplevel and moves it.
+- **Super+right-drag** resizes it, to no less than 50 pixels.
+- **Each change** is laid out at once and sent to the host as the new layout record.
+
+Checked by a translator test covering each of these, and that without Super a click reaches the window.
+
 Damage-limited composing (2026-12-04): a window's new picture recomposes only its place on the canvas, redrawing the windows that overlap it there in order. The canvas is double-buffered, so the backend can still be drawing the one shown last. The other canvas is composed next and catches up on the places it missed (more than 16 behind, it's composed whole). At 4K a 300×50 dialog's new picture costs 84 µs against 13 ms for the whole canvas (release build, in the adapter's unit test). Checked: after one window's picture and then another's, each canvas equals a full compose, with a dialog over both windows still on top.
 
 The keyboard grab (2026-12-04): on a Wayland desktop, the full-screen canvas asks for keyboard-shortcuts-inhibit, so while it has the keyboard the desktop's own shortcuts (Super and the rest) go to the session. The desktop may keep a way out, and says when the grab is on. The bridge grants such requests from its own clients, since it has no shortcuts of its own. Checked in the desktop-mode test: the viewer asks the stand-in desktop and is granted.
 
 Not yet:
-- **Window management.** No moving, resizing or workspace switching from the viewer itself (hostctl's move and workspace commands work).
+- **More window management**: closing, fullscreen and focus moves by key, and tiles resized by dragging their edges. What there is is above.
 - **The keyboard grab under winit** (X11, other systems): winit has none, so there the desktop's shortcuts stay the desktop's.
 - **Accessibility.** The canvas has no accessibility tree; screen readers want per-window mode for now.
 - **Speed, the rest.** The backend still copies the whole canvas into its surface and damages all of it for each picture, and composing scales on the CPU (nearest neighbour).
