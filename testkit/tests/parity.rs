@@ -379,3 +379,72 @@ fn an_assistive_app_reads_a_bridged_apps_tree() {
     })();
     s.finish(outcome);
 }
+
+/// Agents drive apps through MCP: pw-mcp, as a coding agent would run it,
+/// lists the windows, reads the bridged GTK entry's tree and types into
+/// it; screen capture wasn't granted, so a screenshot waits on the user.
+#[test]
+fn an_agent_drives_a_bridged_app_through_mcp() {
+    use pw_proto::common::Capability;
+    use std::io::{BufRead, Write};
+    let Some(mcp) = binary("pw-mcp") else { return println!("parity: pw-mcp isn't built: skipped") };
+    let agent = "org.waymore.Agent";
+    let grants = [(agent, Capability::WindowControl), (agent, Capability::InputInjection), (agent, Capability::AssistiveTechnology)];
+    let Some(s) = Setup::granting("pwpm", "entry", &grants) else { return };
+    let outcome = (|| {
+        s.window("org.waymore.EntryTest")?;
+        let mut child = std::process::Command::new(&mcp)
+            .args(["--app-id", agent, "--ask-timeout", "1", "--socket"])
+            .arg(s.dir.join("host.sock"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut id = 0;
+        let mut call = |method: &str, params: serde_json::Value| -> Result<serde_json::Value, String> {
+            id += 1;
+            let request = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            writeln!(stdin, "{request}").map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            stdout.read_line(&mut line).map_err(|e| e.to_string())?;
+            let reply: serde_json::Value = serde_json::from_str(&line).map_err(|e| format!("{e}: {line:?}"))?;
+            Ok(reply["result"].clone())
+        };
+        let tool =
+            |call: &mut dyn FnMut(&str, serde_json::Value) -> Result<serde_json::Value, String>, name: &str, args: serde_json::Value| {
+                let result = call("tools/call", serde_json::json!({ "name": name, "arguments": args }))?;
+                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                Ok::<_, String>((result["isError"] == true, text))
+            };
+        call("initialize", serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test" } }))?;
+        let (failed, list) = tool(&mut call, "list_windows", serde_json::json!({}))?;
+        let entry: u64 = list
+            .lines()
+            .find(|l| l.contains("org.waymore.EntryTest"))
+            .and_then(|l| l.split('\t').next()?.parse().ok())
+            .ok_or(format!("the entry isn't listed (error {failed}): {list}"))?;
+        let (_, tree) = tool(&mut call, "read_window", serde_json::json!({ "window": entry }))?;
+        if !tree.contains("TextInput [") {
+            return Err(format!("the entry's tree has no text input: {tree}"));
+        }
+        let (failed, typed) = tool(&mut call, "type_text", serde_json::json!({ "window": entry, "text": "hi" }))?;
+        if failed || !s.wait_for("text: hi") {
+            return Err(format!("the entry didn't get what the agent typed: {typed}"));
+        }
+        // Not granted: asked of the user (the prompt), who isn't here to answer.
+        let (failed, shot) = tool(&mut call, "screenshot", serde_json::json!({ "window": entry }))?;
+        if !failed || !shot.contains("waiting for the user") {
+            return Err(format!("a screenshot without the grant: {shot}"));
+        }
+        let (_, pending, _) = s.hostctl(&["permissions"]);
+        if !pending.contains(agent) {
+            return Err(format!("the request isn't waiting for the user: {pending}"));
+        }
+        drop(stdin);
+        let _ = child.wait();
+        Ok(())
+    })();
+    s.finish(outcome);
+}

@@ -11,6 +11,7 @@ name = "hostctl"
 path = "src/main.rs"
 
 [dependencies]
+pw-keymap.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 png = "0.17"

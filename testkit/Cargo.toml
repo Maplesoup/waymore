@@ -20,6 +20,7 @@ pw-session.workspace = true
 pw-viewer-sdk.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 pw-device-file.workspace = true
 proptest.workspace = true
 png = "0.17"

@@ -42,6 +42,7 @@ members = [
     "tools/hostrun",
     "bridges/status-relay",
     "apps/prompt",
+    "apps/mcp",
     "xtask",
 ]
 exclude = ["spike", "fuzz"]

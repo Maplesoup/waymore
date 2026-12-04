@@ -1,0 +1,21 @@
+[package]
+name = "pw-mcp"
+description = "App: an MCP server (Model Context Protocol, over stdio) that lets a coding agent see and drive the session's apps through their accessibility trees, input and screenshots, each behind the capability the user grants in the host's prompt."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pw-mcp"
+path = "src/main.rs"
+
+[dependencies]
+png = "0.17"
+pw-a11y.workspace = true
+pw-keymap.workspace = true
+pw-libap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

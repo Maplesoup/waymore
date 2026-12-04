@@ -10,7 +10,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --locked -q -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt || exit 1
+cargo build --locked -q -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-status-relay || exit 1
 
 # Workflow | test binary | test name ("-" for a gap) | what's missing, for gaps
 workflows=(
@@ -20,6 +20,7 @@ workflows=(
     "colour pick, screenshots|parity|colour_pick_and_screenshots_read_a_bridged_apps_pixels|"
     "screen readers (bridged app)|parity|a_screen_reader_reads_a_bridged_apps_tree|"
     "assistive technology as an app|parity|an_assistive_app_reads_a_bridged_apps_tree|"
+    "agents drive apps (MCP)|parity|an_agent_drives_a_bridged_app_through_mcp|"
     "multi-window apps (popups, dialogs)|coexisting|popups_and_dialogs_are_windows_of_their_parent|"
     "multi-window apps on the desktop|coexisting|the_viewer_shows_them_as_the_desktops_own_popups_and_dialogs|"
     "X11 apps as windows|coexisting|x11_apps_get_windows_of_their_own|"

@@ -128,7 +128,7 @@ fn requests(command: &Command) -> Result<Vec<Request>> {
         Command::Type { window, text } => {
             let mut out = Vec::new();
             for ch in text.chars() {
-                let (code, shift) = us_key(ch).with_context(|| format!("no key types {ch:?} on a US keyboard"))?;
+                let (code, shift) = pw_keymap::us_key(ch).with_context(|| format!("no key types {ch:?} on a US keyboard"))?;
                 let mods = if shift { Modifiers::SHIFT } else { 0 };
                 if shift {
                     out.push(input(*window, key("ShiftLeft", "Shift", mods, true)));
@@ -169,59 +169,6 @@ fn requests(command: &Command) -> Result<Vec<Request>> {
         ],
         other => vec![request(other)],
     })
-}
-
-/// The W3C code of the key typing `ch` on a US keyboard, and whether Shift
-/// is held for it.
-fn us_key(ch: char) -> Option<(&'static str, bool)> {
-    const LETTERS: [&str; 26] = [
-        "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP",
-        "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
-    ];
-    const DIGITS: [&str; 10] = ["Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9"];
-    const SYMBOLS: [(char, &str, bool); 33] = [
-        (' ', "Space", false),
-        ('\n', "Enter", false),
-        ('\t', "Tab", false),
-        ('-', "Minus", false),
-        ('=', "Equal", false),
-        ('[', "BracketLeft", false),
-        (']', "BracketRight", false),
-        ('\\', "Backslash", false),
-        (';', "Semicolon", false),
-        ('\'', "Quote", false),
-        (',', "Comma", false),
-        ('.', "Period", false),
-        ('/', "Slash", false),
-        ('`', "Backquote", false),
-        ('_', "Minus", true),
-        ('+', "Equal", true),
-        ('{', "BracketLeft", true),
-        ('}', "BracketRight", true),
-        ('|', "Backslash", true),
-        (':', "Semicolon", true),
-        ('"', "Quote", true),
-        ('<', "Comma", true),
-        ('>', "Period", true),
-        ('?', "Slash", true),
-        ('~', "Backquote", true),
-        ('!', "Digit1", true),
-        ('@', "Digit2", true),
-        ('#', "Digit3", true),
-        ('$', "Digit4", true),
-        ('%', "Digit5", true),
-        ('^', "Digit6", true),
-        ('&', "Digit7", true),
-        ('*', "Digit8", true),
-    ];
-    match ch {
-        'a'..='z' => Some((LETTERS[(ch as u8 - b'a') as usize], false)),
-        'A'..='Z' => Some((LETTERS[(ch as u8 - b'A') as usize], true)),
-        '0'..='9' => Some((DIGITS[(ch as u8 - b'0') as usize], false)),
-        '(' => Some(("Digit9", true)),
-        ')' => Some(("Digit0", true)),
-        _ => SYMBOLS.iter().find(|(c, ..)| *c == ch).map(|(_, code, shift)| (*code, *shift)),
-    }
 }
 
 fn request(command: &Command) -> Request {
@@ -401,13 +348,7 @@ mod script_tests {
     use super::*;
 
     #[test]
-    fn characters_map_to_us_keys_with_shift_where_it_takes_one() {
-        assert_eq!(us_key('a'), Some(("KeyA", false)));
-        assert_eq!(us_key('Z'), Some(("KeyZ", true)));
-        assert_eq!(us_key('7'), Some(("Digit7", false)));
-        assert_eq!((us_key('!'), us_key('('), us_key(')')), (Some(("Digit1", true)), Some(("Digit9", true)), Some(("Digit0", true))));
-        assert_eq!((us_key(' '), us_key('\n'), us_key('"')), (Some(("Space", false)), Some(("Enter", false)), Some(("Quote", true))));
-        assert_eq!(us_key('é'), None);
+    fn typing_and_clicking_are_scripts_of_input() {
         // "Hi" is Shift, H down, H up, Shift up, then I down and up.
         let script = requests(&Command::Type { window: 3, text: "Hi".into() }).unwrap();
         assert_eq!(script.len(), 6);
