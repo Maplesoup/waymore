@@ -40,7 +40,7 @@ use pw_libap::{
 };
 
 use crate::{
-    gpu, status,
+    bus, gpu, status,
     text_input::{CaretChange, TextInputs},
 };
 use smithay::{
@@ -150,6 +150,9 @@ pub struct Options {
     pub x11: bool,
     /// Carry apps' audio (a PipeWire of the bridge's own).
     pub audio: bool,
+    /// Give apps a session bus of the bridge's own, and more names to forward.
+    pub bus: bool,
+    pub forward: Vec<String>,
 }
 
 /// A surface's latest buffer: where its picture is.
@@ -235,6 +238,19 @@ struct App {
     shared: BTreeMap<BufferId, Shared>,
     /// Commits sent, oldest first, with the buffers each named.
     in_flight: VecDeque<(ApWindow, Vec<BufferId>)>,
+    /// Whether it may show notifications (from its bus), and one held while asked.
+    notices: Notices,
+}
+
+/// An app's notify capability, as far as the bridge knows.
+#[derive(Default)]
+enum Notices {
+    #[default]
+    Unasked,
+    /// Asked; the notification that asked (id, summary, body, urgency), sent once granted.
+    Asked(Option<(u32, String, String, u32)>),
+    Granted,
+    Refused,
 }
 
 /// Which connection a host event came on.
@@ -348,6 +364,8 @@ pub struct Bridge {
     /// and the connections of apps that only play sound (Bound: one per
     /// such stream).
     audio: Option<audio::Daemon>,
+    /// Apps' session bus (`bus`).
+    bus: Option<bus::Bus>,
     /// Bound: status::MAX_RELAYS (the socket closes more as they connect).
     /// Relays in bridged terminals (`status`): the window each speaks for,
     /// once it has reported, and the records it set there, whose work ends
@@ -532,6 +550,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         seat_state,
         seat,
         audio: None,
+        bus: None,
         relays: HashMap::new(),
         playing: HashMap::new(),
         alone: HashMap::new(),
@@ -557,6 +576,25 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         }
     }
     let audio_env = bridge.audio.as_ref().map(|a| (a.remote.clone(), a.pulse.clone()));
+    // Apps' session bus: notifications to the session, the desktop's services forwarded.
+    if options.bus
+        && let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+    {
+        let (bus_tx, bus_rx) = smithay::reexports::calloop::channel::channel::<bus::FromBus>();
+        handle
+            .insert_source(bus_rx, |event, _, bridge| {
+                if let ChannelEvent::Msg(asked) = event {
+                    bridge.bus_asked(asked);
+                }
+            })
+            .map_err(|e| e.error)?;
+        let forward = bus::FORWARDED.iter().map(|s| s.to_string()).chain(options.forward.iter().cloned()).collect();
+        match bus::Bus::start(&runtime, &socket_name.to_string_lossy(), forward, bus_tx) {
+            Ok(b) => bridge.bus = Some(b),
+            Err(e) => warn!(error = %e, "bus: no session bus of the bridge's own (is dbus-daemon installed?); apps use the desktop's"),
+        }
+    }
+    let bus_env = bridge.bus.as_ref().map(|b| b.address.clone());
     // Program status from relays inside bridged terminals.
     let status_socket = std::env::var_os("XDG_RUNTIME_DIR").map(|d| status::path(std::path::Path::new(&d), &socket_name.to_string_lossy()));
     if let Some(path) = &status_socket {
@@ -584,10 +622,10 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             {
                 warn!(error = %e, "writing the X11 display beside the Wayland socket");
             }
-            launch(&command, &socket_name, display, audio_env.as_ref());
+            launch(&command, &socket_name, display, audio_env.as_ref(), bus_env.as_deref());
         });
     } else {
-        launch(&command, &socket_name, None, audio_env.as_ref());
+        launch(&command, &socket_name, None, audio_env.as_ref(), bus_env.as_deref());
     }
     event_loop.run(None, &mut bridge, |bridge| {
         let _ = bridge.display_handle.flush_clients();
@@ -601,8 +639,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display}"));
         let _ = std::fs::remove_file(format!("/tmp/.X{display}-lock"));
     }
-    // The PipeWire thread and daemon end with the bridge.
+    // The PipeWire thread and daemon end with the bridge, as does the bus.
     drop(bridge.audio.take());
+    drop(bridge.bus.take());
     info!("the host went away");
     Ok(())
 }
@@ -621,10 +660,13 @@ fn parent_pid(pid: u32) -> Option<u32> {
 
 /// Runs the command on the bridge's display, its X11 display if it has one,
 /// and its PipeWire (native and PulseAudio) if it runs one.
-fn launch(command: &[String], socket_name: &OsString, x11: Option<u32>, audio: Option<&(String, PathBuf)>) {
+fn launch(command: &[String], socket_name: &OsString, x11: Option<u32>, audio: Option<&(String, PathBuf)>, bus: Option<&str>) {
     if let Some((program, args)) = command.split_first() {
         let mut cmd = std::process::Command::new(program);
         cmd.args(args).env("WAYLAND_DISPLAY", socket_name);
+        if let Some(bus) = bus {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        }
         if let Some((remote, pulse)) = audio {
             cmd.env("PIPEWIRE_REMOTE", remote).env("PULSE_SERVER", format!("unix:{}", pulse.display()));
         }
@@ -730,7 +772,14 @@ impl Bridge {
         }) {
             Ok(conn) => {
                 info!(?client, app = %name, "a client connected to the host as an app of its own");
-                let app = App { conn, input_serial: 0, buffer_ids: HashMap::new(), shared: BTreeMap::new(), in_flight: VecDeque::new() };
+                let app = App {
+                    conn,
+                    input_serial: 0,
+                    buffer_ids: HashMap::new(),
+                    shared: BTreeMap::new(),
+                    in_flight: VecDeque::new(),
+                    notices: Notices::default(),
+                };
                 self.apps.insert(client.clone(), app);
                 true
             }
@@ -984,6 +1033,67 @@ impl Bridge {
         }
     }
 
+    /// What apps asked on their bus: a notification goes to the session as
+    /// the caller's app's (its nearest ancestor with a client here), asking
+    /// for the notify capability first.
+    fn bus_asked(&mut self, asked: bus::FromBus) {
+        let pid = match &asked {
+            bus::FromBus::Notify { pid, .. } | bus::FromBus::Close { pid, .. } => *pid,
+        };
+        let Owner::App(client) = self.audio_owner(pid) else {
+            if let (bus::FromBus::Notify { id, .. }, Some(bus)) = (&asked, &self.bus) {
+                debug!(pid, "bus: a notification from a process with no window here");
+                bus.tell(bus::ToBus::Closed { id: *id, activated: false, reason: bus::CLOSED_BY_CALL });
+            }
+            return;
+        };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        let sent = match asked {
+            bus::FromBus::Close { id, .. } => app.conn.close_notification(id),
+            bus::FromBus::Notify { id, summary, body, urgency, .. } => match &mut app.notices {
+                Notices::Granted => app.conn.notify(id, &summary, &body, urgency),
+                Notices::Refused => {
+                    if let Some(bus) = &self.bus {
+                        bus.tell(bus::ToBus::Closed { id, activated: false, reason: bus::CLOSED_BY_CALL });
+                    }
+                    Ok(())
+                }
+                Notices::Asked(held) => {
+                    // The newer replaces the one held.
+                    *held = Some((id, summary, body, urgency));
+                    Ok(())
+                }
+                Notices::Unasked => {
+                    app.notices = Notices::Asked(Some((id, summary, body, urgency)));
+                    app.conn.request_capability(pw_libap::Capability::Notify, "to show its notifications on your device")
+                }
+            },
+        };
+        if let Err(e) = sent {
+            self.app_failed(&client, e);
+        }
+    }
+
+    /// A capability granted or refused: a notification held for it goes, or doesn't.
+    fn capability_result(&mut self, client: &AppKey, capability: pw_libap::Capability, granted: bool) {
+        if capability != pw_libap::Capability::Notify {
+            return;
+        }
+        let Some(app) = self.apps.get_mut(client) else { return };
+        let held = match std::mem::replace(&mut app.notices, if granted { Notices::Granted } else { Notices::Refused }) {
+            Notices::Asked(held) => held,
+            _ => None,
+        };
+        let Some((id, summary, body, urgency)) = held else { return };
+        if granted {
+            if let Err(e) = app.conn.notify(id, &summary, &body, urgency) {
+                self.app_failed(client, e);
+            }
+        } else if let Some(bus) = &self.bus {
+            bus.tell(bus::ToBus::Closed { id, activated: false, reason: bus::CLOSED_BY_CALL });
+        }
+    }
+
     /// The host closed a client's app, or refused what it sent: the client is
     /// disconnected (its windows are gone from the session).
     fn app_failed(&mut self, client: &AppKey, e: impl std::fmt::Display) {
@@ -1227,7 +1337,6 @@ impl Bridge {
             | ApEvent::MenuChosen { .. }
             | ApEvent::MenuClosed { .. }
             | ApEvent::ActivationToken { .. }
-            | ApEvent::CapabilityResult { .. }
             | ApEvent::CapabilitiesPending(_)
             | ApEvent::ShortcutActivated { .. }
             | ApEvent::ShortcutRefused { .. }
@@ -1237,8 +1346,14 @@ impl Bridge {
             | ApEvent::CaptureEnded { .. }
             | ApEvent::HostControlReply(_)
             | ApEvent::A11yTreeOf { .. }
-            | ApEvent::A11yWatchEnded { .. }
-            | ApEvent::NotificationClosed { .. } => {}
+            | ApEvent::A11yWatchEnded { .. } => {}
+            ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
+            ApEvent::NotificationClosed { id, activated, reason } => {
+                if let Some(bus) = &self.bus {
+                    let why = if reason.is_empty() { bus::DISMISSED } else { bus::CLOSED_BY_CALL };
+                    bus.tell(bus::ToBus::Closed { id, activated, reason: why });
+                }
+            }
             ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
             ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("{client:?}"), &reason),
         }

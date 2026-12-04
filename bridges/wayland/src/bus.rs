@@ -1,0 +1,465 @@
+//! A session bus of the bridge's own, for its apps (decided 2026-12-04):
+//! what apps find at `DBUS_SESSION_BUS_ADDRESS` is a dbus-daemon the bridge
+//! runs beside its Wayland socket (`<runtime>/<socket>-bus`). On it:
+//!
+//! - **The bridge's own services**, carried to the session over AP so they
+//!   follow the device the user drives: `org.freedesktop.Notifications`,
+//!   each notification going to the host as its app's (the calling
+//!   process's nearest ancestor with a Wayland client here), clicks and
+//!   dismissals coming back as `ActionInvoked` and `NotificationClosed`.
+//! - **The desktop's services, forwarded**: names apps need from the
+//!   desktop the bridge runs on (its keyring, the accessibility bus's
+//!   address, the settings and file portals, dconf...), each method call
+//!   passed to the bridge's own session bus and its answer back, and their
+//!   signals passed on. The list is [`FORWARDED`] plus `--forward NAME`.
+//!   Portal requests answer at a path named for the caller, which differs
+//!   between the buses: replies and `Response` signals are moved to the path
+//!   the app expects.
+//!
+//! The bus activates nothing (no service directories): an activated
+//! service would be the desktop's, started again here, and an accessibility
+//! bus launcher started so once replaced the desktop's own.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use futures_util::StreamExt;
+use smithay::reexports::calloop::channel::Sender;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use zbus::{
+    Connection, MatchRule, Message, MessageStream,
+    message::Type,
+    zvariant::{ObjectPath, OwnedValue, Structure, Value},
+};
+
+/// Names forwarded to the desktop's bus unless told otherwise.
+pub(crate) const FORWARDED: [&str; 8] = [
+    "org.freedesktop.secrets",
+    "org.a11y.Bus",
+    "org.freedesktop.portal.Desktop",
+    "org.freedesktop.portal.Documents",
+    "ca.desrt.dconf",
+    "org.freedesktop.ScreenSaver",
+    "org.freedesktop.FileManager1",
+    "org.freedesktop.PowerManagement",
+];
+
+/// How long the bus may take to start, and a forwarded call to be answered.
+const READY_WITHIN: Duration = Duration::from_secs(5);
+const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+/// Portal requests whose answer is awaited at once; past it the oldest goes.
+const PORTAL_REQUESTS: usize = 256;
+const REQUESTS: &str = "/org/freedesktop/portal/desktop/request/";
+
+/// What the bus asks of the bridge.
+pub(crate) enum FromBus {
+    /// A notification from the process `pid` (numbered by the bus).
+    Notify {
+        pid: u32,
+        id: u32,
+        summary: String,
+        body: String,
+        urgency: u32,
+    },
+    Close {
+        pid: u32,
+        id: u32,
+    },
+}
+
+/// What the bridge tells the bus.
+pub(crate) enum ToBus {
+    /// The user clicked (activated) or dismissed a notification, or its app closed it.
+    Closed { id: u32, activated: bool, reason: u32 },
+}
+
+/// Why a notification closed (the spec's reasons).
+pub(crate) const DISMISSED: u32 = 2;
+pub(crate) const CLOSED_BY_CALL: u32 = 3;
+
+pub(crate) struct Bus {
+    child: Child,
+    conf: PathBuf,
+    path: PathBuf,
+    /// The bus's address, for the apps the bridge (or hostrun) launches.
+    pub(crate) address: String,
+    to_bus: mpsc::UnboundedSender<ToBus>,
+}
+
+impl Bus {
+    /// Starts the bus beside the Wayland socket `socket_name` and the thread
+    /// serving and forwarding on it; what apps ask goes to `out`.
+    pub(crate) fn start(runtime: &Path, socket_name: &str, forward: Vec<String>, out: Sender<FromBus>) -> std::io::Result<Bus> {
+        let path = runtime.join(format!("{socket_name}-bus"));
+        let conf = runtime.join(format!("{socket_name}-bus.conf"));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&conf, config(&path))?;
+        // Ends with the bridge even if the bridge is killed.
+        let mut cmd = if Path::new("/usr/bin/setpriv").exists() {
+            let mut c = Command::new("setpriv");
+            c.args(["--pdeathsig", "TERM", "dbus-daemon"]);
+            c
+        } else {
+            Command::new("dbus-daemon")
+        };
+        cmd.arg(format!("--config-file={}", conf.display())).arg("--nofork").arg("--nosyslog");
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+        let started = Instant::now();
+        while std::os::unix::net::UnixStream::connect(&path).is_err() {
+            if let Some(status) = child.try_wait()? {
+                return Err(std::io::Error::other(format!("the bridge's bus exited at once ({status})")));
+            }
+            if started.elapsed() > READY_WITHIN {
+                let _ = child.kill();
+                return Err(std::io::Error::other("the bridge's bus didn't start"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let address = format!("unix:path={}", path.display());
+        info!(pid = child.id(), %address, "bus: the bridge's own session bus started");
+        let (to_bus, from_bridge) = mpsc::unbounded_channel();
+        let thread_address = address.clone();
+        std::thread::Builder::new().name("bus".into()).spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(r) => r,
+                Err(e) => return warn!(error = %e, "bus: no runtime"),
+            };
+            if let Err(e) = runtime.block_on(run(&thread_address, forward, out, from_bridge)) {
+                warn!(error = %e, "bus: stopped serving the bridge's bus");
+            }
+        })?;
+        Ok(Bus { child, conf, path, address, to_bus })
+    }
+
+    pub(crate) fn tell(&self, msg: ToBus) {
+        let _ = self.to_bus.send(msg);
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.conf);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A session bus that activates nothing and lets its user do anything.
+fn config(path: &Path) -> String {
+    format!(
+        r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+        path.display()
+    )
+}
+
+async fn run(
+    address: &str,
+    forward: Vec<String>,
+    out: Sender<FromBus>,
+    mut from_bridge: mpsc::UnboundedReceiver<ToBus>,
+) -> zbus::Result<()> {
+    let notifications = Notifications { out, next: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)) };
+    let served = zbus::connection::Builder::address(address)?
+        .name("org.freedesktop.Notifications")?
+        .serve_at("/org/freedesktop/Notifications", notifications)?
+        .build()
+        .await?;
+    // The desktop's bus: what the bridge itself was started with.
+    match zbus::Connection::session().await {
+        Ok(desktop) => {
+            let forwarding = zbus::connection::Builder::address(address)?.build().await?;
+            tokio::spawn(forward_all(forwarding, desktop, forward));
+        }
+        Err(e) => warn!(error = %e, "bus: no desktop session bus to forward to"),
+    }
+    while let Some(msg) = from_bridge.recv().await {
+        let ToBus::Closed { id, activated, reason } = msg;
+        let iface = served.object_server().interface::<_, Notifications>("/org/freedesktop/Notifications").await?;
+        if activated {
+            Notifications::action_invoked(iface.signal_emitter(), id, "default").await?;
+        }
+        Notifications::notification_closed(iface.signal_emitter(), id, reason).await?;
+    }
+    Ok(())
+}
+
+/// org.freedesktop.Notifications, carried to the session.
+struct Notifications {
+    out: Sender<FromBus>,
+    next: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// The process behind a caller on the bus.
+async fn pid_of(conn: &Connection, sender: Option<zbus::names::UniqueName<'_>>) -> Option<u32> {
+    let sender = sender?;
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    dbus.get_connection_unix_process_id(sender.into()).await.ok()
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Notifications {
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        _app_name: String,
+        replaces_id: u32,
+        _app_icon: String,
+        summary: String,
+        body: String,
+        _actions: Vec<String>,
+        hints: HashMap<String, OwnedValue>,
+        _expire_timeout: i32,
+    ) -> u32 {
+        let id = if replaces_id != 0 { replaces_id } else { self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 };
+        let urgency = hints.get("urgency").and_then(|u| u8::try_from(u).ok()).map_or(1, u32::from).min(2);
+        match pid_of(conn, header.sender().cloned()).await {
+            Some(pid) => {
+                let _ = self.out.send(FromBus::Notify { pid, id, summary, body, urgency });
+            }
+            None => debug!("bus: a notification from a caller whose process isn't known"),
+        }
+        id
+    }
+
+    async fn close_notification(&self, #[zbus(header)] header: zbus::message::Header<'_>, #[zbus(connection)] conn: &Connection, id: u32) {
+        if let Some(pid) = pid_of(conn, header.sender().cloned()).await {
+            let _ = self.out.send(FromBus::Close { pid, id });
+        }
+    }
+
+    fn get_capabilities(&self) -> Vec<String> {
+        vec!["body".into(), "actions".into()]
+    }
+
+    fn get_server_information(&self) -> (String, String, String, String) {
+        ("waymore".into(), "waymore".into(), env!("CARGO_PKG_VERSION").into(), "1.2".into())
+    }
+
+    #[zbus(signal)]
+    async fn action_invoked(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn notification_closed(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, reason: u32) -> zbus::Result<()>;
+}
+
+/// Forwards the names to the desktop's bus: method calls to them there and
+/// their answers back, their signals here. A name is held here only while
+/// the desktop's bus has it, so apps see the services the desktop has (one
+/// held without a service behind it would answer every call with an error,
+/// which apps take differently from its being absent).
+async fn forward_all(private: Connection, desktop: Connection, names: Vec<String>) {
+    match zbus::fdo::DBusProxy::new(&desktop).await {
+        Ok(dbus) => {
+            for name in &names {
+                let Ok(bus_name) = zbus::names::BusName::try_from(name.as_str()) else { continue };
+                if dbus.name_has_owner(bus_name).await.unwrap_or(false) {
+                    hold(&private, name, true).await;
+                }
+            }
+            tokio::spawn(follow_owners(private.clone(), dbus, names.clone()));
+        }
+        Err(e) => warn!(error = %e, "bus: can't see the desktop's names"),
+    }
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(PortalRequests::default()));
+    for name in names.clone() {
+        let (private, desktop, requests) = (private.clone(), desktop.clone(), requests.clone());
+        tokio::spawn(async move {
+            if let Err(e) = signals(&private, &desktop, &name, &requests).await {
+                debug!(%name, error = %e, "bus: no signals forwarded");
+            }
+        });
+    }
+    let mut incoming = MessageStream::from(&private);
+    while let Some(Ok(msg)) = incoming.next().await {
+        let header = msg.header();
+        if header.message_type() != Type::MethodCall {
+            continue;
+        }
+        let forwarded = header.destination().is_some_and(|d| names.iter().any(|n| d.as_str() == n));
+        if !forwarded {
+            continue;
+        }
+        let (private, desktop, requests) = (private.clone(), desktop.clone(), requests.clone());
+        tokio::spawn(async move {
+            if let Err(e) = forward_call(&private, &desktop, &msg, &requests).await {
+                debug!(error = %e, "bus: a forwarded call failed");
+            }
+        });
+    }
+}
+
+/// Holds (or lets go of) a forwarded name here.
+async fn hold(private: &Connection, name: &str, held: bool) {
+    let done = if held { private.request_name(name).await.map(|_| ()) } else { private.release_name(name).await.map(|_| ()) };
+    match done {
+        Ok(()) => debug!(%name, held, "bus: forwarding follows the desktop"),
+        Err(e) => warn!(%name, error = %e, "bus: can't forward"),
+    }
+}
+
+/// Forwarded names come and go here as they do on the desktop's bus.
+async fn follow_owners(private: Connection, dbus: zbus::fdo::DBusProxy<'static>, names: Vec<String>) {
+    let Ok(mut changes) = dbus.receive_name_owner_changed().await else { return };
+    while let Some(change) = changes.next().await {
+        let Ok(args) = change.args() else { continue };
+        if names.iter().any(|n| n.as_str() == args.name().as_str()) {
+            let held = args.new_owner().is_some();
+            if held != args.old_owner().is_some() {
+                hold(&private, args.name().as_str(), held).await;
+            }
+        }
+    }
+}
+
+/// A message's body as a dynamic structure (none: an empty body).
+fn structure(body: &zbus::message::Body) -> zbus::Result<Option<Structure<'_>>> {
+    if body.signature().to_string().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(body.deserialize::<Structure>()?))
+}
+
+/// Portal request paths: the desktop's (named for the bridge) to the one
+/// the app expects (named for it), and its caller.
+#[derive(Default)]
+struct PortalRequests {
+    /// Bound: PORTAL_REQUESTS; the oldest goes past it.
+    paths: Vec<(String, String, String)>,
+}
+
+impl PortalRequests {
+    fn insert(&mut self, desktop: String, app: String, caller: String) {
+        if self.paths.len() >= PORTAL_REQUESTS {
+            self.paths.remove(0);
+        }
+        self.paths.push((desktop, app, caller));
+    }
+    fn take(&mut self, desktop: &str) -> Option<(String, String)> {
+        let i = self.paths.iter().position(|p| p.0 == desktop)?;
+        let (_, app, caller) = self.paths.remove(i);
+        Some((app, caller))
+    }
+}
+
+/// A portal request's path as the app expects it: named for its unique
+/// name on this bus (":1.5" as "1_5"), with the desktop's token.
+fn request_path_for(desktop_path: &str, caller: &str) -> Option<String> {
+    let rest = desktop_path.strip_prefix(REQUESTS)?;
+    let token = rest.split_once('/')?.1;
+    Some(format!("{REQUESTS}{}/{token}", caller.trim_start_matches(':').replace('.', "_")))
+}
+
+async fn forward_call(
+    private: &Connection,
+    desktop: &Connection,
+    msg: &Message,
+    requests: &std::sync::Mutex<PortalRequests>,
+) -> zbus::Result<()> {
+    let header = msg.header();
+    let (Some(dest), Some(path), Some(member)) = (header.destination(), header.path(), header.member()) else { return Ok(()) };
+    let caller = header.sender().map(|s| s.to_string()).unwrap_or_default();
+    let msg_body = msg.body();
+    let body = structure(&msg_body)?;
+    let call = async {
+        match &body {
+            Some(b) => desktop.call_method(Some(dest), path, header.interface(), member, b).await,
+            None => desktop.call_method(Some(dest), path, header.interface(), member, &()).await,
+        }
+    };
+    let answer = tokio::time::timeout(ANSWER_WITHIN, call).await.unwrap_or_else(|_| Err(zbus::Error::Failure("no answer".into())));
+    let reply = match answer {
+        Ok(reply) => {
+            let reply_body = reply.body();
+            let mut fields = structure(&reply_body)?.map(|s| s.into_fields()).unwrap_or_default();
+            // A portal request: its answer comes at the path the app expects.
+            if let Some(Value::ObjectPath(p)) = fields.first()
+                && let Some(app_path) = request_path_for(p.as_str(), &caller)
+            {
+                requests.lock().unwrap().insert(p.to_string(), app_path.clone(), caller.clone());
+                fields[0] = Value::ObjectPath(ObjectPath::try_from(app_path)?.into_owned());
+            }
+            let builder = Message::method_return(&header)?;
+            if fields.is_empty() {
+                builder.build(&())?
+            } else {
+                builder.build(&fields.into_iter().fold(zbus::zvariant::StructureBuilder::new(), |b, v| b.append_field(v)).build()?)?
+            }
+        }
+        Err(zbus::Error::MethodError(name, description, _)) => Message::error(&header, name)?.build(&(description.unwrap_or_default(),))?,
+        Err(e) => Message::error(&header, "org.freedesktop.DBus.Error.Failed")?.build(&(e.to_string(),))?,
+    };
+    private.send(&reply).await
+}
+
+/// The name's signals on the desktop's bus, sent on here as its owner's
+/// (portal responses at the paths their apps expect).
+async fn signals(private: &Connection, desktop: &Connection, name: &str, requests: &std::sync::Mutex<PortalRequests>) -> zbus::Result<()> {
+    let rule = MatchRule::builder().msg_type(Type::Signal).sender(name)?.build();
+    let mut stream = MessageStream::for_match_rule(rule, desktop, Some(64)).await?;
+    while let Some(Ok(msg)) = stream.next().await {
+        let header = msg.header();
+        let (Some(path), Some(iface), Some(member)) = (header.path(), header.interface(), header.member()) else { continue };
+        let mut path = path.to_string();
+        let mut to = None;
+        if member.as_str() == "Response"
+            && let Some((app_path, caller)) = requests.lock().unwrap().take(&path)
+        {
+            (path, to) = (app_path, Some(caller));
+        }
+        let msg_body = msg.body();
+        let body = structure(&msg_body)?;
+        let mut builder = Message::signal(path.as_str(), iface.as_str(), member.as_str())?;
+        if let Some(to) = &to {
+            builder = builder.destination(to.as_str())?;
+        }
+        let signal = match body {
+            Some(b) => builder.build(&b)?,
+            None => builder.build(&())?,
+        };
+        let _ = private.send(&signal).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn portal_requests_answer_at_the_path_named_for_their_app() {
+        let desktop = "/org/freedesktop/portal/desktop/request/1_42/gtk123";
+        assert_eq!(super::request_path_for(desktop, ":1.7").as_deref(), Some("/org/freedesktop/portal/desktop/request/1_7/gtk123"));
+        assert_eq!(super::request_path_for("/org/freedesktop/portal/desktop", ":1.7"), None, "not a request");
+        let mut r = super::PortalRequests::default();
+        for i in 0..super::PORTAL_REQUESTS + 1 {
+            r.insert(format!("d{i}"), format!("a{i}"), ":1.1".into());
+        }
+        assert_eq!(r.take("d0"), None, "the oldest went");
+        assert_eq!(r.take("d1"), Some(("a1".into(), ":1.1".into())));
+    }
+
+    #[test]
+    fn the_bus_activates_nothing() {
+        let conf = super::config(std::path::Path::new("/run/user/1/x-bus"));
+        assert!(!conf.contains("servicedir"), "an activated service would be the desktop's, started again");
+        assert!(conf.contains("unix:path=/run/user/1/x-bus"));
+    }
+}

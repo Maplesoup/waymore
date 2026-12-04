@@ -158,6 +158,12 @@ fn main() -> Result<()> {
         app.env("PIPEWIRE_REMOTE", format!("{}-pipewire", args.wayland_socket));
         app.env("PULSE_SERVER", format!("unix:{}", pulse.display()));
     }
+    // And its session bus to the bridge's own, which carries notifications
+    // to the session and forwards the desktop's services, if it runs one.
+    let bus = runtime.join(format!("{}-bus", args.wayland_socket));
+    if bridge_audio(&bus, started_bridge) {
+        app.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus.display()));
+    }
     if args.serve_ssh {
         // Detached, so it outlives the SSH session that started it.
         let log = File::create(state.join("app.log"))?;

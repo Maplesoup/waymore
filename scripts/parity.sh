@@ -35,7 +35,7 @@ workflows=(
     "screen sharing (native apps, a window)|prompt|the_prompt_picks_the_window_a_capture_gets|"
     "screen sharing (bridged apps: Zoom, Slack, OBS)|-|-|bridged apps ask the desktop portal and PipeWire for video; the bridge offers neither"
     "notifications (native apps)|coexisting|an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it|"
-    "notifications (bridged apps)|-|-|bridged apps call org.freedesktop.Notifications on the session bus they inherit, which is the host machine's desktop's, not the session's"
+    "notifications (bridged apps)|coexisting|a_bridged_apps_notification_reaches_the_device_and_a_click_comes_back|"
     "window status (native apps)|coexisting|a_window_waiting_on_the_user_is_told_on_the_desktop|"
     "window status (bridged terminals)|coexisting|a_program_in_a_bridged_terminal_asks_and_the_desktop_is_told|"
     "pointer lock in games|coexisting|an_apps_pointer_lock_reaches_the_desktop_and_relative_motion_comes_back|"

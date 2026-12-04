@@ -9,6 +9,7 @@
 mod a11y;
 mod audio;
 mod bridge;
+mod bus;
 mod capture;
 mod clipboard;
 mod cursor;
@@ -52,6 +53,13 @@ struct Args {
     /// which apps it launches play to).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     audio: String,
+    /// Give apps a session bus of the bridge's own, which carries their
+    /// notifications to the session and forwards the desktop's services.
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    bus: String,
+    /// Another desktop service (a D-Bus name) to forward to apps' bus.
+    #[arg(long = "forward")]
+    forward: Vec<String>,
     /// A command to launch inside the bridge, e.g. `-- foot`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -73,6 +81,8 @@ fn main() -> anyhow::Result<()> {
         repeat_rate: args.repeat_rate,
         x11: args.x11 == "on",
         audio: args.audio == "on",
+        bus: args.bus == "on",
+        forward: args.forward,
     };
     bridge::run(options, args.command)
 }

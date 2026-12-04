@@ -1375,6 +1375,91 @@ fn a_program_in_a_bridged_terminal_asks_and_the_desktop_is_told() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log"]);
 }
 
+/// A file manager on the desktop's bus, for the forwarding test.
+#[derive(Clone, Default)]
+struct FakeFileManager {
+    shown: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.FileManager1")]
+impl FakeFileManager {
+    fn show_items(&self, uris: Vec<String>, _startup_id: String) {
+        self.shown.lock().unwrap().extend(uris);
+    }
+}
+
+/// A bridged app's notification (the bridge's own bus): a GTK app calls
+/// org.freedesktop.Notifications on the bus it was given, which is the
+/// bridge's; the bridge sends it to the session as the app's, the viewer
+/// shows it on the stand-in desktop, and a click comes back to the app as
+/// ActionInvoked. Its call to a desktop service the bridge forwards reaches
+/// the desktop's bus.
+#[test]
+fn a_bridged_apps_notification_reaches_the_device_and_a_click_comes_back() {
+    use pw_proto::common::Capability;
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or the viewer isn't built: skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwbn");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let Some(bus) = bus_for(&dir) else {
+        return println!("coexisting: no dbus-daemon for a bus of the test's own: skipped");
+    };
+    let (fake, files) = (FakeNotifications::default(), FakeFileManager::default());
+    let service = runtime
+        .block_on(async {
+            zbus::connection::Builder::address(bus.as_str())?
+                .name("org.freedesktop.Notifications")?
+                .name("org.freedesktop.FileManager1")?
+                .serve_at("/org/freedesktop/Notifications", fake.clone())?
+                .serve_at("/org/freedesktop/FileManager1", files.clone())?
+                .build()
+                .await
+        })
+        .expect("the stand-in desktop services");
+    let grants = [("org.waymore.NotifierTest", Capability::Notify)];
+    let (running, _) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "notifier", &grants, |_| {});
+    let log = dir.join("bridge-app.log");
+    let outcome = (|| {
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                if started.elapsed() > GIVE_UP {
+                    return Err(format!("{what}: shown {:?}", fake.shown.lock().unwrap()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        let logged = |text: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(text);
+        wait("the bridged app's notification didn't reach the device", &|| !fake.shown.lock().unwrap().is_empty())?;
+        let (id, app, summary, body) = fake.shown.lock().unwrap()[0].clone();
+        if (app.as_str(), summary.as_str(), body.as_str()) != ("org.waymore.NotifierTest", "Backup done", "12 files") {
+            return Err(format!("shown as {app:?}: {summary:?} / {body:?}"));
+        }
+        // The forwarded desktop service got the app's call.
+        wait("the forwarded call didn't reach the desktop's file manager", &|| logged("file manager: ok"))?;
+        if files.shown.lock().unwrap().as_slice() != ["file:///tmp/report.txt"] {
+            return Err(format!("the file manager was asked {:?}", files.shown.lock().unwrap()));
+        }
+        // The user clicks it: the app hears, on its own bus.
+        runtime
+            .block_on(async {
+                let iface = service.object_server().interface::<_, FakeNotifications>("/org/freedesktop/Notifications").await?;
+                FakeNotifications::action_invoked(iface.signal_emitter(), id, "default").await
+            })
+            .map_err(|e| e.to_string())?;
+        wait("the click didn't reach the app", &|| logged("action: 1 default"))?;
+        Ok(())
+    })();
+    drop(service);
+    drop(running);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log"]);
+}
+
 #[test]
 fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
     use pw_proto::common::Capability;

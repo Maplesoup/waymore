@@ -167,6 +167,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         shapes,
         inhibitor,
         shortcuts: BTreeMap::new(),
+        wanted_grabs: Default::default(),
         constraints,
         relative,
         relative_pointer: None,
@@ -339,6 +340,10 @@ pub struct State {
     /// Bound: one per native window.
     inhibitor: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     shortcuts: BTreeMap<WindowId, ZwpKeyboardShortcutsInhibitorV1>,
+    /// Bound: one per native window.
+    /// Windows whose apps want the desktop's shortcuts, applied as soon as
+    /// both the window and the seat exist (either may come after the ask).
+    wanted_grabs: std::collections::BTreeSet<WindowId>,
     /// pointer-constraints and relative-pointer: the window whose app locks
     /// or confines the pointer (one at a time, as the protocol has it), whether
     /// the desktop has done it, and relative motion for it while it has.
@@ -604,6 +609,10 @@ impl State {
                 announcer: Default::default(),
             },
         );
+        // Its app asked for the desktop's shortcuts before it was made.
+        if self.wanted_grabs.contains(&new.id) {
+            self.grab(new.id, true);
+        }
     }
 
     /// xdg-positioner's rules from AP's (the same rules, as integers).
@@ -679,6 +688,7 @@ impl State {
         for child in children {
             self.remove(child);
         }
+        self.wanted_grabs.remove(&id);
         if let Some(grab) = self.shortcuts.remove(&id) {
             grab.destroy();
         }
@@ -816,11 +826,13 @@ impl State {
     /// Grabs (or lets go of) the desktop's keyboard shortcuts for a window.
     fn grab(&mut self, id: WindowId, on: bool) {
         if !on {
+            self.wanted_grabs.remove(&id);
             if let Some(grab) = self.shortcuts.remove(&id) {
                 grab.destroy();
             }
             return;
         }
+        self.wanted_grabs.insert(id);
         if self.shortcuts.contains_key(&id) {
             return;
         }
@@ -1085,7 +1097,14 @@ impl SeatHandler for State {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
+        let first = self.seat.is_none();
         self.seat = Some(seat.clone());
+        // Grabs asked for before the seat came.
+        if first {
+            for id in self.wanted_grabs.clone() {
+                self.grab(id, true);
+            }
+        }
         self.clipboard.seat(qh, &seat);
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             match self.seats.get_keyboard(qh, &seat, None) {
