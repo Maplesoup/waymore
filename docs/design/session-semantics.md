@@ -29,7 +29,7 @@ Checked:
 - **End to end** (`testkit/tests/hostctl.rs`): a host, an app through libap and the real binary. `list` shows the window, `pick` and `screenshot` read its pixels (decoded from the PNG), `resize` reaches the app as a Configure, and an unknown window is an error.
 
 Not yet:
-- **Scripted input** (`ScriptedInput`) needs the input-injection capability, which waits for the permission broker.
+- **Scripted input** is in: `hostctl type`, `key` and `click` (the workflow parity suite, `docs/design/parity.md`). Devices that control the session may send it; apps would need the input-injection capability, which nothing grants them a path for yet.
 - **Minting activation tokens** from hostctl (decision 28).
 - **Device identity.** Anyone holding the certificate can connect as a control client until devices are paired.
 

@@ -1,0 +1,281 @@
+//! The workflow parity suite, v0 (Stage 2: "runs nightly through the
+//! bridges, so gaps show up years before Stage 7 depends on them"). The
+//! workflows people cite for staying on X11, each checked through the real
+//! Wayland bridge with a real GTK app and the real `hostctl`:
+//!
+//! - **xdotool-style scripts:** `hostctl type` and `key` into a text entry.
+//! - **Force-quit:** `hostctl kill` ends an app at once.
+//! - **Colour pick and screenshots:** `hostctl pick` and `screenshot` read
+//!   a GTK window's pixels.
+//!
+//! Others are checked elsewhere (`scripts/parity.sh` runs them all and
+//! prints the table): multi-window apps (popups and dialogs), keyboard grab,
+//! screen readers, one-command SSH remote, X11 desktops in rootful mode.
+//! Some aren't possible yet and show as gaps there: global hotkeys, screen
+//! sharing, pointer lock.
+//!
+//! Needs the bridge and hostctl built and GTK 4's Python bindings; without
+//! them each test says so and passes.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const GIVE_UP: Duration = Duration::from_secs(20);
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn binary(name: &str) -> Option<PathBuf> {
+    ["debug", "release"].iter().map(|p| root().join("target").join(p).join(name)).find(|p| p.exists())
+}
+
+fn gtk4_python() -> bool {
+    Command::new("python3")
+        .args(["-c", "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A process stopped when dropped (TERM, then KILL after a second).
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(pid) = rustix::process::Pid::from_raw(self.0.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A host (as host/src/main.rs wires it), the bridge running `app`
+/// (`testkit/apps/<app>.py`), and a way to run hostctl against them.
+struct Setup {
+    dir: PathBuf,
+    addr: SocketAddr,
+    hostctl: PathBuf,
+    bridge: Option<Running>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Setup {
+    fn new(name: &str, app: &str) -> Option<Setup> {
+        let (Some(bridge), Some(hostctl)) = (binary("pw-bridge-wayland"), binary("hostctl")) else {
+            println!("parity: the bridge or hostctl isn't built: skipped");
+            return None;
+        };
+        if !gtk4_python() {
+            println!("parity: GTK 4's Python bindings aren't installed: skipped");
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("{name}{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let addr = runtime.block_on(async {
+            let (sink, events) = pw_session_shell::channel();
+            let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+            let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+            let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+            tokio::spawn(accept_apps);
+            tokio::spawn(viewers.accept);
+            let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+            tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+            viewers.local_addr
+        });
+        let mut cmd = Command::new(bridge);
+        cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--audio", "off", "--"]);
+        cmd.arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
+        cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
+        let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
+        let bridge = Running(cmd.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+        Some(Setup { dir, addr, hostctl, bridge: Some(bridge), _runtime: runtime })
+    }
+
+    fn hostctl(&self, args: &[&str]) -> (bool, String, String) {
+        let out = Command::new(&self.hostctl)
+            .arg("--connect")
+            .arg(self.addr.to_string())
+            .arg("--cert")
+            .arg(self.dir.join("host.der"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &self.dir)
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// The window of app id `app_id`, once it shows (and has drawn).
+    fn window(&self, app_id: &str) -> Result<String, String> {
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            let (_, out, _) = self.hostctl(&["list"]);
+            if let Some(line) = out.lines().find(|l| l.contains(app_id)) {
+                std::thread::sleep(Duration::from_millis(300));
+                return Ok(line.split_whitespace().next().unwrap_or_default().to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("{app_id}'s window didn't show"))
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("bridge.log")).unwrap_or_default()
+    }
+
+    /// Fails with the bridge's log, or cleans up.
+    fn finish(mut self, outcome: Result<(), String>) {
+        self.bridge = None;
+        if let Err(e) = outcome {
+            panic!("{e}\n--- bridge.log ---\n{}", self.log());
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    /// Waits for `line` in the app's output (the bridge's log carries it).
+    fn wait_for(&self, line: &str) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if self.log().lines().any(|l| l.trim() == line) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+#[test]
+fn an_xdotool_style_script_types_into_a_bridged_app() {
+    let Some(s) = Setup::new("pwpt", "entry") else { return };
+    let outcome = (|| {
+        let w = s.window("org.waymore.EntryTest")?;
+        let (ok, _, err) = s.hostctl(&["type", &w, "Hello, World! 42"]);
+        if !ok {
+            return Err(format!("hostctl type: {err}"));
+        }
+        if !s.wait_for("text: Hello, World! 42") {
+            return Err("the entry didn't get the typed text".into());
+        }
+        let (ok, _, err) = s.hostctl(&["key", &w, "Enter"]);
+        if !ok || !s.wait_for("activated") {
+            return Err(format!("Enter didn't activate the entry: {err}"));
+        }
+        // Control+A then typing replaces it: a modifier held.
+        let (ok, _, err) = s.hostctl(&["key", &w, "KeyA", "--with", "control"]);
+        if !ok {
+            return Err(format!("hostctl key --with control: {err}"));
+        }
+        s.hostctl(&["type", &w, "x"]);
+        if !s.wait_for("text: x") {
+            return Err("Control+A didn't select all".into());
+        }
+        let (ok, _, err) = s.hostctl(&["type", &w, "é"]);
+        if ok || !err.contains("US keyboard") {
+            return Err(format!("a character no key types was accepted: {err}"));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
+#[test]
+fn force_quit_ends_a_bridged_app_at_once() {
+    let Some(s) = Setup::new("pwpk", "entry") else { return };
+    let outcome = (|| {
+        let w = s.window("org.waymore.EntryTest")?;
+        let (ok, _, err) = s.hostctl(&["kill", &w]);
+        if !ok {
+            return Err(format!("hostctl kill: {err}"));
+        }
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            let (_, out, _) = s.hostctl(&["list"]);
+            if !out.contains("org.waymore.EntryTest") {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("the app's window stayed".into())
+    })();
+    s.finish(outcome);
+}
+
+#[test]
+fn colour_pick_and_screenshots_read_a_bridged_apps_pixels() {
+    let Some(s) = Setup::new("pwpc", "gpu") else { return };
+    let outcome = (|| {
+        let w = s.window("org.waymore.GpuTest")?;
+        let (ok, out, err) = s.hostctl(&["pick", &w, "50", "50"]);
+        // gpu.py is one flat colour: rgb(200, 30, 90).
+        if !ok || out.trim() != "c81e5aff" {
+            return Err(format!("pick: {out} {err}"));
+        }
+        let shot = s.dir.join("shot.png");
+        let (ok, _, err) = s.hostctl(&["screenshot", &w, shot.to_str().unwrap()]);
+        if !ok {
+            return Err(format!("screenshot: {err}"));
+        }
+        let mut reader =
+            png::Decoder::new(std::fs::File::open(&shot).map_err(|e| e.to_string())?).read_info().map_err(|e| e.to_string())?;
+        let mut rgba = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut rgba).map_err(|e| e.to_string())?;
+        let middle = ((info.height / 2 * info.width + info.width / 2) * 4) as usize;
+        if rgba[middle..middle + 3] != [200, 30, 90] {
+            return Err(format!("the screenshot's middle is {:?}", &rgba[middle..middle + 4]));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
+#[test]
+fn a_screen_reader_reads_a_bridged_apps_tree() {
+    use pw_viewer_sdk::{Effect, Viewer};
+    let Some(s) = Setup::new("pwpa", "entry") else { return };
+    let outcome = s._runtime.block_on(async {
+        let mut host = pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("reading")).map_err(|e| e.to_string())?;
+        // This viewer's screen reader runs: it gets the windows' trees.
+        host.outgoing.send(viewer.screen_reader(true)).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                    if let Effect::Send(m) = effect {
+                        host.outgoing.send(m).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let entry = viewer.windows().find(|w| w.app_id == "org.waymore.EntryTest").and_then(|w| {
+                let roles: Vec<String> = w.a11y.nodes().map(|n| n.role.clone()).collect();
+                roles.iter().any(|r| r == "TextInput").then(|| (w.a11y.nodes().count(), roles))
+            });
+            if let Some((nodes, roles)) = entry {
+                println!("parity: the entry's tree: {nodes} nodes, roles {roles:?}");
+                return Ok(());
+            }
+        }
+        Err("no tree with the entry's text input reached the viewer".to_string())
+    });
+    s.finish(outcome);
+}

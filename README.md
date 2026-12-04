@@ -60,6 +60,7 @@ scripts/ci.sh                                               # everything below e
 cargo test -p pw-testkit --test conformance -- --nocapture  # the conformance suite: every AP and VP message
 cargo test -p pw-testkit --test golden -- --nocapture       # golden images (build the bridge first; PW_UPDATE_GOLDEN=1 rewrites them)
 cargo test -p pw-testkit --test timed -- --nocapture        # accessibility, focus and audio in timed simulation
+scripts/parity.sh                                           # the workflow parity suite: X11 workflows through the bridge, and the gaps
 cargo test -p pw-testkit --test fuzz_smoke                  # the fuzz targets on stable; cargo +nightly fuzz run messages in fuzz/ for the real thing
 scripts/perf.sh                                             # the perf gate against perf/baseline.txt (--update on the perf runner)
 ```

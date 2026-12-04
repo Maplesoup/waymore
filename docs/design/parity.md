@@ -1,0 +1,25 @@
+# The workflow parity suite (v0, 2026-12-04)
+
+Stage 2 asks for the workflow parity suite to run nightly through the bridges, so gaps show up years before Stage 7 depends on them. The workflows are the ones people cite for staying on X11 (the plan's Testing strategy). `scripts/parity.sh` builds what it needs, runs each workflow's end-to-end check through the real Wayland bridge with real apps, and prints a table. It exits non-zero only if a workflow that has a check fails; a gap isn't a failure.
+
+| Workflow | Status | Checked by |
+| --- | --- | --- |
+| xdotool-style scripts | pass | `parity`: `hostctl type`, `key` (with a modifier held) and `click` into a bridged GTK entry |
+| force-quit | pass | `parity`: `hostctl kill` ends a bridged app at once |
+| colour pick, screenshots | pass | `parity`: `hostctl pick` and `screenshot` read a bridged GTK window's colour |
+| screen readers (bridged app) | pass | `parity`: a viewer whose screen reader runs gets the GTK entry's tree, its text input included |
+| multi-window apps | pass | `coexisting`: popups and dialogs as windows of their parent, and on the desktop as its own |
+| X11 apps, X11 desktops (rootful) | pass | `coexisting` |
+| the clipboard both ways | pass | `coexisting` |
+| app sound and the microphone | pass | `coexisting` |
+| one-command SSH remote | pass | `remote` |
+| keyboard grab (desktop mode) | pass | `coexisting` |
+| permission prompts | pass | `prompt` |
+| global hotkeys | gap | The capability is in the broker; no host delivers shortcuts to apps yet. |
+| screen sharing (Zoom, Slack, OBS) | gap | screen-capture is in the broker; there's no capture path or portal yet. |
+| pointer lock in Wine games | gap | AP has pointer constraints; the bridge offers neither pointer-constraints nor relative-pointer. |
+| keyboard grab in VM clients | gap | The bridge grants keyboard-shortcuts-inhibit but doesn't pass it to the host. |
+
+xdotool-style scripts are new with the suite. `hostctl type WINDOW TEXT` sends a key press and release per character, as typed on a US keyboard (Shift for capitals and symbols; a character no key types is refused). `hostctl key WINDOW CODE --with control,shift` presses a key with modifiers held, and `hostctl click WINDOW X Y` moves, presses and releases. The session already accepted scripted input from devices that control it; view-only devices can't send it.
+
+Left: a dedicated runner to run it nightly, apps people actually cite (KiCad, GIMP, Zoom, OBS, a VM client) in place of the small GTK stand-ins, and the four gaps.

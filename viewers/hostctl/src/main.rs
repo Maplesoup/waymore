@@ -8,7 +8,12 @@
 //!     hostctl resize 3 1280 800
 //!     hostctl screenshot 3 shot.png
 //!
-//! Window numbers are the host's, as `list` prints them.
+//!     hostctl type 3 'hello, world'      # as xdotool type: key presses, US layout
+//!     hostctl key 3 Enter
+//!     hostctl click 3 120 40
+//!
+//! Window numbers are the host's, as `list` prints them. Scripted input
+//! goes to the window's app as if typed or clicked on the driving viewer.
 //!
 //! Devices (draft 14): hostctl presents this device's certificate and, on
 //! the host's machine, the host's local proof; elsewhere pair it once with
@@ -21,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use pw_proto::{
     VERSION,
-    common::{Capability, PixelFormat},
+    common::{Capability, InputEvent, Key, Modifiers, PixelFormat},
     vp::{self, control_reply::Result as Reply, control_request::Command as Request},
 };
 
@@ -67,6 +72,26 @@ enum Command {
     Screenshot { window: u64, file: PathBuf },
     /// A pixel's colour, as RRGGBBAA.
     Pick { window: u64, x: u32, y: u32 },
+    /// Type text into a window: a key press and release per character, as
+    /// on a US keyboard (Shift for capitals and symbols).
+    Type { window: u64, text: String },
+    /// Press and release a key: its W3C code ("Enter", "KeyA", "ArrowDown").
+    Key {
+        window: u64,
+        code: String,
+        /// Held while it's pressed: shift, control, alt, meta (comma-separated).
+        #[arg(long, default_value = "")]
+        with: String,
+    },
+    /// Click in a window at (x, y) logical pixels.
+    Click {
+        window: u64,
+        x: f64,
+        y: f64,
+        /// 0 primary, 1 middle, 2 secondary.
+        #[arg(long, default_value_t = 0)]
+        button: u32,
+    },
     /// A one-time code (good for five minutes) to pair another device.
     Pair {
         /// The device may only watch: no input, resizing, closing, clipboard or control.
@@ -93,6 +118,112 @@ enum Command {
 /// How long the host has to answer.
 const ANSWER: Duration = Duration::from_secs(5);
 
+/// What to send for a command: one request, or a script of input.
+fn requests(command: &Command) -> Result<Vec<Request>> {
+    let input = |window: u64, event: InputEvent| Request::Input(vp::ScriptedInput { window, event: Some(event.to_wire()) });
+    let key = |code: &str, key: &str, modifiers: u32, pressed| {
+        InputEvent::Key(Key { code: code.into(), key: key.into(), pressed, modifiers: Modifiers(modifiers), ..Default::default() })
+    };
+    Ok(match command {
+        Command::Type { window, text } => {
+            let mut out = Vec::new();
+            for ch in text.chars() {
+                let (code, shift) = us_key(ch).with_context(|| format!("no key types {ch:?} on a US keyboard"))?;
+                let mods = if shift { Modifiers::SHIFT } else { 0 };
+                if shift {
+                    out.push(input(*window, key("ShiftLeft", "Shift", mods, true)));
+                }
+                for pressed in [true, false] {
+                    out.push(input(*window, key(code, &ch.to_string(), mods, pressed)));
+                }
+                if shift {
+                    out.push(input(*window, key("ShiftLeft", "Shift", 0, false)));
+                }
+            }
+            out
+        }
+        Command::Key { window, code, with } => {
+            let held: Vec<(&str, u32)> = with
+                .split(',')
+                .filter(|m| !m.is_empty())
+                .map(|m| match m.trim() {
+                    "shift" => Ok(("ShiftLeft", Modifiers::SHIFT)),
+                    "control" | "ctrl" => Ok(("ControlLeft", Modifiers::CONTROL)),
+                    "alt" => Ok(("AltLeft", Modifiers::ALT)),
+                    "meta" | "super" => Ok(("MetaLeft", Modifiers::META)),
+                    other => Err(anyhow::anyhow!("no modifier {other:?}")),
+                })
+                .collect::<Result<_>>()?;
+            let mods = held.iter().fold(0, |m, (_, bit)| m | bit);
+            let mut out: Vec<Request> = held.iter().map(|(c, _)| input(*window, key(c, c, mods, true))).collect();
+            for pressed in [true, false] {
+                out.push(input(*window, key(code, code, mods, pressed)));
+            }
+            out.extend(held.iter().rev().map(|(c, _)| input(*window, key(c, c, 0, false))));
+            out
+        }
+        Command::Click { window, x, y, button } => vec![
+            input(*window, InputEvent::PointerMotion { x: *x, y: *y }),
+            input(*window, InputEvent::PointerButton { button: *button, pressed: true }),
+            input(*window, InputEvent::PointerButton { button: *button, pressed: false }),
+        ],
+        other => vec![request(other)],
+    })
+}
+
+/// The W3C code of the key typing `ch` on a US keyboard, and whether Shift
+/// is held for it.
+fn us_key(ch: char) -> Option<(&'static str, bool)> {
+    const LETTERS: [&str; 26] = [
+        "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP",
+        "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
+    ];
+    const DIGITS: [&str; 10] = ["Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9"];
+    const SYMBOLS: [(char, &str, bool); 33] = [
+        (' ', "Space", false),
+        ('\n', "Enter", false),
+        ('\t', "Tab", false),
+        ('-', "Minus", false),
+        ('=', "Equal", false),
+        ('[', "BracketLeft", false),
+        (']', "BracketRight", false),
+        ('\\', "Backslash", false),
+        (';', "Semicolon", false),
+        ('\'', "Quote", false),
+        (',', "Comma", false),
+        ('.', "Period", false),
+        ('/', "Slash", false),
+        ('`', "Backquote", false),
+        ('_', "Minus", true),
+        ('+', "Equal", true),
+        ('{', "BracketLeft", true),
+        ('}', "BracketRight", true),
+        ('|', "Backslash", true),
+        (':', "Semicolon", true),
+        ('"', "Quote", true),
+        ('<', "Comma", true),
+        ('>', "Period", true),
+        ('?', "Slash", true),
+        ('~', "Backquote", true),
+        ('!', "Digit1", true),
+        ('@', "Digit2", true),
+        ('#', "Digit3", true),
+        ('$', "Digit4", true),
+        ('%', "Digit5", true),
+        ('^', "Digit6", true),
+        ('&', "Digit7", true),
+        ('*', "Digit8", true),
+    ];
+    match ch {
+        'a'..='z' => Some((LETTERS[(ch as u8 - b'a') as usize], false)),
+        'A'..='Z' => Some((LETTERS[(ch as u8 - b'A') as usize], true)),
+        '0'..='9' => Some((DIGITS[(ch as u8 - b'0') as usize], false)),
+        '(' => Some(("Digit9", true)),
+        ')' => Some(("Digit0", true)),
+        _ => SYMBOLS.iter().find(|(c, ..)| *c == ch).map(|(_, code, shift)| (*code, *shift)),
+    }
+}
+
 fn request(command: &Command) -> Request {
     match *command {
         Command::List => Request::ListWindows(vp::ListWindows {}),
@@ -115,6 +246,7 @@ fn request(command: &Command) -> Request {
                 granted: matches!(command, Command::Grant { .. }),
             })
         }
+        Command::Type { .. } | Command::Key { .. } | Command::Click { .. } => unreachable!("scripts are several requests"),
     }
 }
 
@@ -139,11 +271,16 @@ async fn main() -> Result<()> {
         code: args.pair.clone().unwrap_or_default(),
     };
     host.outgoing.send(hello)?;
-    host.outgoing.send(vp::ViewerMessage::Control(vp::ControlRequest { id: 1, command: Some(request(&args.command)) }))?;
+    // Several requests (a script) in order: the first error, or the last's reply.
+    let script = requests(&args.command)?;
+    let last = script.len() as u64;
+    for (i, command) in script.into_iter().enumerate() {
+        host.outgoing.send(vp::ViewerMessage::Control(vp::ControlRequest { id: i as u64 + 1, command: Some(command) }))?;
+    }
     let reply = tokio::time::timeout(ANSWER, async {
         while let Some(msg) = host.incoming.recv().await {
             match msg {
-                vp::HostMessage::ControlReply(r) if r.id == 1 => return Ok(r.result),
+                vp::HostMessage::ControlReply(r) if matches!(r.result, Some(Reply::Error(_))) || r.id == last => return Ok(r.result),
                 vp::HostMessage::Welcome { version } if version != VERSION => bail!("the host speaks draft {version}, hostctl {VERSION}"),
                 _ => {}
             }
@@ -257,4 +394,24 @@ fn save_png(shot: &vp::Screenshot, file: &PathBuf) -> Result<()> {
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(&rgba)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+
+    #[test]
+    fn characters_map_to_us_keys_with_shift_where_it_takes_one() {
+        assert_eq!(us_key('a'), Some(("KeyA", false)));
+        assert_eq!(us_key('Z'), Some(("KeyZ", true)));
+        assert_eq!(us_key('7'), Some(("Digit7", false)));
+        assert_eq!((us_key('!'), us_key('('), us_key(')')), (Some(("Digit1", true)), Some(("Digit9", true)), Some(("Digit0", true))));
+        assert_eq!((us_key(' '), us_key('\n'), us_key('"')), (Some(("Space", false)), Some(("Enter", false)), Some(("Quote", true))));
+        assert_eq!(us_key('é'), None);
+        // "Hi" is Shift, H down, H up, Shift up, then I down and up.
+        let script = requests(&Command::Type { window: 3, text: "Hi".into() }).unwrap();
+        assert_eq!(script.len(), 6);
+        let click = requests(&Command::Click { window: 3, x: 1.0, y: 2.0, button: 0 }).unwrap();
+        assert_eq!(click.len(), 3, "move, press, release");
+    }
 }
