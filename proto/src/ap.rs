@@ -66,6 +66,12 @@ pub enum AppMessage {
     MicrophoneClose {
         stream: u32,
     },
+    /// The user's decision on a capability request (draft 18; system clients only).
+    DecideCapability {
+        app_id: String,
+        capability: Capability,
+        granted: bool,
+    },
     /// The window's menu bar as data (empty: none).
     SetMenuBar {
         window: LocalWindow,
@@ -362,7 +368,21 @@ pub enum HostMessage {
         stream: u32,
         reason: String,
     },
+    /// To system clients: the requests waiting for a decision (draft 18).
+    CapabilitiesPending(Vec<PendingCapability>),
 }
+
+/// A capability request waiting for the user's decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingCapability {
+    pub app_id: String,
+    pub capability: Capability,
+    pub reason: String,
+}
+
+/// Requests in one CapabilitiesPending at most, and a reason's length.
+pub const MAX_PENDING: usize = 64;
+pub const MAX_REASON: usize = 512;
 
 /// The longest announcement, in bytes.
 pub const MAX_ANNOUNCEMENT: usize = 4096;
@@ -457,6 +477,14 @@ impl Message for AppMessage {
             Msg::AudioClose(c) => AppMessage::AudioClose { stream: c.stream },
             Msg::MicrophoneOpen(m) => AppMessage::MicrophoneOpen { stream: m.stream },
             Msg::MicrophoneClose(m) => AppMessage::MicrophoneClose { stream: m.stream },
+            Msg::DecideCapability(d) => AppMessage::DecideCapability {
+                app_id: records::name(d.app_id, "app id")?,
+                capability: Capability::try_from(d.capability)
+                    .ok()
+                    .filter(|c| *c != Capability::Unspecified)
+                    .ok_or(DecodeError::Invalid("capability"))?,
+                granted: d.granted,
+            },
             Msg::SetMenuBar(m) => {
                 let menu = m.menu.unwrap_or_default();
                 records::menu(&menu)?;
@@ -598,6 +626,9 @@ impl AppMessage {
             AppMessage::AudioClose { stream } => Msg::AudioClose(w::AudioClose { stream: *stream }),
             AppMessage::MicrophoneOpen { stream } => Msg::MicrophoneOpen(w::MicrophoneOpen { stream: *stream }),
             AppMessage::MicrophoneClose { stream } => Msg::MicrophoneClose(w::MicrophoneClose { stream: *stream }),
+            AppMessage::DecideCapability { app_id, capability, granted } => {
+                Msg::DecideCapability(w::DecideCapability { app_id: app_id.clone(), capability: *capability as i32, granted: *granted })
+            }
             AppMessage::SetMenuBar { window, menu } => Msg::SetMenuBar(w::SetMenuBar { window: *window, menu: Some(menu.clone()) }),
             AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => Msg::ShowMenu(w::ShowMenu {
                 window: *window,
@@ -700,6 +731,26 @@ impl Message for HostMessage {
                 HostMessage::A11yGeometryRequest { window: g.window, nodes: g.nodes }
             }
             Msg::MicrophoneData(d) => HostMessage::MicrophoneData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
+            Msg::CapabilitiesPending(c) => {
+                if c.pending.len() > MAX_PENDING {
+                    return Err(DecodeError::Invalid("too many pending requests"));
+                }
+                let pending = c
+                    .pending
+                    .into_iter()
+                    .map(|p| {
+                        if p.reason.len() > MAX_REASON {
+                            return Err(DecodeError::Invalid("a reason too long"));
+                        }
+                        Ok(PendingCapability {
+                            app_id: records::name(p.app_id, "app id")?,
+                            capability: Capability::try_from(p.capability).map_err(|_| DecodeError::Invalid("capability"))?,
+                            reason: p.reason,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                HostMessage::CapabilitiesPending(pending)
+            }
             Msg::MicrophoneEnded(e) => {
                 HostMessage::MicrophoneEnded { stream: e.stream, reason: records::name(e.reason, "microphone end reason")? }
             }
@@ -778,6 +829,12 @@ impl HostMessage {
             HostMessage::MicrophoneData { stream, pts_us, samples } => {
                 Msg::MicrophoneData(w::MicrophoneData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
             }
+            HostMessage::CapabilitiesPending(pending) => Msg::CapabilitiesPending(w::CapabilitiesPending {
+                pending: pending
+                    .iter()
+                    .map(|p| w::PendingCapability { app_id: p.app_id.clone(), capability: p.capability as i32, reason: p.reason.clone() })
+                    .collect(),
+            }),
             HostMessage::MicrophoneEnded { stream, reason } => {
                 Msg::MicrophoneEnded(w::MicrophoneEnded { stream: *stream, reason: reason.clone() })
             }
@@ -904,6 +961,7 @@ mod tests {
             AppMessage::AudioClose { stream: 1 },
             AppMessage::MicrophoneOpen { stream: 2 },
             AppMessage::MicrophoneClose { stream: 2 },
+            AppMessage::DecideCapability { app_id: "org.example.App".into(), capability: Capability::Microphone, granted: true },
         ];
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
@@ -914,7 +972,12 @@ mod tests {
         };
         let data = HostMessage::MicrophoneData { stream: 2, pts_us: 9, samples: Bytes::from_static(&[0; 8]) };
         let ended = HostMessage::MicrophoneEnded { stream: 2, reason: "not granted".into() };
-        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }, welcome, data, ended] {
+        let pending = HostMessage::CapabilitiesPending(vec![PendingCapability {
+            app_id: "org.example.App".into(),
+            capability: Capability::Microphone,
+            reason: "calls".into(),
+        }]);
+        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }, welcome, data, ended, pending] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
     }

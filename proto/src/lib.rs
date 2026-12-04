@@ -40,8 +40,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// capability broker on the control channel (grants, pending requests);
 /// draft 16 a theme that follows the driving viewer's device (light or dark);
 /// draft 17 the microphone (apps' microphone streams behind the capability,
-/// the driving viewer asked to capture, its packets as datagrams).
-pub const VERSION: u32 = 17;
+/// the driving viewer asked to capture, its packets as datagrams); draft 18
+/// the permission prompt (pending requests to system clients, their decisions).
+pub const VERSION: u32 = 18;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

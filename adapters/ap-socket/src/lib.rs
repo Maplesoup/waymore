@@ -84,9 +84,82 @@ pub struct ApServer {
     connections: Connections,
     buffers: Buffers,
     gpu: Option<Arc<Mutex<gpu::Gpu>>>,
+    system: SystemClients,
+}
+
+/// The processes the host runs itself (a permission prompt): an app that
+/// connects from one of them is a system client (`Event::SystemAppConnected`),
+/// whose windows are marked system and whose decisions count. A process is
+/// known by its id, which can't be reused while the host, its parent, hasn't
+/// reaped it: add it once spawned, remove it once reaped.
+#[derive(Clone, Default)]
+pub struct SystemClients(Arc<Mutex<std::collections::HashSet<u32>>>);
+
+impl SystemClients {
+    pub fn add(&self, pid: u32) {
+        self.0.lock().unwrap().insert(pid);
+    }
+
+    pub fn remove(&self, pid: u32) {
+        self.0.lock().unwrap().remove(&pid);
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        self.0.lock().unwrap().contains(&pid)
+    }
+}
+
+/// Restarts of a system client within a minute, at most; past that it's left
+/// stopped (something is wrong with it).
+const SYSTEM_RESTARTS: usize = 5;
+
+/// Runs `program` as a system client of the host at `socket`, restarting it
+/// if it stops (at most [`SYSTEM_RESTARTS`] a minute). It's told it's
+/// registered by a line on its stdin, so it never connects before the host
+/// knows it (`PW_SYSTEM_CLIENT=1` in its environment says to wait for it).
+pub fn run_system_client(program: std::path::PathBuf, socket: std::path::PathBuf, clients: SystemClients) {
+    std::thread::spawn(move || {
+        let mut starts: std::collections::VecDeque<std::time::Instant> = std::collections::VecDeque::new();
+        loop {
+            starts.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
+            if starts.len() >= SYSTEM_RESTARTS {
+                tracing::warn!(program = %program.display(), "a system client keeps stopping: left stopped");
+                return;
+            }
+            starts.push_back(std::time::Instant::now());
+            let child = std::process::Command::new(&program)
+                .env("POST_WAYLAND_SOCKET", &socket)
+                .env("PW_SYSTEM_CLIENT", "1")
+                .stdin(std::process::Stdio::piped())
+                .spawn();
+            let mut child = match child {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(program = %program.display(), error = %e, "can't run a system client");
+                    return;
+                }
+            };
+            let pid = child.id();
+            clients.add(pid);
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(b"registered\n");
+            }
+            tracing::info!(program = %program.display(), pid, "system client running");
+            let status = child.wait();
+            clients.remove(pid);
+            tracing::warn!(program = %program.display(), ?status, "a system client stopped");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
 }
 
 impl ApServer {
+    /// The processes whose connections are system clients.
+    pub fn system_clients(&self) -> SystemClients {
+        self.system.clone()
+    }
+
     /// The session's port for reading apps' shared buffers.
     pub fn shared_memory(&self) -> SharedBuffers {
         SharedBuffers { buffers: self.buffers.clone(), gpu: self.gpu.clone(), staged: Vec::new(), slots: Vec::new() }
@@ -219,7 +292,7 @@ fn listen<S: EventSink + Clone + 'static>(
         _ => {}
     }
     let listener = UnixListener::bind(path)?;
-    let server = ApServer { connections: Connections::default(), buffers: Buffers::default(), gpu };
+    let server = ApServer { connections: Connections::default(), buffers: Buffers::default(), gpu, system: SystemClients::default() };
     let next_id = AtomicU64::new(1);
     let shared = server.clone();
     let accept = async move {
@@ -227,7 +300,10 @@ fn listen<S: EventSink + Clone + 'static>(
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let app = AppId(next_id.fetch_add(1, Ordering::Relaxed));
-                    tokio::spawn(serve(stream, app, sink.clone(), shared.clone()));
+                    // The kernel's word for who connected, not the app's.
+                    let pid = stream.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
+                    let system = pid.is_some_and(|p| shared.system.contains(p));
+                    tokio::spawn(serve(stream, app, system, sink.clone(), shared.clone()));
                 }
                 Err(e) => tracing::warn!(error = %e, "accepting an app connection"),
             }
@@ -236,12 +312,12 @@ fn listen<S: EventSink + Clone + 'static>(
     Ok((server, accept))
 }
 
-async fn serve<S: EventSink>(stream: UnixStream, app: AppId, sink: S, server: ApServer) {
+async fn serve<S: EventSink>(stream: UnixStream, app: AppId, system: bool, sink: S, server: ApServer) {
     let (read, mut write) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (closed_tx, mut closed) = tokio::sync::oneshot::channel::<()>();
     server.connections.lock().unwrap().insert(app, tx);
-    sink.push(Event::AppConnected(app));
+    sink.push(if system { Event::SystemAppConnected(app) } else { Event::AppConnected(app) });
     let writer = tokio::spawn(async move {
         // One buffer for every message: nothing allocated per message.
         let mut out = Vec::new();

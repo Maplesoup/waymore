@@ -39,6 +39,7 @@ members = [
     "testkit",
     "testkit/probe",
     "tools/hostrun",
+    "apps/prompt",
     "xtask",
 ]
 exclude = ["spike", "fuzz"]

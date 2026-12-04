@@ -61,8 +61,8 @@ pub mod capi;
 
 pub use pw_proto::{
     ap::{
-        AUDIO_RATES, AudioStream, BufferId, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES, NewWindow, Region,
-        Source,
+        AUDIO_RATES, AudioStream, BufferId, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES, NewWindow,
+        PendingCapability, Region, Source,
     },
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
@@ -156,6 +156,11 @@ pub enum Event {
         stream: MicStream,
         reason: String,
     },
+    /// System clients only (a permission prompt the host runs): the
+    /// capability requests waiting for the user, oldest first, after
+    /// connecting and whenever they change. Answer with
+    /// [`Connection::decide_capability`].
+    CapabilitiesPending(Vec<PendingCapability>),
     /// The session's theme: after connecting, and on every change.
     Theme(Box<Theme>),
     /// The session's accessibility settings: after connecting, and on change.
@@ -418,6 +423,13 @@ impl Connection {
 
     pub fn close_microphone(&mut self, stream: MicStream) -> Result<(), Error> {
         self.send(&AppMessage::MicrophoneClose { stream })
+    }
+
+    /// The user's decision on a capability request ([`Event::CapabilitiesPending`]):
+    /// granted (remembered), or refused. Only system clients may send it; the
+    /// host closes any other app that does.
+    pub fn decide_capability(&mut self, app_id: &str, capability: Capability, granted: bool) -> Result<(), Error> {
+        self.send(&AppMessage::DecideCapability { app_id: app_id.to_string(), capability, granted })
     }
 
     /// Has screen readers say `text` now (UIA notifications and their
@@ -760,6 +772,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::A11yGeometryRequest { window, nodes } => Event::A11yGeometryRequest { window, nodes },
                 ap::HostMessage::MicrophoneData { stream, pts_us, samples } => Event::Microphone { stream, pts_us, samples },
                 ap::HostMessage::MicrophoneEnded { stream, reason } => Event::MicrophoneEnded { stream, reason },
+                ap::HostMessage::CapabilitiesPending(pending) => Event::CapabilitiesPending(pending),
             };
             on_event(event);
         }

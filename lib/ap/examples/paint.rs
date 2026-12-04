@@ -103,7 +103,8 @@ fn main() -> Result<(), pw_libap::Error> {
             | Event::CapabilityResult { .. }
             | Event::A11yGeometryRequest { .. }
             | Event::Microphone { .. }
-            | Event::MicrophoneEnded { .. } => {}
+            | Event::MicrophoneEnded { .. }
+            | Event::CapabilitiesPending(_) => {}
             // It offers nothing, so a request is answered empty.
             Event::ClipboardRequest { request, .. } => conn.clipboard_data(request, None)?,
             Event::Configure { width, height, .. } => {

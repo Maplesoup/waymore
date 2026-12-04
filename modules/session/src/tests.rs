@@ -1680,3 +1680,51 @@ mod microphone {
         assert_eq!(wanted(&out), [(VIEWER, false, vec![])], "the app went, and its streams");
     }
 }
+
+mod prompt {
+    use super::*;
+    use pw_proto::common::Capability;
+
+    const PROMPT: AppId = AppId(9);
+
+    fn pending(effects: &[Effect], to: AppId) -> Option<Vec<(String, Capability)>> {
+        effects.iter().find_map(|e| match e {
+            Effect::ToApp(app, ap::HostMessage::CapabilitiesPending(list)) if *app == to => {
+                Some(list.iter().map(|p| (p.app_id.clone(), p.capability)).collect())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_prompt_hears_requests_and_its_decision_answers_the_app() {
+        let mut s = session();
+        app_with_window(&mut s);
+        s.handle(Event::SystemAppConnected(PROMPT));
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() }));
+        assert_eq!(pending(&out, PROMPT), Some(vec![]), "told on hello, even of nothing");
+        let out =
+            s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::Microphone, reason: "calls".into() }));
+        assert_eq!(pending(&out, PROMPT), Some(vec![("test".into(), Capability::Microphone)]));
+        assert_eq!(pending(&out, APP), None, "apps don't hear others' requests");
+        // Asking again changes nothing, so nothing's sent.
+        let out =
+            s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::Microphone, reason: "calls".into() }));
+        assert_eq!(pending(&out, PROMPT), None);
+        let decide = AppMessage::DecideCapability { app_id: "test".into(), capability: Capability::Microphone, granted: true };
+        let out = s.handle(Event::FromApp(PROMPT, decide));
+        assert!(out.contains(&Effect::ToApp(APP, ap::HostMessage::CapabilityResult { capability: Capability::Microphone, granted: true })));
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreGrants(g) if g.len() == 1)), "remembered: {out:?}");
+        assert_eq!(pending(&out, PROMPT), Some(vec![]), "nothing waits now");
+    }
+
+    #[test]
+    fn an_app_that_isnt_the_hosts_own_cant_decide() {
+        let mut s = session();
+        app_with_window(&mut s);
+        let decide = AppMessage::DecideCapability { app_id: "test".into(), capability: Capability::ScreenCapture, granted: true };
+        let out = s.handle(Event::FromApp(APP, decide));
+        assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "{out:?}");
+        assert!(!out.iter().any(|e| matches!(e, Effect::StoreGrants(_))));
+    }
+}

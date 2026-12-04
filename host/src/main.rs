@@ -47,6 +47,11 @@ struct Args {
     /// the certificate, as before draft 14.
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     devices: String,
+    /// The permission prompt (`pw-prompt`, beside this program or on PATH),
+    /// run as the host's own client so apps' capability requests can be
+    /// answered on the driving viewer.
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    prompt: String,
 }
 
 /// 32 bytes from the operating system's random source.
@@ -107,6 +112,11 @@ async fn main() -> anyhow::Result<()> {
         let _ = std::fs::write(dir.join("host-listen"), viewers.local_addr.to_string());
     }
     tokio::spawn(accept_apps);
+    if args.prompt == "on" {
+        let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("pw-prompt"))).filter(|p| p.exists());
+        let prompt = beside.unwrap_or_else(|| PathBuf::from("pw-prompt"));
+        pw_ap_socket::run_system_client(prompt, socket.clone(), apps.system_clients());
+    }
     tokio::spawn(viewers.accept);
     let mode = match args.codec.as_str() {
         "zstd" => pw_session::CodecMode::Lossless,

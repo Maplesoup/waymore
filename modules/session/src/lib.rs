@@ -22,6 +22,7 @@
 
 mod microphone;
 pub mod ports;
+mod prompt;
 mod v0;
 
 pub use microphone::MIC_STREAMS_PER_APP;
@@ -414,6 +415,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     permissions: Permissions,
     /// Apps' microphone streams and the viewer asked to capture (draft 17).
     mic: microphone::Mic<A::Decoder>,
+    /// Bound: pw_permissions::MAX_PENDING (the broker's own bound).
+    /// The waiting requests system clients were last told of (draft 18).
+    prompted: Vec<(String, pw_proto::common::Capability)>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -468,6 +472,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             identity: None,
             permissions: Permissions::default(),
             mic: Default::default(),
+            prompted: Vec::new(),
         }
     }
 }
@@ -519,6 +524,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             identity: self.identity,
             permissions: self.permissions,
             mic: Default::default(),
+            prompted: Vec::new(),
         }
     }
 }
@@ -568,6 +574,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             identity: self.identity,
             permissions: self.permissions,
             mic: Default::default(),
+            prompted: Vec::new(),
         }
     }
 }
@@ -653,6 +660,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         // Whoever drives now, and whichever streams are open: who captures.
         self.microphone_route(out);
+        // Requests waiting for a decision: the prompt shows them.
+        self.prompt_update(None, out);
         let next = self.next_refresh();
         if let Some(at) = next
             && next != self.wake
@@ -747,6 +756,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     state.app_id = app_id;
                     out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version: VERSION, gpu_formats: self.gpu_formats.clone() }));
                     self.app_greeted(app, out);
+                    if self.apps.get(&app).is_some_and(|a| a.system) {
+                        self.prompt_update(Some(app), out);
+                    }
                 }
                 ap::AppMessage::Hello { version, .. } => self.close_app(app, format!("protocol draft {version} isn't {VERSION}"), out),
                 _ => self.close_app(app, "the first message must be Hello".into(), out),
@@ -800,6 +812,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::AudioOpen(open) => self.audio_open(app, open, out),
             ap::AppMessage::AudioData { stream, pts_us, samples } => self.audio_data(app, stream, pts_us, &samples, out),
             ap::AppMessage::MicrophoneOpen { stream } => self.microphone_open(app, stream, out),
+            ap::AppMessage::DecideCapability { app_id, capability, granted } => self.decided_by_app(app, &app_id, capability, granted, out),
             ap::AppMessage::MicrophoneClose { stream } => {
                 self.microphone_close(app, stream);
                 Ok(())

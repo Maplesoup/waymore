@@ -611,20 +611,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }),
             Command::SetPermission(p) => {
                 let Ok(capability) = pw_proto::common::Capability::try_from(p.capability) else { return err("no such capability") };
-                match self.permissions.set(&p.app_id, capability, p.granted, self.now) {
+                match self.decide(&p.app_id, capability, p.granted, out) {
                     Err(e) => err(e),
-                    Ok(_) => {
-                        out.push(Effect::StoreGrants(self.permissions.grants()));
-                        // Apps of that id running now hear of it: an answer to
-                        // their request, or a grant gone.
-                        for (&app, _) in self.apps.iter().filter(|(_, a)| a.greeted && a.app_id == p.app_id) {
-                            out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: p.granted }));
-                        }
-                        if !p.granted && capability == pw_proto::common::Capability::Microphone {
-                            self.microphone_revoked(&p.app_id, out);
-                        }
-                        R::Ok(true)
-                    }
+                    Ok(()) => R::Ok(true),
                 }
             }
             Command::ListWindows(_) => R::Windows(vp::WindowList {

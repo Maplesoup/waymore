@@ -59,6 +59,7 @@ message AppMessage {
     SetPositioner set_positioner = 29;
     MicrophoneOpen microphone_open = 30;
     MicrophoneClose microphone_close = 31;
+    DecideCapability decide_capability = 32;
   }
 }
 
@@ -223,6 +224,18 @@ message MicrophoneOpen {
 
 message MicrophoneClose {
   uint32 stream = 1;
+}
+
+// --- The permission prompt (decision 8; draft 18) ---
+
+// A decision on an app's capability request, made by the user in a system
+// client's prompt: granted (remembered), or refused. Only system clients,
+// which the host runs itself, may send it; from any other app it's a
+// protocol error and the host closes it.
+message DecideCapability {
+  string app_id = 1;
+  common.v0.Capability capability = 2;
+  bool granted = 3;
 }
 
 // A change to a window's accessibility tree (see common.proto).
@@ -425,7 +438,22 @@ message HostMessage {
     A11yGeometryRequest a11y_geometry = 21;
     MicrophoneData microphone_data = 22;
     MicrophoneEnded microphone_ended = 23;
+    CapabilitiesPending capabilities_pending = 24;
   }
+}
+
+// To system clients only (draft 18): the capability requests waiting for a
+// decision, oldest first, after Welcome and whenever they change (at most
+// 64). A prompt shows them and answers with DecideCapability.
+message CapabilitiesPending {
+  repeated PendingCapability pending = 1;
+}
+
+message PendingCapability {
+  string app_id = 1;
+  common.v0.Capability capability = 2;
+  // The app's reason (at most 512 bytes).
+  string reason = 3;
 }
 
 // The next 10 ms of a microphone stream: 480 samples, 32-bit float PCM,

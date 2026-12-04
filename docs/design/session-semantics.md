@@ -155,8 +155,7 @@ Decision 8: capabilities are a fixed list per version, and grants are per app, r
 - **Grants persist** in `$XDG_STATE_HOME/post-wayland/grants`. The device-store port became a host-store port for devices and grants, and its file adapter (`adapters/device-file`) keeps both.
 
 Not yet:
-- **A prompt on the driving viewer** (a host-made system window) instead of hostctl.
-- **The in-use indicator.**
+- **The in-use indicator**, drawn (the reference viewer logs while the microphone is on).
 - **Anything that uses a granted capability.** The host has no screen capture, global shortcuts or microphone path yet. The broker is the gate they'll go through.
 - **App ids are what apps say they are** (AP's Hello; a bridged app's own app id). An app can claim another's id and inherit its grants. Stronger app identity (sandbox ids, executable paths) is for later stages; for now, grant only what's safe for anything that can claim the id.
 
@@ -166,6 +165,25 @@ Checked:
 - **Conformance case:** pending, granted, remembered, revoked.
 - **Contract test** for the host store, the fake and the file adapter.
 - **End to end with the real hostctl:** an app asks, `permissions` shows it waiting with its reason, `grant` answers it, and an unknown capability is refused.
+
+## The permission prompt (AP draft 18, 2026-12-04)
+
+Apps' requests no longer need hostctl: the host runs a prompt of its own, and the user answers it on whichever viewer they're using.
+
+- **A system client.** `pw-host` runs `pw-prompt` (`apps/prompt`, an app of the project's own, which like any app may use only libap and pure crates; beside it, or on PATH; `--prompt off` leaves it out) and restarts it if it stops (at most 5 times a minute). The app socket knows it by its process: the kernel's peer credentials name the process that connected, and the host registered its child's id before telling it, over its stdin, to connect. Its connection is a system client (decision 18), so its windows are marked system and viewers can show that no app drew them.
+- **What it hears.** System clients get `CapabilitiesPending`, the requests waiting for a decision (oldest first, at most 64): after their Welcome and whenever the list changes. No other app hears of another's requests.
+- **What it sends.** `DecideCapability` from a system client goes the way a controlling device's `SetPermission` does: stored, the asking app answered, a revoked microphone ended. From any other app it's a protocol error, and the app is closed.
+- **The prompt.** While anything waits, it shows the oldest in a 480×170 window. The window gives the app id, what the capability lets it do ("use your microphone"), the app's reason, and how many more are waiting, with two buttons: "Don't allow", which has focus first, and "Allow". Tab or the arrows move between the buttons, Enter or Space presses one, and Escape or closing the window doesn't allow. Text comes from fontconfig's sans font through fontdue.
+- **Accessible.** Its tree is an alert dialog with the question and reason, and two buttons a screen reader can focus and press. Each new request is announced assertively ("Permission request: ..."), and the viewer marks it as system.
+
+Checked:
+- **Session tests:** the prompt is told on hello and when requests change, but not when nothing changed. Its decision answers the app and is stored. An app that isn't the host's own can't decide.
+- **Conformance case** (system clients), covering both new messages.
+- **End to end** (`testkit/tests/prompt.rs`, with the real `pw-prompt` as the host's system client): an app asks for the microphone. A viewer with a screen reader sees the prompt as a system window, its picture drawn, its dialog naming the app and capability. Pressing Allow through the tree grants it, and the app hears so. A second request, refused with Escape, reaches the app as refused, and with nothing waiting the window goes.
+
+Not yet:
+- **Only on the driving viewer.** The prompt is a window like any other, so every attached viewer shows it, and any device that controls the session may answer. View-only devices can't, since their input is dropped.
+- **The assistive-technology role granted without a visual prompt** (decision 19: at setup or from the login screen).
 
 ## One-command remote: `hostrun --ssh` (2026-12-03)
 

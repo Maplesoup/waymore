@@ -3186,6 +3186,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-prompt"
+version = "0.0.0"
+dependencies = [
+ "fontdue",
+ "pw-libap",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "pw-proto"
 version = "0.0.0"
 dependencies = [

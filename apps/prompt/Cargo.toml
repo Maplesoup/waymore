@@ -1,0 +1,20 @@
+[package]
+name = "pw-prompt"
+description = "App: the permission prompt, a system client the host runs, showing apps' capability requests as a window with Allow and Don't allow (decision 8, draft 18)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pw-prompt"
+path = "src/main.rs"
+
+[dependencies]
+fontdue.workspace = true
+pw-libap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

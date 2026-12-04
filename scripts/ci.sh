@@ -8,7 +8,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # The binaries the end-to-end tests drive, first (golden images,
 # coexisting, hostctl, devices, remote) (a stale one speaks an older protocol draft).
-cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host
+cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs: their headers compile as C11 and C++17 with every warning an

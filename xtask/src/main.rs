@@ -54,6 +54,9 @@ enum Layer {
     Root,
     Testkit,
     Tool,
+    /// Apps of the project's own (the permission prompt): AP clients, on
+    /// libap and pure crates only, like any app.
+    App,
 }
 
 fn layer(rel: &str) -> Option<Layer> {
@@ -70,6 +73,7 @@ fn layer(rel: &str) -> Option<Layer> {
         ["host"] | ["viewers", _] => Layer::Root,
         ["testkit", ..] => Layer::Testkit,
         ["xtask"] | ["tools", _] => Layer::Tool,
+        ["apps", _] => Layer::App,
         _ => return None,
     })
 }
@@ -78,7 +82,7 @@ fn layer(rel: &str) -> Option<Layer> {
 fn allowed(from: Layer, to: Layer, dev: bool) -> bool {
     use Layer::*;
     match (from, to) {
-        (_, Root | Tool | Bridge) => false,
+        (_, Root | Tool | Bridge | App) => false,
         (Testkit, _) => true,
         (_, Testkit) => false,
         (Pure, Pure) => true,
@@ -87,6 +91,8 @@ fn allowed(from: Layer, to: Layer, dev: bool) -> bool {
         (Shell | Adapter | Library, _) => dev && to == Pure,
         (Bridge, Pure | Library) => true,
         (Bridge, _) => false,
+        (App, Pure | Library) => true,
+        (App, _) => false,
         (Root, _) => true,
         (Tool, _) => false,
     }
@@ -380,6 +386,7 @@ mod tests {
         assert_eq!(layer("bridges/wayland"), Some(Layer::Bridge));
         assert_eq!(layer("testkit/probe"), Some(Layer::Testkit));
         assert_eq!(layer("tools/hostrun"), Some(Layer::Tool));
+        assert_eq!(layer("apps/prompt"), Some(Layer::App));
         assert_eq!(layer("somewhere/else"), None);
     }
 

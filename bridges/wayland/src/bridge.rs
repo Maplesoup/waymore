@@ -1112,7 +1112,8 @@ impl Bridge {
             | ApEvent::MenuClosed { .. }
             | ApEvent::PointerConstraintChanged { .. }
             | ApEvent::ActivationToken { .. }
-            | ApEvent::CapabilityResult { .. } => {}
+            | ApEvent::CapabilityResult { .. }
+            | ApEvent::CapabilitiesPending(_) => {}
             ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
             ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("{client:?}"), &reason),
         }

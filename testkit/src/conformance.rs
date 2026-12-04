@@ -380,7 +380,10 @@ pub fn cases() -> Vec<Case> {
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
         Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
         Case { name: "records: a theme that follows the device takes the driving viewer's light or dark", run: theme_follows_device },
-        Case { name: "system windows: marked, and apps can't claim it", run: system_windows },
+        Case {
+            name: "system clients: windows marked, apps can't claim it; the permission prompt hears requests and decides",
+            run: system_windows,
+        },
         Case { name: "an app or viewer going away", run: going_away },
     ]
 }
@@ -1083,6 +1086,21 @@ fn system_windows(h: &mut Harness) -> Verdict {
     let app = h.app(1)?;
     let out = h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if !a.system)), "an app's isn't");
+    // The permission prompt (draft 18): the host's client hears a request
+    // and decides it; an app can't.
+    let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::Microphone, reason: "calls".into() });
+    check!(
+        to_app(&out, prompt).iter().any(|m| matches!(m, ap::HostMessage::CapabilitiesPending(p) if p.len() == 1 && p[0].reason == "calls")),
+        "the prompt hears it: {out:?}"
+    );
+    let decide = ap::AppMessage::DecideCapability { app_id: "org.example.App1".into(), capability: Capability::Microphone, granted: true };
+    let out = h.app_msg(prompt, decide.clone());
+    check!(
+        to_app(&out, app) == [&ap::HostMessage::CapabilityResult { capability: Capability::Microphone, granted: true }],
+        "the decision answers the app: {out:?}"
+    );
+    let out = h.app_msg(app, decide);
+    check!(closed_app(&out, app), "an app decided: {out:?}");
     Ok(())
 }
 
