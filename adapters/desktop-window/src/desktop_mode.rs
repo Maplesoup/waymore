@@ -62,6 +62,31 @@ pub struct Canvas {
     pointer: Option<WindowId>,
     focus: Option<WindowId>,
     shell: UnboundedSender<UiEvent>,
+    /// Two composed canvases, kept so a window's new picture recomposes
+    /// only its place: the one shown last (which the backend may still be
+    /// drawing from) and the other, composed into next.
+    buffers: [Composed; 2],
+    current: usize,
+}
+
+/// A composed canvas and what it hasn't caught up with yet.
+struct Composed {
+    /// Bound: one canvas picture (its size the desktop's).
+    pixels: Arc<Vec<u8>>,
+    /// Its size in buffer pixels.
+    size: (u32, u32),
+    /// Bound: STALE_RECTS; past it, the whole canvas is recomposed instead.
+    /// Places composed into the other canvas since this one was (None: all).
+    stale: Option<Vec<(i64, i64, i64, i64)>>,
+}
+
+/// Places a canvas may fall behind by before it's composed whole instead.
+const STALE_RECTS: usize = 16;
+
+impl Default for Composed {
+    fn default() -> Self {
+        Composed { pixels: Arc::new(Vec::new()), size: (0, 0), stale: None }
+    }
 }
 
 /// The canvas, shared by [`DesktopMode`] and the translator.
@@ -80,6 +105,8 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         pointer: None,
         focus: None,
         shell,
+        buffers: Default::default(),
+        current: 0,
     }))
 }
 
@@ -108,33 +135,115 @@ impl Canvas {
         }
     }
 
-    /// The canvas's picture: every placed window's picture in its place.
-    fn compose(&self) -> Shown {
-        let (width, height) = ((f64::from(self.size.0) * self.scale).round() as u32, (f64::from(self.size.1) * self.scale).round() as u32);
-        let (width, height) = (width.max(1), height.max(1));
-        let mut pixels = vec![0x20u8; (width * height * 4) as usize];
-        for p in &self.scene {
-            let Some((pw, ph, src)) = self.windows.get(&p.id).and_then(|k| k.picture.as_ref()) else { continue };
-            let (x0, y0) = ((p.rect.x * self.scale).round() as i64, (p.rect.y * self.scale).round() as i64);
-            let (dw, dh) = ((p.rect.width * self.scale).round().max(1.0) as i64, (p.rect.height * self.scale).round().max(1.0) as i64);
-            let columns: Vec<usize> = (0..dw).map(|dx| ((dx * i64::from(*pw)) / dw) as usize).collect();
-            for dy in 0..dh {
-                let y = y0 + dy;
-                if y < 0 || y >= i64::from(height) {
-                    continue;
+    /// The canvas's size in buffer pixels.
+    fn buffer_size(&self) -> (u32, u32) {
+        let w = (f64::from(self.size.0) * self.scale).round() as u32;
+        let h = (f64::from(self.size.1) * self.scale).round() as u32;
+        (w.max(1), h.max(1))
+    }
+
+    /// Where a placed window lands, in buffer pixels: x, y, width, height.
+    fn place(&self, p: &Placed) -> (i64, i64, i64, i64) {
+        let s = self.scale;
+        let (x, y) = ((p.rect.x * s).round() as i64, (p.rect.y * s).round() as i64);
+        (x, y, (p.rect.width * s).round().max(1.0) as i64, (p.rect.height * s).round().max(1.0) as i64)
+    }
+
+    /// The whole canvas: every placed window's picture in its place, bottom
+    /// to top.
+    fn compose(&mut self) -> Shown {
+        self.compose_into(None)
+    }
+
+    /// After window `id`'s new picture: only its place is recomposed (the
+    /// windows it overlaps redrawn there, in order); the whole canvas if
+    /// the size changed or it isn't placed.
+    fn compose_window(&mut self, id: WindowId) -> Shown {
+        let rect = self.scene.iter().find(|p| p.id == id).map(|p| self.place(p));
+        self.compose_into(rect)
+    }
+
+    /// Composes `changed` (None: everything) into the canvas not shown last,
+    /// with what it missed meanwhile, and shows it; the other then has
+    /// `changed` to catch up on.
+    fn compose_into(&mut self, changed: Option<(i64, i64, i64, i64)>) -> Shown {
+        let size = self.buffer_size();
+        let next = 1 - self.current;
+        let mut todo = match (&self.buffers[next].stale, changed) {
+            (Some(stale), Some(rect)) if self.buffers[next].size == size => {
+                let mut todo = stale.clone();
+                todo.push(rect);
+                Some(todo)
+            }
+            _ => None,
+        };
+        if todo.as_ref().is_some_and(|t| t.len() > STALE_RECTS) {
+            todo = None;
+        }
+        match todo {
+            Some(rects) => {
+                for rect in rects {
+                    self.recompose(next, Some(rect), size);
                 }
-                let sy = ((dy * i64::from(*ph)) / dh) as usize;
+            }
+            None => self.recompose(next, None, size),
+        }
+        self.buffers[next].stale = Some(Vec::new());
+        let other = &mut self.buffers[self.current];
+        other.stale = match (other.stale.take(), changed) {
+            (Some(mut stale), Some(rect)) => {
+                stale.push(rect);
+                Some(stale)
+            }
+            _ => None,
+        };
+        self.current = next;
+        let b = &self.buffers[next];
+        Shown { width: b.size.0, height: b.size.1, scale: self.scale, pixels: b.pixels.clone(), text: None, scroll: None }
+    }
+
+    /// Composes canvas `buffer` within `clip` (buffer pixels; None: all of it).
+    fn recompose(&mut self, buffer: usize, clip: Option<(i64, i64, i64, i64)>, (width, height): (u32, u32)) {
+        let fresh = (width, height) != self.buffers[buffer].size;
+        let clip = if fresh { None } else { clip };
+        let (cx0, cy0, cx1, cy1) = match clip {
+            Some((x, y, w, h)) => (x.max(0), y.max(0), (x + w).min(i64::from(width)), (y + h).min(i64::from(height))),
+            None => (0, 0, i64::from(width), i64::from(height)),
+        };
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        let places: Vec<(WindowId, (i64, i64, i64, i64))> = self.scene.iter().map(|p| (p.id, self.place(p))).collect();
+        let target = &mut self.buffers[buffer];
+        // Ours alone unless the backend still holds it from two pictures ago
+        // (then it's copied, and still correct).
+        let pixels = Arc::make_mut(&mut target.pixels);
+        if fresh {
+            pixels.clear();
+            pixels.resize((width * height * 4) as usize, 0x20);
+            target.size = (width, height);
+        } else {
+            for y in cy0..cy1 {
+                pixels[(y as usize * width as usize + cx0 as usize) * 4..][..(cx1 - cx0) as usize * 4].fill(0x20);
+            }
+        }
+        for (id, (x0, y0, dw, dh)) in places {
+            let Some((pw, ph, src)) = self.windows.get(&id).and_then(|k| k.picture.as_ref()) else { continue };
+            // This window's part of the clip.
+            let (ox0, oy0, ox1, oy1) = (x0.max(cx0), y0.max(cy0), (x0 + dw).min(cx1), (y0 + dh).min(cy1));
+            if ox0 >= ox1 || oy0 >= oy1 {
+                continue;
+            }
+            for y in oy0..oy1 {
+                let sy = (((y - y0) * i64::from(*ph)) / dh) as usize;
                 let src_row = &src[sy * *pw as usize * 4..][..*pw as usize * 4];
                 let dst_row = &mut pixels[y as usize * width as usize * 4..][..width as usize * 4];
-                for (dx, &sx) in columns.iter().enumerate() {
-                    let x = x0 + dx as i64;
-                    if x >= 0 && x < i64::from(width) {
-                        dst_row[x as usize * 4..][..4].copy_from_slice(&src_row[sx * 4..][..4]);
-                    }
+                for x in ox0..ox1 {
+                    let sx = (((x - x0) * i64::from(*pw)) / dw) as usize;
+                    dst_row[x as usize * 4..][..4].copy_from_slice(&src_row[sx * 4..][..4]);
                 }
             }
         }
-        Shown { width, height, scale: self.scale, pixels: Arc::new(pixels), text: None, scroll: None }
     }
 
     /// As the layout's authority: toplevels the layout doesn't hold join the
@@ -287,6 +396,12 @@ impl DesktopMode {
         drop(c);
         self.inner.sink.send(Command::Present(CANVAS, shown));
     }
+
+    /// A window's new picture, in its place on the canvas.
+    fn redraw_window(&self, id: WindowId) {
+        let shown = self.canvas.lock().unwrap().compose_window(id);
+        self.inner.sink.send(Command::Present(CANVAS, shown));
+    }
 }
 
 impl Presenter for DesktopMode {
@@ -338,7 +453,7 @@ impl Presenter for DesktopMode {
             }
             resized
         };
-        self.redraw(relayout);
+        if relayout { self.redraw(true) } else { self.redraw_window(w.id) }
     }
 
     fn accessibility_changed(&mut self, _: &RemoteWindow, _: &A11yUpdate) {}
@@ -386,6 +501,57 @@ mod tests {
             info: desktop::Shown { id, width: w, height: h, role: WindowRole::Toplevel, parent: 0, positioner: None },
             picture: Some((w, h, Arc::new(vec![id as u8; (w * h * 4) as usize]))),
         }
+    }
+
+    #[test]
+    fn a_windows_new_picture_recomposes_its_place_as_a_full_compose_would() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        c.size = (400, 200);
+        c.authority = true;
+        c.windows.insert(1, known(1, 10, 10));
+        c.windows.insert(2, known(2, 10, 10));
+        // A dialog of window 1, centred on it and wide enough to cover both tiles' edge.
+        let dialog = desktop::Shown { id: 3, width: 300, height: 50, role: WindowRole::Dialog, parent: 1, positioner: None };
+        c.windows.insert(3, Known { info: dialog, picture: Some((300, 50, Arc::new(vec![3; 300 * 50 * 4]))) });
+        c.manage();
+        c.rescene();
+        let before = c.compose();
+        assert_eq!(before.pixels[((100 * 400 + 200) * 4) as usize], 3, "the dialog on top in the middle");
+        // Window 1 draws anew: only its place is recomposed, the dialog still on top.
+        c.windows.get_mut(&1).unwrap().picture = Some((10, 10, Arc::new(vec![7; 10 * 10 * 4])));
+        let partial = c.compose_window(1);
+        // Window 2 next, the other canvas behind by window 1's place.
+        c.windows.get_mut(&2).unwrap().picture = Some((10, 10, Arc::new(vec![8; 10 * 10 * 4])));
+        let partial2 = c.compose_window(2);
+        c.buffers = Default::default();
+        let full = c.compose();
+        assert!(partial2.pixels == full.pixels, "a canvas that caught up differs from a full compose");
+        c.windows.get_mut(&2).unwrap().picture = Some((10, 10, Arc::new(vec![2; 10 * 10 * 4])));
+        c.buffers = Default::default();
+        let full = c.compose();
+        assert!(partial.pixels == full.pixels, "a partial compose differs from a full one");
+        assert_eq!(partial.pixels[((100 * 400 + 200) * 4) as usize], 3);
+        assert_eq!((partial.pixels[0], partial.pixels[(399 * 4) as usize]), (7, 2));
+        // At 4K, a small window's new picture costs a fraction of the canvas.
+        c.size = (3840, 2160);
+        c.rescene();
+        c.compose();
+        // Steady state, the backend holding the picture shown last.
+        let _ = c.compose_window(3);
+        let mut held = c.compose_window(3);
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            held = c.compose_window(3);
+        }
+        let partial = t.elapsed() / 10;
+        drop(held);
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            c.compose();
+        }
+        println!("desktop mode at 4K: a dialog's picture recomposed in {partial:?}, the whole canvas in {:?}", t.elapsed() / 10);
     }
 
     #[test]
