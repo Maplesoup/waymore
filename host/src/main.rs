@@ -52,6 +52,11 @@ struct Args {
     /// answered on the driving viewer.
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     prompt: String,
+    /// Grant an app id a capability at setup, remembered like any grant
+    /// (e.g. `--grant org.gnome.Orca=assistive-technology`, so a screen
+    /// reader needs no visual prompt, decision 19). Repeatable.
+    #[arg(long = "grant", value_name = "APP_ID=CAPABILITY")]
+    grants: Vec<String>,
 }
 
 /// 32 bytes from the operating system's random source.
@@ -82,7 +87,15 @@ async fn main() -> anyhow::Result<()> {
     // can connect (hostrun starts a viewer as soon as the app socket answers).
     // What outlives the host: paired devices and capability grants.
     let state = pw_device_file::default_dir().context("no place for the host's state: set HOME or XDG_STATE_HOME")?;
-    let permissions = pw_session::Permissions::new(pw_device_file::load_grants(&state.join("grants")));
+    let mut grants = pw_device_file::load_grants(&state.join("grants"));
+    for g in &args.grants {
+        let (app_id, name) = g.split_once('=').with_context(|| format!("--grant {g}: APP_ID=CAPABILITY"))?;
+        let capability = pw_permissions::by_name(name).with_context(|| format!("--grant {g}: no capability {name:?}"))?;
+        if !grants.iter().any(|(a, c)| a == app_id && *c == capability) {
+            grants.push((app_id.to_string(), capability));
+        }
+    }
+    let permissions = pw_session::Permissions::new(grants);
     let identity = if args.devices == "on" {
         let proof = random_bytes()?;
         let proof_path = pw_quic::device::default_local_proof_path().context("no XDG_RUNTIME_DIR for the local proof")?;
@@ -94,7 +107,11 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     let records = pw_device_file::load_records(&state.join("records"));
-    let store = pw_device_file::StateFiles::new(state.clone());
+    let mut store = pw_device_file::StateFiles::new(state.clone());
+    if !args.grants.is_empty() {
+        use pw_session::ports::HostStore;
+        store.store_grants(&permissions.grants());
+    }
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")
         .with_context(|| format!("listening on {}", socket.display()))?;

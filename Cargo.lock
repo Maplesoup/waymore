@@ -3097,6 +3097,7 @@ dependencies = [
  "pw-codec-zstd",
  "pw-device-file",
  "pw-fec-rs",
+ "pw-permissions",
  "pw-quic",
  "pw-session",
  "pw-session-shell",

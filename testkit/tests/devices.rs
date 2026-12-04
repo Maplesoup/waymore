@@ -202,11 +202,17 @@ impl Drop for Host {
 /// The real host, in `dir`'s runtime, state and config directories,
 /// listening on loopback; returns it and where viewers reach it.
 fn real_host(host: &Path, dir: &Path) -> (Host, SocketAddr) {
+    real_host_with(host, dir, &[])
+}
+
+/// As [`real_host`], with more arguments.
+fn real_host_with(host: &Path, dir: &Path, args: &[&str]) -> (Host, SocketAddr) {
     let listen = dir.join("run/post-wayland/host-listen");
     let _ = std::fs::remove_file(&listen);
     let child = Host(
         Command::new(host)
-            .args(["--listen", "127.0.0.1:0"])
+            .args(["--listen", "127.0.0.1:0", "--prompt", "off"])
+            .args(args)
             .envs([("XDG_RUNTIME_DIR", dir.join("run")), ("XDG_STATE_HOME", dir.join("state")), ("XDG_CONFIG_HOME", dir.join("config"))])
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(dir.join("host.log")).unwrap())
@@ -288,4 +294,35 @@ fn a_restarted_host_keeps_its_key_and_its_paired_devices() {
     assert_eq!(cert, again, "the host's certificate changed across a restart");
     assert_eq!(outcome, Ok(true), "the paired phone wasn't welcomed after the restart");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grants_given_at_setup_are_kept_like_any_other() {
+    let host = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-host")).find(|p| p.exists());
+    let (Some(host), Some(hostctl)) = (host, hostctl()) else {
+        return println!("devices: pw-host or hostctl isn't built: skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwgr{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = |addr: SocketAddr| {
+        let out = Command::new(&hostctl)
+            .args(["--connect", &addr.to_string(), "permissions"])
+            .envs([("XDG_RUNTIME_DIR", dir.join("run")), ("XDG_CONFIG_HOME", dir.join("config"))])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    // A screen reader granted at setup, no prompt needed (decision 19).
+    let (first, addr) = real_host_with(&host, &dir, &["--grant", "org.gnome.Orca=assistive-technology"]);
+    let granted = list(addr);
+    drop(first);
+    // Kept across a restart without the flag.
+    let (second, addr) = real_host(&host, &dir);
+    let kept = list(addr);
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("devices: granted at setup:\n{granted}");
+    assert!(granted.contains("org.gnome.Orca") && granted.contains("assistive-technology"), "{granted}");
+    assert!(kept.contains("org.gnome.Orca"), "not kept: {kept}");
 }

@@ -183,7 +183,7 @@ Checked:
 
 Not yet:
 - **Only on the driving viewer.** The prompt is a window like any other, so every attached viewer shows it, and any device that controls the session may answer. View-only devices can't, since their input is dropped.
-- **The assistive-technology role granted without a visual prompt** (decision 19: at setup or from the login screen).
+- **From the login screen** (decision 19), as there is none yet. At setup it's in: `pw-host --grant APP_ID=CAPABILITY` (repeatable) grants and stores it before anything connects, so `--grant org.gnome.Orca=assistive-technology` needs no visual prompt. That's checked end to end: `hostctl permissions` lists the grant, and again after a restart without the flag.
 
 ## One-command remote: `hostrun --ssh` (2026-12-03)
 
