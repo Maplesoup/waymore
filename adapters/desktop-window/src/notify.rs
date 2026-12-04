@@ -4,9 +4,15 @@
 //! reader announces them. Clicking one (its default action) or dismissing it
 //! goes back to the session; one that merely expires stays up at the host.
 //! Without a notification service they wait at the host.
+//!
+//! The viewer's own alerts (a window's work waiting on the user, done or
+//! failed while another window has the keys; VP draft 24) go the same way,
+//! one per window, each replacing the last; clicking one focuses its window,
+//! with the service's activation token when it gives one.
 
 use futures_util::StreamExt;
-use pw_viewer_sdk::{Notification, UiEvent};
+use pw_proto::vp::WindowId;
+use pw_viewer_sdk::{Notification, UiEvent, status::Alert};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
@@ -23,6 +29,46 @@ const DISMISSED: u32 = 2;
 pub(crate) enum Command {
     Show(Notification),
     Withdraw(u64),
+    /// A window's status alert; `activate` focuses it (given the service's token).
+    Alert {
+        window: WindowId,
+        app_id: String,
+        alert: Alert,
+        activate: Activate,
+    },
+    /// Take the window's alert down (it went, or needs nothing of the user now).
+    AlertGone(WindowId),
+}
+
+/// Focuses an alert's window, with the notification service's activation token if any.
+pub(crate) type Activate = Box<dyn Fn(Option<String>) + Send>;
+
+/// Windows' alerts on the service, oldest first.
+#[derive(Default)]
+struct Alerts {
+    /// Bound: TRACKED (the oldest is forgotten: its click does nothing).
+    shown: Vec<(WindowId, u32, Activate)>,
+}
+
+impl Alerts {
+    fn service(&self, window: WindowId) -> Option<u32> {
+        self.shown.iter().find(|a| a.0 == window).map(|a| a.1)
+    }
+    fn insert(&mut self, window: WindowId, service: u32, activate: Activate) {
+        self.shown.retain(|a| a.0 != window);
+        if self.shown.len() >= TRACKED {
+            drop(self.shown.remove(0));
+        }
+        self.shown.push((window, service, activate));
+    }
+    fn take_service(&mut self, service: u32) -> Option<Activate> {
+        let i = self.shown.iter().position(|a| a.1 == service)?;
+        Some(self.shown.remove(i).2)
+    }
+    fn take_window(&mut self, window: WindowId) -> Option<u32> {
+        let i = self.shown.iter().position(|a| a.0 == window)?;
+        Some(self.shown.remove(i).1)
+    }
 }
 
 /// The handle the presenter posts to. Cheap to clone.
@@ -82,7 +128,11 @@ async fn run(mut commands: UnboundedReceiver<Command>, ui: UnboundedSender<UiEve
     let service = zbus::Proxy::new(&conn, SERVICE, PATH, SERVICE).await?;
     let mut invoked = service.receive_signal("ActionInvoked").await?;
     let mut closed = service.receive_signal("NotificationClosed").await?;
+    // Spec 1.2: a token for focusing the window comes just before ActionInvoked.
+    let mut tokens = service.receive_signal("ActivationToken").await?;
+    let mut token: Option<(u32, String)> = None;
     let mut ids = Ids::default();
+    let mut alerts = Alerts::default();
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -102,12 +152,31 @@ async fn run(mut commands: UnboundedReceiver<Command>, ui: UnboundedSender<UiEve
                         let _: zbus::Result<()> = service.call("CloseNotification", &(id,)).await;
                     }
                 }
+                Some(Command::Alert { window, app_id, alert, activate }) => {
+                    let replaces = alerts.service(window).unwrap_or(0);
+                    let hints = std::collections::HashMap::from([("urgency", zbus::zvariant::Value::U8(alert.urgency.min(2) as u8))]);
+                    let args = (app_id.as_str(), replaces, "", alert.summary.as_str(), alert.body.as_str(), vec!["default", "Show"], hints, -1i32);
+                    match service.call::<_, _, u32>("Notify", &args).await {
+                        Ok(id) => alerts.insert(window, id, activate),
+                        Err(e) => tracing::warn!(error = %e, "the desktop didn't show an alert"),
+                    }
+                }
+                Some(Command::AlertGone(window)) => {
+                    if let Some(id) = alerts.take_window(window) {
+                        let _: zbus::Result<()> = service.call("CloseNotification", &(id,)).await;
+                    }
+                }
             },
+            Some(signal) = tokens.next() => {
+                token = signal.body().deserialize::<(u32, String)>().ok();
+            }
             Some(signal) = invoked.next() => {
-                if let Ok((id, _action)) = signal.body().deserialize::<(u32, String)>()
-                    && let Some(notification) = ids.take_service(id)
-                {
-                    let _ = ui.send(UiEvent::NotificationAnswered { notification, activated: true });
+                if let Ok((id, _action)) = signal.body().deserialize::<(u32, String)>() {
+                    if let Some(notification) = ids.take_service(id) {
+                        let _ = ui.send(UiEvent::NotificationAnswered { notification, activated: true });
+                    } else if let Some(activate) = alerts.take_service(id) {
+                        activate(token.take().filter(|t| t.0 == id).map(|t| t.1));
+                    }
                 }
             }
             Some(signal) = closed.next() => {
@@ -116,15 +185,18 @@ async fn run(mut commands: UnboundedReceiver<Command>, ui: UnboundedSender<UiEve
                         // Expired: the host keeps it; it's no longer the desktop's.
                         EXPIRED => {
                             ids.take_service(id);
+                            alerts.take_service(id);
                         }
                         DISMISSED => {
                             if let Some(notification) = ids.take_service(id) {
                                 let _ = ui.send(UiEvent::NotificationAnswered { notification, activated: false });
                             }
+                            alerts.take_service(id);
                         }
                         // Closed by us (withdrawn), or undefined: nothing to say.
                         _ => {
                             ids.take_service(id);
+                            alerts.take_service(id);
                         }
                     }
                 }

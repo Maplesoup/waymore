@@ -36,6 +36,16 @@ typedef enum PwViewerEventKind {
   // send what it hears with `pw_viewer_microphone`, and show that it's in
   // use while it's on.
   PwViewerEventMicrophone = 9,
+  // What the window's work is doing changed (draft 24): `state` (0
+  // nothing to show, 1 idle, 2 working, 3 waiting on the user, 4 done, 5
+  // failed), `progress` (0 to 100, or -1 when not known), the message in
+  // `title`. Show it where the platform shows such things.
+  PwViewerEventStatus = 10,
+  // Tell the user `title` ("foot is waiting for you: ..."): as a
+  // notification of `urgency` (0 low, 1 normal, 2 critical) while another
+  // window has the keys, through the screen reader while this one has.
+  // Comes after the PwViewerEventStatus that caused it.
+  PwViewerEventAlert = 11,
 } PwViewerEventKind;
 
 // A viewer attached to a host (opaque).
@@ -60,6 +70,10 @@ typedef struct PwViewerEvent {
   uint32_t hotspot_y;
   // The microphone wanted.
   bool on;
+  // A status's state and progress (-1: not known), an alert's urgency.
+  uint32_t state;
+  int32_t progress;
+  uint32_t urgency;
 } PwViewerEvent;
 
 #ifdef __cplusplus

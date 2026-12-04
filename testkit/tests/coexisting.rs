@@ -67,8 +67,12 @@ fn gtk4_python() -> bool {
 }
 
 /// A private directory, short enough for Unix socket paths beneath it.
+/// A directory of the test's own: tests run in parallel in one process, so
+/// each call gets a number too (two tests with one name can't share one).
 fn private_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("{name}{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{name}{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -1177,6 +1181,78 @@ impl FakeNotifications {
 
     #[zbus(signal)]
     async fn action_invoked(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
+}
+
+/// Window status (draft 24): a native app's window waiting on the user,
+/// while another program has the desktop's keys, comes up as the viewer's
+/// own notification, replaced as it changes and taken down once the work
+/// needs nothing of the user.
+#[test]
+fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
+    use pw_libap::{WindowStatus, WorkState};
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or the viewer isn't built: skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwst");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let Some(bus) = bus_for(&dir) else {
+        return println!("coexisting: no dbus-daemon for a bus of the test's own: skipped");
+    };
+    let mut running = Vec::new();
+    let fake = FakeNotifications::default();
+    let service = runtime
+        .block_on(async {
+            zbus::connection::Builder::address(bus.as_str())?
+                .name("org.freedesktop.Notifications")?
+                .serve_at("/org/freedesktop/Notifications", fake.clone())?
+                .build()
+                .await
+        })
+        .expect("the stand-in notification service");
+    let (desktop, _) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "entry", &[], |_| {});
+    running.extend(desktop);
+    let outcome = (|| {
+        let mut conn = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Agent").map_err(|e| e.to_string())?;
+        let window = conn.create_window("Agent", 64, 48).map_err(|e| e.to_string())?;
+        conn.commit(window, 64, 48, 1.0, &vec![0x40; 64 * 48 * 4], &[], 0).map_err(|e| e.to_string())?;
+        let status = |state: WorkState, progress, message: &str| WindowStatus { state: state as i32, progress, message: message.into() };
+        // Working is shown (in the title), never told.
+        conn.set_window_status(window, &status(WorkState::Working, Some(30), "Reading files")).map_err(|e| e.to_string())?;
+        conn.set_window_status(window, &status(WorkState::Blocked, None, "Allow running the tests?")).map_err(|e| e.to_string())?;
+        let wait = |conn: &mut pw_libap::Connection, what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                if started.elapsed() > GIVE_UP {
+                    return Err(format!("{what}: shown {:?}, closed {:?}", fake.shown.lock().unwrap(), fake.closed.lock().unwrap()));
+                }
+                let _ = conn.wait_event(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        wait(&mut conn, "the wait wasn't told", &|| !fake.shown.lock().unwrap().is_empty())?;
+        let (id, app, summary, body) = fake.shown.lock().unwrap()[0].clone();
+        if (app.as_str(), summary.as_str(), body.as_str()) != ("org.waymore.Agent", "Agent is waiting for you", "Allow running the tests?")
+        {
+            return Err(format!("told as {app:?}: {summary:?} / {body:?}"));
+        }
+        // Answered (on another device, say): back to work, the alert comes down.
+        conn.set_window_status(window, &status(WorkState::Working, None, "Running tests")).map_err(|e| e.to_string())?;
+        wait(&mut conn, "the alert stayed up", &|| fake.closed.lock().unwrap().contains(&id))?;
+        // Done: told again, once.
+        conn.set_window_status(window, &status(WorkState::Done, None, "42 tests passed")).map_err(|e| e.to_string())?;
+        wait(&mut conn, "the finish wasn't told", &|| fake.shown.lock().unwrap().len() >= 2)?;
+        let (_, _, summary, body) = fake.shown.lock().unwrap()[1].clone();
+        if (summary.as_str(), body.as_str()) != ("Agent is done", "42 tests passed") {
+            return Err(format!("the finish told as {summary:?} / {body:?}"));
+        }
+        Ok(())
+    })();
+    drop(service);
+    drop(running);
+    finish(outcome, &dir, &["viewer.log"]);
 }
 
 #[test]

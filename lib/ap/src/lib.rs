@@ -70,6 +70,7 @@ pub use pw_proto::{
         ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
     },
     common::{Cursor, CursorImage, CursorKind, CursorShape},
+    common::{WindowStatus, WorkState},
 };
 
 /// How long [`Connection::connect`] waits for the host's Welcome.
@@ -503,6 +504,16 @@ impl Connection {
     /// [`Capability::Notify`]. The summary is at most 256 bytes, the body 4096.
     pub fn notify(&mut self, id: u32, summary: &str, body: &str, urgency: u32) -> Result<(), Error> {
         self.send(&AppMessage::Notify { id, summary: summary.into(), body: body.into(), urgency })
+    }
+
+    /// Says what the window's work is doing (draft 24): working, waiting on
+    /// the user, done or failed, with progress (0 to 100) and a short
+    /// message (at most 256 bytes); `WindowStatus::default()` clears it.
+    /// Viewers show it on the device and tell the user when it starts
+    /// waiting on them, finishes or fails while they're elsewhere. The same
+    /// status again costs nothing past the socket.
+    pub fn set_window_status(&mut self, window: Window, status: &WindowStatus) -> Result<(), Error> {
+        self.send(&AppMessage::SetWindowStatus { window, status: status.clone() })
     }
 
     /// Takes your notification `id` down.

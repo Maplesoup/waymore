@@ -444,6 +444,7 @@ message HostMessage {
     MicrophoneWanted microphone_wanted = 30;
     Notification notification = 31;
     NotificationWithdrawn notification_withdrawn = 32;
+    WindowStatusChanged window_status = 33;
   }
 }
 
@@ -712,11 +713,6 @@ message WindowPositioner {
   common.v0.Positioner positioner = 2;
 }
 
-// Whether this viewer should capture its microphone (draft 17): only the
-// driving viewer is asked, while an app has a microphone stream open. `apps`
-// names them (app ids), for the indicator a viewer must show while it
-// captures (decision 8). Asked again with `on` false when that ends or the
-// user drives another viewer.
 // Show this notification on the device (draft 23), for the app named: only
 // the driving viewer is sent them. The same id again replaces it. Answer
 // with NotificationAnswered when the user clicks or dismisses it.
@@ -734,6 +730,21 @@ message NotificationWithdrawn {
   uint64 notification = 1;
 }
 
+// What a window's work is doing changed (draft 24): show it where the
+// device shows such things. Sent after WindowAdded when it isn't the
+// default. Each viewer decides how to tell the user of a change (the
+// reference viewer: a notification while another window has the keys, the
+// screen reader while this one has them).
+message WindowStatusChanged {
+  uint64 window = 1;
+  common.v0.WindowStatus status = 2;
+}
+
+// Whether this viewer should capture its microphone (draft 17): only the
+// driving viewer is asked, while an app has a microphone stream open. `apps`
+// names them (app ids), for the indicator a viewer must show while it
+// captures (decision 8). Asked again with `on` false when that ends or the
+// user drives another viewer.
 message MicrophoneWanted {
   bool on = 1;
   repeated string apps = 2;

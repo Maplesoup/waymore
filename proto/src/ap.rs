@@ -88,6 +88,11 @@ pub enum AppMessage {
     CloseNotification {
         id: u32,
     },
+    /// What the window's work is doing (draft 24); the default clears it.
+    SetWindowStatus {
+        window: u32,
+        status: common::WindowStatus,
+    },
     /// Watch every window's tree, or stop (draft 22; assistive technology).
     A11yWatch {
         on: bool,
@@ -600,6 +605,11 @@ impl Message for AppMessage {
                 AppMessage::Notify { id: n.id, summary: n.summary, body: n.body, urgency: n.urgency }
             }
             Msg::CloseNotification(c) => AppMessage::CloseNotification { id: c.id },
+            Msg::SetWindowStatus(s) => {
+                let status = s.status.unwrap_or_default();
+                records::window_status(&status)?;
+                AppMessage::SetWindowStatus { window: s.window, status }
+            }
             Msg::A11yActOn(a) => AppMessage::A11yActOn { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
             Msg::CaptureClose(c) => AppMessage::CaptureClose { stream: c.stream },
@@ -766,6 +776,9 @@ impl AppMessage {
                 Msg::Notify(w::Notify { id: *id, summary: summary.clone(), body: body.clone(), urgency: *urgency })
             }
             AppMessage::CloseNotification { id } => Msg::CloseNotification(w::CloseNotification { id: *id }),
+            AppMessage::SetWindowStatus { window, status } => {
+                Msg::SetWindowStatus(w::SetWindowStatus { window: *window, status: Some(status.clone()) })
+            }
             AppMessage::A11yActOn { window, action } => Msg::A11yActOn(w::A11yActOn { window: *window, action: Some(action.to_wire()) }),
             AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
             AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
@@ -1179,6 +1192,14 @@ mod tests {
             AppMessage::A11yWatch { on: true },
             AppMessage::Notify { id: 1, summary: "Build done".into(), body: "42 tests passed".into(), urgency: 1 },
             AppMessage::CloseNotification { id: 1 },
+            AppMessage::SetWindowStatus {
+                window: 1,
+                status: common::WindowStatus {
+                    state: common::WorkState::Blocked as i32,
+                    progress: Some(40),
+                    message: "Allow running the tests?".into(),
+                },
+            },
             AppMessage::A11yActOn { window: 9, action: A11yAction::Click { node: 3 } },
             AppMessage::HostControl(crate::vp::ControlRequest {
                 id: 3,

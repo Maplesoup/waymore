@@ -265,6 +265,40 @@ pub unsafe extern "C" fn pw_ap_set_title(conn: *mut PwApConnection, window: u32,
     }
 }
 
+/// Says what a window's work is doing (draft 24): `state` 0 nothing to
+/// show (clears it), 1 idle, 2 working, 3 waiting on the user, 4 done, 5
+/// failed; `progress` 0 to 100, or negative when not known; `message` a
+/// short line (at most 256 bytes; NULL for none). A terminal passes its
+/// programs' OSC 7501 or OSC 9;4 status on through this.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `message` NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_set_window_status(
+    conn: *mut PwApConnection,
+    window: u32,
+    state: u32,
+    progress: c_int,
+    message: *const c_char,
+) -> c_int {
+    let Ok(state) = crate::WorkState::try_from(state as i32) else { return fail("state isn't 0 to 5") };
+    let progress = match progress {
+        p if p < 0 => None,
+        p if p <= 100 => Some(p as u32),
+        _ => return fail("progress is past 100"),
+    };
+    // SAFETY: as documented.
+    let message = if message.is_null() { Some("") } else { unsafe { text(message) } };
+    match (unsafe { connection(conn) }, message) {
+        (Ok(c), Some(message)) => {
+            let status = crate::WindowStatus { state: state as i32, progress, message: message.into() };
+            c.set_window_status(window, &status).map_or_else(fail, |()| 0)
+        }
+        (Err(e), _) => e,
+        (_, None) => fail("message isn't a UTF-8 string"),
+    }
+}
+
 /// Sets a window's own app id, for viewers' window rules (empty: the
 /// connection's).
 ///

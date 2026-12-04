@@ -36,8 +36,16 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let fonts = echo::Fonts::default();
-    start(DesktopPresenter { sink: Sink::Winit(proxy.clone()), fonts: fonts.clone(), microphone: Default::default(), notifier: None });
+    let focus = crate::Focus::default();
+    start(DesktopPresenter {
+        sink: Sink::Winit(proxy.clone()),
+        fonts: fonts.clone(),
+        microphone: Default::default(),
+        notifier: None,
+        focus: focus.clone(),
+    });
     let mut app = App {
+        focus,
         fonts,
         ui,
         proxy,
@@ -84,6 +92,8 @@ struct App {
     context: Option<softbuffer::Context<Rc<Window>>>,
     windows: HashMap<NativeId, Native>,
     by_remote: BTreeMap<WindowId, NativeId>,
+    /// The window with the keys, for the presenter.
+    focus: crate::Focus,
     /// Open menus (popups with a grab), oldest first.
     menus: Vec<WindowId>,
     modifiers: ModifiersState,
@@ -403,6 +413,17 @@ impl ApplicationHandler<Command> for App {
                     native.accesskit.update_if_active(|| a11y::announcement(tree, announcer));
                 }
             }
+            Command::Attention(id) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
+                    native.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                }
+            }
+            // winit takes a token only as a window is made: focus as it can.
+            Command::Activate(id, _token) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
+                    native.window.focus_window();
+                }
+            }
             Command::AccessKit(event) => {
                 let request = match event.window_event {
                     accesskit_winit::WindowEvent::InitialTreeRequested => A11yRequest::InitialTree,
@@ -446,8 +467,16 @@ impl ApplicationHandler<Command> for App {
                     self.send(UiEvent::Resize { window: remote, width: w, height: h });
                 }
             }
+            WindowEvent::Focused(true) => self.focus.set(Some(remote)),
             // Focus went to another program: its menus close.
-            WindowEvent::Focused(false) if !popup => self.dismiss_menus(0, remote),
+            WindowEvent::Focused(false) => {
+                if self.focus.get() == Some(remote) {
+                    self.focus.set(None);
+                }
+                if !popup {
+                    self.dismiss_menus(0, remote);
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.key(remote, event),
             WindowEvent::CursorMoved { position, .. } => {

@@ -2159,3 +2159,55 @@ mod notify {
         assert!(withdrawn(&s.handle(Event::AppGone(NOTIFIER))).is_empty());
     }
 }
+
+mod status {
+    use super::*;
+    use pw_proto::common::{WindowStatus, WorkState};
+
+    fn status(state: WorkState, progress: Option<u32>, message: &str) -> WindowStatus {
+        WindowStatus { state: state as i32, progress, message: message.into() }
+    }
+
+    fn set(s: &mut Session<Uncompressed>, window: u32, status: &WindowStatus) -> Vec<Effect> {
+        s.handle(Event::FromApp(APP, AppMessage::SetWindowStatus { window, status: status.clone() }))
+    }
+
+    fn sent(out: &[Effect]) -> Vec<(ViewerId, u64, WindowStatus)> {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToViewer(v, V::WindowStatus { window, status }) => Some((*v, *window, status.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_windows_status_reaches_viewers_once_per_change_and_late_ones_get_the_latest() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        let working = status(WorkState::Working, Some(10), "Reading files");
+        assert_eq!(sent(&set(&mut s, 1, &working)), [(VIEWER, 1, working.clone())]);
+        assert!(sent(&set(&mut s, 1, &working)).is_empty(), "the same again goes nowhere");
+        let blocked = status(WorkState::Blocked, None, "Allow running the tests?");
+        assert_eq!(sent(&set(&mut s, 1, &blocked)), [(VIEWER, 1, blocked.clone())]);
+        // A viewer attaching later is told the window's latest, after the window.
+        let out = attach(&mut s, ViewerId(2));
+        let added = out.iter().position(|e| matches!(e, Effect::ToViewer(ViewerId(2), V::WindowAdded(_)))).expect("the window");
+        let told = out.iter().position(|e| matches!(e, Effect::ToViewer(ViewerId(2), V::WindowStatus { .. }))).expect("its status");
+        assert!(added < told);
+        assert_eq!(sent(&out), [(ViewerId(2), 1, blocked)]);
+        // Cleared: told so, and later viewers hear nothing of it.
+        assert_eq!(sent(&set(&mut s, 1, &WindowStatus::default())).len(), 2);
+        assert!(sent(&attach(&mut s, ViewerId(3))).is_empty());
+    }
+
+    #[test]
+    fn only_the_apps_own_windows_take_a_status() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        let out = set(&mut s, 9, &status(WorkState::Done, None, ""));
+        assert!(matches!(&out[..], [Effect::CloseApp(APP, _), ..]), "an unknown window is a protocol error: {out:?}");
+    }
+}

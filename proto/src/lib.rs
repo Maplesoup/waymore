@@ -47,8 +47,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// host's prompt, its pictures to the app); draft 21 the control channel for
 /// apps (each command behind its capability); draft 22 assistive technology
 /// as an app (watching every window's tree, acting on its nodes); draft 23
-/// notifications (on the driving viewer's device, behind the capability).
-pub const VERSION: u32 = 23;
+/// notifications (on the driving viewer's device, behind the capability);
+/// draft 24 window status (what a window's work is doing: working, waiting
+/// on the user, done, failed, with progress and a message).
+pub const VERSION: u32 = 24;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

@@ -619,6 +619,7 @@ impl Presenter for DesktopMode {
 
     fn window_removed(&mut self, id: WindowId) {
         self.inner.sink.send(Command::GraftGone(CANVAS, id));
+        self.inner.alert_gone(id);
         {
             let mut c = self.canvas.lock().unwrap();
             c.windows.remove(&id);
@@ -693,6 +694,13 @@ impl Presenter for DesktopMode {
 
     fn notification_withdrawn(&mut self, id: u64) {
         self.inner.notification_withdrawn(id);
+    }
+
+    /// Said on the canvas while the window has the canvas's keys and the
+    /// canvas the device's; otherwise a notification, and the canvas marked.
+    fn status_changed(&mut self, w: &RemoteWindow, previous: pw_proto::common::WorkState) {
+        let focused = self.inner.focus.get() == Some(CANVAS) && self.canvas.lock().unwrap().focus == Some(w.id);
+        self.inner.tell(CANVAS, w, previous, focused);
     }
 
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {

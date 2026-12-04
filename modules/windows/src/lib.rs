@@ -70,6 +70,8 @@ pub struct Window {
     pub scroll_areas: Vec<ScrollArea>,
     pub constraint: (ConstraintKind, Option<Rect>),
     pub inhibit_shortcuts: bool,
+    /// What its work is doing (draft 24): working, waiting on the user, done.
+    pub status: pw_proto::common::WindowStatus,
 }
 
 /// Why an app's request was refused (a protocol error by the app).
@@ -214,6 +216,7 @@ impl Windows {
                 scroll_areas: Vec::new(),
                 constraint: (ConstraintKind::None, None),
                 inhibit_shortcuts: false,
+                status: Default::default(),
             },
         );
         Ok(id)

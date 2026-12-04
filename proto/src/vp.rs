@@ -252,6 +252,11 @@ pub enum HostMessage {
     NotificationWithdrawn {
         notification: u64,
     },
+    /// What a window's work is doing changed (draft 24).
+    WindowStatus {
+        window: u64,
+        status: common::WindowStatus,
+    },
 }
 
 /// 10 ms of a viewer's microphone: Opus, 48 kHz mono (draft 17).
@@ -894,6 +899,11 @@ impl Message for HostMessage {
                 }
             }
             Msg::NotificationWithdrawn(w) => HostMessage::NotificationWithdrawn { notification: w.notification },
+            Msg::WindowStatus(s) => {
+                let status = s.status.unwrap_or_default();
+                records::window_status(&status)?;
+                HostMessage::WindowStatus { window: s.window, status }
+            }
             Msg::MicrophoneWanted(m) => {
                 if m.apps.len() > MAX_MICROPHONE_APPS {
                     return Err(DecodeError::Invalid("too many apps using the microphone"));
@@ -1017,6 +1027,9 @@ impl HostMessage {
             }),
             HostMessage::NotificationWithdrawn { notification } => {
                 Msg::NotificationWithdrawn(w::NotificationWithdrawn { notification: *notification })
+            }
+            HostMessage::WindowStatus { window, status } => {
+                Msg::WindowStatus(w::WindowStatusChanged { window: *window, status: Some(status.clone()) })
             }
         };
         w::HostMessage { msg: Some(msg) }
@@ -1371,6 +1384,16 @@ mod tests {
             urgency: 1,
         });
         round_trip(HostMessage::NotificationWithdrawn { notification: 3 });
+        let working = common::WindowStatus { state: common::WorkState::Working as i32, progress: None, message: "Reading files".into() };
+        round_trip(HostMessage::WindowStatus { window: 2, status: working.clone() });
+        for bad in [
+            common::WindowStatus { state: 99, ..working.clone() },
+            common::WindowStatus { progress: Some(101), ..working.clone() },
+            common::WindowStatus { message: "x".repeat(records::MAX_NAME + 1), ..working.clone() },
+        ] {
+            let m = HostMessage::WindowStatus { window: 2, status: bad };
+            assert!(HostMessage::decode(Bytes::from(m.encode())).is_err(), "refused: {m:?}");
+        }
         round_trip(ViewerMessage::NotificationAnswered { notification: 3, activated: true });
         let crowd = HostMessage::MicrophoneWanted { on: true, apps: vec!["a".into(); MAX_MICROPHONE_APPS + 1] };
         assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps named are bounded");

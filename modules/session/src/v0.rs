@@ -165,6 +165,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             if w.inhibit_shortcuts {
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::ShortcutsInhibited { window: w.id, inhibit: true }));
             }
+            if w.status != Default::default() {
+                out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window: w.id, status: w.status.clone() }));
+            }
         }
         for (&window, cursor) in &self.cursors {
             out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowCursor { window, cursor: cursor.clone() }));
@@ -348,6 +351,20 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::InhibitShortcuts { window, inhibit } => {
                 let id = self.windows.update(app, window, |w| w.inhibit_shortcuts = inhibit).map_err(|e| e.to_string())?;
                 self.to_greeted_viewers(out, |_| vp::HostMessage::ShortcutsInhibited { window: id, inhibit });
+            }
+            // The same status again (an app reporting on a timer) goes nowhere.
+            ap::AppMessage::SetWindowStatus { window, status } => {
+                let mut changed = false;
+                let id = self
+                    .windows
+                    .update(app, window, |w| {
+                        changed = w.status != status;
+                        w.status = status.clone();
+                    })
+                    .map_err(|e| e.to_string())?;
+                if changed {
+                    self.to_greeted_viewers(out, |_| vp::HostMessage::WindowStatus { window: id, status: status.clone() });
+                }
             }
             ap::AppMessage::ClipboardOffer { selection, types, sensitive } => {
                 let (apps, device, mut clip) = (self.greeted_apps(), self.driver(), Vec::new());

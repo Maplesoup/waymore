@@ -25,6 +25,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub mod desktop;
 pub mod place;
 pub mod predict;
+pub mod status;
 
 pub use pw_a11y::{Tree as A11yTree, TreeError};
 use pw_frame::{
@@ -111,6 +112,9 @@ pub struct RemoteWindow {
     pub scroll_areas: Vec<ScrollArea>,
     pub constraint: (ConstraintKind, Option<Rect>),
     pub inhibit_shortcuts: bool,
+    /// What its work is doing (draft 24); [`status`] has the words for it
+    /// and the rule for telling the user.
+    pub status: pw_proto::common::WindowStatus,
     /// Made by the host itself (a permission prompt, the lock screen):
     /// present it distinctly, "System: ...", so apps can't pass for one.
     pub system: bool,
@@ -162,6 +166,7 @@ impl RemoteWindow {
             scroll_areas: Vec::new(),
             constraint: (ConstraintKind::None, None),
             inhibit_shortcuts: false,
+            status: Default::default(),
             system: a.system,
             a11y_seq: 0,
             focus_ahead: None,
@@ -294,6 +299,12 @@ pub enum Effect {
     Notification(Notification),
     /// Take a notification down (its app closed it, or another device drives).
     NotificationWithdrawn(u64),
+    /// What a window's work is doing changed (draft 24; read it from
+    /// [`RemoteWindow::status`]), and what it was before.
+    WindowStatus {
+        window: WindowId,
+        previous: pw_proto::common::WorkState,
+    },
     /// A window's menu bar, text field, scroll areas, constraint or shortcut
     /// inhibit changed (read them from [`RemoteWindow`]).
     WindowChanged(WindowId),
@@ -516,6 +527,11 @@ pub trait Presenter {
     fn notification(&mut self, _notification: &Notification) {}
     /// Take a notification down.
     fn notification_withdrawn(&mut self, _id: u64) {}
+    /// What the window's work is doing changed ([`RemoteWindow::status`];
+    /// `previous`, its state before): show it ([`status::mark`]), and tell
+    /// the user what [`status::alert`] says to, by notification while
+    /// another window has the keys, by the screen reader while this one has.
+    fn status_changed(&mut self, _window: &RemoteWindow, _previous: pw_proto::common::WorkState) {}
     /// The session's selection changed: make it the device's (the types are
     /// read when something on the device pastes, through
     /// [`UiEvent::ClipboardRead`]).
@@ -1005,6 +1021,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 out.push(Effect::Notification(Notification { id: notification, app_id, summary, body, urgency }));
             }
             HostMessage::NotificationWithdrawn { notification } => out.push(Effect::NotificationWithdrawn(notification)),
+            HostMessage::WindowStatus { window, status } => {
+                if let Some(w) = self.windows.get_mut(&window) {
+                    let previous = status::state(&w.status);
+                    w.status = status;
+                    out.push(Effect::WindowStatus { window, previous });
+                }
+            }
             HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, out),
             HostMessage::TextField { window, field, input_seq } => {
                 if let Some(w) = self.windows.get_mut(&window) {
@@ -1585,6 +1608,21 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         v
+    }
+
+    #[test]
+    fn a_windows_status_is_kept_and_its_change_says_what_it_was() {
+        use pw_proto::common::{WindowStatus, WorkState};
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 10, height: 10, ..Default::default() })).unwrap();
+        let blocked = WindowStatus { state: WorkState::Blocked as i32, progress: None, message: "Allow?".into() };
+        let out = v.handle(HostMessage::WindowStatus { window: 7, status: blocked.clone() }).unwrap();
+        assert_eq!(out, [Effect::WindowStatus { window: 7, previous: WorkState::None }]);
+        assert_eq!(v.window(7).unwrap().status, blocked);
+        let done = WindowStatus { state: WorkState::Done as i32, ..Default::default() };
+        let out = v.handle(HostMessage::WindowStatus { window: 7, status: done }).unwrap();
+        assert_eq!(out, [Effect::WindowStatus { window: 7, previous: WorkState::Blocked }]);
+        assert!(v.handle(HostMessage::WindowStatus { window: 9, status: blocked }).unwrap().is_empty(), "an unknown window's is dropped");
     }
 
     /// A window with a field (2) of two text runs, one in view (3) and one

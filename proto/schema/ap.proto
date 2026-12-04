@@ -13,7 +13,8 @@
 //   microphone streams open: 4 per app; global shortcuts: 32 per app;
 //   capture streams open: 4 per app; windows offered in a CapturePick: 64;
 //   notifications shown at once: 32 per app (another drops the app's oldest);
-//   a notification's summary: 256 bytes, its body: 4096;
+//   a notification's summary: 256 bytes, its body: 4096; a window
+//   status's message: 256 bytes;
 // - buffer sizes: 1 to 16384 pixels a side; cursor pictures: 1 to 256;
 // - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
 //   64 MiB for all of an app's trees together (a session may also hold
@@ -74,6 +75,7 @@ message AppMessage {
     A11yActOn a11y_act_on = 40;
     Notify notify = 41;
     CloseNotification close_notification = 42;
+    SetWindowStatus set_window_status = 43;
   }
 }
 
@@ -329,6 +331,18 @@ message Notify {
 
 message CloseNotification {
   uint32 id = 1;
+}
+
+// --- Window status (draft 24) ---
+
+// What the window's work is doing (common.v0.WindowStatus), replacing what
+// it said before; the default status clears it. Viewers show it on the
+// device and tell the user when it starts waiting on them, finishes or
+// fails while they're looking elsewhere (a notification), or say it (the
+// screen reader) while they're in it.
+message SetWindowStatus {
+  uint32 window = 1;
+  common.v0.WindowStatus status = 2;
 }
 
 // --- The permission prompt (decision 8; draft 18) ---

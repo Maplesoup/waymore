@@ -375,6 +375,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "the control channel for apps: each command behind its capability", run: app_control },
         Case { name: "assistive apps: the grant, every tree, acting on a node", run: assistive_apps },
         Case { name: "notifications: the grant, the driving viewer, a click, closing", run: notifications },
+        Case { name: "window status: to viewers, once per change, the latest for a late one", run: window_status },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -1243,6 +1244,30 @@ fn notifications(h: &mut Harness) -> Verdict {
     check!(
         to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::NotificationWithdrawn { .. })),
         "withdrawn from the viewer: {out:?}"
+    );
+    Ok(())
+}
+
+fn window_status(h: &mut Harness) -> Verdict {
+    use pw_proto::common::{WindowStatus, WorkState};
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let blocked = WindowStatus { state: WorkState::Blocked as i32, progress: Some(60), message: "Allow running the tests?".into() };
+    let set = ap::AppMessage::SetWindowStatus { window: 1, status: blocked.clone() };
+    let out = h.app_msg(app, set.clone());
+    check!(
+        to_viewer(&out, v)
+            .iter()
+            .any(|m| matches!(m, vp::HostMessage::WindowStatus { window, status } if *window == w && *status == blocked)),
+        "the viewer was told: {out:?}"
+    );
+    let out = h.app_msg(app, set);
+    check!(!to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowStatus { .. })), "the same again went nowhere: {out:?}");
+    let (late, out) = h.attach(2);
+    check!(
+        to_viewer(&out, late).iter().any(|m| matches!(m, vp::HostMessage::WindowStatus { status, .. } if *status == blocked)),
+        "a viewer attaching later got the latest: {out:?}"
     );
     Ok(())
 }

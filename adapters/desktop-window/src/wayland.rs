@@ -29,9 +29,10 @@ use pw_proto::{
 };
 use pw_viewer_sdk::UiEvent;
 use smithay_client_toolkit::{
+    activation::{ActivationHandler, ActivationState, RequestData},
     compositor::{CompositorHandler, CompositorState, Surface},
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry, delegate_seat, delegate_shm,
-    delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
+    delegate_activation, delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
+    delegate_shm, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, channel},
@@ -144,7 +145,15 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let relative = globals.bind::<ZwpRelativePointerManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
-    start(DesktopPresenter { sink: Sink::Wayland(tx.clone()), fonts: fonts.clone(), microphone: Default::default(), notifier: None });
+    let activation = ActivationState::bind(&globals, &qh).ok();
+    let focus = crate::Focus::default();
+    start(DesktopPresenter {
+        sink: Sink::Wayland(tx.clone()),
+        fonts: fonts.clone(),
+        microphone: Default::default(),
+        notifier: None,
+        focus: focus.clone(),
+    });
     let mut state = State {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),
@@ -176,6 +185,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         cursor_buffer: None,
         modifiers: Modifiers::default(),
         keyboard_focus: None,
+        focus,
+        activation,
         pointer_focus: None,
         enter_serial: 0,
         input_serial: 0,
@@ -353,6 +364,11 @@ pub struct State {
     cursor_buffer: Option<Buffer>,
     modifiers: Modifiers,
     keyboard_focus: Option<WindowId>,
+    /// `keyboard_focus`, for the presenter.
+    focus: crate::Focus,
+    /// xdg-activation: urgency (a token for no input, which the desktop
+    /// takes as asking for attention) and focus from a notification's token.
+    activation: Option<ActivationState>,
     pointer_focus: Option<WindowId>,
     /// The pointer's enter serial (for its cursor), and the latest input's
     /// (for a menu's grab).
@@ -468,6 +484,24 @@ impl State {
                 if let Some(adapter) = &mut n.accesskit {
                     let (tree, announcer) = (&n.tree, &n.announcer);
                     adapter.update_if_active(|| a11y::announcement(tree, announcer));
+                }
+            }
+            Command::Attention(id) => {
+                if let (Some(activation), Some(n)) = (&self.activation, self.natives.get(&id)) {
+                    let data = RequestData { app_id: None, seat_and_serial: None, surface: Some(n.surface().clone()) };
+                    activation.request_token(&self.qh, data);
+                }
+            }
+            Command::Activate(id, token) => {
+                if let (Some(activation), Some(n)) = (&self.activation, self.natives.get(&id)) {
+                    let surface = n.surface().clone();
+                    match token {
+                        Some(token) => activation.activate::<State>(&surface, token),
+                        // No token from the notification service: the desktop may only mark it.
+                        None => {
+                            activation.request_token(&self.qh, RequestData { app_id: None, seat_and_serial: None, surface: Some(surface) })
+                        }
+                    }
                 }
             }
             Command::Accessibility(id, request) => self.accessibility(id, request),
@@ -655,6 +689,7 @@ impl State {
         if self.natives.remove(&id).is_some() {
             if self.keyboard_focus == Some(id) {
                 self.keyboard_focus = None;
+                self.focus.set(None);
             }
             if self.pointer_focus == Some(id) {
                 self.pointer_focus = None;
@@ -1091,6 +1126,7 @@ impl SeatHandler for State {
 impl KeyboardHandler for State {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
         self.keyboard_focus = self.by_surface(surface);
+        self.focus.set(self.keyboard_focus);
         // The enter's serial lets the viewer set the selection: the session's, if it changed meanwhile.
         self.input_serial = serial;
         if self.keyboard_focus.is_some() {
@@ -1108,6 +1144,7 @@ impl KeyboardHandler for State {
             }
             if self.keyboard_focus == Some(id) {
                 self.keyboard_focus = None;
+                self.focus.set(None);
             }
         }
     }
@@ -1377,6 +1414,18 @@ delegate_xdg_shell!(State);
 delegate_xdg_window!(State);
 delegate_xdg_popup!(State);
 delegate_registry!(State);
+delegate_activation!(State);
+
+impl ActivationHandler for State {
+    type RequestData = RequestData;
+
+    /// A token for no input: activating with it asks for attention.
+    fn new_token(&mut self, token: String, data: &RequestData) {
+        if let (Some(activation), Some(surface)) = (&self.activation, &data.surface) {
+            activation.activate::<State>(surface, token);
+        }
+    }
+}
 
 /// The smallest rectangle (x, y, width, height) holding both.
 fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {

@@ -47,6 +47,19 @@ pub fn cursor(c: &crate::common::Cursor) -> Result<(), DecodeError> {
     }
 }
 
+/// A window status: a known state, progress within 0 to 100, a message
+/// no longer than [`MAX_NAME`].
+pub fn window_status(s: &crate::common::WindowStatus) -> Result<(), DecodeError> {
+    crate::common::WorkState::try_from(s.state).map_err(|_| DecodeError::Invalid("work state"))?;
+    if s.progress.is_some_and(|p| p > 100) {
+        return Err(DecodeError::Invalid("progress past 100"));
+    }
+    if s.message.len() > MAX_NAME {
+        return Err(DecodeError::Invalid("status message"));
+    }
+    Ok(())
+}
+
 /// A name or identifier no longer than [`MAX_NAME`].
 pub fn name(s: String, what: &'static str) -> Result<String, DecodeError> {
     if s.len() > MAX_NAME { Err(DecodeError::Invalid(what)) } else { Ok(s) }

@@ -38,7 +38,7 @@ mod winit_app;
 use std::{collections::HashMap, sync::Arc};
 
 use pw_proto::{
-    common::{A11yUpdate, Positioner, Selection, WindowRole},
+    common::{A11yUpdate, Positioner, Selection, WindowRole, WindowStatus, WorkState},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
@@ -120,6 +120,11 @@ enum Command {
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),
     Announce(WindowId, String, bool),
+    /// Flash or badge the window (the desktop marks it urgent); don't focus it.
+    Attention(WindowId),
+    /// Focus the window: the user clicked its notification (with the
+    /// notification service's activation token, if it gave one).
+    Activate(WindowId, Option<String>),
     /// Desktop mode: a window's tree update, grafted under the canvas
     /// (the canvas's id, the window's).
     GraftA11y(WindowId, WindowId, A11yUpdate),
@@ -170,6 +175,25 @@ pub struct DesktopPresenter {
     microphone: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The desktop's notification service, if given one.
     notifier: Option<notify::Notifier>,
+    /// The window that has the device's keys, kept by the backend.
+    focus: Focus,
+}
+
+/// Which of the session's windows has the device's keys (none: another
+/// program's), written by the backend's event loop and read by the
+/// presenter to decide how to tell the user something.
+#[derive(Clone, Default)]
+pub(crate) struct Focus(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Focus {
+    /// Window ids count from 1; 0 is none.
+    pub(crate) fn set(&self, window: Option<WindowId>) {
+        self.0.store(window.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> Option<WindowId> {
+        Some(self.0.load(std::sync::atomic::Ordering::Relaxed)).filter(|&w| w != 0)
+    }
 }
 
 impl DesktopPresenter {
@@ -208,6 +232,7 @@ impl Presenter for DesktopPresenter {
 
     fn window_removed(&mut self, id: WindowId) {
         self.sink.send(Command::Remove(id));
+        self.alert_gone(id);
     }
 
     fn title_changed(&mut self, w: &RemoteWindow) {
@@ -266,6 +291,16 @@ impl Presenter for DesktopPresenter {
         self.sink.send(Command::Announce(w.id, text.to_string(), assertive));
     }
 
+    fn demand_attention(&mut self, w: &RemoteWindow) {
+        self.sink.send(Command::Attention(w.id));
+    }
+
+    fn status_changed(&mut self, w: &RemoteWindow, previous: WorkState) {
+        self.sink.send(Command::Title(w.id, self.shown_title(w)));
+        let focused = self.focus.get() == Some(w.id);
+        self.tell(w.id, w, previous, focused);
+    }
+
     fn app_id_changed(&mut self, w: &RemoteWindow) {
         // Both backends set a window's app id only as it's made.
         tracing::debug!(window = w.id, app_id = %w.app_id, "app id changed; the native window keeps its first");
@@ -305,24 +340,67 @@ impl DesktopPresenter {
     /// A window's title as shown: a host-made window's marked system, and
     /// every one marked while the microphone is on.
     fn shown_title(&self, w: &RemoteWindow) -> String {
-        marked_title(&w.title, w.system, &self.microphone.lock().unwrap())
+        marked_title(&w.title, w.system, &self.microphone.lock().unwrap(), &w.status)
+    }
+
+    /// Tells the user of a window's status change if the SDK's rule says
+    /// to: said by the screen reader while the window has the keys, else a
+    /// notification (one per window, replaced; a click focuses the window)
+    /// and the window marked urgent. A state that needs nothing of the user
+    /// takes its notification down (answered on another device, say).
+    /// `native`: the native window that shows `w` (desktop mode's canvas).
+    pub(crate) fn alert_gone(&self, window: WindowId) {
+        if let Some(notifier) = &self.notifier {
+            notifier.send(notify::Command::AlertGone(window));
+        }
+    }
+
+    pub(crate) fn tell(&self, native: WindowId, w: &RemoteWindow, previous: WorkState, focused: bool) {
+        let now = &w.status;
+        match pw_viewer_sdk::status::alert(&w.title, previous, now) {
+            Some(alert) if focused => self.sink.send(Command::Announce(native, alert.spoken(), alert.urgency >= 2)),
+            Some(alert) => {
+                self.sink.send(Command::Attention(native));
+                if let Some(notifier) = &self.notifier {
+                    let sink = self.sink.clone();
+                    let activate = Box::new(move |token| sink.send(Command::Activate(native, token)));
+                    notifier.send(notify::Command::Alert { window: w.id, app_id: w.app_id.clone(), alert, activate });
+                }
+            }
+            None => {
+                let quiet = !matches!(pw_viewer_sdk::status::state(now), WorkState::Blocked | WorkState::Done | WorkState::Error);
+                if let Some(notifier) = self.notifier.as_ref().filter(|_| quiet) {
+                    notifier.send(notify::Command::AlertGone(w.id));
+                }
+            }
+        }
     }
 }
 
-/// A title marked as a host-made window's, and while the microphone is on.
-fn marked_title(title: &str, system: bool, microphone: &[String]) -> String {
+/// A title marked as a host-made window's, while the microphone is on, and
+/// with what its work is doing ("[Waiting for you] foot"): in the title bar,
+/// the taskbar, the window list, and to screen readers.
+fn marked_title(title: &str, system: bool, microphone: &[String], status: &WindowStatus) -> String {
     let title = if system { format!("System: {title}") } else { title.to_string() };
+    let title = match pw_viewer_sdk::status::mark(status) {
+        Some(mark) => format!("[{mark}] {title}"),
+        None => title,
+    };
     if microphone.is_empty() { title } else { format!("[Microphone on: {}] {title}", microphone.join(", ")) }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn titles_say_when_the_microphone_is_on_and_which_windows_the_host_made() {
-        assert_eq!(super::marked_title("foot", false, &[]), "foot");
-        assert_eq!(super::marked_title("Allow?", true, &[]), "System: Allow?");
+    fn titles_say_when_the_microphone_is_on_which_windows_the_host_made_and_their_status() {
+        use pw_proto::common::{WindowStatus, WorkState};
+        let none = WindowStatus::default();
+        assert_eq!(super::marked_title("foot", false, &[], &none), "foot");
+        assert_eq!(super::marked_title("Allow?", true, &[], &none), "System: Allow?");
         let apps = ["org.example.Call".to_string(), "pw-record".to_string()];
-        assert_eq!(super::marked_title("foot", false, &apps), "[Microphone on: org.example.Call, pw-record] foot");
+        assert_eq!(super::marked_title("foot", false, &apps, &none), "[Microphone on: org.example.Call, pw-record] foot");
+        let working = WindowStatus { state: WorkState::Working as i32, progress: Some(40), message: "Reading".into() };
+        assert_eq!(super::marked_title("foot", false, &apps, &working), "[Microphone on: org.example.Call, pw-record] [Working 40%] foot");
     }
 }
 

@@ -52,6 +52,8 @@ enum Happened {
     Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>> },
     Announce { window: WindowId, text: String, assertive: bool },
     Microphone { on: bool, apps: Vec<String> },
+    Status { window: WindowId, state: u32, progress: i32, message: String },
+    Alert { window: WindowId, text: String, urgency: u32 },
     Stopped(String),
 }
 
@@ -99,6 +101,16 @@ pub enum PwViewerEventKind {
     /// send what it hears with `pw_viewer_microphone`, and show that it's in
     /// use while it's on.
     PwViewerEventMicrophone = 9,
+    /// What the window's work is doing changed (draft 24): `state` (0
+    /// nothing to show, 1 idle, 2 working, 3 waiting on the user, 4 done, 5
+    /// failed), `progress` (0 to 100, or -1 when not known), the message in
+    /// `title`. Show it where the platform shows such things.
+    PwViewerEventStatus = 10,
+    /// Tell the user `title` ("foot is waiting for you: ..."): as a
+    /// notification of `urgency` (0 low, 1 normal, 2 critical) while another
+    /// window has the keys, through the screen reader while this one has.
+    /// Comes after the PwViewerEventStatus that caused it.
+    PwViewerEventAlert = 11,
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
@@ -122,6 +134,10 @@ pub struct PwViewerEvent {
     pub hotspot_y: u32,
     /// The microphone wanted.
     pub on: bool,
+    /// A status's state and progress (-1: not known), an alert's urgency.
+    pub state: u32,
+    pub progress: i32,
+    pub urgency: u32,
 }
 
 /// Reports what the SDK's shell presents (on the viewer's thread).
@@ -168,6 +184,15 @@ impl Presenter for Reporter {
 
     fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
         let _ = self.0.send(Happened::Cursor(w.id, cursor.clone()));
+    }
+
+    fn status_changed(&mut self, w: &RemoteWindow, previous: pw_proto::common::WorkState) {
+        let s = &w.status;
+        let progress = s.progress.map_or(-1, |p| p as i32);
+        let _ = self.0.send(Happened::Status { window: w.id, state: s.state as u32, progress, message: s.message.clone() });
+        if let Some(alert) = pw_viewer_sdk::status::alert(&w.title, previous, s) {
+            let _ = self.0.send(Happened::Alert { window: w.id, text: alert.spoken(), urgency: alert.urgency });
+        }
     }
 }
 
@@ -366,6 +391,9 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
         hotspot_x: 0,
         hotspot_y: 0,
         on: false,
+        state: 0,
+        progress: -1,
+        urgency: 0,
     };
     use PwViewerEventKind as K;
     let got = match next {
@@ -421,6 +449,14 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                 Happened::Microphone { on, apps } => {
                     (e.kind, e.on) = (K::PwViewerEventMicrophone, on);
                     copy_into(&apps.join(", "), &mut e.title);
+                }
+                Happened::Status { window, state, progress, message } => {
+                    (e.kind, e.window, e.state, e.progress) = (K::PwViewerEventStatus, window, state, progress);
+                    copy_into(&message, &mut e.title);
+                }
+                Happened::Alert { window, text, urgency } => {
+                    (e.kind, e.window, e.urgency) = (K::PwViewerEventAlert, window, urgency);
+                    copy_into(&text, &mut e.title);
                 }
                 Happened::Stopped(why) => {
                     e.kind = K::PwViewerEventStopped;

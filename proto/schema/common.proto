@@ -455,6 +455,32 @@ enum Selection {
   SELECTION_PRIMARY = 1;
 }
 
+// --- Window status (draft 24) ---
+
+// What a window's work is doing, for viewers to show where their device
+// shows such things (a taskbar button's progress, a dock badge, a window
+// list) and to tell the user when it waits on them: a terminal's coding
+// agent, a build, a download, a render. The same states as a terminal's
+// OSC 7501, so a terminal passes its programs' status straight on.
+message WindowStatus {
+  WorkState state = 1;
+  // How far along, 0 to 100; absent: not known.
+  optional uint32 progress = 2;
+  // A short line: what it's doing, or what it's waiting for (256 bytes).
+  string message = 3;
+}
+
+enum WorkState {
+  // Nothing to show (the default; also what clears it).
+  WORK_STATE_NONE = 0;
+  WORK_STATE_IDLE = 1;
+  WORK_STATE_WORKING = 2;
+  // Waiting on the user: a question, a permission, a password.
+  WORK_STATE_BLOCKED = 3;
+  WORK_STATE_DONE = 4;
+  WORK_STATE_ERROR = 5;
+}
+
 // --- Accessibility (decisions 18 and 19; docs/design/accessibility-over-network.md) ---
 //
 // Each window has a tree of nodes in AccessKit's vocabulary. Updates are
