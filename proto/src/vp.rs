@@ -241,6 +241,10 @@ pub enum HostMessage {
         on: bool,
         apps: Vec<String>,
     },
+    /// Apps acting on other apps' windows now (draft 25): show it plainly.
+    AppsInControl {
+        apps: Vec<String>,
+    },
     /// Show a notification for an app (draft 23).
     Notification {
         notification: u64,
@@ -265,6 +269,9 @@ pub struct MicrophonePacket {
     pub seq: u64,
     pub data: Bytes,
 }
+
+/// Apps named in one AppsInControl, at most.
+pub const MAX_IN_CONTROL: usize = 64;
 
 /// Apps named in one MicrophoneWanted, at most.
 pub const MAX_MICROPHONE_APPS: usize = 64;
@@ -911,6 +918,12 @@ impl Message for HostMessage {
                 let apps = m.apps.into_iter().map(|a| records::name(a, "app id")).collect::<Result<_, _>>()?;
                 HostMessage::MicrophoneWanted { on: m.on, apps }
             }
+            Msg::AppsInControl(c) => {
+                if c.apps.len() > MAX_IN_CONTROL {
+                    return Err(DecodeError::Invalid("too many apps in control"));
+                }
+                HostMessage::AppsInControl { apps: c.apps.into_iter().map(|a| records::name(a, "app id")).collect::<Result<_, _>>()? }
+            }
         })
     }
 
@@ -1018,6 +1031,7 @@ impl HostMessage {
                 Msg::WindowPositioner(w::WindowPositioner { window: *window, positioner: Some(*positioner) })
             }
             HostMessage::MicrophoneWanted { on, apps } => Msg::MicrophoneWanted(w::MicrophoneWanted { on: *on, apps: apps.clone() }),
+            HostMessage::AppsInControl { apps } => Msg::AppsInControl(w::AppsInControl { apps: apps.clone() }),
             HostMessage::Notification { notification, app_id, summary, body, urgency } => Msg::Notification(w::Notification {
                 notification: *notification,
                 app_id: app_id.clone(),
@@ -1376,6 +1390,9 @@ mod tests {
         round_trip(ViewerDatagram::Microphone(packet.clone()));
         round_trip(ViewerMessage::Microphone(packet));
         round_trip(HostMessage::MicrophoneWanted { on: true, apps: vec!["org.example.Call".into()] });
+        round_trip(HostMessage::AppsInControl { apps: vec!["org.waymore.claude".into()] });
+        let crowd = HostMessage::AppsInControl { apps: vec!["a".into(); MAX_IN_CONTROL + 1] };
+        assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps in control are bounded");
         round_trip(HostMessage::Notification {
             notification: 3,
             app_id: "org.example.Build".into(),

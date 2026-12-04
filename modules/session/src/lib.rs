@@ -21,6 +21,7 @@
 //! construction. The ports adapters implement are in [`ports`].
 
 mod capture;
+mod in_control;
 mod microphone;
 mod notify;
 pub mod ports;
@@ -380,6 +381,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     statuses: BTreeMap<WindowId, pw_status::Records>,
     /// Bytes of the records in `statuses`.
     status_bytes: usize,
+    /// Bound: vp::MAX_IN_CONTROL (one per app id; past it the oldest goes).
+    /// Apps acting on other apps' windows (draft 25), each with when it last acted.
+    in_control: Vec<(String, u64)>,
     /// Bound: one per window: Limits::windows.
     /// How many updates each window's tree has had (VP's `seq`).
     tree_seq: BTreeMap<WindowId, u64>,
@@ -474,6 +478,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             cursor_bytes: 0,
             statuses: BTreeMap::new(),
             status_bytes: 0,
+            in_control: Vec::new(),
             tree_seq: BTreeMap::new(),
             last_serial: 0,
             streams: BTreeMap::new(),
@@ -531,6 +536,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             cursors: self.cursors,
             cursor_bytes: self.cursor_bytes,
             statuses: self.statuses,
+            in_control: self.in_control,
             status_bytes: self.status_bytes,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
@@ -587,6 +593,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             cursors: self.cursors,
             cursor_bytes: self.cursor_bytes,
             statuses: self.statuses,
+            in_control: self.in_control,
             status_bytes: self.status_bytes,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
@@ -712,6 +719,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         // Whoever drives now, and whichever streams are open: who captures.
         self.microphone_route(out);
         self.notices_route(out);
+        self.in_control_route(out);
         // Requests waiting for a decision: the prompt shows them.
         self.prompt_update(None, out);
         let next = self.next_refresh();
@@ -726,7 +734,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// The earliest refresh band due later than now.
     fn next_refresh(&self) -> Option<u64> {
         let refresh = self.viewers.values().flat_map(|v| v.windows.values()).filter_map(|w| w.encoder.refresh_at());
-        refresh.chain(self.captures.next_due()).filter(|&at| at > self.now).min()
+        refresh
+            .chain(self.captures.next_due())
+            .chain(self.in_control_due())
+            .chain(self.permissions.next_end())
+            .filter(|&at| at > self.now)
+            .min()
     }
 
     fn on_event(&mut self, event: Event, out: &mut Vec<Effect>) {

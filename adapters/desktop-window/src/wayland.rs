@@ -151,6 +151,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         sink: Sink::Wayland(tx.clone()),
         fonts: fonts.clone(),
         microphone: Default::default(),
+        in_control: Default::default(),
         notifier: None,
         focus: focus.clone(),
     });

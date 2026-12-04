@@ -71,6 +71,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         if let Some(w) = self.windows.get(window) {
             out.push(Effect::ToApp(w.app, ap::HostMessage::A11yAction { window: w.local, action }));
+            self.acted(app, out);
         }
     }
 

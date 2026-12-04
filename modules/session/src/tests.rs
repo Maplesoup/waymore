@@ -2051,7 +2051,8 @@ mod watch {
         assert_eq!(trees(&out), [(1, "test".to_string(), 1)]);
         // It presses the button: the window's app hears.
         let out = s.handle(Event::FromApp(READER, AppMessage::A11yActOn { window: 1, action: A11yAction::Click { node: 2 } }));
-        assert_eq!(out, [Effect::ToApp(APP, ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 2 } })]);
+        assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::A11yAction { window: 1, action: A11yAction::Click { node: 2 } }));
+        assert!(out.contains(&Effect::WakeAt(crate::in_control::ACTIVE_FOR)), "acting puts it in control, for a while: {out:?}");
         // The window goes: an empty tree.
         let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
         assert_eq!(trees(&out), [(1, "test".to_string(), 0)]);
@@ -2434,6 +2435,44 @@ mod scoped_grants {
         assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(AGENT, _))), "nor their changes");
         let out = s.handle(Event::FromApp(AGENT, AppMessage::A11yActOn { window: other_window, action: A11yAction::Click { node: 1 } }));
         assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(OTHER, _))), "nor acts on them");
+    }
+
+    #[test]
+    fn viewers_are_told_which_apps_are_in_control_until_they_stop() {
+        let (mut s, test_window, _) = session();
+        granted(&mut s, Capability::InputInjection, GrantScope::default());
+        let in_control = |out: &[Effect]| {
+            out.iter().find_map(|e| if let Effect::ToViewer(VIEWER, V::AppsInControl { apps }) = e { Some(apps.clone()) } else { None })
+        };
+        let out = s.handle_at(click_message(test_window), 10_000_000);
+        assert_eq!(in_control(&out), Some(vec!["agent".to_string()]), "acting puts it in control: {out:?}");
+        assert!(out.contains(&Effect::WakeAt(10_000_000 + crate::in_control::ACTIVE_FOR)), "and the session wakes to end it: {out:?}");
+        assert_eq!(in_control(&s.handle_at(click_message(test_window), 12_000_000)), None, "still in control: nothing new");
+        // A viewer attaching meanwhile is told.
+        let late = attach(&mut s, ViewerId(5));
+        assert!(
+            late.iter().any(|e| matches!(e, Effect::ToViewer(ViewerId(5), V::AppsInControl { apps }) if apps == &["agent".to_string()]))
+        );
+        // Five seconds after its last action: no longer.
+        let out = s.handle_at(Event::Wake, 17_000_000);
+        assert_eq!(in_control(&out), Some(vec![]), "{out:?}");
+        // Listing windows isn't acting.
+        granted(&mut s, Capability::WindowControl, GrantScope::default());
+        let list = vp::control_request::Command::ListWindows(vp::ListWindows {});
+        let out =
+            s.handle_at(Event::FromApp(AGENT, AppMessage::HostControl(vp::ControlRequest { id: 9, command: Some(list) })), 18_000_000);
+        assert_eq!(in_control(&out), None);
+    }
+
+    fn click_message(window: u64) -> Event {
+        let event = Some(InputEvent::PointerButton { button: 0, pressed: true }.to_wire());
+        Event::FromApp(
+            AGENT,
+            AppMessage::HostControl(vp::ControlRequest {
+                id: 7,
+                command: Some(vp::control_request::Command::Input(vp::ScriptedInput { window, event })),
+            }),
+        )
     }
 
     #[test]

@@ -54,6 +54,7 @@ enum Happened {
     Microphone { on: bool, apps: Vec<String> },
     Status { window: WindowId, state: u32, progress: i32, message: String },
     Alert { window: WindowId, text: String, urgency: u32 },
+    InControl(Vec<String>),
     Stopped(String),
 }
 
@@ -111,6 +112,10 @@ pub enum PwViewerEventKind {
     /// window has the keys, through the screen reader while this one has.
     /// Comes after the PwViewerEventStatus that caused it.
     PwViewerEventAlert = 11,
+    /// Apps acting on other apps' windows now (draft 25), named in `title`
+    /// (empty: none any more): show it plainly while there are any.
+    /// Control+Alt+Escape, sent as input, takes control back from them.
+    PwViewerEventInControl = 12,
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
@@ -184,6 +189,10 @@ impl Presenter for Reporter {
 
     fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
         let _ = self.0.send(Happened::Cursor(w.id, cursor.clone()));
+    }
+
+    fn apps_in_control(&mut self, apps: &[String]) {
+        let _ = self.0.send(Happened::InControl(apps.to_vec()));
     }
 
     /// Reported as the window's most pressing record, and an alert when the
@@ -464,6 +473,10 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                 Happened::Status { window, state, progress, message } => {
                     (e.kind, e.window, e.state, e.progress) = (K::PwViewerEventStatus, window, state, progress);
                     copy_into(&message, &mut e.title);
+                }
+                Happened::InControl(apps) => {
+                    e.kind = K::PwViewerEventInControl;
+                    copy_into(&apps.join(", "), &mut e.title);
                 }
                 Happened::Alert { window, text, urgency } => {
                     (e.kind, e.window, e.urgency) = (K::PwViewerEventAlert, window, urgency);

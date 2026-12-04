@@ -1195,6 +1195,12 @@ fn app_control(h: &mut Harness) -> Verdict {
     let event = InputEvent::PointerButton { button: 0, pressed: true }.to_wire();
     let out = ask(h, 3, vp::control_request::Command::Input(vp::ScriptedInput { window: w, event: Some(event.clone()) }));
     check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { .. })), "the input reached the window's app: {out:?}");
+    check!(
+        to_viewer(&out, v)
+            .iter()
+            .any(|m| matches!(m, vp::HostMessage::AppsInControl { apps } if apps.iter().any(|a| a == "org.example.App2"))),
+        "the viewer was told the app is in control: {out:?}"
+    );
     // Draft 25: a grant scoped to another app's windows doesn't reach this one.
     let scoped = vp::ControlRequest {
         id: 2,

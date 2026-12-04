@@ -185,6 +185,11 @@ impl Permissions {
         self.grants().into_iter().filter(|g| g.scope.until.is_none()).collect()
     }
 
+    /// When the soonest grant for a while ends (the session wakes for it).
+    pub fn next_end(&self) -> Option<u64> {
+        self.next_end
+    }
+
     /// Grants whose time is up at `now` go: their app ids and capabilities,
     /// to be told and revoked as a refusal is. Cheap until one is due.
     pub fn expire(&mut self, now: u64) -> Vec<(String, Capability)> {

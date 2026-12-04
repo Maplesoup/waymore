@@ -169,6 +169,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         for (&window, cursor) in &self.cursors {
             out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowCursor { window, cursor: cursor.clone() }));
         }
+        if !self.in_control.is_empty() {
+            self.tell_in_control(Some(viewer), out);
+        }
         for (&window, records) in &self.statuses {
             for record in records.iter() {
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window, record: record.clone() }));
@@ -604,6 +607,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Some(Command::Screenshot(_) | Command::PickColor(_)) => Some(Capability::ScreenCapture),
             _ => None,
         };
+        // Whether it acts on another app's window (rather than listing them).
+        let acts = !matches!(request.command, Some(Command::ListWindows(_)) | None);
         // The window it acts on, if one.
         let target = match &request.command {
             Some(Command::Focus(c) | Command::Close(c) | Command::ForceQuit(c) | Command::Screenshot(c)) => Some(c.window),
@@ -640,6 +645,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             // Apps aren't devices: the commands that care which viewer asked don't reach here.
             Some(_) => self.control(ViewerId(0), request.command, out),
         };
+        if acts && !matches!(result, R::Error(_)) {
+            self.acted(app, out);
+        }
         out.push(Effect::ToApp(app, ap::HostMessage::HostControlReply(vp::ControlReply { id: request.id, result: Some(result) })));
     }
 

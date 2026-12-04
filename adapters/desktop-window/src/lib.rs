@@ -173,6 +173,9 @@ pub struct DesktopPresenter {
     /// The apps hearing this device's microphone (empty: none), marked in
     /// every window's title while it's on. Shared by the clones.
     microphone: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The apps in control (draft 25; empty: none), marked in every window's
+    /// title while any are. Shared by the clones.
+    in_control: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The desktop's notification service, if given one.
     notifier: Option<notify::Notifier>,
     /// The window that has the device's keys, kept by the backend.
@@ -241,6 +244,20 @@ impl Presenter for DesktopPresenter {
 
     fn microphone_in_use(&mut self, apps: &[String]) {
         *self.microphone.lock().unwrap() = apps.to_vec();
+    }
+
+    /// Marked in every window's title (the shell re-titles them), and said
+    /// by the screen reader in the window with the keys when it begins.
+    fn apps_in_control(&mut self, apps: &[String]) {
+        let began = {
+            let mut kept = self.in_control.lock().unwrap();
+            let began = kept.is_empty() && !apps.is_empty();
+            *kept = apps.to_vec();
+            began
+        };
+        if began && let Some(window) = self.focus.get() {
+            self.sink.send(Command::Announce(window, in_control_words(apps), true));
+        }
     }
 
     fn notification(&mut self, n: &pw_viewer_sdk::Notification) {
@@ -340,7 +357,9 @@ impl DesktopPresenter {
     /// A window's title as shown: a host-made window's marked system, and
     /// every one marked while the microphone is on.
     fn shown_title(&self, w: &RemoteWindow) -> String {
-        marked_title(&w.title, w.system, &self.microphone.lock().unwrap(), &w.status)
+        let title = marked_title(&w.title, w.system, &self.microphone.lock().unwrap(), &w.status);
+        let in_control = self.in_control.lock().unwrap();
+        if in_control.is_empty() { title } else { format!("[{}] {title}", in_control_words(&in_control)) }
     }
 
     pub(crate) fn alert_gone(&self, window: WindowId) {
@@ -373,6 +392,12 @@ impl DesktopPresenter {
             None => {}
         }
     }
+}
+
+/// Apps in control, in words: "Agent in control: org.waymore.claude
+/// (Ctrl+Alt+Esc takes it back)".
+pub(crate) fn in_control_words(apps: &[String]) -> String {
+    format!("Agent in control: {} (Ctrl+Alt+Esc takes it back)", apps.join(", "))
 }
 
 /// A title marked as a host-made window's, while the microphone is on, and

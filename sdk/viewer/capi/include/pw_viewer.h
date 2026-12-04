@@ -46,6 +46,10 @@ typedef enum PwViewerEventKind {
   // window has the keys, through the screen reader while this one has.
   // Comes after the PwViewerEventStatus that caused it.
   PwViewerEventAlert = 11,
+  // Apps acting on other apps' windows now (draft 25), named in `title`
+  // (empty: none any more): show it plainly while there are any.
+  // Control+Alt+Escape, sent as input, takes control back from them.
+  PwViewerEventInControl = 12,
 } PwViewerEventKind;
 
 // A viewer attached to a host (opaque).

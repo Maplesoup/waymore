@@ -134,6 +134,13 @@ where
                         }
                         Effect::Notification(n) => presenter.notification(&n),
                         Effect::NotificationWithdrawn(id) => presenter.notification_withdrawn(id),
+                        Effect::AppsInControl(apps) => {
+                            presenter.apps_in_control(&apps);
+                            // Presenters that mark titles mark them again.
+                            for w in viewer.windows() {
+                                presenter.title_changed(w);
+                            }
+                        }
                         Effect::WindowStatus { window, record, before } => if let Some(w) = viewer.window(window) { presenter.status_changed(w, &record, before.as_ref()) },
                         Effect::WindowChanged(id) => if let Some(w) = viewer.window(id) { presenter.window_changed(w) },
                         Effect::ShowMenu { window, menu, items, anchor } => match viewer.window(window) {
@@ -174,6 +181,15 @@ where
             }
             event = ui.recv() => {
                 let Some(event) = event else { return Ok(()) };
+                // The take-back key while apps are in control: their control revoked.
+                if let UiEvent::Input { event: ref input, .. } = event
+                    && let Some(revocations) = viewer.take_back(input)
+                {
+                    for msg in revocations {
+                        send(msg)?;
+                    }
+                    continue;
+                }
                 if let UiEvent::Microphone(data) = event {
                     if let Some(msg) = viewer.microphone(data) {
                         send(msg)?;

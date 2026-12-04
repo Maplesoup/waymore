@@ -635,6 +635,13 @@ impl Presenter for DesktopMode {
 
     fn title_changed(&mut self, _: &RemoteWindow) {}
 
+    /// The canvas's title says so while apps are in control (draft 25).
+    fn apps_in_control(&mut self, apps: &[String]) {
+        self.inner.apps_in_control(apps);
+        let title = if apps.is_empty() { "Session".to_string() } else { format!("[{}] Session", crate::in_control_words(apps)) };
+        self.inner.sink.send(Command::Title(CANVAS, title));
+    }
+
     /// The canvas's own title says so while this device's microphone is on.
     fn microphone_in_use(&mut self, apps: &[String]) {
         let title = if apps.is_empty() { "Session".to_string() } else { format!("[Microphone on: {}] Session", apps.join(", ")) };

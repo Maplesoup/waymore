@@ -300,6 +300,10 @@ pub enum Effect {
     Notification(Notification),
     /// Take a notification down (its app closed it, or another device drives).
     NotificationWithdrawn(u64),
+    /// Apps acting on other apps' windows now (draft 25; empty: none): show
+    /// it plainly while it isn't empty. [`Viewer::take_back`] gives the user
+    /// a key to revoke their control.
+    AppsInControl(Vec<String>),
     /// A window's status record was set or cleared (draft 24; the window's
     /// records are in [`RemoteWindow::status`]): the report, and the record
     /// with its id before.
@@ -487,6 +491,10 @@ pub enum UiEvent {
     },
 }
 
+/// The key that takes control back from apps in control (draft 25): its
+/// W3C code and the modifiers held, Control+Alt+Escape. See [`Viewer::take_back`].
+pub const TAKE_BACK: (&str, u32) = ("Escape", pw_proto::common::Modifiers::CONTROL | pw_proto::common::Modifiers::ALT);
+
 /// Shows remote windows (implemented by a platform adapter: one native window
 /// per remote window, decision 11's per-window mode).
 pub trait Presenter {
@@ -530,6 +538,10 @@ pub trait Presenter {
     fn notification(&mut self, _notification: &Notification) {}
     /// Take a notification down.
     fn notification_withdrawn(&mut self, _id: u64) {}
+    /// These apps are acting on other apps' windows (empty: none): show it
+    /// plainly, as the microphone in use is shown (decision 8), and say how
+    /// to take control back ([`TAKE_BACK`]).
+    fn apps_in_control(&mut self, _apps: &[String]) {}
     /// A window's status record was set or cleared (`record`; `before`,
     /// the record with its id before; all of them in
     /// [`RemoteWindow::status`]): show the most pressing ([`status::mark`]),
@@ -653,6 +665,13 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     /// The host asked this viewer to capture the microphone, and the last
     /// packet sent this capture.
     capturing: bool,
+    /// Bound: vp::MAX_IN_CONTROL (checked on decode).
+    /// Apps in control now (draft 25), as the host last said.
+    in_control: Vec<String>,
+    /// The take-back key was pressed: its release is swallowed.
+    taking_back: bool,
+    /// Numbers the control requests the viewer sends itself.
+    control_id: u64,
     mic_seq: u64,
     /// Bound: one per window: within `limits.windows` (removed with the window).
     /// Windows the platform can't show now (draft 13), and whether it can
@@ -778,6 +797,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             screen_reader: false,
             audio_always: false,
             capturing: false,
+            in_control: Vec::new(),
+            taking_back: false,
+            control_id: 0,
             mic_seq: 0,
             hidden: Default::default(),
             all_hidden: false,
@@ -1032,6 +1054,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 out.push(Effect::Notification(Notification { id: notification, app_id, summary, body, urgency }));
             }
             HostMessage::NotificationWithdrawn { notification } => out.push(Effect::NotificationWithdrawn(notification)),
+            HostMessage::AppsInControl { apps } => {
+                self.in_control.clone_from(&apps);
+                out.push(Effect::AppsInControl(apps));
+            }
             HostMessage::WindowStatus { window, record } => {
                 if let Some(w) = self.windows.get_mut(&window)
                     && let pw_status::Applied::Changed { before, .. } = w.status.apply(record.clone())
@@ -1256,6 +1282,46 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     /// Numbers an input event for the host.
+    /// The take-back key ([`TAKE_BACK`]) while apps are in control: instead of
+    /// reaching the window, it revokes their control capabilities (input
+    /// injection, assistive technology, window control, screen capture),
+    /// the messages returned here to send. None for any other input (send
+    /// it with [`Viewer::input`]). Its release is swallowed too. Works only
+    /// on a device that controls the session (others' revocations are
+    /// refused).
+    pub fn take_back(&mut self, event: &InputEvent) -> Option<Vec<ViewerMessage>> {
+        let InputEvent::Key(key) = event else { return None };
+        if key.code != TAKE_BACK.0 {
+            return None;
+        }
+        if !key.pressed {
+            return std::mem::take(&mut self.taking_back).then(Vec::new);
+        }
+        let held = key.modifiers.0 & TAKE_BACK.1 == TAKE_BACK.1;
+        if !held || self.in_control.is_empty() {
+            return None;
+        }
+        self.taking_back = true;
+        use pw_proto::common::Capability;
+        let mut out = Vec::new();
+        for app_id in &self.in_control {
+            for capability in
+                [Capability::InputInjection, Capability::AssistiveTechnology, Capability::WindowControl, Capability::ScreenCapture]
+            {
+                self.control_id += 1;
+                let revoke = vp::SetPermission { app_id: app_id.clone(), capability: capability as i32, granted: false, scope: None };
+                let command = Some(vp::control_request::Command::SetPermission(revoke));
+                out.push(ViewerMessage::Control(vp::ControlRequest { id: self.control_id, command }));
+            }
+        }
+        Some(out)
+    }
+
+    /// The apps in control now (draft 25), as the host last said.
+    pub fn apps_in_control(&self) -> &[String] {
+        &self.in_control
+    }
+
     pub fn input(&mut self, window: WindowId, event: InputEvent) -> ViewerMessage {
         self.last_input += 1;
         let seq = self.last_input;
@@ -1619,6 +1685,31 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         v
+    }
+
+    #[test]
+    fn the_take_back_key_revokes_the_control_of_apps_in_control_and_only_then() {
+        use pw_proto::common::{Key, Modifiers};
+        let key = |pressed, modifiers| {
+            InputEvent::Key(Key {
+                code: "Escape".into(),
+                key: "Escape".into(),
+                pressed,
+                modifiers: Modifiers(modifiers),
+                ..Default::default()
+            })
+        };
+        let both = Modifiers::CONTROL | Modifiers::ALT;
+        let mut v = welcomed();
+        assert_eq!(v.take_back(&key(true, both)), None, "no app in control: the key goes to the window");
+        let out = v.handle(HostMessage::AppsInControl { apps: vec!["org.waymore.claude".into()] }).unwrap();
+        assert_eq!(out, [Effect::AppsInControl(vec!["org.waymore.claude".into()])]);
+        assert_eq!(v.take_back(&key(true, Modifiers::CONTROL)), None, "Control+Escape alone is the app's");
+        let revocations = v.take_back(&key(true, both)).expect("taken back");
+        assert_eq!(revocations.len(), 4, "input injection, assistive technology, window control, screen capture");
+        assert!(revocations.iter().all(|m| matches!(m, ViewerMessage::Control(vp::ControlRequest { command: Some(vp::control_request::Command::SetPermission(p)), .. }) if !p.granted && p.app_id == "org.waymore.claude")));
+        assert_eq!(v.take_back(&key(false, both)), Some(vec![]), "its release is swallowed");
+        assert_eq!(v.take_back(&key(false, both)), None, "once");
     }
 
     #[test]

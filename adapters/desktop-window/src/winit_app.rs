@@ -41,6 +41,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         sink: Sink::Winit(proxy.clone()),
         fonts: fonts.clone(),
         microphone: Default::default(),
+        in_control: Default::default(),
         notifier: None,
         focus: focus.clone(),
     });

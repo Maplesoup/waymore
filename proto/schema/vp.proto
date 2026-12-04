@@ -451,6 +451,7 @@ message HostMessage {
     Notification notification = 31;
     NotificationWithdrawn notification_withdrawn = 32;
     WindowStatusChanged window_status = 33;
+    AppsInControl apps_in_control = 34;
   }
 }
 
@@ -752,6 +753,18 @@ message WindowStatusChanged {
 // names them (app ids), for the indicator a viewer must show while it
 // captures (decision 8). Asked again with `on` false when that ends or the
 // user drives another viewer.
+// Apps acting on other apps' windows now (draft 25): sending them input,
+// acting on their accessibility trees, moving or closing them, taking their
+// pictures, within the last 5 seconds (app ids; at most 64). Every viewer
+// is told when the set changes, and on attaching if it isn't empty. A
+// viewer must show it plainly while it isn't empty (decision 8), as it
+// shows the microphone in use, and should let the user take control back
+// at once (the reference SDK: Control+Alt+Escape revokes their control
+// capabilities).
+message AppsInControl {
+  repeated string apps = 1;
+}
+
 message MicrophoneWanted {
   bool on = 1;
   repeated string apps = 2;
