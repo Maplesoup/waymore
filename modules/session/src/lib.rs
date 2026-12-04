@@ -321,6 +321,11 @@ pub struct Limits {
     /// the viewers attached, but isn't kept: later ones see the arrow until
     /// the window's cursor changes, which pointing at it again usually does.
     pub cursor_bytes: usize,
+    /// Bytes of windows' program status records kept for viewers that attach
+    /// later (each window keeps at most MAX_STATUS_RECORDS). A record past it
+    /// still reaches the viewers attached, but isn't kept: later ones don't
+    /// hear of it until it's set again.
+    pub status_bytes: usize,
 }
 
 /// Audio streams an app may have open at once (the protocol's floor).
@@ -345,6 +350,7 @@ impl Default for Limits {
             a11y_bytes: 4 * pw_a11y::MAX_TREE_BYTES,
             lagging_bytes: 512 << 20,
             cursor_bytes: 16 << 20,
+            status_bytes: 16 << 20,
         }
     }
 }
@@ -369,6 +375,11 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     cursors: BTreeMap<WindowId, pw_proto::common::Cursor>,
     /// Bytes of the pictures in `cursors`.
     cursor_bytes: usize,
+    /// Bound: one per window with records (Limits::windows), each at most MAX_STATUS_RECORDS (past it the least recently set leaf goes, told to viewers as a clear), their bytes within Limits::status_bytes (past it, a record isn't kept).
+    /// Per window, its program status records (draft 24), for viewers that attach later.
+    statuses: BTreeMap<WindowId, pw_status::Records>,
+    /// Bytes of the records in `statuses`.
+    status_bytes: usize,
     /// Bound: one per window: Limits::windows.
     /// How many updates each window's tree has had (VP's `seq`).
     tree_seq: BTreeMap<WindowId, u64>,
@@ -461,6 +472,8 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             a11y: A11yBudget::default(),
             cursors: BTreeMap::new(),
             cursor_bytes: 0,
+            statuses: BTreeMap::new(),
+            status_bytes: 0,
             tree_seq: BTreeMap::new(),
             last_serial: 0,
             streams: BTreeMap::new(),
@@ -517,6 +530,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             a11y: self.a11y,
             cursors: self.cursors,
             cursor_bytes: self.cursor_bytes,
+            statuses: self.statuses,
+            status_bytes: self.status_bytes,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: self.streams,
@@ -571,6 +586,8 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             a11y: self.a11y,
             cursors: self.cursors,
             cursor_bytes: self.cursor_bytes,
+            statuses: self.statuses,
+            status_bytes: self.status_bytes,
             tree_seq: self.tree_seq,
             last_serial: self.last_serial,
             streams: BTreeMap::new(),
@@ -1393,6 +1410,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.trees.remove(&id);
         self.a11y.remove(id);
         self.forget_cursor(id);
+        self.forget_statuses(id);
         self.tree_seq.remove(&id);
         self.menus.retain(|(w, _), _| *w != id);
         if v0::remove_from_layout(&mut self.layout, id) {

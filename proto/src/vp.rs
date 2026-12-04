@@ -252,10 +252,10 @@ pub enum HostMessage {
     NotificationWithdrawn {
         notification: u64,
     },
-    /// What a window's work is doing changed (draft 24).
+    /// A window's program status record was set or cleared (draft 24).
     WindowStatus {
         window: u64,
-        status: common::WindowStatus,
+        record: common::StatusRecord,
     },
 }
 
@@ -900,9 +900,9 @@ impl Message for HostMessage {
             }
             Msg::NotificationWithdrawn(w) => HostMessage::NotificationWithdrawn { notification: w.notification },
             Msg::WindowStatus(s) => {
-                let status = s.status.unwrap_or_default();
-                records::window_status(&status)?;
-                HostMessage::WindowStatus { window: s.window, status }
+                let record = s.record.unwrap_or_default();
+                records::status_record(&record)?;
+                HostMessage::WindowStatus { window: s.window, record }
             }
             Msg::MicrophoneWanted(m) => {
                 if m.apps.len() > MAX_MICROPHONE_APPS {
@@ -1028,8 +1028,8 @@ impl HostMessage {
             HostMessage::NotificationWithdrawn { notification } => {
                 Msg::NotificationWithdrawn(w::NotificationWithdrawn { notification: *notification })
             }
-            HostMessage::WindowStatus { window, status } => {
-                Msg::WindowStatus(w::WindowStatusChanged { window: *window, status: Some(status.clone()) })
+            HostMessage::WindowStatus { window, record } => {
+                Msg::WindowStatus(w::WindowStatusChanged { window: *window, record: Some(record.clone()) })
             }
         };
         w::HostMessage { msg: Some(msg) }
@@ -1384,14 +1384,29 @@ mod tests {
             urgency: 1,
         });
         round_trip(HostMessage::NotificationWithdrawn { notification: 3 });
-        let working = common::WindowStatus { state: common::WorkState::Working as i32, progress: None, message: "Reading files".into() };
-        round_trip(HostMessage::WindowStatus { window: 2, status: working.clone() });
+        let working = common::StatusRecord {
+            id: "build".into(),
+            state: common::WorkState::Working as i32,
+            progress: Some(30),
+            app: "cargo".into(),
+            message: "Compiling".into(),
+            ..Default::default()
+        };
+        round_trip(HostMessage::WindowStatus { window: 2, record: working.clone() });
+        round_trip(HostMessage::WindowStatus { window: 2, record: common::StatusRecord { id: "build".into(), ..Default::default() } });
         for bad in [
-            common::WindowStatus { state: 99, ..working.clone() },
-            common::WindowStatus { progress: Some(101), ..working.clone() },
-            common::WindowStatus { message: "x".repeat(records::MAX_NAME + 1), ..working.clone() },
+            common::StatusRecord { state: 99, ..working.clone() },
+            common::StatusRecord { progress: Some(101), ..working.clone() },
+            common::StatusRecord { kind: common::BlockedKind::Question as i32, ..working.clone() },
+            common::StatusRecord { state: common::WorkState::Done as i32, ..working.clone() },
+            common::StatusRecord { id: "a//b".into(), ..working.clone() },
+            common::StatusRecord { id: "a/b/c/d/e/f/g/h/i".into(), ..working.clone() },
+            common::StatusRecord { app: "has space".into(), ..working.clone() },
+            common::StatusRecord { message: "two\nlines".into(), ..working.clone() },
+            common::StatusRecord { message: "x".repeat(records::MAX_STATUS_MESSAGE + 1), ..working.clone() },
+            common::StatusRecord { state: common::WorkState::None as i32, ..working.clone() },
         ] {
-            let m = HostMessage::WindowStatus { window: 2, status: bad };
+            let m = HostMessage::WindowStatus { window: 2, record: bad };
             assert!(HostMessage::decode(Bytes::from(m.encode())).is_err(), "refused: {m:?}");
         }
         round_trip(ViewerMessage::NotificationAnswered { notification: 3, activated: true });

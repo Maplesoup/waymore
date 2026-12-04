@@ -730,14 +730,15 @@ message NotificationWithdrawn {
   uint64 notification = 1;
 }
 
-// What a window's work is doing changed (draft 24): show it where the
-// device shows such things. Sent after WindowAdded when it isn't the
-// default. Each viewer decides how to tell the user of a change (the
-// reference viewer: a notification while another window has the keys, the
+// A window's program status record was set or cleared (draft 24), as the
+// app's SetWindowStatus did; after WindowAdded, a viewer attaching later
+// gets each record kept. Each viewer decides how to show the records and
+// tell the user of a change (the reference viewer: the most pressing in the
+// window's title; a notification while another window has the keys, the
 // screen reader while this one has them).
 message WindowStatusChanged {
   uint64 window = 1;
-  common.v0.WindowStatus status = 2;
+  common.v0.StatusRecord record = 2;
 }
 
 // Whether this viewer should capture its microphone (draft 17): only the

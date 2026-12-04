@@ -69,8 +69,8 @@ pub use pw_proto::{
         AccessibilitySettings, Capability, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, Rect as LogicalRect,
         ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
     },
+    common::{BlockedKind, StatusRecord, WorkState},
     common::{Cursor, CursorImage, CursorKind, CursorShape},
-    common::{WindowStatus, WorkState},
 };
 
 /// How long [`Connection::connect`] waits for the host's Welcome.
@@ -506,14 +506,17 @@ impl Connection {
         self.send(&AppMessage::Notify { id, summary: summary.into(), body: body.into(), urgency })
     }
 
-    /// Says what the window's work is doing (draft 24): working, waiting on
-    /// the user, done or failed, with progress (0 to 100) and a short
-    /// message (at most 256 bytes); `WindowStatus::default()` clears it.
-    /// Viewers show it on the device and tell the user when it starts
+    /// Sets one of the window's program status records (draft 24): OSC
+    /// 7501's, field for field and with its limits (a record with state
+    /// `None` clears its id and those beneath it; the default clears all).
+    /// Viewers show the most pressing and tell the user when a record starts
     /// waiting on them, finishes or fails while they're elsewhere. The same
-    /// status again costs nothing past the socket.
-    pub fn set_window_status(&mut self, window: Window, status: &WindowStatus) -> Result<(), Error> {
-        self.send(&AppMessage::SetWindowStatus { window, status: status.clone() })
+    /// record again costs nothing past the socket. A record the protocol
+    /// refuses (see `pw_proto::records::status_record`) closes the
+    /// connection, as any malformed message does: [`status_report`] reads
+    /// OSC 7501's text and drops what the spec says to.
+    pub fn set_window_status(&mut self, window: Window, record: &StatusRecord) -> Result<(), Error> {
+        self.send(&AppMessage::SetWindowStatus { window, record: record.clone() })
     }
 
     /// Takes your notification `id` down.
@@ -849,6 +852,15 @@ pub mod control {
         ControlReply, ControlRequest, ListWindows, MoveWindow, PickColor, ResizeWindowCommand, ScriptedInput, WindowCommand, WindowInfo,
         WindowList, control_reply, control_request,
     };
+}
+
+/// An OSC 7501 report's pairs (the text after `OSC 7501 ;`, such as
+/// `state=blocked:kind=permission:app=claude:msg=...`) as a status record,
+/// or none where the spec says to ignore the report. A terminal on libap
+/// passes its programs' reports on with this and
+/// [`Connection::set_window_status`].
+pub fn status_report(pairs: &str) -> Option<StatusRecord> {
+    pw_status::osc::parse(pairs.as_bytes())
 }
 
 /// A microphone stream, numbered by this connection.

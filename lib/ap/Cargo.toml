@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 pw-proto.workspace = true
+pw-status.workspace = true
 rustix.workspace = true
 bytes.workspace = true
 thiserror.workspace = true

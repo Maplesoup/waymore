@@ -698,9 +698,14 @@ impl Presenter for DesktopMode {
 
     /// Said on the canvas while the window has the canvas's keys and the
     /// canvas the device's; otherwise a notification, and the canvas marked.
-    fn status_changed(&mut self, w: &RemoteWindow, previous: pw_proto::common::WorkState) {
+    fn status_changed(
+        &mut self,
+        w: &RemoteWindow,
+        record: &pw_proto::common::StatusRecord,
+        before: Option<&pw_proto::common::StatusRecord>,
+    ) {
         let focused = self.inner.focus.get() == Some(CANVAS) && self.canvas.lock().unwrap().focus == Some(w.id);
-        self.inner.tell(CANVAS, w, previous, focused);
+        self.inner.tell(CANVAS, w, record, before, focused);
     }
 
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {

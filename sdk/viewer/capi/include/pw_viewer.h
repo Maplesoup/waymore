@@ -36,10 +36,10 @@ typedef enum PwViewerEventKind {
   // send what it hears with `pw_viewer_microphone`, and show that it's in
   // use while it's on.
   PwViewerEventMicrophone = 9,
-  // What the window's work is doing changed (draft 24): `state` (0
-  // nothing to show, 1 idle, 2 working, 3 waiting on the user, 4 done, 5
-  // failed), `progress` (0 to 100, or -1 when not known), the message in
-  // `title`. Show it where the platform shows such things.
+  // The window's most pressing program status record changed (draft 24,
+  // OSC 7501's): `state` (0 none, 1 idle, 2 working, 3 waiting on the
+  // user, 4 done, 5 failed), `progress` (0 to 100, or -1 when not known),
+  // its message in `title`. Show it where the platform shows such things.
   PwViewerEventStatus = 10,
   // Tell the user `title` ("foot is waiting for you: ..."): as a
   // notification of `urgency` (0 low, 1 normal, 2 critical) while another

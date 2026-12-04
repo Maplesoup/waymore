@@ -134,7 +134,7 @@ where
                         }
                         Effect::Notification(n) => presenter.notification(&n),
                         Effect::NotificationWithdrawn(id) => presenter.notification_withdrawn(id),
-                        Effect::WindowStatus { window, previous } => if let Some(w) = viewer.window(window) { presenter.status_changed(w, previous) },
+                        Effect::WindowStatus { window, record, before } => if let Some(w) = viewer.window(window) { presenter.status_changed(w, &record, before.as_ref()) },
                         Effect::WindowChanged(id) => if let Some(w) = viewer.window(id) { presenter.window_changed(w) },
                         Effect::ShowMenu { window, menu, items, anchor } => match viewer.window(window) {
                             Some(w) => presenter.show_menu(w, menu, &items, anchor),

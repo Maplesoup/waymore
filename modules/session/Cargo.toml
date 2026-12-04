@@ -18,6 +18,7 @@ pw-audio.workspace = true
 pw-clipboard.workspace = true
 pw-identity.workspace = true
 pw-permissions.workspace = true
+pw-status.workspace = true
 xxhash-rust.workspace = true
 bytes.workspace = true
 

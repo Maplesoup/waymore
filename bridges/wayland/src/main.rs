@@ -13,6 +13,7 @@ mod capture;
 mod clipboard;
 mod cursor;
 mod gpu;
+mod status;
 mod text_input;
 mod x11;
 

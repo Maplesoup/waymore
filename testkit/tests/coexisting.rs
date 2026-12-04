@@ -171,8 +171,14 @@ fn host_granting(
 /// The bridge running a GTK app (`testkit/apps/<app>.py`), connected to the
 /// host `name` in `dir`.
 fn bridged_app(bridge: &Path, dir: &Path, name: &str, app: &str) -> Running {
+    let script = root().join(format!("testkit/apps/{app}.py"));
+    bridged_command(bridge, dir, name, &["python3".into(), script.into_os_string()])
+}
+
+/// The bridge for the host at `<dir>/<name>.sock`, running `command`.
+fn bridged_command(bridge: &Path, dir: &Path, name: &str, command: &[std::ffi::OsString]) -> Running {
     let mut cmd = Command::new(bridge);
-    cmd.arg("--socket").arg(dir.join(format!("{name}.sock"))).arg("--").arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
+    cmd.arg("--socket").arg(dir.join(format!("{name}.sock"))).arg("--").args(command);
     cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug")]).env("XDG_RUNTIME_DIR", dir);
     spawn(cmd, &dir.join(format!("bridge-{name}.log")))
 }
@@ -309,9 +315,23 @@ fn on_a_desktop_with(
     grants: &[(&str, pw_proto::common::Capability)],
     adjust: impl FnOnce(&mut Command),
 ) -> (Vec<Running>, SocketAddr) {
+    let script = root().join(format!("testkit/apps/{app}.py"));
+    on_a_desktop_running(runtime, dir, bridge, viewer, &["python3".into(), script.into_os_string()], grants, adjust)
+}
+
+/// As [`on_a_desktop_with`], the session's bridge running `command`.
+fn on_a_desktop_running(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    bridge: &Path,
+    viewer: &Path,
+    command: &[std::ffi::OsString],
+    grants: &[(&str, pw_proto::common::Capability)],
+    adjust: impl FnOnce(&mut Command),
+) -> (Vec<Running>, SocketAddr) {
     let app_addr = host_granting(runtime, dir, "app", false, grants).0;
     let desk_addr = host(runtime, dir, "desk");
-    let mut running = vec![bridged_app(bridge, dir, "app", app)];
+    let mut running = vec![bridged_command(bridge, dir, "app", command)];
     let mut desk = Command::new(bridge);
     desk.arg("--socket")
         .arg(dir.join("desk.sock"))
@@ -1186,13 +1206,12 @@ impl FakeNotifications {
     async fn action_invoked(emitter: &zbus::object_server::SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
 }
 
-/// Window status (draft 24): a native app's window waiting on the user,
-/// while another program has the desktop's keys, comes up as the viewer's
-/// own notification, replaced as it changes and taken down once the work
-/// needs nothing of the user.
+/// Window status (draft 24): OSC 7501 reports for a native app's window
+/// (as a terminal on libap passes its programs' on). Waiting on the user
+/// while another program has the desktop's keys comes up as the viewer's own
+/// notification and an urgent mark, taken down once the work goes on.
 #[test]
 fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
-    use pw_libap::{WindowStatus, WorkState};
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or the viewer isn't built: skipped");
     };
@@ -1237,8 +1256,10 @@ fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
             let mut conn = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Agent").map_err(|e| e.to_string())?;
             let window = conn.create_window("Agent", 64, 48).map_err(|e| e.to_string())?;
             conn.commit(window, 64, 48, 1.0, &vec![0x40; 64 * 48 * 4], &[], 0).map_err(|e| e.to_string())?;
-            let status =
-                |state: WorkState, progress, message: &str| WindowStatus { state: state as i32, progress, message: message.into() };
+            let report = |conn: &mut pw_libap::Connection, pairs: &str| {
+                let record = pw_libap::status_report(pairs).ok_or_else(|| format!("{pairs} was ignored"))?;
+                conn.set_window_status(window, &record).map_err(|e| e.to_string())
+            };
             let wait = |conn: &mut pw_libap::Connection, what: &str, done: &dyn Fn() -> bool| {
                 let started = Instant::now();
                 while !done() {
@@ -1250,13 +1271,13 @@ fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
                 Ok(())
             };
             // Working is shown (in the title, which the desktop sees), never told.
-            conn.set_window_status(window, &status(WorkState::Working, Some(30), "Reading files")).map_err(|e| e.to_string())?;
+            report(&mut conn, "state=working:id=agent:app=claude:progress=30:msg=UmVhZGluZyBmaWxlcw")?;
             wait(&mut conn, "the desktop never showed the marked window", &|| seen_window.load(std::sync::atomic::Ordering::Relaxed))?;
-            conn.set_window_status(window, &status(WorkState::Blocked, None, "Allow running the tests?")).map_err(|e| e.to_string())?;
+            report(&mut conn, "state=blocked:id=agent:kind=permission:app=claude:msg=QWxsb3cgcnVubmluZyB0aGUgdGVzdHM/")?;
             wait(&mut conn, "the wait wasn't told", &|| !fake.shown.lock().unwrap().is_empty())?;
             let (id, app, summary, body) = fake.shown.lock().unwrap()[0].clone();
             if (app.as_str(), summary.as_str(), body.as_str())
-                != ("org.waymore.Agent", "Agent is waiting for you", "Allow running the tests?")
+                != ("org.waymore.Agent", "claude needs your permission", "Allow running the tests?")
             {
                 return Err(format!("told as {app:?}: {summary:?} / {body:?}"));
             }
@@ -1264,13 +1285,13 @@ fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
             // stand-in's host, through its bridge, as attention to the window.
             wait(&mut conn, "the desktop wasn't asked for attention", &|| marked.load(std::sync::atomic::Ordering::Relaxed))?;
             // Answered (on another device, say): back to work, the alert comes down.
-            conn.set_window_status(window, &status(WorkState::Working, None, "Running tests")).map_err(|e| e.to_string())?;
+            report(&mut conn, "state=working:id=agent:app=claude:msg=UnVubmluZyB0ZXN0cw")?;
             wait(&mut conn, "the alert stayed up", &|| fake.closed.lock().unwrap().contains(&id))?;
             // Done: told again, once.
-            conn.set_window_status(window, &status(WorkState::Done, None, "42 tests passed")).map_err(|e| e.to_string())?;
+            report(&mut conn, "state=done:id=agent:app=claude:msg=NDIgdGVzdHMgcGFzc2Vk")?;
             wait(&mut conn, "the finish wasn't told", &|| fake.shown.lock().unwrap().len() >= 2)?;
             let (_, _, summary, body) = fake.shown.lock().unwrap()[1].clone();
-            if (summary.as_str(), body.as_str()) != ("Agent is done", "42 tests passed") {
+            if (summary.as_str(), body.as_str()) != ("claude is done", "42 tests passed") {
                 return Err(format!("the finish told as {summary:?} / {body:?}"));
             }
             Ok(())
@@ -1282,6 +1303,76 @@ fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
     drop(service);
     drop(running);
     finish(outcome, &dir, &["viewer.log"]);
+}
+
+/// OSC 7501 from a program in a bridged terminal: foot runs the relay,
+/// the relay a shell whose program asks a question. The relay sends the
+/// report to the bridge, which sets foot's window's status; the viewer, on
+/// the stand-in desktop, tells the user. A shell prompt takes it down.
+#[test]
+fn a_program_in_a_bridged_terminal_asks_and_the_desktop_is_told() {
+    let (Some(bridge), Some(viewer), Some(relay)) = (binary("pw-bridge-wayland"), binary("pw-viewer"), binary("pw-status-relay")) else {
+        return println!("coexisting: the bridge, the viewer or the relay isn't built: skipped");
+    };
+    let foot_here = Command::new("sh").args(["-c", "command -v foot"]).output().is_ok_and(|o| o.status.success());
+    if !foot_here {
+        return println!("coexisting: foot isn't installed: skipped");
+    }
+    let dir = private_dir("pwft");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let Some(bus) = bus_for(&dir) else {
+        return println!("coexisting: no dbus-daemon for a bus of the test's own: skipped");
+    };
+    let fake = FakeNotifications::default();
+    let service = runtime
+        .block_on(async {
+            zbus::connection::Builder::address(bus.as_str())?
+                .name("org.freedesktop.Notifications")?
+                .serve_at("/org/freedesktop/Notifications", fake.clone())?
+                .build()
+                .await
+        })
+        .expect("the stand-in notification service");
+    // The program: asks, then waits for the go-ahead and prints a prompt.
+    let go = dir.join("go");
+    let program = format!(
+        "printf '\\033]7501;state=blocked:kind=question:app=agent:msg=V2hpY2ggYnJhbmNoPw\\033\\\\'; while [ ! -e {go} ]; do sleep 0.05; done; printf '\\033]133;A\\007$ '; sleep 60",
+        go = go.display()
+    );
+    let command: Vec<std::ffi::OsString> = vec![
+        "foot".into(),
+        format!("--config={}", root().join("testkit/golden/foot.ini").display()).into(),
+        relay.into_os_string(),
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        program.into(),
+    ];
+    let (running, _) = on_a_desktop_running(&runtime, &dir, &bridge, &viewer, &command, &[], |_| {});
+    let outcome = (|| {
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                if started.elapsed() > GIVE_UP {
+                    return Err(format!("{what}: shown {:?}, closed {:?}", fake.shown.lock().unwrap(), fake.closed.lock().unwrap()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        wait("the question wasn't told", &|| !fake.shown.lock().unwrap().is_empty())?;
+        let (id, _, summary, body) = fake.shown.lock().unwrap()[0].clone();
+        if (summary.as_str(), body.as_str()) != ("agent has a question", "Which branch?") {
+            return Err(format!("told as {summary:?} / {body:?}"));
+        }
+        // A shell prompt: the question ends, and its notification comes down.
+        std::fs::write(&go, b"").map_err(|e| e.to_string())?;
+        wait("the prompt didn't take it down", &|| fake.closed.lock().unwrap().contains(&id))?;
+        Ok(())
+    })();
+    drop(service);
+    drop(running);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log"]);
 }
 
 #[test]

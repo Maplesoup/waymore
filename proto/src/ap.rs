@@ -88,10 +88,10 @@ pub enum AppMessage {
     CloseNotification {
         id: u32,
     },
-    /// What the window's work is doing (draft 24); the default clears it.
+    /// A program status record for the window, or a clear (draft 24; OSC 7501's).
     SetWindowStatus {
         window: u32,
-        status: common::WindowStatus,
+        record: common::StatusRecord,
     },
     /// Watch every window's tree, or stop (draft 22; assistive technology).
     A11yWatch {
@@ -606,9 +606,9 @@ impl Message for AppMessage {
             }
             Msg::CloseNotification(c) => AppMessage::CloseNotification { id: c.id },
             Msg::SetWindowStatus(s) => {
-                let status = s.status.unwrap_or_default();
-                records::window_status(&status)?;
-                AppMessage::SetWindowStatus { window: s.window, status }
+                let record = s.record.unwrap_or_default();
+                records::status_record(&record)?;
+                AppMessage::SetWindowStatus { window: s.window, record }
             }
             Msg::A11yActOn(a) => AppMessage::A11yActOn { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
@@ -776,8 +776,8 @@ impl AppMessage {
                 Msg::Notify(w::Notify { id: *id, summary: summary.clone(), body: body.clone(), urgency: *urgency })
             }
             AppMessage::CloseNotification { id } => Msg::CloseNotification(w::CloseNotification { id: *id }),
-            AppMessage::SetWindowStatus { window, status } => {
-                Msg::SetWindowStatus(w::SetWindowStatus { window: *window, status: Some(status.clone()) })
+            AppMessage::SetWindowStatus { window, record } => {
+                Msg::SetWindowStatus(w::SetWindowStatus { window: *window, record: Some(record.clone()) })
             }
             AppMessage::A11yActOn { window, action } => Msg::A11yActOn(w::A11yActOn { window: *window, action: Some(action.to_wire()) }),
             AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
@@ -1194,9 +1194,13 @@ mod tests {
             AppMessage::CloseNotification { id: 1 },
             AppMessage::SetWindowStatus {
                 window: 1,
-                status: common::WindowStatus {
+                record: common::StatusRecord {
+                    id: "tests/unit".into(),
                     state: common::WorkState::Blocked as i32,
+                    kind: common::BlockedKind::Permission as i32,
                     progress: Some(40),
+                    app: "claude".into(),
+                    title: "Tests".into(),
                     message: "Allow running the tests?".into(),
                 },
             },

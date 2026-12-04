@@ -375,7 +375,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "the control channel for apps: each command behind its capability", run: app_control },
         Case { name: "assistive apps: the grant, every tree, acting on a node", run: assistive_apps },
         Case { name: "notifications: the grant, the driving viewer, a click, closing", run: notifications },
-        Case { name: "window status: to viewers, once per change, the latest for a late one", run: window_status },
+        Case { name: "window status: OSC 7501 records to viewers, once per change, kept for a late one, cleared", run: window_status },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -1249,25 +1249,38 @@ fn notifications(h: &mut Harness) -> Verdict {
 }
 
 fn window_status(h: &mut Harness) -> Verdict {
-    use pw_proto::common::{WindowStatus, WorkState};
+    use pw_proto::common::{BlockedKind, StatusRecord, WorkState};
     let app = h.app(1)?;
     let v = h.viewer(1)?;
     let w = h.window(app, 1, v)?;
-    let blocked = WindowStatus { state: WorkState::Blocked as i32, progress: Some(60), message: "Allow running the tests?".into() };
-    let set = ap::AppMessage::SetWindowStatus { window: 1, status: blocked.clone() };
+    let blocked = StatusRecord {
+        id: "agent".into(),
+        state: WorkState::Blocked as i32,
+        kind: BlockedKind::Permission as i32,
+        app: "claude".into(),
+        message: "Allow running the tests?".into(),
+        ..Default::default()
+    };
+    let set = ap::AppMessage::SetWindowStatus { window: 1, record: blocked.clone() };
     let out = h.app_msg(app, set.clone());
     check!(
         to_viewer(&out, v)
             .iter()
-            .any(|m| matches!(m, vp::HostMessage::WindowStatus { window, status } if *window == w && *status == blocked)),
+            .any(|m| matches!(m, vp::HostMessage::WindowStatus { window, record } if *window == w && *record == blocked)),
         "the viewer was told: {out:?}"
     );
     let out = h.app_msg(app, set);
     check!(!to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowStatus { .. })), "the same again went nowhere: {out:?}");
     let (late, out) = h.attach(2);
     check!(
-        to_viewer(&out, late).iter().any(|m| matches!(m, vp::HostMessage::WindowStatus { status, .. } if *status == blocked)),
-        "a viewer attaching later got the latest: {out:?}"
+        to_viewer(&out, late).iter().any(|m| matches!(m, vp::HostMessage::WindowStatus { record, .. } if *record == blocked)),
+        "a viewer attaching later got the record: {out:?}"
+    );
+    let clear = ap::AppMessage::SetWindowStatus { window: 1, record: StatusRecord::default() };
+    let out = h.app_msg(app, clear);
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowStatus { record, .. } if *record == StatusRecord::default())),
+        "the clear reached the viewer: {out:?}"
     );
     Ok(())
 }

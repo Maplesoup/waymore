@@ -101,10 +101,10 @@ pub enum PwViewerEventKind {
     /// send what it hears with `pw_viewer_microphone`, and show that it's in
     /// use while it's on.
     PwViewerEventMicrophone = 9,
-    /// What the window's work is doing changed (draft 24): `state` (0
-    /// nothing to show, 1 idle, 2 working, 3 waiting on the user, 4 done, 5
-    /// failed), `progress` (0 to 100, or -1 when not known), the message in
-    /// `title`. Show it where the platform shows such things.
+    /// The window's most pressing program status record changed (draft 24,
+    /// OSC 7501's): `state` (0 none, 1 idle, 2 working, 3 waiting on the
+    /// user, 4 done, 5 failed), `progress` (0 to 100, or -1 when not known),
+    /// its message in `title`. Show it where the platform shows such things.
     PwViewerEventStatus = 10,
     /// Tell the user `title` ("foot is waiting for you: ..."): as a
     /// notification of `urgency` (0 low, 1 normal, 2 critical) while another
@@ -186,11 +186,22 @@ impl Presenter for Reporter {
         let _ = self.0.send(Happened::Cursor(w.id, cursor.clone()));
     }
 
-    fn status_changed(&mut self, w: &RemoteWindow, previous: pw_proto::common::WorkState) {
-        let s = &w.status;
-        let progress = s.progress.map_or(-1, |p| p as i32);
-        let _ = self.0.send(Happened::Status { window: w.id, state: s.state as u32, progress, message: s.message.clone() });
-        if let Some(alert) = pw_viewer_sdk::status::alert(&w.title, previous, s) {
+    /// Reported as the window's most pressing record, and an alert when the
+    /// SDK's rule says to tell the user.
+    fn status_changed(
+        &mut self,
+        w: &RemoteWindow,
+        record: &pw_proto::common::StatusRecord,
+        before: Option<&pw_proto::common::StatusRecord>,
+    ) {
+        use pw_viewer_sdk::status;
+        let (state, progress, message) = match w.status.pressing() {
+            Some(top) => (top.state as u32, top.progress.map_or(-1, |p| p as i32), top.message.clone()),
+            None => (0, -1, String::new()),
+        };
+        let _ = self.0.send(Happened::Status { window: w.id, state, progress, message });
+        let app = w.status.app_of(record);
+        if let Some(alert) = status::alert(if app.is_empty() { &w.title } else { app }, before, record) {
             let _ = self.0.send(Happened::Alert { window: w.id, text: alert.spoken(), urgency: alert.urgency });
         }
     }

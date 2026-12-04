@@ -5,7 +5,7 @@
 //! 21-23, 26-28).
 
 use pw_clipboard::{Effect as Clip, Party};
-use pw_proto::common::{ConstraintKind, Cursor, CursorKind, PixelFormat, Selection};
+use pw_proto::common::{ConstraintKind, Cursor, CursorKind, PixelFormat, Selection, StatusRecord};
 
 use super::*;
 
@@ -165,12 +165,44 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             if w.inhibit_shortcuts {
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::ShortcutsInhibited { window: w.id, inhibit: true }));
             }
-            if w.status != Default::default() {
-                out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window: w.id, status: w.status.clone() }));
-            }
         }
         for (&window, cursor) in &self.cursors {
             out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowCursor { window, cursor: cursor.clone() }));
+        }
+        for (&window, records) in &self.statuses {
+            for record in records.iter() {
+                out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window, record: record.clone() }));
+            }
+        }
+    }
+
+    /// A window's program status record, or a clear (draft 24): kept as far
+    /// as [`Limits::status_bytes`] allows, and sent to the viewers attached
+    /// after clears for any records it pushed out. The same record again
+    /// (a program reporting on a timer) goes nowhere.
+    fn set_status(&mut self, id: WindowId, record: StatusRecord, out: &mut Vec<Effect>) {
+        let records = self.statuses.entry(id).or_default();
+        let had = status_bytes(records);
+        let pw_status::Applied::Changed { evicted, .. } = records.apply(record.clone()) else { return };
+        let now = status_bytes(records);
+        if self.status_bytes - had + now > self.limits.status_bytes {
+            // Past the budget: sent on, not kept.
+            records.remove(&record.id);
+        }
+        self.status_bytes = self.status_bytes - had + status_bytes(records);
+        if records.is_empty() {
+            self.statuses.remove(&id);
+        }
+        for gone in evicted {
+            let clear = StatusRecord { id: gone, ..Default::default() };
+            self.to_greeted_viewers(out, |_| vp::HostMessage::WindowStatus { window: id, record: clear.clone() });
+        }
+        self.to_greeted_viewers(out, |_| vp::HostMessage::WindowStatus { window: id, record: record.clone() });
+    }
+
+    pub(crate) fn forget_statuses(&mut self, id: WindowId) {
+        if let Some(records) = self.statuses.remove(&id) {
+            self.status_bytes -= status_bytes(&records);
         }
     }
 
@@ -352,19 +384,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = self.windows.update(app, window, |w| w.inhibit_shortcuts = inhibit).map_err(|e| e.to_string())?;
                 self.to_greeted_viewers(out, |_| vp::HostMessage::ShortcutsInhibited { window: id, inhibit });
             }
-            // The same status again (an app reporting on a timer) goes nowhere.
-            ap::AppMessage::SetWindowStatus { window, status } => {
-                let mut changed = false;
-                let id = self
-                    .windows
-                    .update(app, window, |w| {
-                        changed = w.status != status;
-                        w.status = status.clone();
-                    })
-                    .map_err(|e| e.to_string())?;
-                if changed {
-                    self.to_greeted_viewers(out, |_| vp::HostMessage::WindowStatus { window: id, status: status.clone() });
-                }
+            ap::AppMessage::SetWindowStatus { window, record } => {
+                let id = id_of(self, window)?;
+                self.set_status(id, record, out);
             }
             ap::AppMessage::ClipboardOffer { selection, types, sensitive } => {
                 let (apps, device, mut clip) = (self.greeted_apps(), self.driver(), Vec::new());
@@ -769,4 +791,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             },
         }
     }
+}
+
+/// What a window's records cost against [`Limits::status_bytes`]: their
+/// text, and a fixed amount each.
+fn status_bytes(records: &pw_status::Records) -> usize {
+    records.iter().map(|r| 64 + r.id.len() + r.app.len() + r.title.len() + r.message.len()).sum()
 }

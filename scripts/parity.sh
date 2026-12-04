@@ -36,7 +36,7 @@ workflows=(
     "notifications (native apps)|coexisting|an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it|"
     "notifications (bridged apps)|-|-|bridged apps call org.freedesktop.Notifications on the session bus they inherit, which is the host machine's desktop's, not the session's"
     "window status (native apps)|coexisting|a_window_waiting_on_the_user_is_told_on_the_desktop|"
-    "window status (bridged terminals)|-|-|foot reads OSC 7501, 133 and 9;4 but no Wayland protocol carries them to the compositor, so the bridge never sees them"
+    "window status (bridged terminals)|coexisting|a_program_in_a_bridged_terminal_asks_and_the_desktop_is_told|"
     "pointer lock in games|coexisting|an_apps_pointer_lock_reaches_the_desktop_and_relative_motion_comes_back|"
     "keyboard grab in VM clients|coexisting|an_apps_keyboard_grab_reaches_the_desktop|"
 )

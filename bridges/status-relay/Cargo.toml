@@ -1,0 +1,21 @@
+[package]
+name = "pw-status-relay"
+description = "Bridge companion: runs a shell between a bridged terminal and the programs in it, passing every byte on, and relays their OSC 7501 program status reports to the Wayland bridge, which sets the terminal window's status in the session."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pw-status-relay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+portable-pty.workspace = true
+pw-status.workspace = true
+pw-proto.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true

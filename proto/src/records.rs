@@ -47,15 +47,62 @@ pub fn cursor(c: &crate::common::Cursor) -> Result<(), DecodeError> {
     }
 }
 
-/// A window status: a known state, progress within 0 to 100, a message
-/// no longer than [`MAX_NAME`].
-pub fn window_status(s: &crate::common::WindowStatus) -> Result<(), DecodeError> {
-    crate::common::WorkState::try_from(s.state).map_err(|_| DecodeError::Invalid("work state"))?;
-    if s.progress.is_some_and(|p| p > 100) {
-        return Err(DecodeError::Invalid("progress past 100"));
+/// OSC 7501's limits on a status record (revision 0.4): an id's bytes,
+/// segments and depth, an app's bytes, a title's and a message's decoded
+/// bytes, and the records a window keeps.
+pub const MAX_STATUS_ID: usize = 128;
+pub const MAX_STATUS_SEGMENT: usize = 32;
+pub const MAX_STATUS_DEPTH: usize = 8;
+pub const MAX_STATUS_APP: usize = 32;
+pub const MAX_STATUS_TITLE: usize = 192;
+pub const MAX_STATUS_MESSAGE: usize = 2048;
+pub const MAX_STATUS_RECORDS: usize = 64;
+
+/// OSC 7501's characters for id segments and app names.
+fn status_word(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+}
+
+/// A status id: empty (the root), or 1 to [`MAX_STATUS_DEPTH`] segments
+/// joined by "/", [`MAX_STATUS_ID`] bytes in all.
+pub fn status_id(id: &str) -> bool {
+    id.is_empty()
+        || (id.len() <= MAX_STATUS_ID
+            && id.split('/').count() <= MAX_STATUS_DEPTH
+            && id.split('/').all(|s| status_word(s, MAX_STATUS_SEGMENT)))
+}
+
+/// Text OSC 7501 allows in a title or message: no control characters.
+pub fn status_text(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.chars().any(char::is_control)
+}
+
+/// A status record as OSC 7501 allows it: a good id; a known state (none
+/// clears, and a clear carries nothing else); a kind only when blocked;
+/// progress 0 to 100 only when working or blocked; a good app name; title
+/// and message within their limits, with no control characters.
+pub fn status_record(r: &crate::common::StatusRecord) -> Result<(), DecodeError> {
+    use crate::common::{BlockedKind, StatusRecord, WorkState};
+    let bad = |what| Err(DecodeError::Invalid(what));
+    if !status_id(&r.id) {
+        return bad("status id");
     }
-    if s.message.len() > MAX_NAME {
-        return Err(DecodeError::Invalid("status message"));
+    let Ok(state) = WorkState::try_from(r.state) else { return bad("work state") };
+    let Ok(kind) = BlockedKind::try_from(r.kind) else { return bad("blocked kind") };
+    if state == WorkState::None {
+        return if *r == (StatusRecord { id: r.id.clone(), ..Default::default() }) { Ok(()) } else { bad("a clear carries only an id") };
+    }
+    if kind != BlockedKind::Unspecified && state != WorkState::Blocked {
+        return bad("a kind on a record that isn't blocked");
+    }
+    if r.progress.is_some_and(|p| p > 100 || !matches!(state, WorkState::Working | WorkState::Blocked)) {
+        return bad("status progress");
+    }
+    if !(r.app.is_empty() || status_word(&r.app, MAX_STATUS_APP)) {
+        return bad("status app");
+    }
+    if !status_text(&r.title, MAX_STATUS_TITLE) || !status_text(&r.message, MAX_STATUS_MESSAGE) {
+        return bad("status title or message");
     }
     Ok(())
 }

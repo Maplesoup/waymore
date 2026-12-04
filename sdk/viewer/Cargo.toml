@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 pw-proto.workspace = true
+pw-status.workspace = true
 pw-frame.workspace = true
 pw-a11y.workspace = true
 thiserror.workspace = true

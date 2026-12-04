@@ -265,37 +265,25 @@ pub unsafe extern "C" fn pw_ap_set_title(conn: *mut PwApConnection, window: u32,
     }
 }
 
-/// Says what a window's work is doing (draft 24): `state` 0 nothing to
-/// show (clears it), 1 idle, 2 working, 3 waiting on the user, 4 done, 5
-/// failed; `progress` 0 to 100, or negative when not known; `message` a
-/// short line (at most 256 bytes; NULL for none). A terminal passes its
-/// programs' OSC 7501 or OSC 9;4 status on through this.
+/// Passes an OSC 7501 report on as one of the window's program status
+/// records (draft 24): `pairs` is the text after `OSC 7501 ;`, such as
+/// `state=working:progress=40` or `state=blocked:kind=permission:msg=...`
+/// (title and msg base64, as the spec has them). A terminal hands on what
+/// its programs print; any other app writes the pairs. 0: set; 1: ignored,
+/// as the spec says for that report (no state, a bad id, bad base64...).
 ///
 /// # Safety
-/// `conn` is from `pw_ap_connect`; `message` NULL or a NUL-terminated string.
+/// `conn` is from `pw_ap_connect`; `pairs` a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pw_ap_set_window_status(
-    conn: *mut PwApConnection,
-    window: u32,
-    state: u32,
-    progress: c_int,
-    message: *const c_char,
-) -> c_int {
-    let Ok(state) = crate::WorkState::try_from(state as i32) else { return fail("state isn't 0 to 5") };
-    let progress = match progress {
-        p if p < 0 => None,
-        p if p <= 100 => Some(p as u32),
-        _ => return fail("progress is past 100"),
-    };
+pub unsafe extern "C" fn pw_ap_report_status(conn: *mut PwApConnection, window: u32, pairs: *const c_char) -> c_int {
     // SAFETY: as documented.
-    let message = if message.is_null() { Some("") } else { unsafe { text(message) } };
-    match (unsafe { connection(conn) }, message) {
-        (Ok(c), Some(message)) => {
-            let status = crate::WindowStatus { state: state as i32, progress, message: message.into() };
-            c.set_window_status(window, &status).map_or_else(fail, |()| 0)
-        }
+    match (unsafe { connection(conn) }, unsafe { text(pairs) }) {
+        (Ok(c), Some(pairs)) => match crate::status_report(pairs) {
+            Some(record) => c.set_window_status(window, &record).map_or_else(fail, |()| 0),
+            None => 1,
+        },
         (Err(e), _) => e,
-        (_, None) => fail("message isn't a UTF-8 string"),
+        (_, None) => fail("pairs isn't a UTF-8 string"),
     }
 }
 

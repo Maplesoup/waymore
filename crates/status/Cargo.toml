@@ -1,0 +1,16 @@
+[package]
+name = "pw-status"
+description = "Program status records (AP/VP draft 24, OSC 7501's): a window's records and how reports change them, the most pressing, the words and when to tell the user, and OSC 7501's parser for relays. Pure."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

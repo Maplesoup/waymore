@@ -134,19 +134,16 @@ int pw_ap_destroy_window(struct PwApConnection *conn, uint32_t window);
 // `conn` is from `pw_ap_connect`; `title` a NUL-terminated string.
 int pw_ap_set_title(struct PwApConnection *conn, uint32_t window, const char *title);
 
-// Says what a window's work is doing (draft 24): `state` 0 nothing to
-// show (clears it), 1 idle, 2 working, 3 waiting on the user, 4 done, 5
-// failed; `progress` 0 to 100, or negative when not known; `message` a
-// short line (at most 256 bytes; NULL for none). A terminal passes its
-// programs' OSC 7501 or OSC 9;4 status on through this.
+// Passes an OSC 7501 report on as one of the window's program status
+// records (draft 24): `pairs` is the text after `OSC 7501 ;`, such as
+// `state=working:progress=40` or `state=blocked:kind=permission:msg=...`
+// (title and msg base64, as the spec has them). A terminal hands on what
+// its programs print; any other app writes the pairs. 0: set; 1: ignored,
+// as the spec says for that report (no state, a bad id, bad base64...).
 //
 // # Safety
-// `conn` is from `pw_ap_connect`; `message` NULL or a NUL-terminated string.
-int pw_ap_set_window_status(struct PwApConnection *conn,
-                            uint32_t window,
-                            uint32_t state,
-                            int progress,
-                            const char *message);
+// `conn` is from `pw_ap_connect`; `pairs` a NUL-terminated string.
+int pw_ap_report_status(struct PwApConnection *conn, uint32_t window, const char *pairs);
 
 // Sets a window's own app id, for viewers' window rules (empty: the
 // connection's).

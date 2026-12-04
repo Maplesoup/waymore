@@ -2162,52 +2162,81 @@ mod notify {
 
 mod status {
     use super::*;
-    use pw_proto::common::{WindowStatus, WorkState};
+    use pw_proto::common::{StatusRecord, WorkState};
 
-    fn status(state: WorkState, progress: Option<u32>, message: &str) -> WindowStatus {
-        WindowStatus { state: state as i32, progress, message: message.into() }
+    fn record(id: &str, state: WorkState, message: &str) -> StatusRecord {
+        StatusRecord { id: id.into(), state: state as i32, message: message.into(), ..Default::default() }
     }
 
-    fn set(s: &mut Session<Uncompressed>, window: u32, status: &WindowStatus) -> Vec<Effect> {
-        s.handle(Event::FromApp(APP, AppMessage::SetWindowStatus { window, status: status.clone() }))
+    fn set(s: &mut Session<Uncompressed>, window: u32, record: &StatusRecord) -> Vec<Effect> {
+        s.handle(Event::FromApp(APP, AppMessage::SetWindowStatus { window, record: record.clone() }))
     }
 
-    fn sent(out: &[Effect]) -> Vec<(ViewerId, u64, WindowStatus)> {
+    fn sent(out: &[Effect]) -> Vec<(ViewerId, u64, StatusRecord)> {
         out.iter()
             .filter_map(|e| match e {
-                Effect::ToViewer(v, V::WindowStatus { window, status }) => Some((*v, *window, status.clone())),
+                Effect::ToViewer(v, V::WindowStatus { window, record }) => Some((*v, *window, record.clone())),
                 _ => None,
             })
             .collect()
     }
 
     #[test]
-    fn a_windows_status_reaches_viewers_once_per_change_and_late_ones_get_the_latest() {
+    fn records_reach_viewers_once_per_change_and_late_ones_get_those_kept() {
         let mut s = session();
         app_with_window(&mut s);
         attach(&mut s, VIEWER);
-        let working = status(WorkState::Working, Some(10), "Reading files");
+        let working = record("build", WorkState::Working, "Compiling");
         assert_eq!(sent(&set(&mut s, 1, &working)), [(VIEWER, 1, working.clone())]);
         assert!(sent(&set(&mut s, 1, &working)).is_empty(), "the same again goes nowhere");
-        let blocked = status(WorkState::Blocked, None, "Allow running the tests?");
+        let blocked = record("agent", WorkState::Blocked, "Allow running the tests?");
         assert_eq!(sent(&set(&mut s, 1, &blocked)), [(VIEWER, 1, blocked.clone())]);
-        // A viewer attaching later is told the window's latest, after the window.
+        // A viewer attaching later gets each record kept, after the window.
         let out = attach(&mut s, ViewerId(2));
         let added = out.iter().position(|e| matches!(e, Effect::ToViewer(ViewerId(2), V::WindowAdded(_)))).expect("the window");
-        let told = out.iter().position(|e| matches!(e, Effect::ToViewer(ViewerId(2), V::WindowStatus { .. }))).expect("its status");
+        let told = out.iter().position(|e| matches!(e, Effect::ToViewer(ViewerId(2), V::WindowStatus { .. }))).expect("its records");
         assert!(added < told);
-        assert_eq!(sent(&out), [(ViewerId(2), 1, blocked)]);
-        // Cleared: told so, and later viewers hear nothing of it.
-        assert_eq!(sent(&set(&mut s, 1, &WindowStatus::default())).len(), 2);
+        assert_eq!(sent(&out), [(ViewerId(2), 1, working), (ViewerId(2), 1, blocked)]);
+        // The root's clear takes them all: told so, and later viewers hear nothing.
+        assert_eq!(sent(&set(&mut s, 1, &StatusRecord::default())).len(), 2);
         assert!(sent(&attach(&mut s, ViewerId(3))).is_empty());
+        assert!(sent(&set(&mut s, 1, &StatusRecord::default())).is_empty(), "a clear of nothing goes nowhere");
     }
 
     #[test]
-    fn only_the_apps_own_windows_take_a_status() {
+    fn past_the_records_limit_viewers_are_told_which_went() {
         let mut s = session();
         app_with_window(&mut s);
         attach(&mut s, VIEWER);
-        let out = set(&mut s, 9, &status(WorkState::Done, None, ""));
+        for i in 0..pw_status::MAX_STATUS_RECORDS {
+            set(&mut s, 1, &record(&format!("r{i}"), WorkState::Idle, ""));
+        }
+        let out = sent(&set(&mut s, 1, &record("new", WorkState::Working, "")));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].2, StatusRecord { id: "r0".into(), ..Default::default() }, "the least recently set goes first, as a clear");
+        assert_eq!(out[1].2.id, "new");
+    }
+
+    #[test]
+    fn past_the_byte_budget_records_are_sent_but_not_kept_and_windows_going_free_theirs() {
+        let mut s = super::session().with_limits(Limits { status_bytes: 300, ..Limits::default() });
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        let big = record("big", WorkState::Working, &"x".repeat(200));
+        set(&mut s, 1, &big);
+        let bigger = record("bigger", WorkState::Working, &"y".repeat(200));
+        assert_eq!(sent(&set(&mut s, 1, &bigger)).len(), 1, "sent on");
+        assert_eq!(sent(&attach(&mut s, ViewerId(2))), [(ViewerId(2), 1, big)], "only what fit is kept");
+        s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+        assert_eq!(s.status_bytes, 0, "a window going frees its records' bytes");
+    }
+
+    #[test]
+    fn only_the_apps_own_windows_take_records() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        let out = set(&mut s, 9, &record("", WorkState::Done, ""));
         assert!(matches!(&out[..], [Effect::CloseApp(APP, _), ..]), "an unknown window is a protocol error: {out:?}");
     }
 }

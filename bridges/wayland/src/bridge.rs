@@ -40,7 +40,7 @@ use pw_libap::{
 };
 
 use crate::{
-    gpu,
+    gpu, status,
     text_input::{CaretChange, TextInputs},
 };
 use smithay::{
@@ -254,6 +254,14 @@ enum Owner {
     Alone(u32),
 }
 
+/// A relay in a bridged terminal: its process, the window it speaks for
+/// (once that has shown), and its records.
+struct Relay {
+    pid: u32,
+    target: Option<(AppKey, ApWindow)>,
+    records: pw_status::Records,
+}
+
 /// An app stream of the bridge's PipeWire, carried as an AP audio stream.
 struct Playing {
     owner: Owner,
@@ -340,6 +348,11 @@ pub struct Bridge {
     /// and the connections of apps that only play sound (Bound: one per
     /// such stream).
     audio: Option<audio::Daemon>,
+    /// Bound: status::MAX_RELAYS (the socket closes more as they connect).
+    /// Relays in bridged terminals (`status`): the window each speaks for,
+    /// once it has reported, and the records it set there, whose work ends
+    /// when it goes.
+    relays: HashMap<u64, Relay>,
     playing: HashMap<u32, Playing>,
     alone: HashMap<u32, Connection>,
     /// Apps' recordings in the bridge's PipeWire, as microphone streams
@@ -519,6 +532,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         seat_state,
         seat,
         audio: None,
+        relays: HashMap::new(),
         playing: HashMap::new(),
         alone: HashMap::new(),
         recording: HashMap::new(),
@@ -543,6 +557,21 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         }
     }
     let audio_env = bridge.audio.as_ref().map(|a| (a.remote.clone(), a.pulse.clone()));
+    // Program status from relays inside bridged terminals.
+    let status_socket = std::env::var_os("XDG_RUNTIME_DIR").map(|d| status::path(std::path::Path::new(&d), &socket_name.to_string_lossy()));
+    if let Some(path) = &status_socket {
+        let (status_tx, status_rx) = smithay::reexports::calloop::channel::channel::<status::Relayed>();
+        handle
+            .insert_source(status_rx, |event, _, bridge| {
+                if let ChannelEvent::Msg(relayed) = event {
+                    bridge.relayed(relayed);
+                }
+            })
+            .map_err(|e| e.error)?;
+        if let Err(e) = status::serve(path, status_tx) {
+            warn!(error = %e, "status: no socket for relays in terminals");
+        }
+    }
 
     info!(host = %socket.display(), wayland = ?socket_name, "bridge ready: run Wayland apps with WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     // X11 apps' display, written beside the Wayland socket for hostrun.
@@ -563,7 +592,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     event_loop.run(None, &mut bridge, |bridge| {
         let _ = bridge.display_handle.flush_clients();
     })?;
-    if let Some(file) = display_file {
+    for file in display_file.into_iter().chain(status_socket) {
         let _ = std::fs::remove_file(file);
     }
     // Smithay removes these when its Xwayland source is dropped, but the event
@@ -893,6 +922,66 @@ impl Bridge {
             }
         }
         Owner::Alone(pid)
+    }
+
+    /// What a relay in a bridged terminal said: a report goes to the window
+    /// of its terminal (the relay's nearest ancestor with a client here;
+    /// of that client's toplevels, the newest), kept until that window shows
+    /// if it hasn't yet; when the relay goes, the working and blocked
+    /// records it set end, as at a shell prompt.
+    fn relayed(&mut self, relayed: status::Relayed) {
+        match relayed {
+            status::Relayed::Report { relay, pid, pairs } => {
+                let Some(record) = pw_status::osc::parse(pairs.as_bytes()) else {
+                    debug!(relay, %pairs, "status: a report OSC 7501 says to ignore");
+                    return;
+                };
+                let r = self.relays.entry(relay).or_insert_with(|| Relay { pid, target: None, records: pw_status::Records::default() });
+                if r.records.apply(record.clone()) == pw_status::Applied::Unchanged {
+                    return;
+                }
+                if self.relays[&relay].target.is_some() {
+                    self.send_status(relay, &[record]);
+                } else {
+                    self.resolve_relays();
+                }
+            }
+            status::Relayed::Gone { relay } => {
+                let Some(r) = self.relays.get_mut(&relay) else { return };
+                let ended: Vec<_> =
+                    r.records.end_work().into_iter().map(|id| pw_libap::StatusRecord { id, ..Default::default() }).collect();
+                self.send_status(relay, &ended);
+                self.relays.remove(&relay);
+            }
+        }
+    }
+
+    /// Finds the windows of relays that have none yet, and sends each found
+    /// its records so far.
+    fn resolve_relays(&mut self) {
+        let waiting: Vec<(u64, u32)> = self.relays.iter().filter(|(_, r)| r.target.is_none()).map(|(&id, r)| (id, r.pid)).collect();
+        for (relay, pid) in waiting {
+            let Owner::App(client) = self.audio_owner(pid) else { continue };
+            let window = self.windows.iter().rev().find(|w| w.client == client && w.parent.is_none()).and_then(|w| w.ap);
+            let Some(window) = window else { continue };
+            let r = self.relays.get_mut(&relay).expect("just listed");
+            r.target = Some((client, window));
+            let records: Vec<_> = r.records.iter().cloned().collect();
+            debug!(relay, pid, window, records = records.len(), "status: a relay speaks for a window");
+            self.send_status(relay, &records);
+        }
+    }
+
+    fn send_status(&mut self, relay: u64, records: &[pw_libap::StatusRecord]) {
+        let Some((client, window)) = self.relays.get(&relay).and_then(|r| r.target.clone()) else { return };
+        for record in records {
+            if let Some(app) = self.apps.get_mut(&client)
+                && let Err(e) = app.conn.set_window_status(window, record)
+            {
+                self.app_failed(&client, e);
+                return;
+            }
+        }
     }
 
     /// The host closed a client's app, or refused what it sent: the client is
@@ -1434,6 +1523,10 @@ impl Bridge {
         let surface = self.windows[index].surface().clone();
         if self.inhibited.contains(&surface) {
             self.shortcuts_inhibited(&surface, true);
+        }
+        // Relays that reported before their terminal's window showed.
+        if parent == 0 {
+            self.resolve_relays();
         }
         if let Some(&(_, kind)) = self.constrained.iter().find(|(s, _)| *s == surface) {
             self.pointer_constrained(&surface, kind);
