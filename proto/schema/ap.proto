@@ -10,7 +10,7 @@
 // - names and identifiers (app id, MIME types, stream names, fonts): 256
 //   bytes; window titles: 4096 bytes; MIME types per clipboard offer: 64;
 // - windows open at once: 256 per app; audio streams open: 64 per app;
-//   microphone streams open: 4 per app;
+//   microphone streams open: 4 per app; global shortcuts: 32 per app;
 // - buffer sizes: 1 to 16384 pixels a side; cursor pictures: 1 to 256;
 // - an accessibility tree: 200,000 nodes and 64 MiB of node text, and
 //   64 MiB for all of an app's trees together (a session may also hold
@@ -60,6 +60,8 @@ message AppMessage {
     MicrophoneOpen microphone_open = 30;
     MicrophoneClose microphone_close = 31;
     DecideCapability decide_capability = 32;
+    RegisterShortcut register_shortcut = 33;
+    UnregisterShortcut unregister_shortcut = 34;
   }
 }
 
@@ -224,6 +226,27 @@ message MicrophoneOpen {
 
 message MicrophoneClose {
   uint32 stream = 1;
+}
+
+// --- Global shortcuts (decision 8, capability GLOBAL_SHORTCUT; draft 19) ---
+
+// A key combination that reaches this app wherever in the session it's
+// pressed (`code` a W3C KeyboardEvent.code, `modifiers` the Modifiers bits
+// held: 1 shift, 2 control, 4 alt, 8 meta), numbered by the app. Needs the
+// global-shortcut capability; refused (ShortcutRefused) without it, if
+// another app holds the same combination, or past the limit. When the
+// driving viewer presses it, the session sends ShortcutActivated instead of
+// the key (its release isn't delivered either).
+message RegisterShortcut {
+  uint32 id = 1;
+  string code = 2;
+  uint32 modifiers = 3;
+  // Shown to the user ("Push to talk").
+  string description = 4;
+}
+
+message UnregisterShortcut {
+  uint32 id = 1;
 }
 
 // --- The permission prompt (decision 8; draft 18) ---
@@ -439,7 +462,21 @@ message HostMessage {
     MicrophoneData microphone_data = 22;
     MicrophoneEnded microphone_ended = 23;
     CapabilitiesPending capabilities_pending = 24;
+    ShortcutActivated shortcut_activated = 25;
+    ShortcutRefused shortcut_refused = 26;
   }
+}
+
+// The app's global shortcut `id` was pressed (draft 19).
+message ShortcutActivated {
+  uint32 id = 1;
+}
+
+// The shortcut isn't (or is no longer) registered: not granted, taken by
+// another app, the limit, or the grant revoked.
+message ShortcutRefused {
+  uint32 id = 1;
+  string reason = 2;
 }
 
 // To system clients only (draft 18): the capability requests waiting for a

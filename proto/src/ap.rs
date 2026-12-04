@@ -66,6 +66,16 @@ pub enum AppMessage {
     MicrophoneClose {
         stream: u32,
     },
+    /// A global shortcut (draft 19; needs the global-shortcut capability).
+    RegisterShortcut {
+        id: u32,
+        code: String,
+        modifiers: u32,
+        description: String,
+    },
+    UnregisterShortcut {
+        id: u32,
+    },
     /// The user's decision on a capability request (draft 18; system clients only).
     DecideCapability {
         app_id: String,
@@ -370,6 +380,15 @@ pub enum HostMessage {
     },
     /// To system clients: the requests waiting for a decision (draft 18).
     CapabilitiesPending(Vec<PendingCapability>),
+    /// The app's global shortcut was pressed (draft 19).
+    ShortcutActivated {
+        id: u32,
+    },
+    /// The shortcut isn't (or no longer) registered.
+    ShortcutRefused {
+        id: u32,
+        reason: String,
+    },
 }
 
 /// A capability request waiting for the user's decision.
@@ -477,6 +496,13 @@ impl Message for AppMessage {
             Msg::AudioClose(c) => AppMessage::AudioClose { stream: c.stream },
             Msg::MicrophoneOpen(m) => AppMessage::MicrophoneOpen { stream: m.stream },
             Msg::MicrophoneClose(m) => AppMessage::MicrophoneClose { stream: m.stream },
+            Msg::RegisterShortcut(r) => AppMessage::RegisterShortcut {
+                id: r.id,
+                code: records::name(r.code, "key code")?,
+                modifiers: r.modifiers,
+                description: records::name(r.description, "shortcut description")?,
+            },
+            Msg::UnregisterShortcut(u) => AppMessage::UnregisterShortcut { id: u.id },
             Msg::DecideCapability(d) => AppMessage::DecideCapability {
                 app_id: records::name(d.app_id, "app id")?,
                 capability: Capability::try_from(d.capability)
@@ -626,6 +652,13 @@ impl AppMessage {
             AppMessage::AudioClose { stream } => Msg::AudioClose(w::AudioClose { stream: *stream }),
             AppMessage::MicrophoneOpen { stream } => Msg::MicrophoneOpen(w::MicrophoneOpen { stream: *stream }),
             AppMessage::MicrophoneClose { stream } => Msg::MicrophoneClose(w::MicrophoneClose { stream: *stream }),
+            AppMessage::RegisterShortcut { id, code, modifiers, description } => Msg::RegisterShortcut(w::RegisterShortcut {
+                id: *id,
+                code: code.clone(),
+                modifiers: *modifiers,
+                description: description.clone(),
+            }),
+            AppMessage::UnregisterShortcut { id } => Msg::UnregisterShortcut(w::UnregisterShortcut { id: *id }),
             AppMessage::DecideCapability { app_id, capability, granted } => {
                 Msg::DecideCapability(w::DecideCapability { app_id: app_id.clone(), capability: *capability as i32, granted: *granted })
             }
@@ -731,6 +764,8 @@ impl Message for HostMessage {
                 HostMessage::A11yGeometryRequest { window: g.window, nodes: g.nodes }
             }
             Msg::MicrophoneData(d) => HostMessage::MicrophoneData { stream: d.stream, pts_us: d.pts_us, samples: d.samples },
+            Msg::ShortcutActivated(a) => HostMessage::ShortcutActivated { id: a.id },
+            Msg::ShortcutRefused(r) => HostMessage::ShortcutRefused { id: r.id, reason: records::name(r.reason, "refusal reason")? },
             Msg::CapabilitiesPending(c) => {
                 if c.pending.len() > MAX_PENDING {
                     return Err(DecodeError::Invalid("too many pending requests"));
@@ -829,6 +864,8 @@ impl HostMessage {
             HostMessage::MicrophoneData { stream, pts_us, samples } => {
                 Msg::MicrophoneData(w::MicrophoneData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
             }
+            HostMessage::ShortcutActivated { id } => Msg::ShortcutActivated(w::ShortcutActivated { id: *id }),
+            HostMessage::ShortcutRefused { id, reason } => Msg::ShortcutRefused(w::ShortcutRefused { id: *id, reason: reason.clone() }),
             HostMessage::CapabilitiesPending(pending) => Msg::CapabilitiesPending(w::CapabilitiesPending {
                 pending: pending
                     .iter()
@@ -962,6 +999,8 @@ mod tests {
             AppMessage::MicrophoneOpen { stream: 2 },
             AppMessage::MicrophoneClose { stream: 2 },
             AppMessage::DecideCapability { app_id: "org.example.App".into(), capability: Capability::Microphone, granted: true },
+            AppMessage::RegisterShortcut { id: 1, code: "KeyK".into(), modifiers: 6, description: "Push to talk".into() },
+            AppMessage::UnregisterShortcut { id: 1 },
         ];
         for m in msgs {
             assert_eq!(AppMessage::decode(Bytes::from(m.encode())).unwrap(), m);
@@ -977,7 +1016,18 @@ mod tests {
             capability: Capability::Microphone,
             reason: "calls".into(),
         }]);
-        for m in [HostMessage::CommitCopied { window: 1 }, HostMessage::FrameDone { window: 1 }, welcome, data, ended, pending] {
+        let shortcut = HostMessage::ShortcutActivated { id: 1 };
+        let refused = HostMessage::ShortcutRefused { id: 1, reason: "taken".into() };
+        for m in [
+            HostMessage::CommitCopied { window: 1 },
+            HostMessage::FrameDone { window: 1 },
+            welcome,
+            data,
+            ended,
+            pending,
+            shortcut,
+            refused,
+        ] {
             assert_eq!(HostMessage::decode(Bytes::from(m.encode())).unwrap(), m);
         }
     }

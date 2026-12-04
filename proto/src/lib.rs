@@ -41,8 +41,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// draft 16 a theme that follows the driving viewer's device (light or dark);
 /// draft 17 the microphone (apps' microphone streams behind the capability,
 /// the driving viewer asked to capture, its packets as datagrams); draft 18
-/// the permission prompt (pending requests to system clients, their decisions).
-pub const VERSION: u32 = 18;
+/// the permission prompt (pending requests to system clients, their
+/// decisions); draft 19 global shortcuts (session-wide, behind the capability).
+pub const VERSION: u32 = 19;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

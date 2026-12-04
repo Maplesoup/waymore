@@ -1728,3 +1728,97 @@ mod prompt {
         assert!(!out.iter().any(|e| matches!(e, Effect::StoreGrants(_))));
     }
 }
+
+mod shortcuts {
+    use super::*;
+    use pw_proto::common::{Capability, Key, Modifiers};
+
+    const OTHER: AppId = AppId(2);
+
+    fn key(seq: u64, code: &str, modifiers: u32, pressed: bool) -> ViewerMessage {
+        let event = InputEvent::Key(Key { code: code.into(), pressed, modifiers: Modifiers(modifiers), ..Default::default() });
+        ViewerMessage::Input(vp::Input { seq, window: 1, event })
+    }
+
+    /// "test" (APP, with the window) and "caller" (OTHER, granted global
+    /// shortcuts), and a viewer.
+    fn session() -> Session<Uncompressed> {
+        let mut s = super::session().with_permissions(Permissions::new([("caller".to_string(), Capability::GlobalShortcut)]));
+        app_with_window(&mut s);
+        s.handle(Event::AppConnected(OTHER));
+        s.handle(Event::FromApp(OTHER, AppMessage::Hello { version: VERSION, app_id: "caller".into() }));
+        attach(&mut s, VIEWER);
+        s
+    }
+
+    fn register(id: u32) -> AppMessage {
+        AppMessage::RegisterShortcut {
+            id,
+            code: "KeyK".into(),
+            modifiers: Modifiers::CONTROL | Modifiers::ALT,
+            description: "Push to talk".into(),
+        }
+    }
+
+    #[test]
+    fn a_registered_shortcut_reaches_its_app_instead_of_the_window() {
+        let mut s = session();
+        assert!(s.handle(Event::FromApp(OTHER, register(4))).is_empty(), "registered");
+        let ctrl_alt = Modifiers::CONTROL | Modifiers::ALT;
+        let out = s.handle(Event::FromViewer(VIEWER, key(1, "KeyK", ctrl_alt, true)));
+        assert_eq!(out, [Effect::ToApp(OTHER, ap::HostMessage::ShortcutActivated { id: 4 })]);
+        assert!(s.handle(Event::FromViewer(VIEWER, key(2, "KeyK", ctrl_alt, false))).is_empty(), "its release is taken too");
+        // Without the modifiers it's an ordinary key for the window.
+        let out = s.handle(Event::FromViewer(VIEWER, key(3, "KeyK", 0, true)));
+        assert!(matches!(&out[..], [Effect::ToApp(APP, ap::HostMessage::Input { .. })]), "{out:?}");
+        // Unregistered: the window gets it.
+        s.handle(Event::FromApp(OTHER, AppMessage::UnregisterShortcut { id: 4 }));
+        let out = s.handle(Event::FromViewer(VIEWER, key(4, "KeyK", ctrl_alt, true)));
+        assert!(matches!(&out[..], [Effect::ToApp(APP, ap::HostMessage::Input { .. })]), "{out:?}");
+    }
+
+    #[test]
+    fn shortcuts_are_refused_without_the_grant_or_when_taken_and_go_when_revoked() {
+        let mut s = session();
+        let refused =
+            |out: &[Effect], app| out.iter().any(|e| matches!(e, Effect::ToApp(a, ap::HostMessage::ShortcutRefused { .. }) if *a == app));
+        assert!(refused(&s.handle(Event::FromApp(APP, register(1))), APP), "not granted");
+        s.handle(Event::FromApp(OTHER, register(4)));
+        let mut s2 = s;
+        s2.handle(Event::FromViewer(
+            VIEWER,
+            ViewerMessage::Control(vp::ControlRequest {
+                id: 1,
+                command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                    app_id: "test".into(),
+                    capability: Capability::GlobalShortcut as i32,
+                    granted: true,
+                })),
+            }),
+        ));
+        assert!(refused(&s2.handle(Event::FromApp(APP, register(1))), APP), "another app holds the combination");
+        let revoke = vp::ControlRequest {
+            id: 2,
+            command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                app_id: "caller".into(),
+                capability: Capability::GlobalShortcut as i32,
+                granted: false,
+            })),
+        };
+        let out = s2.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(revoke)));
+        assert!(refused(&out, OTHER), "revoked: {out:?}");
+        let out = s2.handle(Event::FromViewer(VIEWER, key(1, "KeyK", Modifiers::CONTROL | Modifiers::ALT, true)));
+        assert!(matches!(&out[..], [Effect::ToApp(APP, ap::HostMessage::Input { .. })]), "the window gets it now: {out:?}");
+    }
+
+    #[test]
+    fn shortcuts_are_bounded_per_app() {
+        let mut s = session();
+        for id in 0..SHORTCUTS_PER_APP as u32 {
+            let r = AppMessage::RegisterShortcut { id, code: format!("F{id}"), modifiers: 0, description: String::new() };
+            assert!(s.handle(Event::FromApp(OTHER, r)).is_empty());
+        }
+        let out = s.handle(Event::FromApp(OTHER, register(99)));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(OTHER, ap::HostMessage::ShortcutRefused { id: 99, .. }))), "{out:?}");
+    }
+}

@@ -23,9 +23,11 @@
 mod microphone;
 pub mod ports;
 mod prompt;
+mod shortcuts;
 mod v0;
 
 pub use microphone::MIC_STREAMS_PER_APP;
+pub use shortcuts::SHORTCUTS_PER_APP;
 
 use std::collections::BTreeMap;
 
@@ -277,6 +279,8 @@ pub struct Limits {
     pub streams: usize,
     /// Microphone streams open in the session (per app: MIC_STREAMS_PER_APP).
     pub mic_streams: usize,
+    /// Global shortcuts registered in the session (per app: SHORTCUTS_PER_APP).
+    pub shortcuts: usize,
     /// Menus shown and not yet answered, per window.
     pub menus_per_window: usize,
     /// Live activation tokens per app.
@@ -323,6 +327,7 @@ impl Default for Limits {
             streams_per_app: STREAMS_PER_APP,
             streams: 256,
             mic_streams: 64,
+            shortcuts: 256,
             menus_per_window: 16,
             tokens_per_app: 16,
             clipboard: pw_clipboard::ClipboardLimits::default(),
@@ -418,6 +423,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Bound: pw_permissions::MAX_PENDING (the broker's own bound).
     /// The waiting requests system clients were last told of (draft 18).
     prompted: Vec<(String, pw_proto::common::Capability)>,
+    /// Apps' global shortcuts (draft 19).
+    shortcuts: shortcuts::Shortcuts,
 }
 
 impl<C: Compressor> Session<C> {
@@ -473,6 +480,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             permissions: Permissions::default(),
             mic: Default::default(),
             prompted: Vec::new(),
+            shortcuts: Default::default(),
         }
     }
 }
@@ -525,6 +533,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             permissions: self.permissions,
             mic: Default::default(),
             prompted: Vec::new(),
+            shortcuts: Default::default(),
         }
     }
 }
@@ -575,6 +584,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             permissions: self.permissions,
             mic: Default::default(),
             prompted: Vec::new(),
+            shortcuts: Default::default(),
         }
     }
 }
@@ -813,6 +823,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::AudioData { stream, pts_us, samples } => self.audio_data(app, stream, pts_us, &samples, out),
             ap::AppMessage::MicrophoneOpen { stream } => self.microphone_open(app, stream, out),
             ap::AppMessage::DecideCapability { app_id, capability, granted } => self.decided_by_app(app, &app_id, capability, granted, out),
+            ap::AppMessage::RegisterShortcut { id, code, modifiers, .. } => {
+                self.register_shortcut(app, id, code, modifiers, out);
+                Ok(())
+            }
+            ap::AppMessage::UnregisterShortcut { id } => {
+                self.unregister_shortcut(app, id);
+                Ok(())
+            }
             ap::AppMessage::MicrophoneClose { stream } => {
                 self.microphone_close(app, stream);
                 Ok(())
@@ -917,7 +935,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let Some(state) = self.viewers.get_mut(&viewer) else { return };
                 // A copy too far ahead is dropped (Pushed::TooFarAhead): its
                 // stream copy comes in order.
+                let shortcuts = &mut self.shortcuts;
                 state.input.push(input.seq, input, |_, input| {
+                    // A global shortcut goes to its app instead of the window.
+                    match shortcuts.take(&input.event) {
+                        Some(Some((app, id))) => return out.push(Effect::ToApp(app, ap::HostMessage::ShortcutActivated { id })),
+                        Some(None) => return,
+                        None => {}
+                    }
                     let Some(window) = self.windows.get(input.window) else { return };
                     self.last_serial += 1;
                     state.log.record(self.last_serial, input.seq);
@@ -1320,6 +1345,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             return;
         }
         self.microphone_app_gone(app);
+        self.shortcuts_app_gone(app);
         let gone: Vec<_> = self.streams.iter().filter(|(_, s)| s.app == app).map(|(&id, _)| id).collect();
         for id in gone {
             self.streams.remove(&id);

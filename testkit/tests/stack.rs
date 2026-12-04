@@ -304,3 +304,91 @@ fn the_driving_viewers_microphone_reaches_an_app_granted_it() {
     println!("microphone: the app heard {} samples, {pitch:.0} Hz, level {level:.3}", heard.len());
     assert!((pitch - 440.0).abs() < 440.0 * 0.03 && level > 0.2, "the app heard {pitch:.0} Hz at {level:.3}");
 }
+
+/// Global shortcuts end to end (draft 19): an app granted them registers
+/// Ctrl+Alt+K; the viewer presses it in another app's window, and the
+/// shortcut's app hears it while the window's app doesn't get the key.
+#[test]
+fn a_global_shortcut_reaches_its_app_from_another_apps_window() {
+    let dir = temp_dir().join("shortcut");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, server_options()).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let grants = [("org.post-wayland.Caller".to_string(), pw_proto::common::Capability::GlobalShortcut)];
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_permissions(pw_session::Permissions::new(grants));
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let ctrl_alt = pw_proto::common::Modifiers::CONTROL | pw_proto::common::Modifiers::ALT;
+    // The caller: no window, one shortcut.
+    let caller_socket = socket.clone();
+    let caller = std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&caller_socket, "org.post-wayland.Caller").unwrap();
+        conn.register_shortcut(1, "KeyK", ctrl_alt, "Push to talk").unwrap();
+        let started = std::time::Instant::now();
+        while started.elapsed() < WAIT {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::ShortcutActivated { id }) => return Some(id),
+                Some(AppEvent::ShortcutRefused { reason, .. }) => panic!("refused: {reason}"),
+                _ => {}
+            }
+        }
+        None
+    });
+    // The window's app: it reports any key it gets.
+    let (keys, got_key) = mpsc::channel();
+    let window_socket = socket.clone();
+    let editor = std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&window_socket, "org.post-wayland.Editor").unwrap();
+        let window = conn.create_window("Editor", W, H).unwrap();
+        conn.commit(window, W, H, 1.0, &pattern(1), &[], 0).unwrap();
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            if let Some(AppEvent::Input { event: InputEvent::Key(k), .. }) = conn.wait_event(Duration::from_millis(100)) {
+                let _ = keys.send(k.code);
+            }
+        }
+    });
+    let mut host =
+        runtime.block_on(pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)).unwrap();
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    host.outgoing.send(viewer.hello("shortcut test")).unwrap();
+    runtime.block_on(async {
+        let started = std::time::Instant::now();
+        let mut sent = false;
+        while started.elapsed() < WAIT && !sent {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await else { continue };
+            for effect in viewer.handle(msg).unwrap() {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                    Effect::WindowAdded(w) => {
+                        // Give the caller time to register.
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        for pressed in [true, false] {
+                            let k = pw_proto::common::Key {
+                                code: "KeyK".into(),
+                                key: "k".into(),
+                                pressed,
+                                modifiers: pw_proto::common::Modifiers(ctrl_alt),
+                                ..Default::default()
+                            };
+                            host.outgoing.send(viewer.input(w, InputEvent::Key(k))).unwrap();
+                        }
+                        sent = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    assert_eq!(caller.join().unwrap(), Some(1), "the shortcut's app heard it");
+    editor.join().unwrap();
+    assert_eq!(got_key.try_recv().ok(), None, "the window's app got the shortcut's key");
+}

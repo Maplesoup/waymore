@@ -1135,7 +1135,9 @@ impl Bridge {
             | ApEvent::MenuClosed { .. }
             | ApEvent::ActivationToken { .. }
             | ApEvent::CapabilityResult { .. }
-            | ApEvent::CapabilitiesPending(_) => {}
+            | ApEvent::CapabilitiesPending(_)
+            | ApEvent::ShortcutActivated { .. }
+            | ApEvent::ShortcutRefused { .. } => {}
             ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
             ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("{client:?}"), &reason),
         }

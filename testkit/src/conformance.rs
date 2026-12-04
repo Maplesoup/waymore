@@ -23,8 +23,9 @@ use pw_frame::Uncompressed;
 use pw_proto::{
     Message, VERSION, ap,
     common::{
-        A11yAction, A11yNode, A11yUpdate, AccessibilitySettings, Capability, ConstraintKind, InputEvent, KeyLevels, KeyboardLayout, Menu,
-        MenuItem, PixelFormat, Positioner, Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextEdit, TextField, Theme, WindowRole,
+        A11yAction, A11yNode, A11yUpdate, AccessibilitySettings, Capability, ConstraintKind, InputEvent, Key as KeyEvent, KeyLevels,
+        KeyboardLayout, Menu, MenuItem, Modifiers, PixelFormat, Positioner, Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextEdit,
+        TextField, Theme, WindowRole,
     },
     vp,
 };
@@ -369,6 +370,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "accessibility: trees, actions, resync, geometry, announcements, focus datagrams", run: accessibility },
         Case { name: "audio: streams, packets to the driving viewer, routing, preference", run: audio },
         Case { name: "microphone: the grant, the driving viewer asked and heard, the ask following the driver", run: microphone },
+        Case { name: "global shortcuts: the grant, a shortcut's key to its app, unregistering", run: global_shortcuts },
         Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
@@ -1101,6 +1103,38 @@ fn system_windows(h: &mut Harness) -> Verdict {
     );
     let out = h.app_msg(app, decide);
     check!(closed_app(&out, app), "an app decided: {out:?}");
+    Ok(())
+}
+
+fn global_shortcuts(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let caller = h.app(2)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let register = ap::AppMessage::RegisterShortcut { id: 3, code: "KeyK".into(), modifiers: 6, description: "Push to talk".into() };
+    let out = h.app_msg(caller, register.clone());
+    check!(
+        to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::ShortcutRefused { id: 3, .. })),
+        "refused without the grant: {out:?}"
+    );
+    let grant = vp::ControlRequest {
+        id: 1,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            app_id: "org.example.App2".into(),
+            capability: Capability::GlobalShortcut as i32,
+            granted: true,
+        })),
+    };
+    h.viewer_msg(v, vp::ViewerMessage::Control(grant));
+    check!(h.app_msg(caller, register).is_empty(), "registered");
+    let key = |pressed| InputEvent::Key(KeyEvent { code: "KeyK".into(), pressed, modifiers: Modifiers(6), ..Default::default() });
+    let out = h.viewer_msg(v, input(1, w, key(true)));
+    check!(to_app(&out, caller) == [&ap::HostMessage::ShortcutActivated { id: 3 }], "the shortcut's app hears it: {out:?}");
+    check!(to_app(&out, app).is_empty(), "the window got the key too");
+    h.app_msg(caller, ap::AppMessage::UnregisterShortcut { id: 3 });
+    h.viewer_msg(v, input(2, w, key(false)));
+    let out = h.viewer_msg(v, input(3, w, key(true)));
+    check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { .. })), "unregistered, the window gets it: {out:?}");
     Ok(())
 }
 

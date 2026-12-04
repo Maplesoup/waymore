@@ -156,6 +156,16 @@ pub enum Event {
         stream: MicStream,
         reason: String,
     },
+    /// Your global shortcut `id` was pressed ([`Connection::register_shortcut`]).
+    ShortcutActivated {
+        id: u32,
+    },
+    /// Global shortcut `id` isn't (or is no longer) registered: not granted,
+    /// another app's, the limit, or revoked.
+    ShortcutRefused {
+        id: u32,
+        reason: String,
+    },
     /// System clients only (a permission prompt the host runs): the
     /// capability requests waiting for the user, oldest first, after
     /// connecting and whenever they change. Answer with
@@ -423,6 +433,19 @@ impl Connection {
 
     pub fn close_microphone(&mut self, stream: MicStream) -> Result<(), Error> {
         self.send(&AppMessage::MicrophoneClose { stream })
+    }
+
+    /// A key combination that reaches this app wherever in the session it's
+    /// pressed, as [`Event::ShortcutActivated`] (instead of the key): `code` a
+    /// W3C KeyboardEvent.code ("KeyK"), `modifiers` the [`Modifiers`] bits held.
+    /// Needs [`Capability::GlobalShortcut`]; refused ([`Event::ShortcutRefused`])
+    /// without it, if another app holds it, or past 32 an app.
+    pub fn register_shortcut(&mut self, id: u32, code: &str, modifiers: u32, description: &str) -> Result<(), Error> {
+        self.send(&AppMessage::RegisterShortcut { id, code: code.to_string(), modifiers, description: description.to_string() })
+    }
+
+    pub fn unregister_shortcut(&mut self, id: u32) -> Result<(), Error> {
+        self.send(&AppMessage::UnregisterShortcut { id })
     }
 
     /// The user's decision on a capability request ([`Event::CapabilitiesPending`]):
@@ -773,6 +796,8 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::MicrophoneData { stream, pts_us, samples } => Event::Microphone { stream, pts_us, samples },
                 ap::HostMessage::MicrophoneEnded { stream, reason } => Event::MicrophoneEnded { stream, reason },
                 ap::HostMessage::CapabilitiesPending(pending) => Event::CapabilitiesPending(pending),
+                ap::HostMessage::ShortcutActivated { id } => Event::ShortcutActivated { id },
+                ap::HostMessage::ShortcutRefused { id, reason } => Event::ShortcutRefused { id, reason },
             };
             on_event(event);
         }

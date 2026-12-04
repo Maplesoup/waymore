@@ -26,6 +26,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !granted && capability == Capability::Microphone {
             self.microphone_revoked(app_id, out);
         }
+        if !granted && capability == Capability::GlobalShortcut {
+            self.shortcuts_revoked(app_id, out);
+        }
         Ok(())
     }
 
