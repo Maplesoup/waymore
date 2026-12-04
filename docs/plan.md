@@ -449,6 +449,8 @@ Details in `docs/design/coexisting.md`. Next, in order: nested-compositor CI.
 
 **Progress: a soak harness (2026-12-03).** `testkit/tests/soak.rs` (by hand): an app redrawing at 60 fps, a viewer attaching, typing and detaching again and again, memory sampled. Ten minutes and 150 attaches: the only growth is the tile cache filling to its bound and glibc's per-thread arenas (with one arena, flat after the first minute). The 72-hour run is for a dedicated runner. Details in `docs/design/session-semantics.md`.
 
+**Progress: the audio bridge (2026-12-04).** The Wayland bridge runs a PipeWire of its own (native and PulseAudio protocols, no devices, a timer-driven graph and a silent sink), as it runs its own Xwayland. Apps it or `hostrun` launch play to it, never to the desktop's speakers. The bridge acts as its session manager: it gives streams ports, links each to a capture stream of its own and to the sink, and sends what it hears on the AP connection of the app whose process plays it (or the nearest ancestor that's an app, so a browser's helper counts as the browser), tied to that app's window. A process that's no app plays as a sound-only app. Checked end to end: a GTK app's helper process and a PulseAudio player, each decoded at its own pitch at the viewer. Left: latency through the bridge, microphones, ALSA and JACK apps. Details in `docs/design/audio.md`.
+
 ## Stage 3 — Native app protocol
 
 **Goal:** apps can skip Wayland entirely and talk to the host directly, and doing so is at least as fast as the bridge.

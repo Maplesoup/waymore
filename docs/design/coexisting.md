@@ -170,6 +170,10 @@ Not yet:
 - **Scaling.** X11 apps draw at 1×.
 - **Real menus.** Placement of override-redirect menus isn't tested: GTK 4's X11 popovers are separate windows, and no classic X11 toolkit app (xterm, Tk) is installed here.
 
+## Bridged apps' sound (2026-12-04)
+
+The bridge runs a PipeWire of its own, as it runs an Xwayland of its own. Apps it or `hostrun` launch play to it, never to the desktop's speakers. It captures each stream and sends it on the AP connection of the app whose process plays it, tied to the app's window (a browser's helper process counts as the browser). See `docs/design/audio.md`, "The audio bridge".
+
 ## What's left for coexisting
 
 In order:

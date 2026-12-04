@@ -30,7 +30,7 @@ target/release/pw-viewer --desktop                     # the whole session as on
 
 The bridge offers apps a keyboard layout (`--kb-layout`, default `us`) and an output scale (`--scale`); match them to the viewer's desktop. Chromium needs `--ozone-platform=wayland`. Where the host can read GPU buffers (a render node with EGL dmabuf import), the bridge offers linux-dmabuf and GPU-rendered apps (Chromium, GTK 4) keep the GPU on; `pw-host --gpu-buffers off` makes them share memory instead.
 
-Quit the viewer and start it again: the app keeps running and the window comes back. If the connection drops, the viewer keeps its windows and reconnects by itself. Typing and wheel scrolling show at once where the app's caret and scrolling allow (predictive echo, decisions 21 and 22). Several viewers can attach at once. Audio plays on the viewer last attached or used; `pw-viewer --audio always` plays it regardless, `--audio off` never. For comparisons, `pw-host --fec off` sends every frame on its stream, `--rate-control off` leaves bytes in flight to the congestion window alone, and `--codec zstd` or `--codec h264` forces lossless or lossy (the default, `auto`, switches by the path; lossy needs a VA-API device on the host).
+Quit the viewer and start it again: the app keeps running and the window comes back. If the connection drops, the viewer keeps its windows and reconnects by itself. Typing and wheel scrolling show at once where the app's caret and scrolling allow (predictive echo, decisions 21 and 22). Several viewers can attach at once. Bridged apps' sound comes along too: the bridge runs a PipeWire of its own for the apps it and `hostrun` start, so their audio goes to the session, not this machine's speakers (`pw-bridge-wayland --audio off` leaves it out). Audio plays on the viewer last attached or used; `pw-viewer --audio always` plays it regardless, `--audio off` never. For comparisons, `pw-host --fec off` sends every frame on its stream, `--rate-control off` leaves bytes in flight to the congestion window alone, and `--codec zstd` or `--codec h264` forces lossless or lossy (the default, `auto`, switches by the path; lossy needs a VA-API device on the host).
 
 For a viewer on another machine, start the host with `--listen 0.0.0.0:4433` and copy its certificate (`$XDG_RUNTIME_DIR/post-wayland/host-cert.der`) to the viewer: `pw-viewer --connect HOST:4433 --cert host-cert.der`. There is no device authentication until Stage 2, so anyone who can reach the port can attach.
 
@@ -95,7 +95,7 @@ LD_LIBRARY_PATH=target/debug ./tour 127.0.0.1:4433 $XDG_RUNTIME_DIR/post-wayland
 | `adapters/fec-rs` | adapter | The transport's erasure code on reed-solomon-simd |
 | `adapters/codec-ffmpeg` | adapter | H.264 through the system's FFmpeg: VA-API encoding, VA-API or software decoding |
 | `lib/ap` | library | libap, the app library (C ABI later in Stage 1) |
-| `bridges/wayland` | bridge | The Wayland bridge: a headless Smithay compositor in its own process, an AP client through libap |
+| `bridges/wayland` | bridge | The Wayland bridge: a headless Smithay compositor in its own process, an AP client through libap; runs Xwayland and a PipeWire of its own for X11 apps and apps' sound |
 | `host/`, `viewers/reference-linux` | root | Composition roots: wiring only |
 | `testkit/` | testkit | Port fakes, fake app and viewer, deterministic simulation; contract and end-to-end tests; `testkit/probe` (`pw-probe`), the latency probe |
 | `xtask/` | tool | `cargo xtask check-arch` |

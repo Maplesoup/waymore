@@ -7,6 +7,7 @@
 //!     pw-bridge-wayland --wayland-socket waymore-0     # serve any app started with WAYLAND_DISPLAY=waymore-0
 
 mod a11y;
+mod audio;
 mod bridge;
 mod capture;
 mod clipboard;
@@ -46,6 +47,10 @@ struct Args {
     /// Run X11 apps too (rootless Xwayland on a free display).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     x11: String,
+    /// Carry apps' sound to the session (a PipeWire of the bridge's own,
+    /// which apps it launches play to).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    audio: String,
     /// A command to launch inside the bridge, e.g. `-- foot`.
     #[arg(last = true)]
     command: Vec<String>,
@@ -66,6 +71,7 @@ fn main() -> anyhow::Result<()> {
         repeat_delay: args.repeat_delay,
         repeat_rate: args.repeat_rate,
         x11: args.x11 == "on",
+        audio: args.audio == "on",
     };
     bridge::run(options, args.command)
 }

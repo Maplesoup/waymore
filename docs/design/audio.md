@@ -45,10 +45,33 @@ The probe (`pw-probe --audio`) plays the session's audio through the real playou
 2. **Re-time promptly upward.** With an 8 ms threshold for running ahead, 10 ms of jitter left 7% of packets late: rises in delay smaller than the threshold went uncorrected. With 2 ms, none were late, at the cost of one or two short pads.
 3. **opus 0.4 builds libopus with cmake** (opusic-sys's default `bundled` feature). audiopus finds the system's libopus through pkg-config, so the build needs no cmake.
 
+## The audio bridge (Stage 2, 2026-12-04)
+
+Legacy apps play through PipeWire or PulseAudio, not AP. The Wayland bridge now carries their sound too (`bridges/wayland/src/audio.rs`), so it reaches the session as each app's own audio stream and follows the driving viewer like a native app's.
+
+- **A PipeWire of the bridge's own.** As it runs its own Xwayland, the bridge runs a `pipewire` daemon with a configuration it writes. It has the native and PulseAudio protocols, link creation, a timer driving the graph at 48 kHz and one silent sink, "The session", for apps that want a device. Nothing in it opens devices, talks to D-Bus or asks for realtime priority, and its PulseAudio server is pointed at this daemon (by default it would connect to the desktop's). Its sockets sit beside the bridge's Wayland socket: `<socket>-pipewire` and `<socket>-pulse`. The daemon ends with the bridge (setpriv's parent-death signal, if the bridge is killed). `--audio off` leaves it out.
+- **Apps play to it.** The bridge's launch command, and anything `hostrun` starts, get `PIPEWIRE_REMOTE` and `PULSE_SERVER` pointing at it. Their sound never reaches the desktop's PipeWire or speakers; it goes to the session, and from there to the driving viewer.
+- **The bridge is its session manager.** There's no WirePlumber, so the bridge does a session manager's work:
+  - It asks each app stream for a port per channel (DSP mode, stereo; PulseAudio streams, made inside the daemon, have theirs already).
+  - It opens a capture stream of its own and links the app's ports to it, channel by channel (a mono stream's one port to both).
+  - It also links the app's ports to the silent sink. PipeWire's PulseAudio server confirms a new stream only once it's linked to an `Audio/Sink` (`find_peer_for_link` in `collect.c`), and the app then has a device to name.
+  - It sets PulseAudio streams' channel volumes to full. With no session manager to restore them they start empty, which is silence.
+- **Each stream is its app's.** The stream's process comes from its node (a PulseAudio app's own process id; else the process that connected). The bridge walks up from that process to the nearest one that is an app here: a Wayland client, or an X11 window's `_NET_WM_PID`. Browsers play from helper processes, so the walk matters. The stream is opened on that app's AP connection, tied to its first window. A process that's no app here becomes an app of its own (named by its process) that only plays sound, until its last stream ends.
+- **Timing.** Samples go on as the capture stream hears them, stamped "now" on the host's clock and running on from there; a gap or a drift past 20 ms starts the stamps afresh. At most 64 chunks wait for the bridge's loop, after which new ones are dropped; vectors are reused.
+
+Checked (`testkit/tests/coexisting.rs`, `legacy_apps_sound_reaches_the_session_as_theirs`): a GTK app (`testkit/apps/tone.py`) plays 440 Hz from a `pw-play` child process, and a separate `paplay` plays 660 Hz through PulseAudio. A viewer core sees the app's stream tied to the app's window, and the player's as a stream with no window. Decoded from the Opus packets, they come out at 440 and 660 Hz, at the level played. Passed 3 of 3 runs, in under 2 s each.
+
+Not yet:
+- **Latency through the bridge** isn't measured. The graph runs 10 ms quanta, and apps add their own buffering (`paplay` asks PulseAudio for 2 s).
+- **Microphones.** The daemon has no sources; capture waits for its capability.
+- **Sound before a window.** A stream opened before its app's first window counts as a sound-only app, and stays one.
+- **Untested:** ALSA apps through pipewire-alsa (which should follow `PIPEWIRE_REMOTE`), and JACK apps.
+- **Apps started outside the bridge and hostrun** keep the desktop's audio.
+
 ## Still to do
 
 - **Pictures held until their timestamp:** the viewer maps `pts` with the stream's offset, for sync under ±10 ms.
-- **The audio bridge** (Stage 2, decision 20): a per-session PipeWire sink mapping legacy streams to their apps.
+- **The audio bridge's latency**, its microphone path, and ALSA and JACK apps (see above).
 - **Audio across reattach:** streams resume when a viewer reattaches, but nothing is remembered between connections.
 - **Audio follows the active viewer:** it does in the session, but 0-RTT reattach isn't ported yet.
 - **Microphone capture** behind its capability.

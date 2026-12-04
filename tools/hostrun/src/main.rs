@@ -10,7 +10,8 @@
 //! `$XDG_RUNTIME_DIR/post-wayland/`: the host (if its app socket doesn't
 //! answer), the Wayland bridge on a fixed socket (`waymore-0`, if nothing
 //! listens there) and a viewer (if none holds the viewer lock). Then it
-//! becomes the app, with `WAYLAND_DISPLAY` pointing at the bridge. The
+//! becomes the app, with `WAYLAND_DISPLAY` pointing at the bridge (and its
+//! sound at the bridge's own PipeWire, which carries it to the session). The
 //! programs are looked for beside hostrun, then on `PATH`.
 //!
 //! With `--x11-desktop`, a whole X11 desktop (Xfce, MATE, i3) or an X11-only
@@ -150,6 +151,13 @@ fn main() -> Result<()> {
             None => app.env_remove("DISPLAY"),
         };
     }
+    // Sound goes to the bridge's own PipeWire (native and PulseAudio),
+    // which carries it to the session, if it runs one.
+    let pulse = runtime.join(format!("{}-pulse", args.wayland_socket));
+    if bridge_audio(&pulse, started_bridge) {
+        app.env("PIPEWIRE_REMOTE", format!("{}-pipewire", args.wayland_socket));
+        app.env("PULSE_SERVER", format!("unix:{}", pulse.display()));
+    }
     if args.serve_ssh {
         // Detached, so it outlives the SSH session that started it.
         let log = File::create(state.join("app.log"))?;
@@ -248,6 +256,19 @@ fn bridge_x11_display(file: &Path, wait: bool) -> Option<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The bridge carries sound: its PipeWire's PulseAudio socket answers
+/// (waiting a little for a bridge just started).
+fn bridge_audio(pulse: &Path, wait: bool) -> bool {
+    let start = Instant::now();
+    while !answers(pulse) {
+        if !wait || start.elapsed() > Duration::from_secs(3) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// Something accepts connections on this Unix socket.

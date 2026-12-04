@@ -25,6 +25,10 @@
 //! app must paste it: through the bridge, and through bridge, viewer and the
 //! stand-in desktop (whose clipboard the watcher's device then stands for).
 //!
+//! **Sound** from legacy apps (`testkit/apps/tone.py` plays a tone from a
+//! helper process, as browsers do; a PulseAudio player plays another) goes
+//! through the bridge's own PipeWire to the session, each as its app's.
+//!
 //! Needs the bridge and the viewer built (`cargo build -p pw-bridge-wayland
 //! -p pw-viewer-linux`) and GTK 4's Python bindings; without them each test
 //! says so and passes.
@@ -116,8 +120,9 @@ fn host_with(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str, gpu: boo
         let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
-        let session =
-            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_gpu_formats(formats);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_gpu_formats(formats)
+            .with_audio(pw_codec_opus::Opus);
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         (viewers.local_addr, reads_gpu)
     })
@@ -707,4 +712,132 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
     };
     drop(running);
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
+/// A WAV file of `secs` seconds of `hz` at 48 kHz, mono 16-bit.
+fn tone_wav(path: &Path, hz: f32, secs: u32) {
+    let n = 48_000 * secs;
+    let mut wav = Vec::with_capacity(44 + 2 * n as usize);
+    let data = 2 * n;
+    for chunk in [&b"RIFF"[..], &(36 + data).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes()] {
+        wav.extend_from_slice(chunk);
+    }
+    for chunk in
+        [&48_000u32.to_le_bytes()[..], &96_000u32.to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &data.to_le_bytes()]
+    {
+        wav.extend_from_slice(chunk);
+    }
+    for i in 0..n {
+        let s = (12_000.0 * (2.0 * std::f32::consts::PI * hz * i as f32 / 48_000.0).sin()) as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, wav).unwrap();
+}
+
+/// The tone's frequency in decoded packets (stereo 10 ms frames), from the
+/// left channel's upward zero crossings, skipping the first few packets
+/// (Opus ramps in), and its loudness (RMS).
+fn pitch_and_level(packets: &mut [pw_proto::vp::AudioPacket]) -> (f32, f32) {
+    use pw_audio::{AudioCodec, AudioDecoder, FRAME_SAMPLES};
+    packets.sort_by_key(|p| p.seq);
+    let mut decoder = pw_codec_opus::Opus.decoder(48_000, 2).unwrap();
+    let mut out = [0.0; FRAME_SAMPLES];
+    let (mut left, mut energy): (Vec<f32>, f32) = (Vec::new(), 0.0);
+    for (k, p) in packets.iter().enumerate() {
+        let _ = decoder.decode(Some(&p.data), &mut out);
+        if k >= 5 {
+            left.extend(out.iter().step_by(2));
+            energy += out.iter().map(|s| s * s).sum::<f32>();
+        }
+    }
+    let crossings = left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let secs = left.len() as f32 / 48_000.0;
+    (crossings as f32 / secs, (energy / (2 * left.len()).max(1) as f32).sqrt())
+}
+
+#[test]
+fn legacy_apps_sound_reaches_the_session_as_theirs() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    let have = |p: &str| Command::new(p).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !gtk4_python() || !have("pipewire") || !have("pw-play") || !have("paplay") {
+        return println!("coexisting: GTK 4's Python bindings, PipeWire, pw-play or paplay aren't installed: skipped");
+    }
+    let dir = private_dir("pws");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "tone");
+    let mut cmd = Command::new(&bridge);
+    cmd.arg("--socket").arg(dir.join("tone.sock")).args(["--wayland-socket", "tone-0", "--x11", "off", "--"]);
+    cmd.arg("python3").arg(root().join("testkit/apps/tone.py"));
+    cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug,smithay=warn")]).env("XDG_RUNTIME_DIR", &dir);
+    let _bridge = spawn(cmd, &dir.join("bridge-tone.log"));
+    // The viewer attaches first, so it drives the session and hears its audio.
+    let outcome = runtime.block_on(async {
+        let mut host = pw_quic::client::connect(addr, &std::fs::read(dir.join("tone.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut viewer = Core::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("listening")).map_err(|e| e.to_string())?;
+        // A PulseAudio player of the session's that's no app's helper: a sound-only app.
+        let pulse = dir.join("tone-0-pulse");
+        let started = Instant::now();
+        while !pulse.exists() && started.elapsed() < GIVE_UP {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tone_wav(&dir.join("high.wav"), 660.0, 30);
+        let mut paplay = Command::new("paplay");
+        paplay.arg(dir.join("high.wav")).env("PULSE_SERVER", format!("unix:{}", pulse.display())).env("XDG_RUNTIME_DIR", &dir);
+        let _paplay = spawn(paplay, &dir.join("paplay.log"));
+        let (mut tone_window, mut streams, mut packets) = (None, Vec::new(), std::collections::BTreeMap::<u64, Vec<_>>::new());
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            tokio::select! {
+                msg = host.incoming.recv() => {
+                    for effect in viewer.handle(msg.ok_or("the host went away")?).map_err(|e| e.to_string())? {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).map_err(|e| e.to_string())?,
+                            Effect::WindowAdded(id) if viewer.window(id).is_some_and(|w| w.app_id == "org.waymore.ToneTest") => tone_window = Some(id),
+                            Effect::AudioStarted(s) => {
+                                println!("sound: stream {} ({:?}) for window {}", s.stream, s.name, s.window);
+                                streams.push(s);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(d) = host.datagrams.recv() => {
+                    if let Some(Effect::AudioPacket(p)) = viewer.datagram(d) {
+                        packets.entry(p.stream).or_default().push(p);
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            if streams.len() >= 2 && streams.iter().all(|s| packets.get(&s.stream).is_some_and(|p| p.len() >= 100)) {
+                break;
+            }
+        }
+        for s in &streams {
+            println!("sound: stream {} had {} packets", s.stream, packets.get(&s.stream).map_or(0, Vec::len));
+        }
+        let tone_window = tone_window.ok_or("the app's window didn't show")?;
+        let theirs = streams.iter().find(|s| s.window == tone_window).ok_or(format!("no stream tied to the app's window: {streams:?}"))?;
+        let alone = streams.iter().find(|s| s.window == 0).ok_or(format!("no stream of a sound-only app: {streams:?}"))?;
+        let mut check = |stream: u64, hz: f32, what: &str| -> Result<(), String> {
+            let got = packets.get_mut(&stream).ok_or(format!("no packets of {what}"))?;
+            if got.len() < 100 {
+                return Err(format!("only {} packets of {what}", got.len()));
+            }
+            let (pitch, level) = pitch_and_level(got);
+            println!("sound: {what}: {} packets, {pitch:.0} Hz, level {level:.3}", got.len());
+            if (pitch - hz).abs() > hz * 0.03 || level < 0.1 {
+                return Err(format!("{what} came out at {pitch:.0} Hz, level {level:.3}; expected {hz} Hz"));
+            }
+            Ok(())
+        };
+        check(theirs.stream, 440.0, "the app's helper's tone")?;
+        check(alone.stream, 660.0, "the PulseAudio player's tone")?;
+        Ok::<_, String>(())
+    });
+    finish(outcome, &dir, &["bridge-tone.log", "paplay.log"]);
 }

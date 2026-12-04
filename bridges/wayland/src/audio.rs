@@ -1,0 +1,586 @@
+//! Legacy apps' audio (decision 20). The bridge runs a PipeWire of its own,
+//! as it runs an Xwayland of its own: apps it launches get `PIPEWIRE_REMOTE`
+//! and `PULSE_SERVER` pointing at it, so their sound goes to the session
+//! instead of the desktop's speakers (and never touches the desktop's own
+//! PipeWire). The daemon has no devices: a timer drives its graph, and one
+//! silent sink is there for apps that want a device to play to.
+//!
+//! The bridge is that daemon's session manager. For each app stream (a
+//! `Stream/Output/Audio` node) it opens a capture stream of its own and links
+//! the app's ports to it, channel by channel; what the capture stream hears
+//! goes, 48 kHz stereo f32, to the app's AP connection as an audio stream
+//! ([`Output`]). Which app a stream belongs to comes from its process (see
+//! `Bridge::audio_opened`).
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use pipewire as pw;
+use pw::{properties::properties, spa, types::ObjectType};
+use smithay::reexports::calloop::channel::Sender;
+use tracing::{debug, info, warn};
+
+/// The graph's rate and the capture streams' format.
+pub(crate) const RATE: u32 = 48_000;
+pub(crate) const CHANNELS: u32 = 2;
+/// Chunks of samples on their way to the bridge's loop at most; beyond it the
+/// newest are dropped (the bridge has stalled; audio late is worse than lost).
+const IN_FLIGHT: usize = 64;
+/// App streams captured at once (Bound: another is left uncaptured).
+const STREAMS: usize = 256;
+/// Ports remembered (Bound: the graph's ports; at the limit new ones are ignored).
+const PORTS: usize = 4096;
+const CAPTURE_PREFIX: &str = "waymore-capture-";
+/// The silent sink's node name.
+const SINK: &str = "waymore";
+
+/// What the PipeWire thread tells the bridge.
+pub(crate) enum Output {
+    /// An app stream appeared: `node` names it from now on.
+    Opened {
+        node: u32,
+        pid: u32,
+        name: String,
+    },
+    /// Its next samples, interleaved stereo at [`RATE`] (hand the vector
+    /// back through [`Daemon::recycle`]).
+    Samples {
+        node: u32,
+        samples: Vec<f32>,
+    },
+    Closed {
+        node: u32,
+    },
+}
+
+/// The bridge's PipeWire: the daemon process and the thread that manages it.
+pub(crate) struct Daemon {
+    child: Child,
+    conf: PathBuf,
+    /// The daemon's socket name (for `PIPEWIRE_REMOTE`) and its PulseAudio socket.
+    pub(crate) remote: String,
+    pub(crate) pulse: PathBuf,
+    quit: pw::channel::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Sample vectors handed back for reuse.
+    recycle: mpsc::Sender<Vec<f32>>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Daemon {
+    /// Starts the daemon for the bridge on Wayland socket `socket_name`
+    /// (its sockets beside it in `runtime`), and the thread managing it.
+    pub(crate) fn start(runtime: &Path, socket_name: &str, out: Sender<Output>) -> std::io::Result<Daemon> {
+        let remote = format!("{socket_name}-pipewire");
+        let pulse = runtime.join(format!("{socket_name}-pulse"));
+        let conf = runtime.join(format!("{socket_name}-pipewire.conf"));
+        std::fs::write(&conf, config(&remote, &pulse))?;
+        // Ends with the bridge even if the bridge is killed (setpriv's
+        // parent-death signal), so no daemon outlives it.
+        let mut cmd = if Path::new("/usr/bin/setpriv").exists() {
+            let mut c = Command::new("setpriv");
+            c.args(["--pdeathsig", "TERM", "pipewire"]);
+            c
+        } else {
+            Command::new("pipewire")
+        };
+        // Its PulseAudio server connects to the daemon it's in, never the desktop's.
+        cmd.arg("-c").arg(&conf).env("PIPEWIRE_REMOTE", &remote).env_remove("PIPEWIRE_PROPS");
+        let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn()?;
+        info!(pid = child.id(), %remote, pulse = %pulse.display(), "audio: the bridge's PipeWire started");
+        let (quit, quit_rx) = pw::channel::channel();
+        let (recycle, recycled) = mpsc::channel();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let (thread_remote, thread_flight) = (remote.clone(), in_flight.clone());
+        let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
+            if let Err(e) = manage(&thread_remote, out, quit_rx, recycled, thread_flight) {
+                warn!(error = %e, "audio: lost the bridge's PipeWire");
+            }
+        })?;
+        Ok(Daemon { child, conf, remote, pulse, quit, thread: Some(thread), recycle, in_flight })
+    }
+
+    /// Hands a sample vector back for the next chunk.
+    pub(crate) fn recycle(&self, mut samples: Vec<f32>) {
+        samples.clear();
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let _ = self.recycle.send(samples);
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.quit.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(pid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = std::fs::remove_file(&self.conf);
+        let _ = std::fs::remove_file(&self.pulse);
+    }
+}
+
+/// The daemon's configuration: the native and PulseAudio protocols, links
+/// made on request, a timer driving the graph at 10 ms, and a silent sink.
+/// Nothing that opens devices, talks to D-Bus or asks for realtime.
+fn config(remote: &str, pulse: &Path) -> String {
+    format!(
+        r#"context.properties = {{
+    core.daemon = true
+    core.name = "{remote}"
+    default.clock.rate = {RATE}
+    default.clock.allowed-rates = [ {RATE} ]
+    default.clock.quantum = 480
+    default.clock.min-quantum = 480
+    default.clock.max-quantum = 480
+    mem.allow-mlock = false
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    audio.adapt     = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-metadata }}
+    {{ name = libpipewire-module-spa-node-factory }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-access }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-link-factory }}
+    {{ name = libpipewire-module-protocol-pulse
+        args = {{
+            server.address = [ "unix:{pulse}" ]
+            server.dbus-name = ""
+            remote.name = "{remote}"
+        }}
+    }}
+]
+stream.properties = {{
+    adapter.auto-port-config = {{ mode = dsp }}
+}}
+context.objects = [
+    {{ factory = metadata args = {{ metadata.name = default }} }}
+    {{ factory = spa-node-factory
+        args = {{
+            factory.name    = support.node.driver
+            node.name       = Dummy-Driver
+            node.group      = pipewire.dummy
+            priority.driver = 20000
+        }}
+    }}
+    {{ factory = adapter
+        args = {{
+            factory.name     = support.null-audio-sink
+            node.name        = waymore
+            node.description = "The session"
+            media.class      = Audio/Sink
+            audio.position   = [ FL FR ]
+            priority.session = 1000
+            adapter.auto-port-config = {{ mode = dsp monitor = false control = false position = preserve }}
+        }}
+    }}
+]
+"#,
+        pulse = pulse.display()
+    )
+}
+
+/// A port in the daemon's graph.
+struct Port {
+    node: u32,
+    output: bool,
+    channel: String,
+}
+
+/// An app stream being captured.
+struct Capture {
+    stream: pw::stream::StreamRc,
+    _listener: pw::stream::StreamListener<()>,
+    /// The app's node, bound for its full properties (the registry's
+    /// leave out the process), and announced to the bridge once they're in.
+    app_node: pw::node::Node,
+    _info: pw::node::NodeListener,
+    /// A PulseAudio app's stream (made in the daemon), and how many
+    /// channels its volumes were last set for: with no session manager to
+    /// restore them they start empty, which is silence.
+    pulse: bool,
+    volumes: usize,
+    /// The capture stream's node, once it's in the graph.
+    node: Option<u32>,
+    /// Its links, by the input port (the capture stream's or the silent
+    /// sink's): from which app port, and the link (kept alive here). Bound:
+    /// the two ports of each.
+    links: HashMap<u32, (u32, pw::link::Link)>,
+}
+
+#[derive(Default)]
+struct Graph {
+    /// Bound: PORTS.
+    ports: HashMap<u32, Port>,
+    /// Bound: STREAMS, by app node.
+    captures: HashMap<u32, Capture>,
+    /// Capture nodes' app nodes. Bound: one per capture.
+    ours: HashMap<u32, u32>,
+    /// Clients' processes (as the daemon saw them connect). Bound: PORTS.
+    clients: HashMap<u32, u32>,
+    /// The silent sink.
+    sink: Option<u32>,
+}
+
+/// The PipeWire thread: connects to the daemon (retrying while it starts),
+/// captures app streams as they come and go, until told to quit.
+fn manage(
+    remote: &str,
+    out: Sender<Output>,
+    quit: pw::channel::Receiver<()>,
+    recycled: mpsc::Receiver<Vec<f32>>,
+    in_flight: Arc<AtomicUsize>,
+) -> Result<(), pw::Error> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let started = Instant::now();
+    let core = loop {
+        match context.connect_rc(Some(properties! { *pw::keys::REMOTE_NAME => remote })) {
+            Ok(core) => break core,
+            Err(e) if started.elapsed() > Duration::from_secs(5) => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let _quit = quit.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        move |()| mainloop.quit()
+    });
+    let _errors = core
+        .add_listener_local()
+        .error(|id, seq, res, message| warn!(id, seq, res, %message, "audio: the bridge's PipeWire refused something"))
+        .register();
+    let registry = core.get_registry_rc()?;
+    let graph = Rc::new(RefCell::new(Graph::default()));
+    let recycled = Rc::new(recycled);
+    let _registry_listener = registry
+        .add_listener_local()
+        .global({
+            let (graph, core, out, registry) = (graph.clone(), core.clone(), out.clone(), registry.clone());
+            move |global| {
+                let Some(props) = global.props else { return };
+                tracing::trace!(id = global.id, kind = ?global.type_, ?props, "audio: in the graph");
+                match global.type_ {
+                    ObjectType::Node => {
+                        let name = props.get("node.name").unwrap_or_default();
+                        if let Some(app) = name.strip_prefix(CAPTURE_PREFIX).and_then(|n| n.parse::<u32>().ok()) {
+                            let mut g = graph.borrow_mut();
+                            if let Some(c) = g.captures.get_mut(&app) {
+                                c.node = Some(global.id);
+                                g.ours.insert(global.id, app);
+                            }
+                            link(&mut g, &core, app);
+                            return;
+                        }
+                        if name == SINK && props.get("media.class") == Some("Audio/Sink") {
+                            let mut g = graph.borrow_mut();
+                            g.sink = Some(global.id);
+                            let apps: Vec<u32> = g.captures.keys().copied().collect();
+                            for app in apps {
+                                link(&mut g, &core, app);
+                            }
+                            return;
+                        }
+                        if props.get("media.class") != Some("Stream/Output/Audio") {
+                            return;
+                        }
+                        if graph.borrow().captures.len() >= STREAMS {
+                            warn!(node = global.id, "audio: too many streams; this one isn't captured");
+                            return;
+                        }
+                        let node = match registry.bind::<pw::node::Node, _>(global) {
+                            Ok(node) => node,
+                            Err(e) => return warn!(error = %e, "audio: couldn't look at a stream"),
+                        };
+                        // A port per channel, to link from (what a session manager
+                        // does; PulseAudio apps' streams, made in the daemon, have theirs).
+                        if props.get("client.api") != Some("pipewire-pulse") {
+                            dsp_ports(&node, spa::utils::Direction::Output);
+                        }
+                        let (id, announced, opened, clients) = (global.id, std::cell::Cell::new(false), out.clone(), graph.clone());
+                        let info = node
+                            .add_listener_local()
+                            .info(move |info| {
+                                let Some(props) = info.props() else { return };
+                                if announced.replace(true) {
+                                    return;
+                                }
+                                // What the app says (a PulseAudio app's arrives this way, its
+                                // connection being the daemon's own), else the process that connected.
+                                let client = props.get("client.id").and_then(|c| c.parse::<u32>().ok());
+                                let known = client.and_then(|c| clients.borrow().clients.get(&c).copied());
+                                let pid = props.get("application.process.id").and_then(|p| p.parse().ok()).or(known).unwrap_or(0);
+                                let name = props
+                                    .get("media.name")
+                                    .filter(|n| !n.is_empty())
+                                    .or_else(|| props.get("application.name"))
+                                    .unwrap_or_default()
+                                    .to_string();
+                                debug!(node = id, pid, %name, "audio: an app stream");
+                                let _ = opened.send(Output::Opened { node: id, pid, name });
+                            })
+                            .register();
+                        let pulse = props.get("client.api") == Some("pipewire-pulse");
+                        match capture(&core, global.id, &out, &recycled, &in_flight, node, info) {
+                            Ok(mut c) => {
+                                c.pulse = pulse;
+                                graph.borrow_mut().captures.insert(global.id, c);
+                            }
+                            Err(e) => warn!(error = %e, "audio: couldn't capture a stream"),
+                        }
+                    }
+                    ObjectType::Client => {
+                        let mut g = graph.borrow_mut();
+                        if let Some(pid) = props.get("pipewire.sec.pid").and_then(|p| p.parse().ok())
+                            && g.clients.len() < PORTS
+                        {
+                            g.clients.insert(global.id, pid);
+                        }
+                    }
+                    ObjectType::Port => {
+                        let (Some(node), Some(direction)) =
+                            (props.get("node.id").and_then(|n| n.parse::<u32>().ok()), props.get("port.direction"))
+                        else {
+                            return;
+                        };
+                        if props.get("port.monitor") == Some("true") {
+                            return;
+                        }
+                        let mut g = graph.borrow_mut();
+                        if g.ports.len() >= PORTS {
+                            return;
+                        }
+                        let channel = props.get("audio.channel").unwrap_or_default().to_string();
+                        g.ports.insert(global.id, Port { node, output: direction == "out", channel });
+                        let app = g.ours.get(&node).copied().unwrap_or(node);
+                        link(&mut g, &core, app);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .global_remove({
+            let (graph, out, core) = (graph.clone(), out.clone(), core.clone());
+            move |id| {
+                let mut g = graph.borrow_mut();
+                // A port that goes takes its links (an app's ports are
+                // replaced when it's given new ones): link again.
+                if let Some(port) = g.ports.remove(&id) {
+                    for c in g.captures.values_mut() {
+                        c.links.retain(|&input, (output, _)| input != id && *output != id);
+                    }
+                    let app = g.ours.get(&port.node).copied().unwrap_or(port.node);
+                    link(&mut g, &core, app);
+                }
+                g.clients.remove(&id);
+                if let Some(c) = g.captures.remove(&id) {
+                    if let Some(node) = c.node {
+                        g.ours.remove(&node);
+                    }
+                    let _ = c.stream.disconnect();
+                    let _ = out.send(Output::Closed { node: id });
+                }
+            }
+        })
+        .register();
+    info!("audio: managing the bridge's PipeWire");
+    mainloop.run();
+    Ok(())
+}
+
+/// A capture stream for app node `app`: not linked by itself (there's no
+/// session manager; [`link`] does it), its samples sent on as they arrive.
+fn capture(
+    core: &pw::core::CoreRc,
+    app: u32,
+    out: &Sender<Output>,
+    recycled: &Rc<mpsc::Receiver<Vec<f32>>>,
+    in_flight: &Arc<AtomicUsize>,
+    app_node: pw::node::Node,
+    app_info: pw::node::NodeListener,
+) -> Result<Capture, pw::Error> {
+    let props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::NODE_NAME => format!("{CAPTURE_PREFIX}{app}"),
+        "node.autoconnect" => "false",
+        // A port per channel from the start, to link to.
+        "adapter.auto-port-config" => "{ mode = dsp monitor = false control = false position = preserve }",
+    };
+    let stream = pw::stream::StreamRc::new(core.clone(), &format!("{CAPTURE_PREFIX}{app}"), props)?;
+    let (out, recycled, in_flight) = (out.clone(), recycled.clone(), in_flight.clone());
+    let listener = stream
+        .add_local_listener_with_user_data(())
+        .process(move |stream, ()| {
+            let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            let Some(data) = buffer.datas_mut().first_mut() else { return };
+            let size = data.chunk().size() as usize;
+            let Some(bytes) = data.data() else { return };
+            let bytes = &bytes[..size.min(bytes.len())];
+            if bytes.is_empty() || in_flight.load(Ordering::Relaxed) >= IN_FLIGHT {
+                return;
+            }
+            let mut samples = recycled.try_recv().unwrap_or_else(|_| Vec::with_capacity(4096));
+            samples.extend(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+            in_flight.fetch_add(1, Ordering::Relaxed);
+            let _ = out.send(Output::Samples { node: app, samples });
+        })
+        .register()?;
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: stereo(spa::param::audio::AudioFormat::F32LE).into(),
+    };
+    let bytes = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(object))
+        .map_err(|_| pw::Error::CreationFailed)?
+        .0
+        .into_inner();
+    let mut params = [spa::pod::Pod::from_bytes(&bytes).ok_or(pw::Error::CreationFailed)?];
+    stream.connect(spa::utils::Direction::Input, None, pw::stream::StreamFlags::MAP_BUFFERS, &mut params)?;
+    Ok(Capture { stream, _listener: listener, app_node, _info: app_info, pulse: false, volumes: 0, node: None, links: HashMap::new() })
+}
+
+/// Asks a stream node for a port per channel in `direction` (DSP mode, two
+/// channels, FL and FR: its adapter mixes whatever it plays to them), as a
+/// session manager does before linking it.
+fn dsp_ports(node: &pw::node::Node, direction: spa::utils::Direction) {
+    use spa::pod::{Property, PropertyFlags, Value};
+    let format = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::Format.as_raw(),
+        properties: stereo(spa::param::audio::AudioFormat::F32P).into(),
+    };
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamPortConfig.as_raw(),
+        id: spa::param::ParamType::PortConfig.as_raw(),
+        properties: vec![
+            Property {
+                key: spa::sys::SPA_PARAM_PORT_CONFIG_direction,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(spa::utils::Id(direction.as_raw())),
+            },
+            Property {
+                key: spa::sys::SPA_PARAM_PORT_CONFIG_mode,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(spa::utils::Id(spa::sys::SPA_PARAM_PORT_CONFIG_MODE_dsp)),
+            },
+            Property { key: spa::sys::SPA_PARAM_PORT_CONFIG_format, flags: PropertyFlags::empty(), value: Value::Object(format) },
+        ],
+    };
+    let Ok((bytes, _)) = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)) else {
+        return;
+    };
+    let bytes = bytes.into_inner();
+    if let Some(pod) = spa::pod::Pod::from_bytes(&bytes) {
+        node.set_param(spa::param::ParamType::PortConfig, 0, pod);
+    }
+}
+
+/// Sets a stream's volume to full on each of its `channels`.
+fn full_volume(node: &pw::node::Node, channels: usize) {
+    use spa::pod::{Property, PropertyFlags, Value, ValueArray};
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamProps.as_raw(),
+        id: spa::param::ParamType::Props.as_raw(),
+        properties: vec![Property {
+            key: spa::sys::SPA_PROP_channelVolumes,
+            flags: PropertyFlags::empty(),
+            value: Value::ValueArray(ValueArray::Float(vec![1.0; channels.min(spa::param::audio::MAX_CHANNELS)])),
+        }],
+    };
+    let Ok((bytes, _)) = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)) else {
+        return;
+    };
+    let bytes = bytes.into_inner();
+    if let Some(pod) = spa::pod::Pod::from_bytes(&bytes) {
+        node.set_param(spa::param::ParamType::Props, 0, pod);
+    }
+}
+
+/// Stereo (FL, FR) at the graph's rate, in `format`.
+fn stereo(format: spa::param::audio::AudioFormat) -> spa::param::audio::AudioInfoRaw {
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    info.set_format(format);
+    info.set_rate(RATE);
+    info.set_channels(CHANNELS);
+    let mut position = [0; spa::param::audio::MAX_CHANNELS];
+    position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+    position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+    info.set_position(position);
+    info
+}
+
+/// Links app node `app`'s output ports to its capture stream's inputs, and
+/// to the silent sink's (PipeWire's PulseAudio server confirms a stream
+/// only once it plays to a sink; it also gives the app a device to name):
+/// each input from the output of its channel (a mono stream's one port to
+/// both; unpositioned ports in order), as ports appear.
+fn link(graph: &mut Graph, core: &pw::core::CoreRc, app: u32) {
+    let Graph { ports, captures, sink, .. } = graph;
+    let Some(c) = captures.get_mut(&app) else { return };
+    let outputs: Vec<(u32, &str)> =
+        ports.iter().filter(|(_, p)| p.node == app && p.output).map(|(&id, p)| (id, p.channel.as_str())).collect();
+    if c.pulse && outputs.len() != c.volumes {
+        c.volumes = outputs.len();
+        full_volume(&c.app_node, c.volumes);
+    }
+    for target in [c.node, *sink].into_iter().flatten() {
+        for (&input, port) in ports.iter().filter(|(_, p)| p.node == target && !p.output) {
+            if c.links.contains_key(&input) {
+                continue;
+            }
+            let aux = if port.channel == "FL" { "AUX0" } else { "AUX1" };
+            let Some(&(output, _)) = outputs
+                .iter()
+                .find(|(_, ch)| *ch == port.channel)
+                .or_else(|| outputs.iter().find(|(_, ch)| *ch == "MONO"))
+                .or_else(|| outputs.iter().find(|(_, ch)| *ch == aux))
+            else {
+                continue;
+            };
+            let props = properties! {
+                "link.output.node" => app.to_string(),
+                "link.output.port" => output.to_string(),
+                "link.input.node" => target.to_string(),
+                "link.input.port" => input.to_string(),
+            };
+            match core.create_object::<pw::link::Link>("link-factory", &props) {
+                Ok(l) => {
+                    debug!(app, output, target, input, channel = %port.channel, "audio: linked");
+                    c.links.insert(input, (output, l));
+                }
+                Err(e) => warn!(error = %e, "audio: couldn't link a stream"),
+            }
+        }
+    }
+}

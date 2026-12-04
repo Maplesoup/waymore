@@ -111,7 +111,7 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    a11y,
+    a11y, audio,
     capture::{self, Crop, Layout, Rect},
     clipboard, cursor,
     x11::{Focus, root_rect},
@@ -148,6 +148,8 @@ pub struct Options {
     pub repeat_rate: i32,
     /// Run X11 apps too (rootless Xwayland).
     pub x11: bool,
+    /// Carry apps' audio (a PipeWire of the bridge's own).
+    pub audio: bool,
 }
 
 /// A surface's latest buffer: where its picture is.
@@ -241,6 +243,23 @@ enum From {
     /// The bridge's own (the clipboard).
     Bridge,
     App(AppKey),
+    /// An app that only plays sound (no client here), by its process.
+    Alone(u32),
+}
+
+/// Who an app's audio stream goes through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Owner {
+    App(AppKey),
+    Alone(u32),
+}
+
+/// An app stream of the bridge's PipeWire, carried as an AP audio stream.
+struct Playing {
+    owner: Owner,
+    stream: pw_libap::AudioStream,
+    /// When its next sample is to be heard (host clock, microseconds).
+    next_pts: u64,
 }
 
 /// A client buffer shared with the host.
@@ -306,6 +325,13 @@ pub struct Bridge {
     /// Disconnecting clients say so here.
     clients_gone: smithay::reexports::calloop::channel::Sender<ClientId>,
     seat: Seat<Bridge>,
+    /// The bridge's PipeWire, apps' audio streams carried (Bound:
+    /// audio::STREAMS, as the PipeWire thread captures at most that many),
+    /// and the connections of apps that only play sound (Bound: one per
+    /// such stream).
+    audio: Option<audio::Daemon>,
+    playing: HashMap<u32, Playing>,
+    alone: HashMap<u32, Connection>,
 }
 
 pub fn run(options: Options, command: Vec<String>) -> Result<()> {
@@ -469,7 +495,28 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         gpu,
         seat_state,
         seat,
+        audio: None,
+        playing: HashMap::new(),
+        alone: HashMap::new(),
     };
+    // Apps' audio, through a PipeWire of the bridge's own.
+    if options.audio
+        && let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+    {
+        let (audio_tx, audio_rx) = smithay::reexports::calloop::channel::channel::<audio::Output>();
+        handle
+            .insert_source(audio_rx, |event, _, bridge| {
+                if let ChannelEvent::Msg(output) = event {
+                    bridge.audio_output(output);
+                }
+            })
+            .map_err(|e| e.error)?;
+        match audio::Daemon::start(&runtime, &socket_name.to_string_lossy(), audio_tx) {
+            Ok(daemon) => bridge.audio = Some(daemon),
+            Err(e) => warn!(error = %e, "audio: couldn't start a PipeWire (is it installed?); apps' sound stays on this machine"),
+        }
+    }
+    let audio_env = bridge.audio.as_ref().map(|a| (a.remote.clone(), a.pulse.clone()));
 
     info!(host = %socket.display(), wayland = ?socket_name, "bridge ready: run Wayland apps with WAYLAND_DISPLAY={}", socket_name.to_string_lossy());
     // X11 apps' display, written beside the Wayland socket for hostrun.
@@ -482,10 +529,10 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             {
                 warn!(error = %e, "writing the X11 display beside the Wayland socket");
             }
-            launch(&command, &socket_name, display);
+            launch(&command, &socket_name, display, audio_env.as_ref());
         });
     } else {
-        launch(&command, &socket_name, None);
+        launch(&command, &socket_name, None, audio_env.as_ref());
     }
     event_loop.run(None, &mut bridge, |bridge| {
         let _ = bridge.display_handle.flush_clients();
@@ -499,15 +546,28 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{display}"));
         let _ = std::fs::remove_file(format!("/tmp/.X{display}-lock"));
     }
+    // The PipeWire thread and daemon end with the bridge.
+    drop(bridge.audio.take());
     info!("the host went away");
     Ok(())
 }
 
-/// Runs the command on the bridge's display, and its X11 display if it has one.
-fn launch(command: &[String], socket_name: &OsString, x11: Option<u32>) {
+/// A process's parent, from /proc.
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // After the command name, which is in parentheses and may hold anything.
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Runs the command on the bridge's display, its X11 display if it has one,
+/// and its PipeWire (native and PulseAudio) if it runs one.
+fn launch(command: &[String], socket_name: &OsString, x11: Option<u32>, audio: Option<&(String, PathBuf)>) {
     if let Some((program, args)) = command.split_first() {
         let mut cmd = std::process::Command::new(program);
         cmd.args(args).env("WAYLAND_DISPLAY", socket_name);
+        if let Some((remote, pulse)) = audio {
+            cmd.env("PIPEWIRE_REMOTE", remote).env("PULSE_SERVER", format!("unix:{}", pulse.display()));
+        }
         match x11 {
             Some(display) => cmd.env("DISPLAY", format!(":{display}")),
             None => cmd.env_remove("DISPLAY"),
@@ -619,6 +679,134 @@ impl Bridge {
                 false
             }
         }
+    }
+
+    /// What the bridge's PipeWire heard.
+    fn audio_output(&mut self, output: audio::Output) {
+        match output {
+            audio::Output::Opened { node, pid, name } => self.audio_opened(node, pid, &name),
+            audio::Output::Samples { node, samples } => {
+                if let Some(p) = self.playing.get_mut(&node) {
+                    // Heard as soon as it can be; stamps run on from the last
+                    // unless they've drifted (a pause, or the bridge behind).
+                    let now = pw_libap::now_us();
+                    if p.next_pts.abs_diff(now) > 20_000 {
+                        p.next_pts = now;
+                    }
+                    let pts = p.next_pts;
+                    p.next_pts += (samples.len() as u64 / u64::from(audio::CHANNELS)) * 1_000_000 / u64::from(audio::RATE);
+                    let (owner, stream) = (p.owner.clone(), p.stream);
+                    let result = match &owner {
+                        Owner::App(key) => self.apps.get_mut(key).map(|a| a.conn.write_audio(stream, pts, &samples)),
+                        Owner::Alone(pid) => self.alone.get_mut(pid).map(|c| c.write_audio(stream, pts, &samples)),
+                    };
+                    match result {
+                        Some(Ok(())) => {}
+                        // Its app is gone.
+                        None => {
+                            self.playing.remove(&node);
+                        }
+                        Some(Err(e)) => match owner {
+                            Owner::App(key) => self.app_failed(&key, e),
+                            Owner::Alone(pid) => {
+                                warn!(pid, error = %e, "audio: lost a sound-only app at the host");
+                                self.alone.remove(&pid);
+                                self.playing.retain(|_, p| p.owner != Owner::Alone(pid));
+                            }
+                        },
+                    }
+                }
+                if let Some(daemon) = &self.audio {
+                    daemon.recycle(samples);
+                }
+            }
+            audio::Output::Closed { node } => {
+                let Some(p) = self.playing.remove(&node) else { return };
+                let _ = match &p.owner {
+                    Owner::App(key) => self.apps.get_mut(key).map(|a| a.conn.close_audio(p.stream)),
+                    Owner::Alone(pid) => {
+                        let last = !self.playing.values().any(|q| q.owner == p.owner);
+                        let result = self.alone.get_mut(pid).map(|c| c.close_audio(p.stream));
+                        if last {
+                            // Its only sound ended: so does the app.
+                            self.alone.remove(pid);
+                        }
+                        result
+                    }
+                };
+            }
+        }
+    }
+
+    /// An app stream appeared in the bridge's PipeWire. It belongs to the app
+    /// of the process that plays it, or of the nearest process above it that
+    /// is one (a browser plays from a helper process); tied to the app's
+    /// first window. A process that's no app here becomes an app of its own
+    /// that only plays sound.
+    fn audio_opened(&mut self, node: u32, pid: u32, name: &str) {
+        let owner = self.audio_owner(pid);
+        let stream = match &owner {
+            Owner::App(key) => {
+                let window = self.windows.iter().find(|w| w.client == *key && w.parent.is_none()).and_then(|w| w.ap);
+                let Some(app) = self.apps.get_mut(key) else { return };
+                app.conn.open_audio(window, audio::RATE, audio::CHANNELS, name)
+            }
+            Owner::Alone(pid) => {
+                if !self.alone.contains_key(pid) {
+                    let app_name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .map(|n| n.trim().to_string())
+                        .ok()
+                        .filter(|n| !n.is_empty() && n.len() <= pw_proto::records::MAX_NAME)
+                        .unwrap_or_else(|| "audio-client".into());
+                    let (events, source) = (self.host_events.clone(), From::Alone(*pid));
+                    match Connection::connect_with(&self.socket, &app_name, move |e| {
+                        let _ = events.send((source.clone(), e));
+                    }) {
+                        Ok(conn) => {
+                            info!(pid, app = %app_name, "audio: a process that only plays sound, as an app of its own");
+                            self.alone.insert(*pid, conn);
+                        }
+                        Err(e) => return warn!(pid, error = %e, "audio: the host refused a sound-only app"),
+                    }
+                }
+                self.alone.get_mut(pid).expect("connected").open_audio(None, audio::RATE, audio::CHANNELS, name)
+            }
+        };
+        match stream {
+            Ok(stream) => {
+                info!(node, pid, ?owner, %name, "audio: an app's stream reaches the session");
+                self.playing.insert(node, Playing { owner, stream, next_pts: 0 });
+            }
+            Err(e) => warn!(node, error = %e, "audio: couldn't open the stream at the host"),
+        }
+    }
+
+    /// The app process `pid` plays for: it, or its nearest ancestor that has
+    /// an app here; else itself, alone.
+    fn audio_owner(&self, pid: u32) -> Owner {
+        let pids: HashMap<u32, AppKey> = self
+            .apps
+            .keys()
+            .filter_map(|key| {
+                let p = match key.1 {
+                    0 => self.display_handle.backend_handle().get_client_credentials(key.0.clone()).ok().map(|c| c.pid as u32)?,
+                    u32::MAX => return None,
+                    p => p,
+                };
+                Some((p, key.clone()))
+            })
+            .collect();
+        let mut p = pid;
+        for _ in 0..32 {
+            if let Some(key) = pids.get(&p) {
+                return Owner::App(key.clone());
+            }
+            match parent_pid(p) {
+                Some(parent) if parent > 1 => p = parent,
+                _ => break,
+            }
+        }
+        Owner::Alone(pid)
     }
 
     /// The host closed a client's app, or refused what it sent: the client is
@@ -751,6 +939,13 @@ impl Bridge {
         let client = match source {
             From::Bridge => return self.handle_bridge_event(event),
             From::App(client) => client,
+            From::Alone(pid) => {
+                if matches!(event, ApEvent::Disconnected) {
+                    self.alone.remove(&pid);
+                    self.playing.retain(|_, p| p.owner != Owner::Alone(pid));
+                }
+                return;
+            }
         };
         match event {
             // Popups are sized by their positioner (PopupConfigured), not configured.
