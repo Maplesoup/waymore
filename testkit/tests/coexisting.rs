@@ -194,6 +194,8 @@ struct Seen {
     offered: Vec<String>,
     requests: Vec<u32>,
     contents: Vec<(u32, Option<Vec<u8>>)>,
+    /// Windows that asked for attention.
+    attention: Vec<WindowId>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -229,6 +231,7 @@ async fn watch(
                     }
                     Effect::WindowRemoved(id) if seen.popup.is_some_and(|p| p.0 == id) => seen.popup_closed = true,
                     Effect::ClipboardOffered { selection: Selection::Clipboard, types } => seen.offered = types,
+                    Effect::DemandsAttention(id) => seen.attention.push(id),
                     Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
                     Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
@@ -1212,44 +1215,70 @@ fn a_window_waiting_on_the_user_is_told_on_the_desktop() {
                 .await
         })
         .expect("the stand-in notification service");
-    let (desktop, _) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "entry", &[], |_| {});
+    let (desktop, desk_addr) = on_a_desktop_with(&runtime, &dir, &bridge, &viewer, "entry", &[], |_| {});
     running.extend(desktop);
-    let outcome = (|| {
-        let mut conn = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Agent").map_err(|e| e.to_string())?;
-        let window = conn.create_window("Agent", 64, 48).map_err(|e| e.to_string())?;
-        conn.commit(window, 64, 48, 1.0, &vec![0x40; 64 * 48 * 4], &[], 0).map_err(|e| e.to_string())?;
-        let status = |state: WorkState, progress, message: &str| WindowStatus { state: state as i32, progress, message: message.into() };
-        // Working is shown (in the title), never told.
-        conn.set_window_status(window, &status(WorkState::Working, Some(30), "Reading files")).map_err(|e| e.to_string())?;
-        conn.set_window_status(window, &status(WorkState::Blocked, None, "Allow running the tests?")).map_err(|e| e.to_string())?;
-        let wait = |conn: &mut pw_libap::Connection, what: &str, done: &dyn Fn() -> bool| {
-            let started = Instant::now();
-            while !done() {
-                if started.elapsed() > GIVE_UP {
-                    return Err(format!("{what}: shown {:?}, closed {:?}", fake.shown.lock().unwrap(), fake.closed.lock().unwrap()));
+    // A watcher on the stand-in desktop's host, attached before the wait
+    // begins (attention is a one-off): it says when it sees the viewer's
+    // window, then waits for attention to it, titled with the status.
+    let (seen_window, marked) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
+    let outcome = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let titled = |viewer: &Viewer, title: &str| viewer.windows().any(|w| w.title == title);
+            runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, seen, _| {
+                if titled(viewer, "[Working 30%] Agent") {
+                    seen_window.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                let _ = conn.wait_event(Duration::from_millis(50));
+                let urgent = seen.attention.iter().any(|&w| viewer.window(w).is_some_and(|w| w.title == "[Waiting for you] Agent"));
+                marked.store(urgent, std::sync::atomic::Ordering::Relaxed);
+                urgent
+            }))
+        });
+        let result = (|| {
+            let mut conn = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Agent").map_err(|e| e.to_string())?;
+            let window = conn.create_window("Agent", 64, 48).map_err(|e| e.to_string())?;
+            conn.commit(window, 64, 48, 1.0, &vec![0x40; 64 * 48 * 4], &[], 0).map_err(|e| e.to_string())?;
+            let status =
+                |state: WorkState, progress, message: &str| WindowStatus { state: state as i32, progress, message: message.into() };
+            let wait = |conn: &mut pw_libap::Connection, what: &str, done: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while !done() {
+                    if started.elapsed() > GIVE_UP {
+                        return Err(format!("{what}: shown {:?}, closed {:?}", fake.shown.lock().unwrap(), fake.closed.lock().unwrap()));
+                    }
+                    let _ = conn.wait_event(Duration::from_millis(50));
+                }
+                Ok(())
+            };
+            // Working is shown (in the title, which the desktop sees), never told.
+            conn.set_window_status(window, &status(WorkState::Working, Some(30), "Reading files")).map_err(|e| e.to_string())?;
+            wait(&mut conn, "the desktop never showed the marked window", &|| seen_window.load(std::sync::atomic::Ordering::Relaxed))?;
+            conn.set_window_status(window, &status(WorkState::Blocked, None, "Allow running the tests?")).map_err(|e| e.to_string())?;
+            wait(&mut conn, "the wait wasn't told", &|| !fake.shown.lock().unwrap().is_empty())?;
+            let (id, app, summary, body) = fake.shown.lock().unwrap()[0].clone();
+            if (app.as_str(), summary.as_str(), body.as_str())
+                != ("org.waymore.Agent", "Agent is waiting for you", "Allow running the tests?")
+            {
+                return Err(format!("told as {app:?}: {summary:?} / {body:?}"));
+            }
+            // And marked urgent: the viewer's xdg-activation reaches the
+            // stand-in's host, through its bridge, as attention to the window.
+            wait(&mut conn, "the desktop wasn't asked for attention", &|| marked.load(std::sync::atomic::Ordering::Relaxed))?;
+            // Answered (on another device, say): back to work, the alert comes down.
+            conn.set_window_status(window, &status(WorkState::Working, None, "Running tests")).map_err(|e| e.to_string())?;
+            wait(&mut conn, "the alert stayed up", &|| fake.closed.lock().unwrap().contains(&id))?;
+            // Done: told again, once.
+            conn.set_window_status(window, &status(WorkState::Done, None, "42 tests passed")).map_err(|e| e.to_string())?;
+            wait(&mut conn, "the finish wasn't told", &|| fake.shown.lock().unwrap().len() >= 2)?;
+            let (_, _, summary, body) = fake.shown.lock().unwrap()[1].clone();
+            if (summary.as_str(), body.as_str()) != ("Agent is done", "42 tests passed") {
+                return Err(format!("the finish told as {summary:?} / {body:?}"));
             }
             Ok(())
-        };
-        wait(&mut conn, "the wait wasn't told", &|| !fake.shown.lock().unwrap().is_empty())?;
-        let (id, app, summary, body) = fake.shown.lock().unwrap()[0].clone();
-        if (app.as_str(), summary.as_str(), body.as_str()) != ("org.waymore.Agent", "Agent is waiting for you", "Allow running the tests?")
-        {
-            return Err(format!("told as {app:?}: {summary:?} / {body:?}"));
-        }
-        // Answered (on another device, say): back to work, the alert comes down.
-        conn.set_window_status(window, &status(WorkState::Working, None, "Running tests")).map_err(|e| e.to_string())?;
-        wait(&mut conn, "the alert stayed up", &|| fake.closed.lock().unwrap().contains(&id))?;
-        // Done: told again, once.
-        conn.set_window_status(window, &status(WorkState::Done, None, "42 tests passed")).map_err(|e| e.to_string())?;
-        wait(&mut conn, "the finish wasn't told", &|| fake.shown.lock().unwrap().len() >= 2)?;
-        let (_, _, summary, body) = fake.shown.lock().unwrap()[1].clone();
-        if (summary.as_str(), body.as_str()) != ("Agent is done", "42 tests passed") {
-            return Err(format!("the finish told as {summary:?} / {body:?}"));
-        }
-        Ok(())
-    })();
+        })();
+        // The watcher ends once it saw the attention, or gives up.
+        let watched = watcher.join().expect("the watcher");
+        result.and(watched.map(|_| ()))
+    });
     drop(service);
     drop(running);
     finish(outcome, &dir, &["viewer.log"]);

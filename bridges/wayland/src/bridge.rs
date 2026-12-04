@@ -319,6 +319,9 @@ pub struct Bridge {
     keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     _pointer_constraints_state: smithay::wayland::pointer_constraints::PointerConstraintsState,
     _relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState,
+    /// xdg-activation: a client asking to activate a window (its terminal's
+    /// bell, a finished download) asks the host for attention to it.
+    activation_state: smithay::wayland::xdg_activation::XdgActivationState,
     /// Surfaces whose clients lock or confine the pointer, and how (Bound:
     /// one constraint per surface and pointer, as the protocol allows; one
     /// gone is noticed at its surface's next commit).
@@ -486,6 +489,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         keyboard_shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Bridge>(&dh),
         _pointer_constraints_state: smithay::wayland::pointer_constraints::PointerConstraintsState::new::<Bridge>(&dh),
         _relative_pointer_state: smithay::wayland::relative_pointer::RelativePointerManagerState::new::<Bridge>(&dh),
+        activation_state: smithay::wayland::xdg_activation::XdgActivationState::new::<Bridge>(&dh),
         constrained: Vec::new(),
         pastes: BTreeMap::new(),
         last_paste: 0,
@@ -2070,6 +2074,51 @@ smithay::delegate_xwayland_shell!(Bridge);
 smithay::delegate_keyboard_shortcuts_inhibit!(Bridge);
 smithay::delegate_pointer_constraints!(Bridge);
 smithay::delegate_relative_pointer!(Bridge);
+smithay::delegate_xdg_activation!(Bridge);
+
+/// Clients' unspent activation tokens kept at once.
+const ACTIVATION_TOKENS: usize = 64;
+
+impl smithay::wayland::xdg_activation::XdgActivationHandler for Bridge {
+    fn activation_state(&mut self) -> &mut smithay::wayland::xdg_activation::XdgActivationState {
+        &mut self.activation_state
+    }
+
+    /// Tokens clients made and haven't spent are kept a minute, at most
+    /// ACTIVATION_TOKENS of them (past it a new one is refused: its use
+    /// asks for nothing).
+    fn token_created(
+        &mut self,
+        _: smithay::wayland::xdg_activation::XdgActivationToken,
+        _: smithay::wayland::xdg_activation::XdgActivationTokenData,
+    ) -> bool {
+        self.activation_state.retain_tokens(|_, data| data.timestamp.elapsed() < std::time::Duration::from_secs(60));
+        self.activation_state.tokens().count() < ACTIVATION_TOKENS
+    }
+
+    /// Asks the host for attention to the window, never focus: the host
+    /// focuses only for a token from the user's recent input on the driving
+    /// viewer, which a Wayland client's token isn't (yet). A terminal's
+    /// urgent bell lands here, and the viewer marks the window urgent.
+    fn request_activation(
+        &mut self,
+        token: smithay::wayland::xdg_activation::XdgActivationToken,
+        _: smithay::wayland::xdg_activation::XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        self.activation_state.remove_token(&token);
+        let Some((client, window)) =
+            self.window_index(&surface).and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap)))
+        else {
+            return;
+        };
+        if let Some(app) = self.apps.get_mut(&client)
+            && let Err(e) = app.conn.request_attention(window)
+        {
+            self.app_failed(&client, e);
+        }
+    }
+}
 
 /// A client locking or confining the pointer (a game, a VM client): the host
 /// is told, the viewer locks it on its desktop, and when it has, the host
