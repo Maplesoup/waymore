@@ -426,9 +426,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             // The broker: a remembered grant is answered at once; anything
             // else waits for a controlling device to decide (SetPermission).
-            ap::AppMessage::RequestCapability { capability, reason } => {
+            ap::AppMessage::RequestCapability { capability, reason, scope } => {
                 let app_id = self.apps.get(&app).map(|a| a.app_id.clone()).unwrap_or_default();
-                if self.permissions.ask(&app_id, capability, &reason, self.now) == pw_permissions::Asked::Granted {
+                if self.permissions.ask(&app_id, capability, &scope, &reason, self.now) == pw_permissions::Asked::Granted {
                     out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted: true }));
                 }
             }
@@ -619,6 +619,20 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Some(c) if !self.permissions.granted(&app_id, c) => {
                 R::Error(format!("{} isn't granted to this app (RequestCapability first)", pw_permissions::name(c)))
             }
+            // A grant scoped to some apps reaches only their windows.
+            Some(c) if target.is_some_and(|w| !self.permissions.reaches(&app_id, c, self.window_app_id(w))) => R::Error(format!(
+                "{} isn't granted for that window's app ({})",
+                pw_permissions::name(c),
+                self.window_app_id(target.unwrap_or(0))
+            )),
+            // Listing shows only the windows the grant reaches.
+            Some(c) if matches!(request.command, Some(Command::ListWindows(_))) => match self.control(ViewerId(0), request.command, out) {
+                R::Windows(mut list) => {
+                    list.windows.retain(|w| self.permissions.reaches(&app_id, c, &w.app_id));
+                    R::Windows(list)
+                }
+                other => other,
+            },
             // The host's own windows (the permission prompt, the lock screen)
             // answer only the user's devices: an app that could click the
             // prompt could grant itself anything.
@@ -682,19 +696,32 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     .permissions
                     .grants()
                     .into_iter()
-                    .map(|(app_id, c)| vp::AppCapability { app_id, capability: c as i32 })
+                    .map(|g| vp::AppCapability {
+                        scope: Some(g.scope.to_wire(self.now)),
+                        app_id: g.app_id,
+                        capability: g.capability as i32,
+                    })
                     .collect(),
                 pending: self
                     .permissions
                     .pending()
                     .iter()
-                    .map(|p| vp::PendingCapability { app_id: p.app_id.clone(), capability: p.capability as i32, reason: p.reason.clone() })
+                    .map(|p| vp::PendingCapability {
+                        app_id: p.app_id.clone(),
+                        capability: p.capability as i32,
+                        reason: p.reason.clone(),
+                        scope: Some(p.scope.clone()),
+                    })
                     .collect(),
                 log: self.permissions.log().cloned().collect(),
             }),
             Command::SetPermission(p) => {
                 let Ok(capability) = pw_proto::common::Capability::try_from(p.capability) else { return err("no such capability") };
-                match self.decide(&p.app_id, capability, p.granted, out) {
+                let scope = p.scope.unwrap_or_default();
+                if pw_proto::records::grant_scope(&scope).is_err() {
+                    return err("a grant names at most 16 apps");
+                }
+                match self.decide(&p.app_id, capability, p.granted, &scope, out) {
                     Err(e) => err(e),
                     Ok(()) => R::Ok(true),
                 }
@@ -817,5 +844,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// permission prompt, the lock screen).
     pub(crate) fn system_window(&self, id: WindowId) -> bool {
         self.windows.get(id).is_some_and(|w| self.apps.get(&w.app).is_some_and(|a| a.system))
+    }
+
+    /// The app id of the window's app (as ListWindows names it; empty if none).
+    pub(crate) fn window_app_id(&self, id: WindowId) -> &str {
+        self.windows.get(id).and_then(|w| self.apps.get(&w.app)).map_or("", |a| a.app_id.as_str())
     }
 }

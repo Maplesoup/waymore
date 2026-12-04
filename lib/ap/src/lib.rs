@@ -64,6 +64,7 @@ pub use pw_proto::{
         AUDIO_RATES, AudioStream, BufferId, CaptureCandidate, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES,
         NewWindow, PendingCapability, Region, Source,
     },
+    common::GrantScope,
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
         AccessibilitySettings, Capability, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, Rect as LogicalRect,
@@ -466,7 +467,15 @@ impl Connection {
     }
 
     pub fn request_capability(&mut self, capability: Capability, reason: &str) -> Result<(), Error> {
-        self.send(&AppMessage::RequestCapability { capability, reason: reason.to_string() })
+        self.request_capability_for(capability, reason, &GrantScope::default())
+    }
+
+    /// Asks for a capability covering only what `scope` names (draft 25):
+    /// the apps whose windows it would act on, and for how long. Ask for no
+    /// more than you need: the user sees it in the prompt, and a grant
+    /// covering it answers at once.
+    pub fn request_capability_for(&mut self, capability: Capability, reason: &str, scope: &GrantScope) -> Result<(), Error> {
+        self.send(&AppMessage::RequestCapability { capability, reason: reason.to_string(), scope: scope.clone() })
     }
 
     /// Opens a microphone stream: what the driving viewer's microphone hears
@@ -572,7 +581,12 @@ impl Connection {
     /// granted (remembered), or refused. Only system clients may send it; the
     /// host closes any other app that does.
     pub fn decide_capability(&mut self, app_id: &str, capability: Capability, granted: bool) -> Result<(), Error> {
-        self.send(&AppMessage::DecideCapability { app_id: app_id.to_string(), capability, granted })
+        self.decide_capability_for(app_id, capability, granted, &GrantScope::default())
+    }
+
+    /// As [`Connection::decide_capability`], a grant covering `scope` (draft 25).
+    pub fn decide_capability_for(&mut self, app_id: &str, capability: Capability, granted: bool, scope: &GrantScope) -> Result<(), Error> {
+        self.send(&AppMessage::DecideCapability { app_id: app_id.to_string(), capability, granted, scope: scope.clone() })
     }
 
     /// Has screen readers say `text` now (UIA notifications and their

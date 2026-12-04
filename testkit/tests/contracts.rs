@@ -568,10 +568,7 @@ fn the_socket_adapter_takes_a_descriptor_per_gpu_plane() {
 
 /// HostStore: what's stored is what the host finds at its next start,
 /// replaced whole each time (the fake, and the file adapter).
-fn host_store_contract(
-    store: &mut dyn pw_session::ports::HostStore,
-    read: &dyn Fn() -> (Vec<pw_session::Device>, Vec<(String, pw_session::Capability)>),
-) {
+fn host_store_contract(store: &mut dyn pw_session::ports::HostStore, read: &dyn Fn() -> (Vec<pw_session::Device>, Vec<pw_session::Grant>)) {
     use pw_session::{Capability, Device, Role};
     let laptop = Device { key: [1; 32], name: "laptop".into(), role: Role::Control, paired_at: 1 };
     let phone = Device { key: [2; 32], name: "phone".into(), role: Role::View, paired_at: 2 };
@@ -581,7 +578,9 @@ fn host_store_contract(
     assert_eq!(read().0, [laptop], "replaced whole: a revoked device is gone");
     store.store_devices(&[]);
     assert!(read().0.is_empty());
-    let grants = vec![("org.example.A".to_string(), Capability::ScreenCapture), ("org.example.B".to_string(), Capability::Microphone)];
+    let mut scoped = pw_session::Grant::lasting("org.example.B", Capability::InputInjection);
+    scoped.scope.apps = vec!["org.mozilla.firefox".into(), "org.gnome.TextEditor".into()];
+    let grants = vec![pw_session::Grant::lasting("org.example.A", Capability::ScreenCapture), scoped];
     store.store_grants(&grants);
     assert_eq!(read().1, grants);
     store.store_grants(&grants[1..]);

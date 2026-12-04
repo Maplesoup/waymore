@@ -15,6 +15,7 @@
 //!
 //!     pw-mcp                                  # app id org.waymore.mcp
 //!     pw-mcp --app-id org.waymore.claude      # an id (and grants) of its own per agent
+//!     pw-mcp --only org.mozilla.firefox --for 3600   # asks to reach only Firefox, for an hour
 //!     claude mcp add waymore -- pw-mcp --app-id org.waymore.claude
 
 use std::{
@@ -47,20 +48,27 @@ const MAX_TREE_BYTES: usize = 8 << 20;
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut app_id, mut socket, mut ask_for) = ("org.waymore.mcp".to_string(), None, Duration::from_secs(120));
+    let mut scope = pw_libap::GrantScope::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--app-id" => app_id = args.next().unwrap_or(app_id),
             "--socket" => socket = args.next().map(PathBuf::from),
+            "--only" => {
+                scope.apps = args.next().map(|a| a.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
+            }
+            "--for" => scope.for_seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--ask-timeout" => ask_for = args.next().and_then(|s| s.parse().ok()).map(Duration::from_secs).unwrap_or(ask_for),
             "-h" | "--help" => {
-                println!("usage: pw-mcp [--app-id ID] [--socket PATH] [--ask-timeout SECONDS]   (MCP over stdio)");
+                println!(
+                    "usage: pw-mcp [--app-id ID] [--only APP_ID,...] [--for SECONDS] [--socket PATH] [--ask-timeout SECONDS]   (MCP over stdio)"
+                );
                 return;
             }
             other => eprintln!("pw-mcp: ignoring {other:?}"),
         }
     }
     let mut server =
-        Server { app_id, socket, ask_for, conn: None, granted: BTreeSet::new(), trees: BTreeMap::new(), watching: false, next: 0 };
+        Server { app_id, socket, ask_for, scope, conn: None, granted: BTreeSet::new(), trees: BTreeMap::new(), watching: false, next: 0 };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -93,6 +101,8 @@ struct Server {
     socket: Option<PathBuf>,
     /// How long to wait for the user to decide on a capability.
     ask_for: Duration,
+    /// What it asks its grants to cover (draft 25): the apps, for how long.
+    scope: pw_libap::GrantScope,
     conn: Option<Connection>,
     /// Bound: the capabilities there are (a handful).
     granted: BTreeSet<i32>,
@@ -313,7 +323,8 @@ impl Server {
             return Ok(());
         }
         let reason = format!("An agent ({}) asks {why}", self.app_id);
-        self.conn()?.request_capability(capability, &reason).map_err(|e| e.to_string())?;
+        let scope = self.scope.clone();
+        self.conn()?.request_capability_for(capability, &reason, &scope).map_err(|e| e.to_string())?;
         let answer = self.pump(self.ask_for, |e| matches!(e, Event::CapabilityResult { capability: c, .. } if *c == capability));
         match answer {
             Some(Event::CapabilityResult { granted: true, .. }) => Ok(()),
@@ -539,6 +550,7 @@ mod tests {
             app_id: "test".into(),
             socket: Some("/nonexistent".into()),
             ask_for: Duration::ZERO,
+            scope: Default::default(),
             conn: None,
             granted: BTreeSet::new(),
             trees: BTreeMap::new(),

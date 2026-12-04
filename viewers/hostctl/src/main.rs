@@ -110,7 +110,17 @@ enum Command {
     /// Grant an app (by app id) a capability: screen-capture, global-shortcut,
     /// notify, file-pick, input-injection, window-control,
     /// assistive-technology, microphone or clipboard-history.
-    Grant { app_id: String, capability: String },
+    ///
+    /// --only limits it to some apps' windows (app ids, comma-separated);
+    /// --for makes it last a while (90s, 30m, 1h) instead of until revoked.
+    Grant {
+        app_id: String,
+        capability: String,
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        #[arg(long = "for", value_parser = parse_duration)]
+        for_seconds: Option<u32>,
+    },
     /// Revoke a capability from an app, or refuse its request.
     Deny { app_id: String, capability: String },
 }
@@ -171,6 +181,24 @@ fn requests(command: &Command) -> Result<Vec<Request>> {
     })
 }
 
+/// "90s", "30m", "1h" or plain seconds, as seconds.
+fn parse_duration(s: &str) -> Result<u32, String> {
+    let (n, unit) = s.trim().split_at(s.trim().find(|c: char| !c.is_ascii_digit()).unwrap_or(s.trim().len()));
+    let n: u32 = n.parse().map_err(|_| format!("{s:?} isn't a duration (90s, 30m, 1h)"))?;
+    let scale = match unit {
+        "" | "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        _ => return Err(format!("{s:?}: s, m or h")),
+    };
+    n.checked_mul(scale).filter(|&t| t > 0).ok_or_else(|| format!("{s:?} is out of range"))
+}
+
+/// A grant's scope in words (" for org.mozilla.firefox, for 1 h"), or nothing.
+fn scope_words(s: Option<&pw_proto::common::GrantScope>) -> String {
+    s.map(pw_permissions::describe).unwrap_or_default()
+}
+
 fn request(command: &Command) -> Request {
     match *command {
         Command::List => Request::ListWindows(vp::ListWindows {}),
@@ -186,13 +214,18 @@ fn request(command: &Command) -> Request {
         Command::Devices => Request::ListDevices(vp::ListDevices {}),
         Command::Revoke { ref device } => Request::RevokeDevice(device.clone()),
         Command::Permissions => Request::ListPermissions(vp::ListPermissions {}),
-        Command::Grant { ref app_id, ref capability } | Command::Deny { ref app_id, ref capability } => {
-            Request::SetPermission(vp::SetPermission {
-                app_id: app_id.clone(),
-                capability: capability_by_name(capability) as i32,
-                granted: matches!(command, Command::Grant { .. }),
-            })
-        }
+        Command::Grant { ref app_id, ref capability, ref only, for_seconds } => Request::SetPermission(vp::SetPermission {
+            app_id: app_id.clone(),
+            capability: capability_by_name(capability) as i32,
+            granted: true,
+            scope: Some(pw_proto::common::GrantScope { apps: only.clone(), for_seconds: for_seconds.unwrap_or(0) }),
+        }),
+        Command::Deny { ref app_id, ref capability } => Request::SetPermission(vp::SetPermission {
+            app_id: app_id.clone(),
+            capability: capability_by_name(capability) as i32,
+            granted: false,
+            scope: None,
+        }),
         Command::Type { .. } | Command::Key { .. } | Command::Click { .. } => unreachable!("scripts are several requests"),
     }
 }
@@ -273,11 +306,11 @@ async fn main() -> Result<()> {
         Some(Reply::Permissions(p)) => {
             println!("granted:");
             for g in &p.grants {
-                println!("  {:<40} {}", g.app_id, capability_name(g.capability));
+                println!("  {:<40} {}{}", g.app_id, capability_name(g.capability), scope_words(g.scope.as_ref()));
             }
             println!("waiting for a decision (hostctl grant / deny):");
             for r in &p.pending {
-                println!("  {:<40} {}  \"{}\"", r.app_id, capability_name(r.capability), r.reason);
+                println!("  {:<40} {}{}  \"{}\"", r.app_id, capability_name(r.capability), scope_words(r.scope.as_ref()), r.reason);
             }
             println!("log:");
             for l in &p.log {

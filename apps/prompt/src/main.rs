@@ -193,8 +193,26 @@ fn row(i: usize) -> (i32, i32, i32, i32) {
 }
 
 impl Prompt {
+    /// The question, with what the request covers (draft 25): "claude wants
+    /// to type and click for you in org.mozilla.firefox, for 1 h". Allow
+    /// grants just that.
     fn question(p: &PendingCapability) -> String {
-        format!("{} wants to {}", p.app_id, wants(p.capability))
+        let mut q = format!("{} wants to {}", p.app_id, wants(p.capability));
+        if !p.scope.apps.is_empty() {
+            q.push_str(&format!(" in {}", p.scope.apps.join(", ")));
+        }
+        let t = p.scope.for_seconds;
+        if t > 0 {
+            let time = if t.is_multiple_of(3600) {
+                format!("{} h", t / 3600)
+            } else if t.is_multiple_of(60) {
+                format!("{} min", t / 60)
+            } else {
+                format!("{t} s")
+            };
+            q.push_str(&format!(", for {time}"));
+        }
+        q
     }
 
     /// Shows what waits: a capability request first, else a capture pick;
@@ -400,7 +418,7 @@ impl Prompt {
     fn decide(&mut self, granted: bool) -> Result<(), pw_libap::Error> {
         let Some(p) = self.pending.first() else { return Ok(()) };
         tracing::info!(app = %p.app_id, capability = ?p.capability, granted, "decided");
-        self.conn.decide_capability(&p.app_id, p.capability, granted)
+        self.conn.decide_capability_for(&p.app_id, p.capability, granted, &p.scope)
     }
 
     fn handle(&mut self, event: Event) -> Result<bool, pw_libap::Error> {
@@ -537,5 +555,23 @@ fn main() -> Result<(), pw_libap::Error> {
             tracing::info!("the host went away");
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_says_what_the_request_covers() {
+        let mut p = PendingCapability {
+            app_id: "org.waymore.claude".into(),
+            capability: Capability::InputInjection,
+            reason: String::new(),
+            scope: Default::default(),
+        };
+        assert_eq!(Prompt::question(&p), "org.waymore.claude wants to type and click for you");
+        p.scope = pw_libap::GrantScope { apps: vec!["org.mozilla.firefox".into()], for_seconds: 3600 };
+        assert_eq!(Prompt::question(&p), "org.waymore.claude wants to type and click for you in org.mozilla.firefox, for 1 h");
     }
 }

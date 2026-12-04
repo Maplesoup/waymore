@@ -119,6 +119,8 @@ pub enum AppMessage {
         app_id: String,
         capability: Capability,
         granted: bool,
+        /// What a grant covers (draft 25).
+        scope: common::GrantScope,
     },
     /// The window's menu bar as data (empty: none).
     SetMenuBar {
@@ -186,6 +188,8 @@ pub enum AppMessage {
     RequestCapability {
         capability: Capability,
         reason: String,
+        /// What it asks to cover (draft 25).
+        scope: common::GrantScope,
     },
     /// Something for screen readers to say now (see `schema/ap.proto`).
     A11yAnnounce {
@@ -469,6 +473,13 @@ pub enum HostMessage {
     },
 }
 
+/// A grant's scope from the wire (absent: any app, until revoked), checked.
+fn scope(s: Option<common::GrantScope>) -> Result<common::GrantScope, DecodeError> {
+    let s = s.unwrap_or_default();
+    records::grant_scope(&s)?;
+    Ok(s)
+}
+
 /// A notification's summary and body, at most (bytes).
 pub const MAX_SUMMARY: usize = 256;
 pub const MAX_BODY: usize = 4096;
@@ -490,6 +501,8 @@ pub struct PendingCapability {
     pub app_id: String,
     pub capability: Capability,
     pub reason: String,
+    /// What it asks to cover (draft 25).
+    pub scope: common::GrantScope,
 }
 
 /// Requests in one CapabilitiesPending at most, and a reason's length.
@@ -621,6 +634,7 @@ impl Message for AppMessage {
                     .filter(|c| *c != Capability::Unspecified)
                     .ok_or(DecodeError::Invalid("capability"))?,
                 granted: d.granted,
+                scope: scope(d.scope)?,
             },
             Msg::SetMenuBar(m) => {
                 let menu = m.menu.unwrap_or_default();
@@ -674,6 +688,7 @@ impl Message for AppMessage {
                     .filter(|c| *c != Capability::Unspecified)
                     .ok_or(DecodeError::Invalid("capability"))?,
                 reason: r.reason,
+                scope: scope(r.scope)?,
             },
             Msg::A11yAnnounce(a) => {
                 if a.text.is_empty() || a.text.len() > MAX_ANNOUNCEMENT {
@@ -783,9 +798,12 @@ impl AppMessage {
             AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
             AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
             AppMessage::CapturePicked { request, window } => Msg::CapturePicked(w::CapturePicked { request: *request, window: *window }),
-            AppMessage::DecideCapability { app_id, capability, granted } => {
-                Msg::DecideCapability(w::DecideCapability { app_id: app_id.clone(), capability: *capability as i32, granted: *granted })
-            }
+            AppMessage::DecideCapability { app_id, capability, granted, scope } => Msg::DecideCapability(w::DecideCapability {
+                app_id: app_id.clone(),
+                capability: *capability as i32,
+                granted: *granted,
+                scope: Some(scope.clone()),
+            }),
             AppMessage::SetMenuBar { window, menu } => Msg::SetMenuBar(w::SetMenuBar { window: *window, menu: Some(menu.clone()) }),
             AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => Msg::ShowMenu(w::ShowMenu {
                 window: *window,
@@ -821,9 +839,11 @@ impl AppMessage {
             }
             AppMessage::Activate { window, token } => Msg::Activate(w::Activate { window: *window, token: token.clone() }),
             AppMessage::RequestAttention { window } => Msg::RequestAttention(w::RequestAttention { window: *window }),
-            AppMessage::RequestCapability { capability, reason } => {
-                Msg::RequestCapability(w::RequestCapability { capability: *capability as i32, reason: reason.clone() })
-            }
+            AppMessage::RequestCapability { capability, reason, scope } => Msg::RequestCapability(w::RequestCapability {
+                capability: *capability as i32,
+                reason: reason.clone(),
+                scope: Some(scope.clone()),
+            }),
             AppMessage::A11yAnnounce { window, text, assertive } => {
                 Msg::A11yAnnounce(w::A11yAnnounce { window: *window, text: text.clone(), assertive: *assertive })
             }
@@ -943,6 +963,7 @@ impl Message for HostMessage {
                             app_id: records::name(p.app_id, "app id")?,
                             capability: Capability::try_from(p.capability).map_err(|_| DecodeError::Invalid("capability"))?,
                             reason: p.reason,
+                            scope: scope(p.scope)?,
                         })
                     })
                     .collect::<Result<_, _>>()?;
@@ -1054,7 +1075,12 @@ impl HostMessage {
             HostMessage::CapabilitiesPending(pending) => Msg::CapabilitiesPending(w::CapabilitiesPending {
                 pending: pending
                     .iter()
-                    .map(|p| w::PendingCapability { app_id: p.app_id.clone(), capability: p.capability as i32, reason: p.reason.clone() })
+                    .map(|p| w::PendingCapability {
+                        app_id: p.app_id.clone(),
+                        capability: p.capability as i32,
+                        reason: p.reason.clone(),
+                        scope: Some(p.scope.clone()),
+                    })
                     .collect(),
             }),
             HostMessage::MicrophoneEnded { stream, reason } => {
@@ -1183,7 +1209,12 @@ mod tests {
             AppMessage::AudioClose { stream: 1 },
             AppMessage::MicrophoneOpen { stream: 2 },
             AppMessage::MicrophoneClose { stream: 2 },
-            AppMessage::DecideCapability { app_id: "org.example.App".into(), capability: Capability::Microphone, granted: true },
+            AppMessage::DecideCapability {
+                app_id: "org.example.App".into(),
+                capability: Capability::Microphone,
+                granted: true,
+                scope: common::GrantScope { apps: vec!["org.mozilla.firefox".into()], for_seconds: 3600 },
+            },
             AppMessage::RegisterShortcut { id: 1, code: "KeyK".into(), modifiers: 6, description: "Push to talk".into() },
             AppMessage::UnregisterShortcut { id: 1 },
             AppMessage::CaptureOpen { stream: 1 },
@@ -1223,6 +1254,7 @@ mod tests {
             app_id: "org.example.App".into(),
             capability: Capability::Microphone,
             reason: "calls".into(),
+            scope: common::GrantScope { apps: vec![], for_seconds: 60 },
         }]);
         let shortcut = HostMessage::ShortcutActivated { id: 1 };
         let refused = HostMessage::ShortcutRefused { id: 1, reason: "taken".into() };

@@ -3,8 +3,10 @@
 //! - `devices`: paired devices, one per line: the device's key in hex, its
 //!   role (`control` or `view`), when it was paired (µs on the host's clock
 //!   then) and its name, separated by tabs.
-//! - `grants`: capability grants, one per line: the app id and the
-//!   capability's name (`screen-capture`), separated by a tab.
+//! - `grants`: capability grants until revoked, one per line: the app id,
+//!   the capability's name (`screen-capture`) and, if the grant reaches only
+//!   some apps (draft 25), their ids joined by commas, separated by tabs.
+//!   Grants for a while aren't kept.
 //! - `records`: the session's theme and accessibility settings, as their
 //!   protobuf encodings, each after its length (4 bytes, little-endian).
 //!
@@ -18,7 +20,6 @@ use std::{
 };
 
 use pw_identity::{Device, Role};
-use pw_permissions::Capability;
 use pw_session::ports::HostStore;
 
 /// Where the host keeps its state: `$XDG_STATE_HOME/post-wayland`, else
@@ -47,12 +48,17 @@ pub fn load_records(path: &Path) -> Option<(pw_proto::common::Theme, pw_proto::c
 }
 
 /// The grants in `path` (none if it doesn't exist; lines that don't parse are skipped).
-pub fn load_grants(path: &Path) -> Vec<(String, Capability)> {
+pub fn load_grants(path: &Path) -> Vec<pw_permissions::Grant> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     text.lines()
-        .filter_map(|l| l.split_once('\t'))
-        .filter_map(|(app, cap)| pw_permissions::by_name(cap).map(|c| (app.to_string(), c)))
-        .filter(|(app, _)| !app.is_empty())
+        .filter_map(|l| {
+            let mut fields = l.split('\t');
+            let (app, cap, apps) = (fields.next()?, fields.next()?, fields.next().unwrap_or(""));
+            let capability = pw_permissions::by_name(cap)?;
+            let mut grant = pw_permissions::Grant::lasting(app, capability);
+            grant.scope.apps = apps.split(',').filter(|a| !a.is_empty()).take(pw_permissions::MAX_SCOPE_APPS).map(String::from).collect();
+            (!app.is_empty()).then_some(grant)
+        })
         .collect()
 }
 
@@ -121,8 +127,12 @@ impl HostStore for StateFiles {
         }
     }
 
-    fn store_grants(&mut self, grants: &[(String, Capability)]) {
-        let lines = grants.iter().map(|(app, c)| format!("{}\t{}\n", app.replace(['\t', '\n'], " "), pw_permissions::name(*c)));
+    fn store_grants(&mut self, grants: &[pw_permissions::Grant]) {
+        let clean = |s: &str| s.replace(['\t', '\n', ','], " ");
+        let lines = grants.iter().map(|g| {
+            let apps: Vec<String> = g.scope.apps.iter().map(|a| clean(a)).collect();
+            format!("{}\t{}\t{}\n", clean(&g.app_id), pw_permissions::name(g.capability), apps.join(","))
+        });
         if let Err(e) = self.write("grants", lines) {
             tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the capability grants");
         }

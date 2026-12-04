@@ -91,8 +91,8 @@ async fn main() -> anyhow::Result<()> {
     for g in &args.grants {
         let (app_id, name) = g.split_once('=').with_context(|| format!("--grant {g}: APP_ID=CAPABILITY"))?;
         let capability = pw_permissions::by_name(name).with_context(|| format!("--grant {g}: no capability {name:?}"))?;
-        if !grants.iter().any(|(a, c)| a == app_id && *c == capability) {
-            grants.push((app_id.to_string(), capability));
+        if !grants.iter().any(|g| g.app_id == app_id && g.capability == capability) {
+            grants.push(pw_session::Grant::lasting(app_id, capability));
         }
     }
     let permissions = pw_session::Permissions::new(grants);
@@ -110,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
     let mut store = pw_device_file::StateFiles::new(state.clone());
     if !args.grants.is_empty() {
         use pw_session::ports::HostStore;
-        store.store_grants(&permissions.grants());
+        store.store_grants(&permissions.lasting());
     }
     let (sink, events) = pw_session_shell::channel();
     let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), args.gpu_buffers == "on")

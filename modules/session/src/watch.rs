@@ -25,11 +25,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             return out.push(ended("as many apps watch as the session allows"));
         }
         self.watchers.push(app);
-        // Every window's tree, whole.
+        let watcher = app_id.to_string();
+        // Every window's tree its grant reaches, whole.
         for w in self.windows.iter() {
             let Some(tree) = self.trees.get(&w.id) else { continue };
             let app_id = self.apps.get(&w.app).map(|a| a.app_id.clone()).unwrap_or_default();
-            out.push(Effect::ToApp(app, ap::HostMessage::A11yTreeOf { window: w.id, app_id, update: tree.snapshot() }));
+            if self.permissions.reaches(&watcher, Capability::AssistiveTechnology, &app_id) {
+                out.push(Effect::ToApp(app, ap::HostMessage::A11yTreeOf { window: w.id, app_id, update: tree.snapshot() }));
+            }
         }
     }
 
@@ -42,7 +45,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let owner = self.windows.get(window).map(|w| w.app).or_else(|| self.a11y.windows.get(&window).map(|(app, _)| *app));
         let app_id = owner.and_then(|a| self.apps.get(&a)).map(|a| a.app_id.clone()).unwrap_or_default();
         for &watcher in self.watchers.iter().filter(|&&w| Some(w) != owner) {
-            out.push(Effect::ToApp(watcher, ap::HostMessage::A11yTreeOf { window, app_id: app_id.clone(), update: update.clone() }));
+            let reaches =
+                self.apps.get(&watcher).is_some_and(|a| self.permissions.reaches(&a.app_id, Capability::AssistiveTechnology, &app_id));
+            if reaches {
+                out.push(Effect::ToApp(watcher, ap::HostMessage::A11yTreeOf { window, app_id: app_id.clone(), update: update.clone() }));
+            }
         }
     }
 
@@ -55,6 +62,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         // acted on by apps: one that could press Allow could grant itself
         // anything. The user acts on them through their device's screen reader.
         if self.system_window(window) {
+            return;
+        }
+        // A grant scoped to some apps acts only on their windows.
+        let target = self.window_app_id(window).to_string();
+        if !self.apps.get(&app).is_some_and(|a| self.permissions.reaches(&a.app_id, Capability::AssistiveTechnology, &target)) {
             return;
         }
         if let Some(w) = self.windows.get(window) {

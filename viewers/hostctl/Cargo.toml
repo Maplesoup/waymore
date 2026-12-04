@@ -11,6 +11,7 @@ name = "hostctl"
 path = "src/main.rs"
 
 [dependencies]
+pw-permissions.workspace = true
 pw-keymap.workspace = true
 anyhow.workspace = true
 clap.workspace = true

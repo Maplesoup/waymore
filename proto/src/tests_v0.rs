@@ -88,7 +88,12 @@ fn every_app_message_round_trips() {
         ap::AppMessage::RequestActivationToken { request: 1, input_serial: 9 },
         ap::AppMessage::Activate { window: 1, token: "t".into() },
         ap::AppMessage::RequestAttention { window: 1 },
-        ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "share".into() },
+        ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "share".into(), scope: Default::default() },
+        ap::AppMessage::RequestCapability {
+            capability: Capability::InputInjection,
+            reason: "fill a form".into(),
+            scope: crate::common::GrantScope { apps: vec!["org.mozilla.firefox".into()], for_seconds: 3600 },
+        },
     ] {
         rt(m);
     }
@@ -226,7 +231,15 @@ fn malformed_records_are_refused() {
     };
     assert!(crate::records::layout(&bad).is_err());
     // A capability that isn't one.
-    assert!(app(w::app_message::Msg::RequestCapability(w::RequestCapability { capability: 0, reason: String::new() })).is_err());
+    assert!(
+        app(w::app_message::Msg::RequestCapability(w::RequestCapability { capability: 0, reason: String::new(), scope: None })).is_err()
+    );
+    // A scope naming too many apps.
+    let crowd = crate::common::GrantScope { apps: vec!["a".into(); crate::records::MAX_SCOPE_APPS + 1], for_seconds: 0 };
+    assert!(
+        app(w::app_message::Msg::RequestCapability(w::RequestCapability { capability: 1, reason: String::new(), scope: Some(crowd) }))
+            .is_err()
+    );
 }
 
 #[test]

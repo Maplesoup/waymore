@@ -194,6 +194,9 @@ message RequestCapability {
   common.v0.Capability capability = 1;
   // Shown to the user when asked.
   string reason = 2;
+  // What it asks to cover (draft 25): shown to the user, who may grant it
+  // or more. A grant already covering it answers at once.
+  common.v0.GrantScope scope = 3;
 }
 
 // --- Audio (decision 20) ---
@@ -357,6 +360,8 @@ message DecideCapability {
   string app_id = 1;
   common.v0.Capability capability = 2;
   bool granted = 3;
+  // What a grant covers (draft 25).
+  common.v0.GrantScope scope = 4;
 }
 
 // A change to a window's accessibility tree (see common.proto).
@@ -660,6 +665,8 @@ message PendingCapability {
   common.v0.Capability capability = 2;
   // The app's reason (at most 512 bytes).
   string reason = 3;
+  // What it asks to cover (draft 25).
+  common.v0.GrantScope scope = 4;
 }
 
 // The next 10 ms of a microphone stream: 480 samples, 32-bit float PCM,

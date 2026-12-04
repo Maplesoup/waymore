@@ -49,8 +49,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// as an app (watching every window's tree, acting on its nodes); draft 23
 /// notifications (on the driving viewer's device, behind the capability);
 /// draft 24 window status (what a window's work is doing: working, waiting
-/// on the user, done, failed, with progress and a message).
-pub const VERSION: u32 = 24;
+/// on the user, done, failed, with progress and a message); draft 25 grants
+/// with a scope (the apps they reach, and for how long).
+pub const VERSION: u32 = 25;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

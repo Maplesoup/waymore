@@ -651,12 +651,15 @@ mod v0 {
         let out = s.handle(Event::FromViewer(V1, ViewerMessage::Control(pick)));
         let [V::ControlReply(reply)] = to_viewer(&out, V1)[..] else { panic!("{out:?}") };
         assert_eq!(reply.result, Some(vp::control_reply::Result::Color(0x404040ff)));
-        let out =
-            s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: String::new() }));
+        let out = s.handle(Event::FromApp(
+            APP,
+            AppMessage::RequestCapability { scope: Default::default(), capability: Capability::ScreenCapture, reason: String::new() },
+        ));
         assert!(to_app(&out).is_empty(), "nobody has decided: no answer yet");
         let set = vp::ControlRequest {
             id: 3,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "test".into(),
                 capability: Capability::ScreenCapture as i32,
                 granted: true,
@@ -1659,6 +1662,7 @@ mod microphone {
         let revoke = vp::ControlRequest {
             id: 1,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "test".into(),
                 capability: Capability::Microphone as i32,
                 granted: false,
@@ -1703,15 +1707,24 @@ mod prompt {
         s.handle(Event::SystemAppConnected(PROMPT));
         let out = s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() }));
         assert_eq!(pending(&out, PROMPT), Some(vec![]), "told on hello, even of nothing");
-        let out =
-            s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::Microphone, reason: "calls".into() }));
+        let out = s.handle(Event::FromApp(
+            APP,
+            AppMessage::RequestCapability { scope: Default::default(), capability: Capability::Microphone, reason: "calls".into() },
+        ));
         assert_eq!(pending(&out, PROMPT), Some(vec![("test".into(), Capability::Microphone)]));
         assert_eq!(pending(&out, APP), None, "apps don't hear others' requests");
         // Asking again changes nothing, so nothing's sent.
-        let out =
-            s.handle(Event::FromApp(APP, AppMessage::RequestCapability { capability: Capability::Microphone, reason: "calls".into() }));
+        let out = s.handle(Event::FromApp(
+            APP,
+            AppMessage::RequestCapability { scope: Default::default(), capability: Capability::Microphone, reason: "calls".into() },
+        ));
         assert_eq!(pending(&out, PROMPT), None);
-        let decide = AppMessage::DecideCapability { app_id: "test".into(), capability: Capability::Microphone, granted: true };
+        let decide = AppMessage::DecideCapability {
+            scope: Default::default(),
+            app_id: "test".into(),
+            capability: Capability::Microphone,
+            granted: true,
+        };
         let out = s.handle(Event::FromApp(PROMPT, decide));
         assert!(out.contains(&Effect::ToApp(APP, ap::HostMessage::CapabilityResult { capability: Capability::Microphone, granted: true })));
         assert!(out.iter().any(|e| matches!(e, Effect::StoreGrants(g) if g.len() == 1)), "remembered: {out:?}");
@@ -1722,7 +1735,12 @@ mod prompt {
     fn an_app_that_isnt_the_hosts_own_cant_decide() {
         let mut s = session();
         app_with_window(&mut s);
-        let decide = AppMessage::DecideCapability { app_id: "test".into(), capability: Capability::ScreenCapture, granted: true };
+        let decide = AppMessage::DecideCapability {
+            scope: Default::default(),
+            app_id: "test".into(),
+            capability: Capability::ScreenCapture,
+            granted: true,
+        };
         let out = s.handle(Event::FromApp(APP, decide));
         assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "{out:?}");
         assert!(!out.iter().any(|e| matches!(e, Effect::StoreGrants(_))));
@@ -1790,6 +1808,7 @@ mod shortcuts {
             ViewerMessage::Control(vp::ControlRequest {
                 id: 1,
                 command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                    scope: None,
                     app_id: "test".into(),
                     capability: Capability::GlobalShortcut as i32,
                     granted: true,
@@ -1800,6 +1819,7 @@ mod shortcuts {
         let revoke = vp::ControlRequest {
             id: 2,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "caller".into(),
                 capability: Capability::GlobalShortcut as i32,
                 granted: false,
@@ -1914,6 +1934,7 @@ mod capture {
         let revoke = vp::ControlRequest {
             id: 1,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "caller".into(),
                 capability: Capability::ScreenCapture as i32,
                 granted: false,
@@ -2049,6 +2070,7 @@ mod watch {
         let revoke = vp::ControlRequest {
             id: 1,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "reader".into(),
                 capability: Capability::AssistiveTechnology as i32,
                 granted: false,
@@ -2148,6 +2170,7 @@ mod notify {
         let revoke = vp::ControlRequest {
             id: 1,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "notifier".into(),
                 capability: Capability::Notify as i32,
                 granted: false,
@@ -2297,5 +2320,136 @@ mod system_windows {
         s.handle(Event::FromApp(AGENT, AppMessage::A11yWatch { on: true }));
         let out = s.handle(Event::FromApp(AGENT, AppMessage::A11yActOn { window: prompt, action: A11yAction::Click { node: 1 } }));
         assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(PROMPT, _))), "the press never reached the prompt: {out:?}");
+    }
+}
+
+/// Grants with a scope (draft 25): an agent granted input injection for one
+/// app can't touch another's windows, sees only its windows listed and its
+/// trees, and a grant for a while ends on time, as a revocation does.
+mod scoped_grants {
+    use super::*;
+    use pw_proto::common::{A11yAction, A11yNode, A11yUpdate, Capability, GrantScope, InputEvent};
+
+    const AGENT: AppId = AppId(2);
+    const OTHER: AppId = AppId(3);
+
+    fn granted(s: &mut Session<Uncompressed>, capability: Capability, scope: GrantScope) {
+        let set = vp::SetPermission { app_id: "agent".into(), capability: capability as i32, granted: true, scope: Some(scope) };
+        let out = s.handle(Event::FromViewer(
+            VIEWER,
+            ViewerMessage::Control(vp::ControlRequest { id: 1, command: Some(vp::control_request::Command::SetPermission(set)) }),
+        ));
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                Effect::ToViewer(VIEWER, V::ControlReply(vp::ControlReply { result: Some(vp::control_reply::Result::Ok(true)), .. }))
+            )),
+            "{out:?}"
+        );
+    }
+
+    /// The test app ("test", window 1) and another ("other", window 2); the
+    /// agent connected.
+    fn session() -> (Session<Uncompressed>, u64, u64) {
+        let mut s = super::session();
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        s.handle(Event::AppConnected(OTHER));
+        s.handle(Event::FromApp(OTHER, AppMessage::Hello { version: VERSION, app_id: "other".into() }));
+        s.handle(Event::FromApp(
+            OTHER,
+            AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "O".into(), width: 4, height: 4, ..Default::default() }),
+        ));
+        s.handle(Event::AppConnected(AGENT));
+        s.handle(Event::FromApp(AGENT, AppMessage::Hello { version: VERSION, app_id: "agent".into() }));
+        (s, 1, 2)
+    }
+
+    fn reply(out: &[Effect]) -> Option<vp::control_reply::Result> {
+        out.iter().find_map(|e| match e {
+            Effect::ToApp(AGENT, ap::HostMessage::HostControlReply(r)) => r.result.clone(),
+            _ => None,
+        })
+    }
+
+    fn click(s: &mut Session<Uncompressed>, window: u64) -> Option<vp::control_reply::Result> {
+        let event = Some(InputEvent::PointerButton { button: 0, pressed: true }.to_wire());
+        let command = vp::control_request::Command::Input(vp::ScriptedInput { window, event });
+        reply(&s.handle(Event::FromApp(AGENT, AppMessage::HostControl(vp::ControlRequest { id: 7, command: Some(command) }))))
+    }
+
+    #[test]
+    fn a_grant_for_one_app_reaches_only_its_windows() {
+        let (mut s, test_window, other_window) = session();
+        let only_test = GrantScope { apps: vec!["test".into()], for_seconds: 0 };
+        granted(&mut s, Capability::InputInjection, only_test.clone());
+        granted(&mut s, Capability::WindowControl, only_test.clone());
+        assert_eq!(click(&mut s, test_window), Some(vp::control_reply::Result::Ok(true)));
+        assert!(
+            matches!(click(&mut s, other_window), Some(vp::control_reply::Result::Error(e)) if e.contains("other")),
+            "another app's window"
+        );
+        let list = vp::control_request::Command::ListWindows(vp::ListWindows {});
+        let Some(vp::control_reply::Result::Windows(list)) =
+            reply(&s.handle(Event::FromApp(AGENT, AppMessage::HostControl(vp::ControlRequest { id: 8, command: Some(list) }))))
+        else {
+            panic!()
+        };
+        assert_eq!(list.windows.iter().map(|w| w.window).collect::<Vec<_>>(), [test_window], "only its windows are listed");
+        // Asking again for what's covered is answered at once; for more, it waits.
+        let ask = |scope| AppMessage::RequestCapability { capability: Capability::InputInjection, reason: String::new(), scope };
+        let out = s.handle(Event::FromApp(AGENT, ask(only_test)));
+        assert!(
+            out.contains(&Effect::ToApp(
+                AGENT,
+                ap::HostMessage::CapabilityResult { capability: Capability::InputInjection, granted: true }
+            ))
+        );
+        let out = s.handle(Event::FromApp(AGENT, ask(GrantScope::default())));
+        assert!(
+            !out.iter().any(|e| matches!(e, Effect::ToApp(AGENT, ap::HostMessage::CapabilityResult { .. }))),
+            "any app needs more: it waits"
+        );
+    }
+
+    #[test]
+    fn a_scoped_watcher_reads_and_acts_on_only_its_apps_trees() {
+        let (mut s, _, other_window) = session();
+        let tree = |label: &str| {
+            let root = A11yNode { id: 1, role: "Window".into(), label: label.into(), ..Default::default() };
+            A11yUpdate { nodes: vec![pw_a11y::whole(&root)], root: 1, focus: 1, reset: true, ..Default::default() }
+        };
+        s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: tree("T"), input_serial: 0 }));
+        s.handle(Event::FromApp(OTHER, AppMessage::A11yUpdate { window: 1, update: tree("O"), input_serial: 0 }));
+        granted(&mut s, Capability::AssistiveTechnology, GrantScope { apps: vec!["test".into()], for_seconds: 0 });
+        let out = s.handle(Event::FromApp(AGENT, AppMessage::A11yWatch { on: true }));
+        let apps: Vec<String> = out
+            .iter()
+            .filter_map(
+                |e| if let Effect::ToApp(AGENT, ap::HostMessage::A11yTreeOf { app_id, .. }) = e { Some(app_id.clone()) } else { None },
+            )
+            .collect();
+        assert_eq!(apps, ["test"], "only the trees it reaches");
+        let out = s.handle(Event::FromApp(OTHER, AppMessage::A11yUpdate { window: 1, update: tree("O2"), input_serial: 0 }));
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(AGENT, _))), "nor their changes");
+        let out = s.handle(Event::FromApp(AGENT, AppMessage::A11yActOn { window: other_window, action: A11yAction::Click { node: 1 } }));
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(OTHER, _))), "nor acts on them");
+    }
+
+    #[test]
+    fn a_grant_for_a_while_ends_on_time_and_the_app_hears() {
+        let (mut s, test_window, _) = session();
+        granted(&mut s, Capability::InputInjection, GrantScope { apps: vec![], for_seconds: 60 });
+        assert_eq!(click(&mut s, test_window), Some(vp::control_reply::Result::Ok(true)));
+        // A minute on (the session's clock comes in with each event): gone.
+        let out = s.handle_at(Event::ViewerGone(ViewerId(77)), 61_000_000);
+        assert!(
+            out.contains(&Effect::ToApp(
+                AGENT,
+                ap::HostMessage::CapabilityResult { capability: Capability::InputInjection, granted: false }
+            )),
+            "{out:?}"
+        );
+        assert!(matches!(click(&mut s, test_window), Some(vp::control_reply::Result::Error(_))));
     }
 }

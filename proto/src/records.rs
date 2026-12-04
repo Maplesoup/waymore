@@ -107,6 +107,17 @@ pub fn status_record(r: &crate::common::StatusRecord) -> Result<(), DecodeError>
     Ok(())
 }
 
+/// The most apps a grant's scope names.
+pub const MAX_SCOPE_APPS: usize = 16;
+
+/// A grant's scope: at most [`MAX_SCOPE_APPS`] app ids, each a name.
+pub fn grant_scope(s: &crate::common::GrantScope) -> Result<(), DecodeError> {
+    if s.apps.len() > MAX_SCOPE_APPS || s.apps.iter().any(|a| a.is_empty() || a.len() > MAX_NAME) {
+        return Err(DecodeError::Invalid("a grant's apps"));
+    }
+    Ok(())
+}
+
 /// A name or identifier no longer than [`MAX_NAME`].
 pub fn name(s: String, what: &'static str) -> Result<String, DecodeError> {
     if s.len() > MAX_NAME { Err(DecodeError::Invalid(what)) } else { Ok(s) }

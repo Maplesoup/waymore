@@ -448,6 +448,19 @@ enum Capability {
   CAPABILITY_CLIPBOARD_HISTORY = 9;
 }
 
+// What a capability grant covers (draft 25): the apps it reaches and for
+// how long. Agents (an MCP server driving apps, say) ask for no more than
+// they need, and the user grants no more than they mean to.
+message GrantScope {
+  // The app ids whose windows it may act on, look at or read (input
+  // injection, window control, screen capture, assistive technology); at
+  // most 16. Empty: any app's (but never the host's own windows).
+  repeated string apps = 1;
+  // For this many seconds from the decision; 0: until revoked. A grant for
+  // a while isn't kept across the host's restarts.
+  uint32 for_seconds = 2;
+}
+
 // Which selection (decision 27): the clipboard, or the primary selection
 // (select to copy, middle-click to paste).
 enum Selection {

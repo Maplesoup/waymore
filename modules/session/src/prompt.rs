@@ -8,17 +8,31 @@ use pw_proto::common::Capability;
 use super::*;
 
 impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
-    /// Grants (remembered) or refuses a capability to an app id: stored, and
-    /// apps of that id running now hear of it.
+    /// Grants, covering `scope`, or refuses a capability to an app id:
+    /// stored (lasting grants), and apps of that id running now hear of it.
     pub(crate) fn decide(
         &mut self,
         app_id: &str,
         capability: Capability,
         granted: bool,
+        scope: &pw_permissions::GrantScope,
         out: &mut Vec<Effect>,
     ) -> Result<(), &'static str> {
-        self.permissions.set(app_id, capability, granted, self.now)?;
-        out.push(Effect::StoreGrants(self.permissions.grants()));
+        self.permissions.set(app_id, capability, granted, scope, self.now)?;
+        out.push(Effect::StoreGrants(self.permissions.lasting()));
+        self.grant_changed(app_id, capability, granted, out);
+        Ok(())
+    }
+
+    /// Grants whose time is up go, as a revocation does.
+    pub(crate) fn expire_grants(&mut self, out: &mut Vec<Effect>) {
+        for (app_id, capability) in self.permissions.expire(self.now) {
+            self.grant_changed(&app_id, capability, false, out);
+        }
+    }
+
+    /// Apps of `app_id` hear their grant changed; a grant gone ends what it allowed.
+    fn grant_changed(&mut self, app_id: &str, capability: Capability, granted: bool, out: &mut Vec<Effect>) {
         // An answer to their request, or a grant gone.
         for (&app, _) in self.apps.iter().filter(|(_, a)| a.greeted && a.app_id == app_id) {
             out.push(Effect::ToApp(app, ap::HostMessage::CapabilityResult { capability, granted }));
@@ -38,7 +52,6 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !granted && capability == Capability::AssistiveTechnology {
             self.watch_revoked(app_id, out);
         }
-        Ok(())
     }
 
     /// A system client's decision; from any other app it's a protocol error.
@@ -48,13 +61,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         app_id: &str,
         capability: Capability,
         granted: bool,
+        scope: &pw_permissions::GrantScope,
         out: &mut Vec<Effect>,
     ) -> Result<(), String> {
         if !self.apps.get(&app).is_some_and(|a| a.system) {
             return Err("only the host's own clients decide capabilities".into());
         }
         // A request that went meanwhile (decided elsewhere) needs nothing.
-        let _ = self.decide(app_id, capability, granted, out);
+        let _ = self.decide(app_id, capability, granted, scope, out);
         Ok(())
     }
 
@@ -73,7 +87,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let list: Vec<ap::PendingCapability> = pending
             .iter()
             .take(ap::MAX_PENDING)
-            .map(|p| ap::PendingCapability { app_id: p.app_id.clone(), capability: p.capability, reason: p.reason.clone() })
+            .map(|p| ap::PendingCapability {
+                app_id: p.app_id.clone(),
+                capability: p.capability,
+                reason: p.reason.clone(),
+                scope: p.scope.clone(),
+            })
             .collect();
         let targets: Vec<AppId> = match to {
             Some(app) if same => vec![app],

@@ -29,7 +29,8 @@ pub trait AppPort {
 /// may block briefly (small files).
 pub trait HostStore {
     fn store_devices(&mut self, devices: &[pw_identity::Device]);
-    fn store_grants(&mut self, grants: &[(String, pw_permissions::Capability)]);
+    /// The lasting grants (those until revoked), each with the apps it reaches.
+    fn store_grants(&mut self, grants: &[pw_permissions::Grant]);
     /// The session's records: its theme and accessibility settings.
     fn store_records(&mut self, theme: &pw_proto::common::Theme, settings: &pw_proto::common::AccessibilitySettings);
 }
@@ -39,7 +40,7 @@ pub struct NoStore;
 
 impl HostStore for NoStore {
     fn store_devices(&mut self, _: &[pw_identity::Device]) {}
-    fn store_grants(&mut self, _: &[(String, pw_permissions::Capability)]) {}
+    fn store_grants(&mut self, _: &[pw_permissions::Grant]) {}
     fn store_records(&mut self, _: &pw_proto::common::Theme, _: &pw_proto::common::AccessibilitySettings) {}
 }
 

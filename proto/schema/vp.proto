@@ -196,6 +196,8 @@ message SetPermission {
   string app_id = 1;
   common.v0.Capability capability = 2;
   bool granted = 3;
+  // What a grant covers (draft 25): the apps it reaches, for how long.
+  common.v0.GrantScope scope = 4;
 }
 
 // A one-time code for pairing a new device, good for five minutes.
@@ -263,12 +265,16 @@ message PermissionList {
 message AppCapability {
   string app_id = 1;
   common.v0.Capability capability = 2;
+  // What it covers (draft 25); for_seconds: how long it has left (0: until revoked).
+  common.v0.GrantScope scope = 3;
 }
 
 message PendingCapability {
   string app_id = 1;
   common.v0.Capability capability = 2;
   string reason = 3;
+  // What it asks to cover (draft 25).
+  common.v0.GrantScope scope = 4;
 }
 
 message PairingCode {

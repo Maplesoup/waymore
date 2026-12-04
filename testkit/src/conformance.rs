@@ -372,7 +372,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "microphone: the grant, the driving viewer asked and heard, the ask following the driver", run: microphone },
         Case { name: "global shortcuts: the grant, a shortcut's key to its app, unregistering", run: global_shortcuts },
         Case { name: "screen capture: the grant, the prompt's pick, frames, closing", run: screen_capture },
-        Case { name: "the control channel for apps: each command behind its capability", run: app_control },
+        Case { name: "the control channel for apps: each command behind its capability, scoped grants", run: app_control },
         Case { name: "assistive apps: the grant, every tree, acting on a node", run: assistive_apps },
         Case { name: "notifications: the grant, the driving viewer, a click, closing", run: notifications },
         Case { name: "window status: OSC 7501 records to viewers, once per change, kept for a late one, cleared", run: window_status },
@@ -812,6 +812,7 @@ fn microphone(h: &mut Harness) -> Verdict {
     let grant = vp::ControlRequest {
         id: 1,
         command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
             app_id: "org.example.App1".into(),
             capability: Capability::Microphone as i32,
             granted: true,
@@ -1030,7 +1031,10 @@ fn activation(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v) == [&vp::HostMessage::DemandsAttention { window: w }], "attention: {out:?}");
     // Capabilities (draft 15): a request waits for a controlling device; the
     // grant reaches the app and is remembered; a revocation reaches it too.
-    let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "share".into() });
+    let out = h.app_msg(
+        app,
+        ap::AppMessage::RequestCapability { scope: Default::default(), capability: Capability::ScreenCapture, reason: "share".into() },
+    );
     check!(to_app(&out, app).is_empty(), "a request nobody decided was answered: {out:?}");
     let list = vp::ControlRequest { id: 9, command: Some(vp::control_request::Command::ListPermissions(vp::ListPermissions {})) };
     let out = h.viewer_msg(v, vp::ViewerMessage::Control(list));
@@ -1041,6 +1045,7 @@ fn activation(h: &mut Harness) -> Verdict {
     let set = |granted| vp::ControlRequest {
         id: 10,
         command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
             app_id: "org.example.App1".into(),
             capability: Capability::ScreenCapture as i32,
             granted,
@@ -1049,7 +1054,10 @@ fn activation(h: &mut Harness) -> Verdict {
     let out = h.viewer_msg(v, vp::ViewerMessage::Control(set(true)));
     let granted = ap::HostMessage::CapabilityResult { capability: Capability::ScreenCapture, granted: true };
     check!(to_app(&out, app) == [&granted], "the grant reached the app: {out:?}");
-    let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::ScreenCapture, reason: "again".into() });
+    let out = h.app_msg(
+        app,
+        ap::AppMessage::RequestCapability { scope: Default::default(), capability: Capability::ScreenCapture, reason: "again".into() },
+    );
     check!(to_app(&out, app) == [&granted], "remembered: {out:?}");
     let out = h.viewer_msg(v, vp::ViewerMessage::Control(set(false)));
     check!(
@@ -1095,12 +1103,20 @@ fn system_windows(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if !a.system)), "an app's isn't");
     // The permission prompt (draft 18): the host's client hears a request
     // and decides it; an app can't.
-    let out = h.app_msg(app, ap::AppMessage::RequestCapability { capability: Capability::Microphone, reason: "calls".into() });
+    let out = h.app_msg(
+        app,
+        ap::AppMessage::RequestCapability { scope: Default::default(), capability: Capability::Microphone, reason: "calls".into() },
+    );
     check!(
         to_app(&out, prompt).iter().any(|m| matches!(m, ap::HostMessage::CapabilitiesPending(p) if p.len() == 1 && p[0].reason == "calls")),
         "the prompt hears it: {out:?}"
     );
-    let decide = ap::AppMessage::DecideCapability { app_id: "org.example.App1".into(), capability: Capability::Microphone, granted: true };
+    let decide = ap::AppMessage::DecideCapability {
+        scope: Default::default(),
+        app_id: "org.example.App1".into(),
+        capability: Capability::Microphone,
+        granted: true,
+    };
     let out = h.app_msg(prompt, decide.clone());
     check!(
         to_app(&out, app) == [&ap::HostMessage::CapabilityResult { capability: Capability::Microphone, granted: true }],
@@ -1124,6 +1140,7 @@ fn screen_capture(h: &mut Harness) -> Verdict {
     let grant = vp::ControlRequest {
         id: 1,
         command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
             app_id: "org.example.App2".into(),
             capability: Capability::ScreenCapture as i32,
             granted: true,
@@ -1162,6 +1179,7 @@ fn app_control(h: &mut Harness) -> Verdict {
         let grant = vp::ControlRequest {
             id: 1,
             command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+                scope: None,
                 app_id: "org.example.App2".into(),
                 capability: capability as i32,
                 granted: true,
@@ -1175,8 +1193,24 @@ fn app_control(h: &mut Harness) -> Verdict {
         "the windows listed: {out:?}"
     );
     let event = InputEvent::PointerButton { button: 0, pressed: true }.to_wire();
-    let out = ask(h, 3, vp::control_request::Command::Input(vp::ScriptedInput { window: w, event: Some(event) }));
+    let out = ask(h, 3, vp::control_request::Command::Input(vp::ScriptedInput { window: w, event: Some(event.clone()) }));
     check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { .. })), "the input reached the window's app: {out:?}");
+    // Draft 25: a grant scoped to another app's windows doesn't reach this one.
+    let scoped = vp::ControlRequest {
+        id: 2,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            app_id: "org.example.App2".into(),
+            capability: Capability::InputInjection as i32,
+            granted: true,
+            scope: Some(pw_proto::common::GrantScope { apps: vec!["org.example.Elsewhere".into()], for_seconds: 0 }),
+        })),
+    };
+    h.viewer_msg(v, vp::ViewerMessage::Control(scoped));
+    let out = ask(h, 4, vp::control_request::Command::Input(vp::ScriptedInput { window: w, event: Some(event) }));
+    check!(
+        !to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { .. })),
+        "a grant for another app's windows reached this one: {out:?}"
+    );
     Ok(())
 }
 
@@ -1192,6 +1226,7 @@ fn assistive_apps(h: &mut Harness) -> Verdict {
     let grant = vp::ControlRequest {
         id: 1,
         command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
             app_id: "org.example.App2".into(),
             capability: Capability::AssistiveTechnology as i32,
             granted: true,
@@ -1222,6 +1257,7 @@ fn notifications(h: &mut Harness) -> Verdict {
     let grant = vp::ControlRequest {
         id: 1,
         command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
             app_id: "org.example.App1".into(),
             capability: Capability::Notify as i32,
             granted: true,
@@ -1299,6 +1335,7 @@ fn global_shortcuts(h: &mut Harness) -> Verdict {
     let grant = vp::ControlRequest {
         id: 1,
         command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
             app_id: "org.example.App2".into(),
             capability: Capability::GlobalShortcut as i32,
             granted: true,

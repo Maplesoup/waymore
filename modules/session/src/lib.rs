@@ -43,7 +43,7 @@ use pw_encode::{EncodeScratch, WindowEncoder};
 use pw_frame::{Compressor, NoVideo, VideoCodec};
 pub use pw_identity::{Device, DeviceKey, Identity, Role};
 use pw_input::{InputLog, Reorder};
-pub use pw_permissions::{Capability, Permissions};
+pub use pw_permissions::{Capability, Grant, GrantScope, Permissions};
 use pw_proto::{
     VERSION, ap,
     vp::{self, WindowId},
@@ -122,7 +122,7 @@ pub enum Effect {
     /// The paired devices changed: keep them (the host store port).
     StoreDevices(Vec<Device>),
     /// The capability grants changed: keep them.
-    StoreGrants(Vec<(String, Capability)>),
+    StoreGrants(Vec<pw_permissions::Grant>),
     /// The session's theme or accessibility settings changed: keep them.
     StoreRecords(Box<pw_proto::common::Theme>, pw_proto::common::AccessibilitySettings),
 }
@@ -700,6 +700,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// drains and reuses one list allocates none per event.
     pub fn handle_into(&mut self, event: Event, now: u64, out: &mut Vec<Effect>) {
         self.now = self.now.max(now);
+        self.expire_grants(out);
         self.on_event(event, out);
         let driver = self.driver();
         if driver != self.last_driver {
@@ -876,7 +877,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::AudioOpen(open) => self.audio_open(app, open, out),
             ap::AppMessage::AudioData { stream, pts_us, samples } => self.audio_data(app, stream, pts_us, &samples, out),
             ap::AppMessage::MicrophoneOpen { stream } => self.microphone_open(app, stream, out),
-            ap::AppMessage::DecideCapability { app_id, capability, granted } => self.decided_by_app(app, &app_id, capability, granted, out),
+            ap::AppMessage::DecideCapability { app_id, capability, granted, scope } => {
+                self.decided_by_app(app, &app_id, capability, granted, &scope, out)
+            }
             ap::AppMessage::RegisterShortcut { id, code, modifiers, .. } => {
                 self.register_shortcut(app, id, code, modifiers, out);
                 Ok(())
