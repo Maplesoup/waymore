@@ -26,6 +26,9 @@ tokio.workspace = true
 tracing.workspace = true
 winit.workspace = true
 
+[dev-dependencies]
+accesskit_consumer = "0.39"
+
 [lints]
 workspace = true
 

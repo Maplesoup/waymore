@@ -17,8 +17,9 @@
 //!   9 moves the focused window to one, Super+drag floats a window and moves
 //!   it, Super+right-drag resizes it; those keys and clicks go no further.
 //!
-//! The composed canvas has no accessibility tree of its own yet; screen
-//! readers want per-window mode for now.
+//! For screen readers, each placed window's tree is grafted under the
+//! canvas's window where the window is drawn (`a11y::Grafts`); actions
+//! there go to that window.
 
 use std::{
     collections::BTreeMap,
@@ -566,8 +567,26 @@ impl DesktopMode {
             c.rescene();
         }
         let shown = c.compose();
+        let places = relayout.then(|| {
+            let places = c
+                .scene
+                .iter()
+                .filter_map(|p| {
+                    let k = c.windows.get(&p.id)?;
+                    Some(crate::a11y::Place {
+                        window: p.id,
+                        rect: [p.rect.x, p.rect.y, p.rect.width, p.rect.height],
+                        size: (f64::from(k.info.width), f64::from(k.info.height)),
+                    })
+                })
+                .collect();
+            (places, c.focus.unwrap_or(0))
+        });
         drop(c);
         self.inner.sink.send(Command::Present(CANVAS, shown));
+        if let Some((places, focus)) = places {
+            self.inner.sink.send(Command::GraftPlaces(CANVAS, places, focus));
+        }
     }
 
     /// A window's new picture, in its place on the canvas.
@@ -593,6 +612,7 @@ impl Presenter for DesktopMode {
     }
 
     fn window_removed(&mut self, id: WindowId) {
+        self.inner.sink.send(Command::GraftGone(CANVAS, id));
         {
             let mut c = self.canvas.lock().unwrap();
             c.windows.remove(&id);
@@ -629,7 +649,13 @@ impl Presenter for DesktopMode {
         if relayout { self.redraw(true) } else { self.redraw_window(w.id) }
     }
 
-    fn accessibility_changed(&mut self, _: &RemoteWindow, _: &A11yUpdate) {}
+    fn accessibility_changed(&mut self, w: &RemoteWindow, update: &A11yUpdate) {
+        self.inner.sink.send(Command::GraftA11y(CANVAS, w.id, update.clone()));
+    }
+
+    fn announce(&mut self, _: &RemoteWindow, text: &str, assertive: bool) {
+        self.inner.sink.send(Command::Announce(CANVAS, text.to_string(), assertive));
+    }
 
     fn layout_changed(&mut self, record: &LayoutRecord, authority: bool) {
         {

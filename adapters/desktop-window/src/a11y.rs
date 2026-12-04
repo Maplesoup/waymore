@@ -4,6 +4,12 @@
 //! to the window's physical pixels. Announcements go through a live region
 //! the viewer adds under its window node: AccessKit announces a live
 //! region's new name on every platform.
+//!
+//! Desktop mode's canvas has no tree of its own: each window placed on it is
+//! grafted under the canvas's window node as an AccessKit subtree of its
+//! own, its graft node's transform putting the window's coordinates where
+//! the window is drawn ([`Grafts`]). An action in a subtree goes to its
+//! window.
 
 use accesskit::{Action, Live, Node, NodeId, Rect, Role, TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate};
 use pw_a11y::Tree;
@@ -13,6 +19,146 @@ use pw_proto::common::{A11yAction, A11yNode, A11yUpdate};
 /// are never this large).
 pub const WINDOW_NODE: NodeId = NodeId(u64::MAX);
 pub const ANNOUNCE_NODE: NodeId = NodeId(u64::MAX - 1);
+
+/// A window placed on desktop mode's canvas, as AccessKit sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub window: u64,
+    /// Where it's drawn, in the canvas's logical pixels, and its own
+    /// logical size (a tiled window's picture is scaled to its tile).
+    pub rect: [f64; 4],
+    pub size: (f64, f64),
+}
+
+/// The windows grafted under desktop mode's canvas: their trees (kept from
+/// their updates, as a window's own native keeps its tree) and where they're
+/// placed. Bound: one per session window (the viewer SDK's limit).
+#[derive(Default)]
+pub struct Grafts {
+    trees: std::collections::BTreeMap<u64, Tree>,
+    places: Vec<Place>,
+    /// The window keys go to (its subtree's focus is the canvas's).
+    focus: u64,
+}
+
+/// A window's subtree id.
+fn tree_id(window: u64) -> TreeId {
+    TreeId(accesskit::Uuid::from_u64_pair(0x7077_6772_6166_7400, window))
+}
+
+/// A window's graft node in the canvas's own tree (session window ids are small).
+fn graft_node(window: u64) -> NodeId {
+    NodeId((1 << 62) | window)
+}
+
+impl Grafts {
+    /// Applies a window's tree update (the core checked it). The updates to
+    /// push, in order: none if the window isn't placed or its tree is empty.
+    pub fn update(&mut self, window: u64, update: &A11yUpdate, title: &str, announcer: &Announcer, scale: f64) -> Vec<TreeUpdate> {
+        let tree = self.trees.entry(window).or_default();
+        let had_root = tree.root() != 0;
+        if tree.apply(update).is_err() {
+            return Vec::new();
+        }
+        let has_root = tree.root() != 0;
+        if !self.places.iter().any(|p| p.window == window) || !has_root {
+            // A graft whose tree went empty goes with the root's next update.
+            return if had_root { vec![self.root(title, announcer, scale, true)] } else { Vec::new() };
+        }
+        if !had_root || update.reset {
+            // A new graft: its node first, then the whole subtree, then focus
+            // (a graft can't hold focus before its subtree is there).
+            return vec![self.root(title, announcer, scale, false), self.subtree_full(window, scale), self.focus_update()];
+        }
+        let tree = &self.trees[&window];
+        let nodes = update.nodes.iter().filter_map(|c| tree.get(c.id)).map(|n| (NodeId(n.id), node(n, scale))).collect();
+        vec![TreeUpdate { nodes, tree: None, tree_id: tree_id(window), focus: subtree_focus(tree) }]
+    }
+
+    /// A window went: its tree with it.
+    pub fn remove(&mut self, window: u64) {
+        self.trees.remove(&window);
+    }
+
+    /// New places and focus: the canvas's tree, then the windows newly
+    /// grafted, whole.
+    pub fn place(&mut self, places: Vec<Place>, focus: u64, title: &str, announcer: &Announcer, scale: f64) -> Vec<TreeUpdate> {
+        let before: Vec<u64> = self.grafted().collect();
+        (self.places, self.focus) = (places, focus);
+        let new: Vec<u64> = self.grafted().filter(|w| !before.contains(w)).collect();
+        let mut out = vec![self.root(title, announcer, scale, new.is_empty())];
+        if !new.is_empty() {
+            out.extend(new.into_iter().map(|w| self.subtree_full(w, scale)));
+            out.push(self.focus_update());
+        }
+        out
+    }
+
+    /// Everything, for AccessKit's first request.
+    pub fn full(&self, title: &str, announcer: &Announcer, scale: f64) -> Vec<TreeUpdate> {
+        let mut out = vec![self.root(title, announcer, scale, false)];
+        out.extend(self.grafted().map(|w| self.subtree_full(w, scale)));
+        out.push(self.focus_update());
+        out
+    }
+
+    /// The canvas's focus alone: the keys' window's graft, once its subtree is there.
+    fn focus_update(&self) -> TreeUpdate {
+        TreeUpdate { nodes: Vec::new(), tree: None, tree_id: TreeId::ROOT, focus: self.root_focus() }
+    }
+
+    fn root_focus(&self) -> NodeId {
+        if self.grafted().any(|w| w == self.focus) { graft_node(self.focus) } else { WINDOW_NODE }
+    }
+
+    /// The window an action in a subtree is for, and the action.
+    pub fn action(&self, request: &accesskit::ActionRequest) -> Option<(u64, A11yAction)> {
+        let window = self.grafted().find(|&w| tree_id(w) == request.target_tree)?;
+        action(request).map(|a| (window, a))
+    }
+
+    /// Placed windows with a tree to graft, bottom to top.
+    fn grafted(&self) -> impl Iterator<Item = u64> + '_ {
+        self.places.iter().map(|p| p.window).filter(|w| self.trees.get(w).is_some_and(|t| t.root() != 0))
+    }
+
+    /// The canvas's own tree: its window node, a graft per placed window
+    /// with a tree (transformed to where it's drawn), and the live region;
+    /// focus on the keys' window if its subtree is there already (`grafted`).
+    fn root(&self, title: &str, announcer: &Announcer, scale: f64, grafted_already: bool) -> TreeUpdate {
+        let grafted: Vec<u64> = self.grafted().collect();
+        let mut nodes = Vec::with_capacity(grafted.len() + 2);
+        for &w in &grafted {
+            let p = self.places.iter().find(|p| p.window == w).expect("grafted windows are placed");
+            let [x, y, width, height] = p.rect;
+            let (sx, sy) = (width / p.size.0.max(1.0), height / p.size.1.max(1.0));
+            let mut g = Node::new(Role::GenericContainer);
+            g.set_tree_id(tree_id(w));
+            // Its subtree's coordinates are the window's own physical pixels.
+            g.set_transform(accesskit::Affine::translate((x * scale, y * scale)) * accesskit::Affine::scale_non_uniform(sx, sy));
+            nodes.push((graft_node(w), g));
+        }
+        let mut window = Node::new(Role::Window);
+        window.set_label(title);
+        let mut children: Vec<NodeId> = grafted.iter().map(|&w| graft_node(w)).collect();
+        children.push(ANNOUNCE_NODE);
+        window.set_children(children);
+        nodes.push((WINDOW_NODE, window));
+        nodes.push((ANNOUNCE_NODE, announcer.node()));
+        let focus = if grafted_already { self.root_focus() } else { WINDOW_NODE };
+        TreeUpdate { nodes, tree: Some(TreeInfo::new(WINDOW_NODE)), tree_id: TreeId::ROOT, focus }
+    }
+
+    fn subtree_full(&self, window: u64, scale: f64) -> TreeUpdate {
+        let tree = &self.trees[&window];
+        let nodes = tree.nodes().map(|n| (NodeId(n.id), node(n, scale))).collect();
+        TreeUpdate { nodes, tree: Some(TreeInfo::new(NodeId(tree.root()))), tree_id: tree_id(window), focus: subtree_focus(tree) }
+    }
+}
+
+fn subtree_focus(tree: &Tree) -> NodeId {
+    NodeId(if tree.focus() != 0 { tree.focus() } else { tree.root() })
+}
 
 /// What the window's live region says (its last announcement).
 #[derive(Clone, Debug, Default)]
@@ -225,6 +371,79 @@ mod tests {
         assert_eq!(button.bounds(), Some(Rect { x0: 15.0, y0: 15.0, x1: 45.0, y1: 30.0 }));
         assert!(button.supports_action(Action::Click));
         assert_eq!(role("NotARole"), Role::GenericContainer);
+    }
+
+    struct Quiet;
+    impl accesskit_consumer::TreeChangeHandler for Quiet {
+        fn node_added(&mut self, _: &accesskit_consumer::NodeRef) {}
+        fn node_updated(&mut self, _: &accesskit_consumer::NodeRef, _: &accesskit_consumer::NodeRef) {}
+        fn focus_moved(&mut self, _: Option<&accesskit_consumer::NodeRef>, _: Option<&accesskit_consumer::NodeRef>) {}
+        fn node_removed(&mut self, _: &accesskit_consumer::NodeRef) {}
+    }
+
+    /// A window's tree: a pane with one button, `label`, at (10, 10, 20, 10).
+    fn window_tree(label: &str) -> A11yUpdate {
+        let button = A11yNode {
+            id: 2,
+            role: "Button".into(),
+            label: label.into(),
+            bounds: [10.0, 10.0, 20.0, 10.0],
+            actions: A11yNode::CAN_CLICK,
+            ..Default::default()
+        };
+        let root = A11yNode { id: 1, role: "Pane".into(), children: vec![2], ..Default::default() };
+        A11yUpdate { nodes: [root, button].iter().map(pw_a11y::whole).collect(), removed: vec![], root: 1, focus: 2, reset: true }
+    }
+
+    #[test]
+    fn desktop_modes_windows_are_grafted_where_theyre_drawn_and_actions_go_back_to_them() {
+        let (announcer, scale) = (Announcer::default(), 2.0);
+        let mut grafts = Grafts::default();
+        // Two windows' trees, then their places: 7 at (100, 50) drawn at half
+        // its size, 8 at (0, 0) as is; the keys go to 8.
+        assert!(grafts.update(7, &window_tree("Seven"), "Session", &announcer, scale).is_empty(), "not placed yet");
+        grafts.update(8, &window_tree("Eight"), "Session", &announcer, scale);
+        let places = vec![
+            Place { window: 8, rect: [0.0, 0.0, 400.0, 300.0], size: (400.0, 300.0) },
+            Place { window: 7, rect: [100.0, 50.0, 200.0, 150.0], size: (400.0, 300.0) },
+        ];
+        let mut updates = grafts.place(places, 8, "Session", &announcer, scale).into_iter();
+        let mut tree = accesskit_consumer::Tree::new(updates.next().unwrap(), true);
+        for u in updates {
+            tree.update_and_process_changes(u, &mut Quiet);
+        }
+        let state = tree.state();
+        let button = |window: u64| state.node_by_tree_local_id(NodeId(2), tree_id(window)).expect("grafted");
+        // Seven's button: (10, 10, 20, 10) logical in the window, half size,
+        // then at (100, 50) on the canvas; physical pixels at scale 2.
+        let seven = button(7).bounding_box().unwrap();
+        assert_eq!((seven.x0, seven.y0, seven.x1, seven.y1), (210.0, 110.0, 230.0, 120.0));
+        assert_eq!(button(8).bounding_box().map(|r| (r.x0, r.y0)), Some((20.0, 20.0)));
+        assert_eq!(button(7).label().as_deref(), Some("Seven"));
+        assert_eq!(state.focus().map(|f| f.label()), Some(Some("Eight".to_string())), "the keys' window's focus");
+        // A click on Seven's button goes to window 7.
+        let click = accesskit::ActionRequest { action: Action::Click, target_tree: tree_id(7), target_node: NodeId(2), data: None };
+        assert_eq!(grafts.action(&click), Some((7, A11yAction::Click { node: 2 })));
+        // Seven's label changes: an update to its subtree alone.
+        let relabel = A11yUpdate {
+            nodes: vec![pw_a11y::whole(&A11yNode { id: 2, role: "Button".into(), label: "Seven!".into(), ..Default::default() })],
+            root: 1,
+            focus: 2,
+            ..Default::default()
+        };
+        let updates = grafts.update(7, &relabel, "Session", &announcer, scale);
+        assert_eq!(updates.iter().map(|u| u.tree_id).collect::<Vec<_>>(), [tree_id(7)]);
+        for u in updates {
+            tree.update_and_process_changes(u, &mut Quiet);
+        }
+        let label = |tree: &accesskit_consumer::Tree, w| tree.state().node_by_tree_local_id(NodeId(2), tree_id(w)).and_then(|n| n.label());
+        assert_eq!(label(&tree, 7).as_deref(), Some("Seven!"));
+        // Window 7 goes off the canvas (another workspace): its graft goes, 8's stays.
+        let only_eight = vec![Place { window: 8, rect: [0.0, 0.0, 400.0, 300.0], size: (400.0, 300.0) }];
+        for u in grafts.place(only_eight, 8, "Session", &announcer, scale) {
+            tree.update_and_process_changes(u, &mut Quiet);
+        }
+        assert_eq!((label(&tree, 7), label(&tree, 8).as_deref()), (None, Some("Eight")));
     }
 
     #[test]

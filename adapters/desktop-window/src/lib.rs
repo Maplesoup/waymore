@@ -111,6 +111,13 @@ enum Command {
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),
     Announce(WindowId, String, bool),
+    /// Desktop mode: a window's tree update, grafted under the canvas
+    /// (the canvas's id, the window's).
+    GraftA11y(WindowId, WindowId, A11yUpdate),
+    /// Desktop mode: where the windows are on the canvas, and which has the keys.
+    GraftPlaces(WindowId, Vec<a11y::Place>, WindowId),
+    /// Desktop mode: a window went.
+    GraftGone(WindowId, WindowId),
     /// winit's AccessKit adapter (it names windows by winit's ids).
     AccessKit(accesskit_winit::Event),
     /// The Wayland backend's AccessKit adapters.

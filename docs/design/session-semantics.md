@@ -236,6 +236,18 @@ Checked:
 - **Translator test:** tiling new windows, the canvas's halves, pointer and key routing, hiding.
 - **End to end** (`testkit/tests/coexisting.rs`): two GTK apps through the bridge, and the viewer in desktop mode on the stand-in desktop. The stand-in desktop has one window, the canvas, showing the app's colour. The session's layout holds both apps as tiles side by side, and the apps were resized to their tiles.
 
+The canvas's accessibility tree (2026-12-04). The canvas has no tree of its own, so every placed window's tree is grafted under it as an AccessKit subtree (AccessKit 0.25's grafts).
+- **Where it sits.** Each graft node's transform puts the window's coordinates where the window is drawn: its place on the canvas, and the scale a tile gives its picture.
+- **Focus.** The canvas's focus is the focused window's graft, so the screen reader follows the window that has the keys.
+- **Actions** in a window's subtree go to that window.
+- **Updates.** A window's tree update touches only its own subtree. Windows off the canvas (another workspace) lose their graft.
+- **Both backends** (Wayland and winit) only pass these updates through.
+- **Checked** by feeding the updates to AccessKit's own consumer:
+  - A button in a window drawn at half size at (100, 50) lands at the right physical pixels.
+  - Labels read through, focus is the keys' window's, and a click goes back to its window.
+  - A relabel reaches the subtree alone, and a window moved off loses its graft.
+- **A crash caught.** The test found that AccessKit panics when focus names a graft whose subtree isn't there yet, so focus now moves only once the subtree has been sent.
+
 Window management (2026-12-04), while this viewer is the layout's authority. The keys and clicks it uses go no further, nor do their releases.
 - **Super+1 to 9** shows that workspace, making it if it's new.
 - **Super+Shift+1 to 9** sends the focused window to that workspace's tiles.
@@ -252,7 +264,7 @@ The keyboard grab (2026-12-04): on a Wayland desktop, the full-screen canvas ask
 Not yet:
 - **More window management**: closing, fullscreen and focus moves by key, and tiles resized by dragging their edges. What there is is above.
 - **The keyboard grab under winit** (X11, other systems): winit has none, so there the desktop's shortcuts stay the desktop's.
-- **Accessibility.** The canvas has no accessibility tree; screen readers want per-window mode for now.
+- **Accessibility, checked by a screen reader.** The canvas's tree is checked through AccessKit's own consumer, not yet with Orca over AT-SPI.
 - **Speed, the rest.** The backend still copies the whole canvas into its surface and damages all of it for each picture, and composing scales on the CPU (nearest neighbour).
 - **On a real full-screen desktop:** not tried here, since that means taking over your screen.
 

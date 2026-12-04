@@ -218,6 +218,8 @@ struct Native {
     accesskit: Option<accesskit_unix::Adapter>,
     tree: pw_a11y::Tree,
     announcer: a11y::Announcer,
+    /// Desktop mode's canvas: the windows grafted under it.
+    grafts: Option<a11y::Grafts>,
 }
 
 impl Native {
@@ -404,6 +406,31 @@ impl State {
                     adapter.update_if_active(|| a11y::incremental(tree, &update, title, announcer, scale));
                 }
             }
+            Command::GraftA11y(canvas, window, update) => {
+                let Some(n) = self.natives.get_mut(&canvas) else { return };
+                let grafts = n.grafts.get_or_insert_default();
+                let updates = grafts.update(window, &update, &n.title, &n.announcer, n.scale);
+                if let Some(adapter) = &mut n.accesskit {
+                    for u in updates {
+                        adapter.update_if_active(|| u);
+                    }
+                }
+            }
+            Command::GraftPlaces(canvas, places, focus) => {
+                let Some(n) = self.natives.get_mut(&canvas) else { return };
+                let grafts = n.grafts.get_or_insert_default();
+                let updates = grafts.place(places, focus, &n.title, &n.announcer, n.scale);
+                if let Some(adapter) = &mut n.accesskit {
+                    for u in updates {
+                        adapter.update_if_active(|| u);
+                    }
+                }
+            }
+            Command::GraftGone(canvas, window) => {
+                if let Some(grafts) = self.natives.get_mut(&canvas).and_then(|n| n.grafts.as_mut()) {
+                    grafts.remove(window);
+                }
+            }
             Command::Announce(id, text, assertive) => {
                 let Some(n) = self.natives.get_mut(&id) else { return };
                 n.announcer.say(&text, assertive);
@@ -504,6 +531,7 @@ impl State {
                 cursor: None,
                 accesskit,
                 tree: pw_a11y::Tree::default(),
+                grafts: None,
                 announcer: Default::default(),
             },
         );
@@ -675,7 +703,14 @@ impl State {
             A11yRequest::InitialTree => {
                 if let Some(adapter) = &mut n.accesskit {
                     let (tree, title, announcer, scale) = (&n.tree, &n.title, &n.announcer, n.scale);
-                    adapter.update_if_active(|| a11y::full(tree, title, announcer, scale));
+                    match &n.grafts {
+                        Some(grafts) => {
+                            for u in grafts.full(title, announcer, scale) {
+                                adapter.update_if_active(|| u);
+                            }
+                        }
+                        None => adapter.update_if_active(|| a11y::full(tree, title, announcer, scale)),
+                    }
                 }
                 if !self.screen_reader {
                     self.screen_reader = true;
@@ -683,8 +718,13 @@ impl State {
                 }
             }
             A11yRequest::Action(request) => {
-                if let Some(action) = a11y::action(&request) {
-                    self.send(UiEvent::A11yAction { window: id, action });
+                // In desktop mode, for the window whose subtree it's in.
+                let target = match &n.grafts {
+                    Some(grafts) if request.target_tree != accesskit::TreeId::ROOT => grafts.action(&request),
+                    _ => a11y::action(&request).map(|a| (id, a)),
+                };
+                if let Some((window, action)) = target {
+                    self.send(UiEvent::A11yAction { window, action });
                 }
             }
             A11yRequest::Deactivated => {

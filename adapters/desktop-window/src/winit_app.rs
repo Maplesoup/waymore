@@ -69,6 +69,8 @@ struct Native {
     accesskit: accesskit_winit::Adapter,
     tree: pw_a11y::Tree,
     announcer: a11y::Announcer,
+    /// Desktop mode's canvas: the windows grafted under it.
+    grafts: Option<a11y::Grafts>,
 }
 
 struct App {
@@ -194,6 +196,7 @@ impl App {
                 title: new.title,
                 accesskit,
                 tree: pw_a11y::Tree::default(),
+                grafts: None,
                 announcer: Default::default(),
             },
         );
@@ -271,15 +274,26 @@ impl App {
             A11yRequest::InitialTree => {
                 let scale = native.window.scale_factor();
                 let (tree, title, announcer) = (&native.tree, &native.title, &native.announcer);
-                native.accesskit.update_if_active(|| a11y::full(tree, title, announcer, scale));
+                match &native.grafts {
+                    Some(grafts) => {
+                        for u in grafts.full(title, announcer, scale) {
+                            native.accesskit.update_if_active(|| u);
+                        }
+                    }
+                    None => native.accesskit.update_if_active(|| a11y::full(tree, title, announcer, scale)),
+                }
                 if !self.screen_reader {
                     self.screen_reader = true;
                     self.send(UiEvent::ScreenReader { active: true });
                 }
             }
             A11yRequest::Action(request) => {
-                if let Some(action) = a11y::action(&request) {
-                    let window = native.remote;
+                // In desktop mode, for the window whose subtree it's in.
+                let target = match &native.grafts {
+                    Some(grafts) if request.target_tree != accesskit::TreeId::ROOT => grafts.action(&request),
+                    _ => a11y::action(&request).map(|a| (native.remote, a)),
+                };
+                if let Some((window, action)) = target {
                     self.send(UiEvent::A11yAction { window, action });
                 }
             }
@@ -357,6 +371,29 @@ impl ApplicationHandler<Command> for App {
                         let (tree, title, announcer) = (&native.tree, &native.title, &native.announcer);
                         native.accesskit.update_if_active(|| a11y::incremental(tree, &update, title, announcer, scale));
                     }
+                }
+            }
+            Command::GraftA11y(canvas, window, update) => {
+                if let Some(native) = self.by_remote.get(&canvas).and_then(|n| self.windows.get_mut(n)) {
+                    let scale = native.window.scale_factor();
+                    let grafts = native.grafts.get_or_insert_default();
+                    for u in grafts.update(window, &update, &native.title, &native.announcer, scale) {
+                        native.accesskit.update_if_active(|| u);
+                    }
+                }
+            }
+            Command::GraftPlaces(canvas, places, focus) => {
+                if let Some(native) = self.by_remote.get(&canvas).and_then(|n| self.windows.get_mut(n)) {
+                    let scale = native.window.scale_factor();
+                    let grafts = native.grafts.get_or_insert_default();
+                    for u in grafts.place(places, focus, &native.title, &native.announcer, scale) {
+                        native.accesskit.update_if_active(|| u);
+                    }
+                }
+            }
+            Command::GraftGone(canvas, window) => {
+                if let Some(grafts) = self.by_remote.get(&canvas).and_then(|n| self.windows.get_mut(n)).and_then(|n| n.grafts.as_mut()) {
+                    grafts.remove(window);
                 }
             }
             Command::Announce(id, text, assertive) => {

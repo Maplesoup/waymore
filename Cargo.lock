@@ -3026,6 +3026,7 @@ name = "pw-desktop-window"
 version = "0.0.0"
 dependencies = [
  "accesskit",
+ "accesskit_consumer",
  "accesskit_unix",
  "accesskit_winit",
  "bytemuck",
