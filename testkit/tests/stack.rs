@@ -19,11 +19,33 @@ fn server_options() -> pw_quic::server::ServerOptions<pw_fec_rs::ReedSolomon> {
 const W: u32 = 64;
 const H: u32 = 48;
 
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pw-testkit-stack-{}", std::process::id()));
+/// A test's own directory (tests run in parallel), removed when it's dropped.
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(name: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!("pw-testkit-stack-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 fn pattern(shade: u8) -> Vec<u8> {
@@ -32,7 +54,7 @@ fn pattern(shade: u8) -> Vec<u8> {
 
 #[test]
 fn an_app_reaches_a_viewer_and_input_comes_back() {
-    let dir = temp_dir();
+    let dir = temp_dir("window");
     let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
@@ -131,7 +153,7 @@ fn an_app_reaches_a_viewer_and_input_comes_back() {
 fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
     use pw_audio::{AudioCodec, AudioDecoder, FRAME_SAMPLES};
 
-    let dir = temp_dir().join("audio");
+    let dir = temp_dir("audio");
     std::fs::create_dir_all(&dir).unwrap();
     let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -228,7 +250,7 @@ fn an_apps_audio_reaches_the_viewer_in_step_with_its_picture() {
 fn the_driving_viewers_microphone_reaches_an_app_granted_it() {
     use pw_audio::{AudioCodec, AudioEncoder};
 
-    let dir = temp_dir().join("mic");
+    let dir = temp_dir("mic");
     std::fs::create_dir_all(&dir).unwrap();
     let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -314,7 +336,7 @@ fn the_driving_viewers_microphone_reaches_an_app_granted_it() {
 /// shortcut's app hears it while the window's app doesn't get the key.
 #[test]
 fn a_global_shortcut_reaches_its_app_from_another_apps_window() {
-    let dir = temp_dir().join("shortcut");
+    let dir = temp_dir("shortcut");
     std::fs::create_dir_all(&dir).unwrap();
     let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
