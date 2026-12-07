@@ -7,12 +7,14 @@
 //! - **Force-quit:** `hostctl kill` ends an app at once.
 //! - **Colour pick and screenshots:** `hostctl pick` and `screenshot` read
 //!   a GTK window's pixels.
+//! - **Global hotkeys and screen sharing for bridged apps:** the
+//!   GlobalShortcuts and ScreenCast portals on the bridge's own bus.
 //!
 //! Others are checked elsewhere (`scripts/parity.sh` runs them all and
 //! prints the table): multi-window apps (popups and dialogs), keyboard grab,
 //! screen readers, one-command SSH remote, X11 desktops in rootful mode.
-//! Some aren't possible yet and show as gaps there: global hotkeys, screen
-//! sharing, pointer lock.
+//! Some aren't possible yet and show as gaps there (global hotkeys outside
+//! the session).
 //!
 //! Needs the bridge and hostctl built and GTK 4's Python bindings; without
 //! them each test says so and passes.
@@ -62,6 +64,13 @@ impl Drop for Running {
     }
 }
 
+/// What a [`Setup`] adds: the bridge's PipeWire (`--audio on`), the host's prompt.
+#[derive(Default)]
+struct Extras {
+    audio: bool,
+    prompt: bool,
+}
+
 /// A host (as host/src/main.rs wires it), the bridge running `app`
 /// (`testkit/apps/<app>.py`), and a way to run hostctl against them.
 struct Setup {
@@ -81,6 +90,21 @@ impl Setup {
 
     /// As [`Setup::new`], with capabilities granted to app ids.
     fn granting(name: &str, app: &str, grants: &[(&str, pw_proto::common::Capability)]) -> Option<Setup> {
+        Self::with(name, app, grants, Extras::default())
+    }
+
+    /// As [`Setup::granting`], with the bridge's PipeWire or the host's prompt.
+    fn with(name: &str, app: &str, grants: &[(&str, pw_proto::common::Capability)], extras: Extras) -> Option<Setup> {
+        let prompt = match extras.prompt {
+            true => match binary("pw-prompt") {
+                Some(p) => Some(p),
+                None => {
+                    println!("parity: pw-prompt isn't built: skipped");
+                    return None;
+                }
+            },
+            false => None,
+        };
         let grants: Vec<(String, pw_proto::common::Capability)> = grants.iter().map(|(a, c)| (a.to_string(), *c)).collect();
         let (Some(bridge), Some(hostctl)) = (binary("pw-bridge-wayland"), binary("hostctl")) else {
             println!("parity: the bridge or hostctl isn't built: skipped");
@@ -102,6 +126,9 @@ impl Setup {
             let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
             tokio::spawn(accept_apps);
             tokio::spawn(viewers.accept);
+            if let Some(prompt) = prompt {
+                pw_ap_socket::run_system_client(prompt, socket.clone(), apps.system_clients());
+            }
             let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
                 .with_permissions(pw_session::Permissions::new(grants));
             tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
@@ -113,7 +140,8 @@ impl Setup {
         };
         let mut cmd = Command::new(bridge);
         bus.apply(&mut cmd);
-        cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--audio", "off", "--"]);
+        let audio = if extras.audio { "on" } else { "off" };
+        cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--audio", audio, "--"]);
         cmd.arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
         cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
         let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
@@ -160,6 +188,18 @@ impl Setup {
             panic!("{e}\n--- bridge.log ---\n{}", self.log());
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    /// Waits for a line starting `prefix` in the app's output: the line.
+    fn wait_for_start(&self, prefix: &str) -> Option<String> {
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if let Some(line) = self.log().lines().map(str::trim).find(|l| l.starts_with(prefix)) {
+                return Some(line.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
     }
 
     /// Waits for `line` in the app's output (the bridge's log carries it).
@@ -535,6 +575,119 @@ fn a_bridged_app_binds_a_global_shortcut_through_the_portal() {
             return Err(format!("the press didn't reach the app as Activated:\n{}", s.log()));
         }
         Ok(())
+    })();
+    s.finish(outcome);
+}
+
+/// Screen sharing for bridged apps (the bridge's bus and PipeWire): a GTK
+/// app asks the ScreenCast portal, as Zoom, OBS and browsers do; the user
+/// picks a native app's window in the host's prompt (through its
+/// accessibility tree); the app reads the window's picture from the stream
+/// Start named, with GStreamer's pipewiresrc through the remote
+/// OpenPipeWireRemote gave. Asked again, the user refuses (Escape): the app
+/// hears it was cancelled.
+#[test]
+fn a_bridged_app_shares_a_window_through_the_screencast_portal() {
+    use pw_proto::common::{A11yAction, Capability, InputEvent, Key};
+    use pw_viewer_sdk::{Effect, Viewer};
+    let has =
+        |c: &str| Command::new("sh").args(["-c", &format!("command -v {c}")]).stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !has("pipewire") || !has("gst-launch-1.0") {
+        return println!("parity: PipeWire or GStreamer isn't installed: skipped");
+    }
+    let extras = Extras { audio: true, prompt: true };
+    let Some(s) = Setup::with("pwsc", "screencast", &[("org.waymore.CastTest", Capability::ScreenCapture)], extras) else { return };
+    let outcome = (|| {
+        let _portal = s
+            ._runtime
+            .block_on(async {
+                zbus::connection::Builder::address(s._bus.address())?
+                    .name("org.freedesktop.portal.Desktop")?
+                    .serve_at("/org/freedesktop/portal/desktop", FakePortal)?
+                    .build()
+                    .await
+            })
+            .map_err(|e| e.to_string())?;
+        // The window to share: "Notes", one flat colour (BGRX), a native app.
+        let socket = s.dir.join("host.sock");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notes_stop = stop.clone();
+        let notes = std::thread::spawn(move || {
+            let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.Notes").unwrap();
+            let window = conn.create_window("Notes", 40, 30).unwrap();
+            conn.commit(window, 40, 30, 1.0, &[0x11, 0x88, 0xee, 0xff].repeat(40 * 30), &[], 0).unwrap();
+            while !notes_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = conn.wait_event(Duration::from_millis(100));
+            }
+        });
+        // The user, on another device with a screen reader: picks "Notes" in
+        // the prompt, then refuses the second ask.
+        let shared: Result<(), String> = s._runtime.block_on(async {
+            let mut host =
+                pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("sharing")).map_err(|e| e.to_string())?;
+            host.outgoing.send(viewer.screen_reader(true)).map_err(|e| e.to_string())?;
+            let (started, mut step) = (Instant::now(), 0);
+            let has = |line: &str| s.log().lines().any(|l| l.trim() == line);
+            while started.elapsed() < GIVE_UP * 2 {
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                        if let Effect::Send(m) = effect {
+                            host.outgoing.send(m).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                let picker = viewer.windows().find(|w| w.system && w.picture.is_some() && w.a11y.nodes().any(|n| n.role == "List"));
+                match step {
+                    // Press the "Notes" row through the tree.
+                    0 => {
+                        let Some(w) = picker else { continue };
+                        let Some(row) = w.a11y.nodes().find(|n| n.role == "ListItem" && n.label.starts_with("Notes")).map(|n| n.id) else {
+                            continue;
+                        };
+                        host.outgoing.send(viewer.a11y_action(w.id, A11yAction::Click { node: row })).map_err(|e| e.to_string())?;
+                        step = 1;
+                    }
+                    // Asked again once the app has its picture: Escape doesn't share.
+                    1 if has("got: 4800 ee8811") => {
+                        let Some(w) = picker else { continue };
+                        let id = w.id;
+                        let key =
+                            |pressed| InputEvent::Key(Key { code: "Escape".into(), key: "Escape".into(), pressed, ..Default::default() });
+                        for pressed in [true, false] {
+                            host.outgoing.send(viewer.input(id, key(pressed))).map_err(|e| e.to_string())?;
+                        }
+                        step = 2;
+                    }
+                    2 if has("refused: 1") => {
+                        let log = s.log();
+                        let said: Vec<&str> =
+                            log.lines().filter(|l| ["started:", "got:", "refused:"].iter().any(|p| l.starts_with(p))).collect();
+                        println!("parity: the app said {said:?}");
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            match step {
+                0 => Err("the prompt never offered the Notes window".to_string()),
+                1 => match s.wait_for_start("started: ") {
+                    None => Err("the portal's Start never answered with a stream".to_string()),
+                    Some(l) => Err(format!("the app didn't read the Notes window's picture (40x30, ee8811) from the stream ({l})")),
+                },
+                _ => Err("refusing in the prompt didn't reach the app as cancelled".to_string()),
+            }
+        });
+        let shared = shared.and_then(|()| match s.wait_for_start("started: ") {
+            Some(l) if l.ends_with(" 40x30") => Ok(()),
+            l => Err(format!("the stream isn't the window's size (40x30): {l:?}")),
+        });
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = notes.join();
+        shared
     })();
     s.finish(outcome);
 }

@@ -77,6 +77,15 @@ pub(crate) enum Output {
     RecordClosed {
         node: u32,
     },
+    /// A shared window's source is in the graph: `node` names it to apps.
+    CastReady {
+        cast: u32,
+        node: u32,
+    },
+    /// It couldn't be made (or there are too many): the cast is over.
+    CastFailed {
+        cast: u32,
+    },
 }
 
 /// The bridge's PipeWire: the daemon process and the thread that manages it.
@@ -87,6 +96,8 @@ pub(crate) struct Daemon {
     pub(crate) remote: String,
     pub(crate) pulse: PathBuf,
     quit: pw::channel::Sender<()>,
+    /// Shared windows' pictures, for their sources.
+    cast: pw::channel::Sender<crate::cast::ToCast>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Sample vectors handed back for reuse.
     recycle: mpsc::Sender<Vec<f32>>,
@@ -134,17 +145,18 @@ impl Daemon {
         }
         info!(pid = child.id(), %remote, pulse = %pulse.display(), "audio: the bridge's PipeWire started");
         let (quit, quit_rx) = pw::channel::channel();
+        let (cast, cast_rx) = pw::channel::channel();
         let (recycle, recycled) = mpsc::channel();
         let in_flight = Arc::new(AtomicUsize::new(0));
         let (thread_remote, thread_flight) = (remote.clone(), in_flight.clone());
         let mic = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::with_capacity(MIC_QUEUE)));
         let thread_mic = mic.clone();
         let thread = std::thread::Builder::new().name("audio".into()).spawn(move || {
-            if let Err(e) = manage(&thread_remote, out, quit_rx, recycled, thread_flight, thread_mic) {
+            if let Err(e) = manage(&thread_remote, out, quit_rx, cast_rx, recycled, thread_flight, thread_mic) {
                 warn!(error = %e, "audio: lost the bridge's PipeWire");
             }
         })?;
-        Ok(Daemon { child, conf, remote, pulse, quit, thread: Some(thread), recycle, in_flight, mic })
+        Ok(Daemon { child, conf, remote, pulse, quit, cast, thread: Some(thread), recycle, in_flight, mic })
     }
 
     /// What the session's microphone heard (48 kHz mono): the source plays
@@ -154,6 +166,16 @@ impl Daemon {
         queue.extend(samples);
         let over = queue.len().saturating_sub(MIC_QUEUE);
         queue.drain(..over);
+    }
+
+    /// A shared window's picture, for cast `cast`'s source.
+    pub(crate) fn cast_frame(&self, cast: u32, width: u32, height: u32, pixels: bytes::Bytes) {
+        let _ = self.cast.send(crate::cast::ToCast::Frame { cast, width, height, pixels });
+    }
+
+    /// Cast `cast` is over: its source goes.
+    pub(crate) fn cast_close(&self, cast: u32) {
+        let _ = self.cast.send(crate::cast::ToCast::Close { cast });
     }
 
     /// Hands a sample vector back for the next chunk.
@@ -298,6 +320,10 @@ struct Graph {
     source: Option<u32>,
     /// Bound: STREAMS, by node. Apps' recording streams.
     records: HashMap<u32, Record>,
+    /// Bound: cast::CASTS (another fails). Shared windows' sources, by the bridge's number.
+    casts: HashMap<u32, crate::cast::Cast>,
+    /// Bound: STREAMS (another isn't linked). Apps' video streams, by node.
+    readers: HashMap<u32, crate::cast::Reader>,
 }
 
 /// An app's recording stream, fed by the microphone source.
@@ -317,6 +343,7 @@ fn manage(
     remote: &str,
     out: Sender<Output>,
     quit: pw::channel::Receiver<()>,
+    casts: pw::channel::Receiver<crate::cast::ToCast>,
     recycled: mpsc::Receiver<Vec<f32>>,
     in_flight: Arc<AtomicUsize>,
     mic: Arc<std::sync::Mutex<std::collections::VecDeque<f32>>>,
@@ -342,6 +369,10 @@ fn manage(
         .register();
     let registry = core.get_registry_rc()?;
     let graph = Rc::new(RefCell::new(Graph::default()));
+    let _casts = casts.attach(mainloop.loop_(), {
+        let (graph, core, out) = (graph.clone(), core.clone(), out.clone());
+        move |msg| cast(&mut graph.borrow_mut(), &core, &out, msg)
+    });
     // The session's microphone, for apps to record from.
     let (_source, _source_listener) = source(&core, mic)?;
     let recycled = Rc::new(recycled);
@@ -362,6 +393,32 @@ fn manage(
                                 g.ours.insert(global.id, app);
                             }
                             link(&mut g, &core, app);
+                            return;
+                        }
+                        if let Some(n) = name.strip_prefix(crate::cast::PREFIX).and_then(|n| n.parse::<u32>().ok()) {
+                            let mut g = graph.borrow_mut();
+                            let serial = props.get("object.serial").and_then(|s| s.parse().ok()).unwrap_or(global.id);
+                            if let Some(c) = g.casts.get_mut(&n) {
+                                c.node = Some((global.id, serial));
+                                let _ = out.send(Output::CastReady { cast: n, node: global.id });
+                            }
+                            link_readers(&mut g, &core);
+                            return;
+                        }
+                        if props.get("media.class") == Some("Stream/Input/Video") {
+                            if graph.borrow().readers.len() >= STREAMS {
+                                return warn!(node = global.id, "cast: too many video streams; this one isn't linked");
+                            }
+                            let Ok(node) = registry.bind::<pw::node::Node, _>(global) else { return };
+                            let reader = crate::cast::Reader::new(node, {
+                                let (graph, core) = (Rc::downgrade(&graph), core.clone());
+                                move || {
+                                    if let Some(graph) = graph.upgrade() {
+                                        link_readers(&mut graph.borrow_mut(), &core);
+                                    }
+                                }
+                            });
+                            graph.borrow_mut().readers.insert(global.id, reader);
                             return;
                         }
                         if name == SINK && props.get("media.class") == Some("Audio/Sink") {
@@ -457,6 +514,7 @@ fn manage(
                             let app = g.ours.get(&node).copied().unwrap_or(node);
                             link(&mut g, &core, app);
                         }
+                        link_readers(&mut g, &core);
                     }
                     _ => {}
                 }
@@ -475,6 +533,9 @@ fn manage(
                     for r in g.records.values_mut() {
                         r.links.retain(|&input, (output, _)| input != id && *output != id);
                     }
+                    for r in g.readers.values_mut() {
+                        r.links.retain(|&input, (output, _)| input != id && *output != id);
+                    }
                     let app = g.ours.get(&port.node).copied().unwrap_or(port.node);
                     link(&mut g, &core, app);
                     if g.records.contains_key(&port.node) {
@@ -485,6 +546,7 @@ fn manage(
                     let _ = out.send(Output::RecordClosed { node: id });
                 }
                 g.clients.remove(&id);
+                g.readers.remove(&id);
                 if let Some(c) = g.captures.remove(&id) {
                     if let Some(node) = c.node {
                         g.ours.remove(&node);
@@ -620,6 +682,45 @@ fn stereo(format: spa::param::audio::AudioFormat) -> spa::param::audio::AudioInf
     position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
     info.set_position(position);
     info
+}
+
+/// What the bridge says of a cast: its source made with its first picture
+/// (or the cast failed), fed the newer ones, gone when it's over.
+fn cast(graph: &mut Graph, core: &pw::core::CoreRc, out: &Sender<Output>, msg: crate::cast::ToCast) {
+    match msg {
+        crate::cast::ToCast::Frame { cast, width, height, pixels } => {
+            if let Some(c) = graph.casts.get_mut(&cast) {
+                return c.frame(width, height, pixels);
+            }
+            if graph.casts.len() >= crate::cast::CASTS {
+                warn!(cast, "cast: too many windows shared; this one isn't");
+                let _ = out.send(Output::CastFailed { cast });
+                return;
+            }
+            match crate::cast::Cast::new(core, cast, width, height) {
+                Ok(mut c) => {
+                    c.frame(width, height, pixels);
+                    graph.casts.insert(cast, c);
+                }
+                Err(e) => {
+                    warn!(cast, error = %e, "cast: couldn't make the shared window's source");
+                    let _ = out.send(Output::CastFailed { cast });
+                }
+            }
+        }
+        crate::cast::ToCast::Close { cast } => {
+            graph.casts.remove(&cast);
+        }
+    }
+}
+
+/// Links apps' video streams to the sources they target.
+fn link_readers(graph: &mut Graph, core: &pw::core::CoreRc) {
+    let Graph { ports, casts, readers, .. } = graph;
+    for (&node, reader) in readers.iter_mut() {
+        let Some(source) = reader.target.get().and_then(|t| crate::cast::source_of(casts, t)) else { continue };
+        connect(ports, core, source, node, &mut reader.links);
+    }
 }
 
 /// Links app node `app`'s output ports to its capture stream's inputs, and

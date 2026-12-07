@@ -20,6 +20,12 @@
 //!   shortcuts, bound with their preferred triggers, become its app's
 //!   session shortcuts, and pressing one anywhere in the session comes back
 //!   as `Activated` (then `Deactivated`: the session reports presses).
+//! - **The screen-cast portal**, answered by the bridge too (while it
+//!   holds the portal's name and has a PipeWire of its own): `Start` opens
+//!   an AP capture for the caller's app, the user picks the window in the
+//!   host's prompt, and the window's pictures are a video source in the
+//!   bridge's PipeWire (`cast.rs`), named in `Start`'s response;
+//!   `OpenPipeWireRemote` hands the app a connection to that PipeWire.
 //!
 //! The bus activates nothing (no service directories): an activated
 //! service would be the desktop's, started again here, and an accessibility
@@ -86,6 +92,12 @@ pub(crate) enum FromBus {
     CloseSession {
         session: String,
     },
+    /// The process `pid` started screen-cast session `session`: a window
+    /// to share, picked by the user.
+    StartCast {
+        pid: u32,
+        session: String,
+    },
 }
 
 /// What the bridge tells the bus.
@@ -94,11 +106,30 @@ pub(crate) enum ToBus {
     Closed { id: u32, activated: bool, reason: u32 },
     /// A session's shortcut was pressed.
     Activated { session: String, id: String },
+    /// A screen-cast session's window is shared: its source's node and the
+    /// window's size (in pixels).
+    CastStarted { session: String, node: u32, width: u32, height: u32 },
+    /// It isn't: the user didn't share, or the app may not (`cancelled`
+    /// when the user chose not to).
+    CastRefused { session: String, cancelled: bool },
+    /// The sharing ended (the window went, the grant was revoked): the
+    /// session closes.
+    CastEnded { session: String },
 }
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+/// What the screen-cast portal offers: windows and screens (in a session
+/// either is the window the user picks), the cursor left out (pictures are
+/// the window's own).
+const SOURCE_TYPES: u32 = 1 | 2;
+const SOURCE_WINDOW: u32 = 2;
+const CURSOR_HIDDEN: u32 = 1;
+/// A request's response codes: the user cancelled, or it failed otherwise.
+const CANCELLED: u32 = 1;
+const FAILED: u32 = 2;
 const SESSIONS: &str = "/org/freedesktop/portal/desktop/session/";
 /// Portal sessions at once; past it, a new one is refused.
 const MAX_SESSIONS: usize = 256;
@@ -116,6 +147,16 @@ struct Session {
     /// Bound: the shortcuts the caller bound (the session's limit is the host's, 32 an app).
     /// Each its id, description and trigger described.
     shortcuts: Vec<(String, String, String)>,
+    /// A screen-cast session's state (None: a global-shortcuts session).
+    cast: Option<Cast>,
+}
+
+/// A screen-cast session: the request its `Start` answers at, while the
+/// user picks; then shared.
+#[derive(Default)]
+struct Cast {
+    starting: Option<String>,
+    started: bool,
 }
 
 type Shared = std::sync::Arc<std::sync::Mutex<Sessions>>;
@@ -136,7 +177,14 @@ pub(crate) struct Bus {
 impl Bus {
     /// Starts the bus beside the Wayland socket `socket_name` and the thread
     /// serving and forwarding on it; what apps ask goes to `out`.
-    pub(crate) fn start(runtime: &Path, socket_name: &str, forward: Vec<String>, out: Sender<FromBus>) -> std::io::Result<Bus> {
+    /// With `pipewire`, the bridge's PipeWire socket, it answers the screen-cast portal.
+    pub(crate) fn start(
+        runtime: &Path,
+        socket_name: &str,
+        forward: Vec<String>,
+        pipewire: Option<PathBuf>,
+        out: Sender<FromBus>,
+    ) -> std::io::Result<Bus> {
         let path = runtime.join(format!("{socket_name}-bus"));
         let conf = runtime.join(format!("{socket_name}-bus.conf"));
         let _ = std::fs::remove_file(&path);
@@ -171,7 +219,7 @@ impl Bus {
                 Ok(r) => r,
                 Err(e) => return warn!(error = %e, "bus: no runtime"),
             };
-            if let Err(e) = runtime.block_on(run(&thread_address, forward, out, from_bridge)) {
+            if let Err(e) = runtime.block_on(run(&thread_address, forward, pipewire, out, from_bridge)) {
                 warn!(error = %e, "bus: stopped serving the bridge's bus");
             }
         })?;
@@ -215,6 +263,7 @@ fn config(path: &Path) -> String {
 async fn run(
     address: &str,
     forward: Vec<String>,
+    pipewire: Option<PathBuf>,
     out: Sender<FromBus>,
     mut from_bridge: mpsc::UnboundedReceiver<ToBus>,
 ) -> zbus::Result<()> {
@@ -230,7 +279,7 @@ async fn run(
     let sessions = Shared::default();
     match zbus::Connection::session().await {
         Ok(desktop) => {
-            tokio::spawn(forward_all(forwarding.clone(), desktop, forward, sessions.clone(), out_for_portal));
+            tokio::spawn(forward_all(forwarding.clone(), desktop, forward, sessions.clone(), pipewire, out_for_portal));
         }
         Err(e) => warn!(error = %e, "bus: no desktop session bus to forward to"),
     }
@@ -254,9 +303,48 @@ async fn run(
                     forwarding.send(&signal).await?;
                 }
             }
+            ToBus::CastStarted { session, node, width, height } => {
+                let Some((caller, request)) = starting(&sessions, &session, true) else { continue };
+                let mut props = HashMap::new();
+                props.insert("source_type".to_string(), OwnedValue::from(SOURCE_WINDOW));
+                let size = (i32::try_from(width).unwrap_or(i32::MAX), i32::try_from(height).unwrap_or(i32::MAX));
+                props.insert("size".to_string(), OwnedValue::try_from(Value::from(size))?);
+                let streams = vec![(node, props)];
+                let results = HashMap::from([("streams", Value::from(streams))]);
+                let signal = Message::signal(request.as_str(), "org.freedesktop.portal.Request", "Response")?
+                    .destination(caller.as_str())?
+                    .build(&(0u32, results))?;
+                forwarding.send(&signal).await?;
+            }
+            ToBus::CastRefused { session, cancelled } => {
+                let Some((caller, request)) = starting(&sessions, &session, false) else { continue };
+                let code = if cancelled { CANCELLED } else { FAILED };
+                let signal = Message::signal(request.as_str(), "org.freedesktop.portal.Request", "Response")?
+                    .destination(caller.as_str())?
+                    .build(&(code, HashMap::<&str, Value>::new()))?;
+                forwarding.send(&signal).await?;
+            }
+            ToBus::CastEnded { session } => {
+                let Some(gone) = sessions.lock().unwrap().by_path.remove(&session) else { continue };
+                let signal = Message::signal(session.as_str(), "org.freedesktop.portal.Session", "Closed")?
+                    .destination(gone.caller.as_str())?
+                    .build(&(HashMap::<&str, Value>::new(),))?;
+                forwarding.send(&signal).await?;
+            }
         }
     }
     Ok(())
+}
+
+/// A screen-cast session's `Start` answered: its caller and the request
+/// to respond at (None if it closed meanwhile); shared or not.
+fn starting(sessions: &Shared, session: &str, started: bool) -> Option<(String, String)> {
+    let mut s = sessions.lock().unwrap();
+    let sess = s.by_path.get_mut(session)?;
+    let cast = sess.cast.as_mut()?;
+    let request = cast.starting.take()?;
+    cast.started = started;
+    Some((sess.caller.clone(), request))
 }
 
 /// org.freedesktop.Notifications, carried to the session.
@@ -325,7 +413,14 @@ impl Notifications {
 /// the desktop's bus has it, so apps see the services the desktop has (one
 /// held without a service behind it would answer every call with an error,
 /// which apps take differently from its being absent).
-async fn forward_all(private: Connection, desktop: Connection, names: Vec<String>, sessions: Shared, out: Sender<FromBus>) {
+async fn forward_all(
+    private: Connection,
+    desktop: Connection,
+    names: Vec<String>,
+    sessions: Shared,
+    pipewire: Option<PathBuf>,
+    out: Sender<FromBus>,
+) {
     tokio::spawn(follow_callers(private.clone(), sessions.clone(), out.clone()));
     match zbus::fdo::DBusProxy::new(&desktop).await {
         Ok(dbus) => {
@@ -358,11 +453,11 @@ async fn forward_all(private: Connection, desktop: Connection, names: Vec<String
         if !forwarded {
             continue;
         }
-        if header.destination().is_some_and(|d| d.as_str() == PORTAL) && portal_ours(&msg, &sessions) {
-            let (private, sessions, out) = (private.clone(), sessions.clone(), out.clone());
+        if header.destination().is_some_and(|d| d.as_str() == PORTAL) && portal_ours(&msg, &sessions, pipewire.is_some()) {
+            let (private, sessions, out, pipewire) = (private.clone(), sessions.clone(), out.clone(), pipewire.clone());
             tokio::spawn(async move {
-                if let Err(e) = shortcuts(&private, &msg, &sessions, &out).await {
-                    debug!(error = %e, "bus: a global-shortcuts call failed");
+                if let Err(e) = portal(&private, &msg, &sessions, pipewire.as_deref(), &out).await {
+                    debug!(error = %e, "bus: a portal call failed");
                 }
             });
             continue;
@@ -377,15 +472,17 @@ async fn forward_all(private: Connection, desktop: Connection, names: Vec<String
 }
 
 /// Whether a call to the portal is the bridge's to answer: the
-/// global-shortcuts interface, its version, and its sessions' Close.
-fn portal_ours(msg: &Message, sessions: &Shared) -> bool {
+/// global-shortcuts and (with a PipeWire) screen-cast interfaces, their
+/// properties, and their sessions' Close.
+fn portal_ours(msg: &Message, sessions: &Shared, cast: bool) -> bool {
     let header = msg.header();
     let iface = header.interface().map(|i| i.as_str().to_string()).unwrap_or_default();
+    let ours = |i: &str| i == SHORTCUTS || (cast && i == SCREENCAST);
     match iface.as_str() {
-        SHORTCUTS => true,
+        i if ours(i) => true,
         "org.freedesktop.DBus.Properties" => {
-            msg.body().deserialize::<(String, String)>().map(|(i, _)| i == SHORTCUTS).unwrap_or(false)
-                || msg.body().deserialize::<(String,)>().map(|(i,)| i == SHORTCUTS).unwrap_or(false)
+            msg.body().deserialize::<(String, String)>().map(|(i, _)| ours(&i)).unwrap_or(false)
+                || msg.body().deserialize::<(String,)>().map(|(i,)| ours(&i)).unwrap_or(false)
         }
         "org.freedesktop.portal.Session" => header.path().is_some_and(|p| sessions.lock().unwrap().by_path.contains_key(p.as_str())),
         _ => false,
@@ -416,8 +513,28 @@ fn path_name(caller: &str) -> String {
     caller.trim_start_matches(':').replace('.', "_")
 }
 
-/// The global-shortcuts portal (version 1): sessions, binding, listing.
-async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: &Sender<FromBus>) -> zbus::Result<()> {
+/// An interface's properties, as the bridge answers them.
+fn properties(iface: &str) -> HashMap<&'static str, Value<'static>> {
+    match iface {
+        SCREENCAST => HashMap::from([
+            ("version", Value::from(4u32)),
+            ("AvailableSourceTypes", Value::from(SOURCE_TYPES)),
+            ("AvailableCursorModes", Value::from(CURSOR_HIDDEN)),
+        ]),
+        _ => HashMap::from([("version", Value::from(1u32))]),
+    }
+}
+
+/// The portal interfaces the bridge answers: global shortcuts (version 1:
+/// sessions, binding, listing) and screen casts (version 4: sessions,
+/// sources, starting, the PipeWire remote).
+async fn portal(
+    private: &Connection,
+    msg: &Message,
+    sessions: &Shared,
+    pipewire: Option<&Path>,
+    out: &Sender<FromBus>,
+) -> zbus::Result<()> {
     let header = msg.header();
     let body = msg.body();
     let caller = header.sender().map(|s| s.to_string()).unwrap_or_default();
@@ -430,6 +547,12 @@ async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: 
     let respond = |request: &str, results: HashMap<&str, Value<'_>>| -> zbus::Result<Message> {
         Message::signal(request, "org.freedesktop.portal.Request", "Response")?.destination(caller.as_str())?.build(&(0u32, results))
     };
+    let error = |name: &str, text: &str| -> zbus::Result<Message> { Message::error(&header, name)?.build(&(text,)) };
+    // A session of the caller's: its cast state, changed by `f`.
+    let cast_of = |session: &str, f: &mut dyn FnMut(&mut Cast) -> bool| -> bool {
+        let mut s = sessions.lock().unwrap();
+        s.by_path.get_mut(session).filter(|s| s.caller == caller).and_then(|s| s.cast.as_mut()).is_some_and(f)
+    };
     let described = |list: &[(String, String, String)]| -> Vec<(String, HashMap<String, OwnedValue>)> {
         list.iter()
             .map(|(id, description, trigger)| {
@@ -441,10 +564,17 @@ async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: 
             .collect()
     };
     match (iface.as_str(), member.as_str()) {
-        ("org.freedesktop.DBus.Properties", "Get") => private.send(&reply(&|b| b.build(&(Value::from(1u32),)))?).await,
+        ("org.freedesktop.DBus.Properties", "Get") => {
+            let (iface, name): (String, String) = body.deserialize()?;
+            match properties(&iface).remove(name.as_str()) {
+                Some(value) => private.send(&reply(&|b| b.build(&(value.try_clone()?,)))?).await,
+                None => private.send(&error("org.freedesktop.DBus.Error.UnknownProperty", &format!("no {name}"))?).await,
+            }
+        }
         ("org.freedesktop.DBus.Properties", "GetAll") => {
-            let all = HashMap::from([("version", Value::from(1u32))]);
-            private.send(&reply(&|b| b.build(&(all.clone(),)))?).await
+            let (iface,): (String,) = body.deserialize()?;
+            let all = properties(&iface);
+            private.send(&reply(&|b| b.build(&(&all,)))?).await
         }
         ("org.freedesktop.portal.Session", "Close") => {
             let path = header.path().map(|p| p.to_string()).unwrap_or_default();
@@ -452,7 +582,7 @@ async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: 
             let _ = out.send(FromBus::CloseSession { session: path });
             private.send(&reply(&|b| b.build(&()))?).await
         }
-        (SHORTCUTS, "CreateSession") => {
+        (SHORTCUTS | SCREENCAST, "CreateSession") => {
             let (options,): (HashMap<String, OwnedValue>,) = body.deserialize()?;
             let request = format!("{REQUESTS}{}/{}", path_name(&caller), token(&options, "handle_token", sessions));
             let session = format!("{SESSIONS}{}/{}", path_name(&caller), token(&options, "session_handle_token", sessions));
@@ -460,7 +590,8 @@ async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: 
                 let mut s = sessions.lock().unwrap();
                 let room = s.by_path.len() < MAX_SESSIONS;
                 if room {
-                    s.by_path.insert(session.clone(), Session { caller: caller.clone(), shortcuts: Vec::new() });
+                    let cast = (iface == SCREENCAST).then(Cast::default);
+                    s.by_path.insert(session.clone(), Session { caller: caller.clone(), shortcuts: Vec::new(), cast });
                 }
                 room
             };
@@ -521,6 +652,56 @@ async fn shortcuts(private: &Connection, msg: &Message, sessions: &Shared, out: 
             private.send(&reply(&|b| b.build(&(ObjectPath::try_from(request.as_str())?,)))?).await?;
             let list = described(&bound);
             private.send(&respond(&request, HashMap::from([("shortcuts", Value::from(list))]))?).await
+        }
+        (SCREENCAST, "SelectSources") => {
+            let (session, options): (ObjectPath, Vardict) = body.deserialize()?;
+            if !cast_of(session.as_str(), &mut |c| !c.started) {
+                return private.send(&error("org.freedesktop.portal.Error.NotFound", "no such session")?).await;
+            }
+            let request = format!("{REQUESTS}{}/{}", path_name(&caller), token(&options, "handle_token", sessions));
+            private.send(&reply(&|b| b.build(&(ObjectPath::try_from(request.as_str())?,)))?).await?;
+            private.send(&respond(&request, HashMap::new())?).await
+        }
+        (SCREENCAST, "Start") => {
+            let (session, _parent, options): (ObjectPath, String, Vardict) = body.deserialize()?;
+            let request = format!("{REQUESTS}{}/{}", path_name(&caller), token(&options, "handle_token", sessions));
+            let fresh = cast_of(session.as_str(), &mut |c| {
+                let fresh = !c.started && c.starting.is_none();
+                if fresh {
+                    c.starting = Some(request.clone());
+                }
+                fresh
+            });
+            if !fresh {
+                return private.send(&error("org.freedesktop.portal.Error.Failed", "the session isn't waiting to start")?).await;
+            }
+            private.send(&reply(&|b| b.build(&(ObjectPath::try_from(request.as_str())?,)))?).await?;
+            match pid_of(private, header.sender().cloned()).await {
+                Some(pid) => {
+                    let _ = out.send(FromBus::StartCast { pid, session: session.to_string() });
+                    Ok(())
+                }
+                None => {
+                    cast_of(session.as_str(), &mut |c| c.starting.take().is_some());
+                    let signal = Message::signal(request.as_str(), "org.freedesktop.portal.Request", "Response")?
+                        .destination(caller.as_str())?
+                        .build(&(FAILED, HashMap::<&str, Value>::new()))?;
+                    private.send(&signal).await
+                }
+            }
+        }
+        (SCREENCAST, "OpenPipeWireRemote") => {
+            let (session, _options): (ObjectPath, Vardict) = body.deserialize()?;
+            let Some(path) = pipewire.filter(|_| cast_of(session.as_str(), &mut |c| c.started)) else {
+                return private.send(&error("org.freedesktop.portal.Error.NotFound", "no such session sharing")?).await;
+            };
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(stream) => {
+                    let fd = std::os::fd::OwnedFd::from(stream);
+                    private.send(&reply(&|b| b.build(&(zbus::zvariant::Fd::from(&fd),)))?).await
+                }
+                Err(e) => private.send(&error("org.freedesktop.portal.Error.Failed", &format!("no PipeWire: {e}"))?).await,
+            }
         }
         _ => private.send(&Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")?.build(&(format!("no {member}"),))?).await,
     }

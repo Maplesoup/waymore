@@ -258,6 +258,18 @@ struct PortalShortcut {
     description: String,
 }
 
+/// A window an app shares through the screen-cast portal (`bus`, `cast`).
+struct Sharing {
+    client: AppKey,
+    session: String,
+    /// The AP capture (None: waiting for the screen-capture capability).
+    stream: Option<u32>,
+    /// The picture's size, once one came.
+    size: (u32, u32),
+    /// The portal was told it's shared.
+    started: bool,
+}
+
 /// An app's notify capability, as far as the bridge knows.
 #[derive(Default)]
 enum Notices {
@@ -397,6 +409,12 @@ pub struct Bridge {
     /// Surfaces whose clients hold the keyboard's shortcuts (Bound: one
     /// inhibitor per surface and seat, as the protocol allows; gone with it).
     inhibited: Vec<WlSurface>,
+    /// Windows shared through the screen-cast portal, by the bridge's
+    /// number for each (Bound: one per screen-cast session, which the bus
+    /// bounds; the host allows each app 4 captures, the PipeWire thread
+    /// cast::CASTS sources).
+    sharing: HashMap<u32, Sharing>,
+    last_sharing: u32,
 }
 
 pub fn run(options: Options, command: Vec<String>) -> Result<()> {
@@ -492,6 +510,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
                 bridge.apps.retain(|key, _| key.0 != client);
                 if bridge.apps.len() < before {
                     info!(?client, "a client left: its apps' connections closed");
+                    bridge.sharing_orphaned();
                 }
             }
         })
@@ -573,6 +592,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         recording: HashMap::new(),
         mic_pts: 0,
         inhibited: Vec::new(),
+        sharing: HashMap::new(),
+        last_sharing: 0,
     };
     // Apps' audio, through a PipeWire of the bridge's own.
     if options.audio
@@ -605,7 +626,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             })
             .map_err(|e| e.error)?;
         let forward = bus::FORWARDED.iter().map(|s| s.to_string()).chain(options.forward.iter().cloned()).collect();
-        match bus::Bus::start(&runtime, &socket_name.to_string_lossy(), forward, bus_tx) {
+        // Screen casts need the bridge's PipeWire, for their sources.
+        let pipewire = bridge.audio.as_ref().map(|a| runtime.join(&a.remote));
+        match bus::Bus::start(&runtime, &socket_name.to_string_lossy(), forward, pipewire, bus_tx) {
             Ok(b) => bridge.bus = Some(b),
             Err(e) => warn!(error = %e, "bus: no session bus of the bridge's own (is dbus-daemon installed?); apps use the desktop's"),
         }
@@ -855,6 +878,15 @@ impl Bridge {
                 }
                 self.alone_done(&p.owner);
             }
+            audio::Output::CastReady { cast, node } => {
+                let Some(s) = self.sharing.get_mut(&cast) else { return };
+                s.started = true;
+                info!(cast, node, "cast: a shared window's source is ready");
+                if let Some(bus) = &self.bus {
+                    bus.tell(bus::ToBus::CastStarted { session: s.session.clone(), node, width: s.size.0, height: s.size.1 });
+                }
+            }
+            audio::Output::CastFailed { cast } => self.sharing_ended(cast, false),
             audio::Output::RecordOpened { node, pid, name } => self.record_opened(node, pid, &name),
             audio::Output::RecordClosed { node } => {
                 let Some((owner, stream)) = self.recording.remove(&node) else { return };
@@ -1057,7 +1089,10 @@ impl Bridge {
     /// for the notify capability first.
     fn bus_asked(&mut self, asked: bus::FromBus) {
         let pid = match &asked {
-            bus::FromBus::Notify { pid, .. } | bus::FromBus::Close { pid, .. } | bus::FromBus::BindShortcuts { pid, .. } => *pid,
+            bus::FromBus::Notify { pid, .. }
+            | bus::FromBus::Close { pid, .. }
+            | bus::FromBus::BindShortcuts { pid, .. }
+            | bus::FromBus::StartCast { pid, .. } => *pid,
             bus::FromBus::CloseSession { session } => return self.portal_session_closed(session.clone()),
         };
         let Owner::App(client) = self.audio_owner(pid) else {
@@ -1065,11 +1100,27 @@ impl Bridge {
                 debug!(pid, "bus: a notification from a process with no window here");
                 bus.tell(bus::ToBus::Closed { id: *id, activated: false, reason: bus::CLOSED_BY_CALL });
             }
+            if let (bus::FromBus::StartCast { session, .. }, Some(bus)) = (&asked, &self.bus) {
+                debug!(pid, "cast: a screen cast asked by a process with no window here");
+                bus.tell(bus::ToBus::CastRefused { session: session.clone(), cancelled: false });
+            }
             return;
         };
+        if let (bus::FromBus::StartCast { session, .. }, true) = (&asked, self.apps.contains_key(&client)) {
+            // Shared once the capability is (asked each time: the host
+            // answers at once if it's granted already).
+            self.last_sharing += 1;
+            self.sharing.insert(
+                self.last_sharing,
+                Sharing { client: client.clone(), session: session.clone(), stream: None, size: (0, 0), started: false },
+            );
+        }
         let Some(app) = self.apps.get_mut(&client) else { return };
         let sent = match asked {
             bus::FromBus::CloseSession { .. } => Ok(()),
+            bus::FromBus::StartCast { .. } => {
+                app.conn.request_capability(pw_libap::Capability::ScreenCapture, "to share a window it asked to")
+            }
             bus::FromBus::BindShortcuts { session, shortcuts, .. } => (|| {
                 // Bound again: the session's earlier bindings go.
                 for old in app.shortcuts.iter().filter(|s| s.session == session) {
@@ -1131,14 +1182,76 @@ impl Bridge {
             }
             app.shortcuts.retain(|s| s.session != session);
         }
+        let shared: Vec<u32> = self.sharing.iter().filter(|(_, s)| s.session == session).map(|(&n, _)| n).collect();
+        for n in shared {
+            let Some(s) = self.sharing.remove(&n) else { continue };
+            if let (Some(stream), Some(app)) = (s.stream, self.apps.get_mut(&s.client))
+                && app.conn.close_capture(stream).is_err()
+            {
+                failed.push(s.client.clone());
+            }
+            if let Some(daemon) = &self.audio {
+                daemon.cast_close(n);
+            }
+        }
         for client in failed {
             self.app_failed(&client, "the host went");
+        }
+    }
+
+    /// Sharing `n` is over (the capture ended, or its source failed): its
+    /// source goes, and the portal hears (refused if it never started:
+    /// `cancelled` when the user chose not to share).
+    fn sharing_ended(&mut self, n: u32, cancelled: bool) {
+        let Some(s) = self.sharing.remove(&n) else { return };
+        info!(cast = n, started = s.started, "cast: a shared window's sharing ended");
+        if let Some(daemon) = &self.audio {
+            daemon.cast_close(n);
+        }
+        if let (Some(stream), Some(app)) = (s.stream, self.apps.get_mut(&s.client)) {
+            let _ = app.conn.close_capture(stream);
+        }
+        if let Some(bus) = &self.bus {
+            bus.tell(if s.started {
+                bus::ToBus::CastEnded { session: s.session }
+            } else {
+                bus::ToBus::CastRefused { session: s.session, cancelled }
+            });
+        }
+    }
+
+    /// Sharings whose apps are gone end.
+    fn sharing_orphaned(&mut self) {
+        let gone: Vec<u32> = self.sharing.iter().filter(|(_, s)| !self.apps.contains_key(&s.client)).map(|(&n, _)| n).collect();
+        for n in gone {
+            self.sharing_ended(n, false);
         }
     }
 
     /// A capability granted or refused: a notification held for it goes, or
     /// doesn't; global shortcuts refused for want of it are bound again.
     fn capability_result(&mut self, client: &AppKey, capability: pw_libap::Capability, granted: bool) {
+        if capability == pw_libap::Capability::ScreenCapture {
+            // Sharings waiting for it: the user picks the window now, or they're refused.
+            let waiting: Vec<u32> =
+                self.sharing.iter().filter(|(_, s)| s.client == *client && s.stream.is_none()).map(|(&n, _)| n).collect();
+            for n in waiting {
+                if !granted {
+                    self.sharing_ended(n, false);
+                    continue;
+                }
+                let Some(app) = self.apps.get_mut(client) else { return };
+                match app.conn.open_capture() {
+                    Ok(stream) => {
+                        if let Some(s) = self.sharing.get_mut(&n) {
+                            s.stream = Some(stream);
+                        }
+                    }
+                    Err(e) => return self.app_failed(client, e),
+                }
+            }
+            return;
+        }
         if capability == pw_libap::Capability::GlobalShortcut && granted {
             let Some(app) = self.apps.get_mut(client) else { return };
             let again: Vec<(u32, &'static str, u32, String)> =
@@ -1173,6 +1286,7 @@ impl Bridge {
     fn app_failed(&mut self, client: &AppKey, e: impl std::fmt::Display) {
         warn!(?client, error = %e, "lost the client's app at the host; disconnecting the client");
         self.apps.remove(client);
+        self.sharing_orphaned();
         if client.1 != 0 {
             // An X11 app: close its windows (Xwayland, which every X11 app shares, stays).
             for w in &self.windows {
@@ -1212,6 +1326,7 @@ impl Bridge {
         self.window_gone(i);
         if !self.windows.iter().any(|w| w.client == key) && self.apps.remove(&key).is_some() {
             info!(process = key.1, "an X11 app's last window went: its connection closed");
+            self.sharing_orphaned();
         }
     }
 
@@ -1414,13 +1529,27 @@ impl Bridge {
             | ApEvent::CapabilitiesPending(_)
             | ApEvent::ShortcutRefused { .. }
             | ApEvent::CapturePick { .. }
-            | ApEvent::CaptureStarted { .. }
-            | ApEvent::CaptureFrame { .. }
-            | ApEvent::CaptureEnded { .. }
             | ApEvent::HostControlReply(_)
             | ApEvent::A11yTreeOf { .. }
             | ApEvent::A11yWatchEnded { .. } => {}
             ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
+            // A window shared through the portal: its pictures feed its source.
+            ApEvent::CaptureStarted { stream, title } => debug!(?client, stream, %title, "cast: the user picked a window to share"),
+            ApEvent::CaptureFrame { stream, width, height, pixels } => {
+                let found = self.sharing.iter_mut().find(|(_, s)| s.client == client && s.stream == Some(stream));
+                if let (Some((&n, s)), Some(daemon)) = (found, &self.audio) {
+                    s.size = (width, height);
+                    daemon.cast_frame(n, width, height, pixels);
+                }
+            }
+            ApEvent::CaptureEnded { stream, reason } => {
+                let found = self.sharing.iter().find(|(_, s)| s.client == client && s.stream == Some(stream)).map(|(&n, _)| n);
+                if let Some(n) = found {
+                    debug!(?client, stream, %reason, "cast: the capture ended");
+                    // Ended before it started: the user didn't pick a window.
+                    self.sharing_ended(n, true);
+                }
+            }
             // A portal session's shortcut pressed in the session: its app hears.
             ApEvent::ShortcutActivated { id } => {
                 let pressed = self.apps.get(&client).and_then(|a| a.shortcuts.iter().find(|s| s.ap_id == id));

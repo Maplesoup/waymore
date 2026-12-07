@@ -11,6 +11,7 @@ mod audio;
 mod bridge;
 mod bus;
 mod capture;
+mod cast;
 mod clipboard;
 mod cursor;
 mod gpu;
