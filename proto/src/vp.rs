@@ -675,7 +675,7 @@ impl Message for ViewerMessage {
                 selection: selection(r.selection)?,
                 mime: records::name(r.r#type, "clipboard type")?,
             },
-            Msg::SetTheme(t) => ViewerMessage::SetTheme(Box::new(t)),
+            Msg::SetTheme(t) => ViewerMessage::SetTheme(Box::new(records::theme(t)?)),
             Msg::SetAccessibilitySettings(a) => ViewerMessage::SetAccessibilitySettings(a),
             Msg::SetLayout(l) => {
                 records::layout(&l)?;
@@ -859,7 +859,7 @@ impl Message for HostMessage {
             },
             Msg::WarpPointer(p) => HostMessage::WarpPointer { window: p.window, x: finite(p.x)?, y: finite(p.y)? },
             Msg::ShortcutsInhibited(i) => HostMessage::ShortcutsInhibited { window: i.window, inhibit: i.inhibit },
-            Msg::Theme(t) => HostMessage::Theme(Box::new(t)),
+            Msg::Theme(t) => HostMessage::Theme(Box::new(records::theme(t)?)),
             Msg::AccessibilitySettings(a) => HostMessage::AccessibilitySettings(a),
             Msg::ClipboardOffered(o) => {
                 HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: records::clipboard_types(o.types)? }

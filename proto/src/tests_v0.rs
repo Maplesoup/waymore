@@ -6,8 +6,8 @@ use bytes::Bytes;
 use crate::{
     DecodeError, Message, ap,
     common::{
-        AccessibilitySettings, Capability, ConstraintKind, InputEvent, KeyLevels, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner,
-        Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, Theme, ThemeColors, WindowRole,
+        AccessibilitySettings, Capability, ColorScheme, ConstraintKind, InputEvent, KeyLevels, KeyboardLayout, Menu, MenuItem,
+        MenuItemKind, Positioner, Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, Theme, ThemeColors, WindowRole,
     },
     vp,
 };
@@ -99,7 +99,7 @@ fn every_app_message_round_trips() {
     }
     for m in [
         ap::HostMessage::Theme(Box::new(Theme {
-            dark: true,
+            color_scheme: ColorScheme::Dark as i32,
             colors: Some(ThemeColors { accent: 0x3388ffff, ..Default::default() }),
             ..Default::default()
         })),
@@ -158,7 +158,7 @@ fn every_viewer_protocol_addition_round_trips() {
         vp::ViewerMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into()] },
         vp::ViewerMessage::ClipboardData { request: 1, data: Some(Bytes::from_static(b"x")) },
         vp::ViewerMessage::ClipboardRead { request: 2, selection: Selection::Primary, mime: "text/plain".into() },
-        vp::ViewerMessage::SetTheme(Box::new(Theme { dark: true, ..Default::default() })),
+        vp::ViewerMessage::SetTheme(Box::new(Theme { color_scheme: ColorScheme::Dark as i32, ..Default::default() })),
         vp::ViewerMessage::SetAccessibilitySettings(AccessibilitySettings::default()),
         vp::ViewerMessage::SetLayout(layout.clone()),
         vp::ViewerMessage::ClaimLayout,
@@ -405,6 +405,49 @@ fn draft_13_windows_a_viewer_cant_show() {
 #[test]
 fn draft_16_the_theme_follows_the_device() {
     rt(vp::ViewerMessage::DeviceAppearance { dark: true });
-    let theme = crate::common::Theme { follow_device: true, dark: false, ..Default::default() };
+    let theme = crate::common::Theme { follow_device: true, color_scheme: ColorScheme::Light as i32, ..Default::default() };
     rt(vp::HostMessage::Theme(Box::new(theme)));
+}
+
+#[test]
+fn draft_27_the_theme_set_by_the_desktop() {
+    use crate::common::{Setting, SettingValue};
+    use crate::wire::{ap::v0 as wap, common::v0 as wc};
+    let setting = |namespace: &str, key: &str, value| Setting { namespace: namespace.into(), key: key.into(), value: Some(value) };
+    let theme = Theme {
+        color_scheme: ColorScheme::Dark as i32,
+        settings: vec![
+            setting("org.gnome.desktop.interface", "icon-theme", SettingValue::Text("Yaru-blue".into())),
+            setting("org.omarchy.theme", "gaps", SettingValue::Integer(10)),
+            setting("org.omarchy.theme", "corner-radius", SettingValue::Number(8.5)),
+            setting("org.omarchy.theme", "blur", SettingValue::Flag(true)),
+        ],
+        ..Default::default()
+    };
+    rt(ap::AppMessage::SetTheme(Box::new(theme.clone())));
+    rt(ap::HostMessage::Theme(Box::new(theme.clone())));
+    rt(vp::ViewerMessage::SetTheme(Box::new(theme.clone())));
+    rt(vp::HostMessage::Theme(Box::new(theme.clone())));
+
+    // A record kept before draft 27 (bool dark = 1, true) reads as dark.
+    let old = <wc::Theme as prost::Message>::decode(&[0x08, 0x01][..]).unwrap();
+    assert_eq!(old.color_scheme(), ColorScheme::Dark);
+
+    let set = |t: Theme| app(wap::app_message::Msg::SetTheme(wap::SetTheme { theme: Some(t) }));
+    assert!(set(theme.clone()).is_ok());
+    let with = |s: Vec<Setting>| Theme { settings: s, ..theme.clone() };
+    let text = |v: &str| setting("org.example", "k", SettingValue::Text(v.into()));
+    assert!(set(with(vec![text(&"x".repeat(crate::records::MAX_SETTING_TEXT))])).is_ok(), "text at the limit");
+    assert!(set(with(vec![text(&"x".repeat(crate::records::MAX_SETTING_TEXT + 1))])).is_err(), "text past it");
+    assert!(set(with(vec![text("a"); crate::records::MAX_SETTINGS])).is_ok(), "settings at the limit");
+    assert!(set(with(vec![text("a"); crate::records::MAX_SETTINGS + 1])).is_err(), "past it");
+    assert!(set(with(vec![setting("", "k", SettingValue::Flag(true))])).is_err(), "no namespace");
+    assert!(set(with(vec![setting("org/example", "k", SettingValue::Flag(true))])).is_err(), "a path for a namespace");
+    assert!(set(with(vec![setting("org.example", "k y", SettingValue::Flag(true))])).is_err(), "a space in a key");
+    assert!(set(with(vec![setting("org.example", "k", SettingValue::Number(f64::NAN))])).is_err(), "not a number");
+    assert!(set(with(vec![Setting { namespace: "org.example".into(), key: "k".into(), value: None }])).is_err(), "no value");
+    assert!(set(Theme { color_scheme: 3, ..Default::default() }).is_err(), "an unknown colour scheme");
+    assert!(set(Theme { text_scale: -1.0, ..Default::default() }).is_err(), "a negative text scale");
+    let terminal = Some(ThemeColors { terminal: vec![0; 17], ..Default::default() });
+    assert!(set(Theme { colors: terminal, ..Default::default() }).is_err(), "17 terminal colours");
 }

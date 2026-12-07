@@ -345,27 +345,65 @@ enum ScrollMode {
 
 // --- Session-wide records ---
 
-// The theme (decision 12): every app and viewer may read it and use any of
-// it; an app's own settings win. Colours are 0xRRGGBBAA. Fonts are named,
-// never sent with the theme.
+// The theme (decision 12): set by the desktop (a viewer that controls the
+// session, or an app granted the theme capability, as a desktop's theme
+// switcher would be) and told to every app and viewer, whole, on connecting
+// and on every change: that's the hook. Each uses any subset of it or none,
+// and its own settings win. It holds what apps restyle themselves with, by
+// freedesktop's appearance names where they exist (color-scheme, contrast,
+// reduced-motion, accent-color); a desktop's own settings ride along in
+// `settings`. Colours are 0xRRGGBBAA. Fonts are named, never sent with it.
 message Theme {
-  bool dark = 1;
+  // Before draft 27 a bool `dark`: true reads as dark.
+  ColorScheme color_scheme = 1;
+  // freedesktop's contrast: higher.
   bool high_contrast = 2;
+  // freedesktop's reduced-motion: reduced.
   bool reduce_motion = 3;
   // Text scale, 1 = normal.
   double text_scale = 4;
+  // `accent` is freedesktop's accent-color.
   ThemeColors colors = 5;
   Font interface_font = 6;
   Font document_font = 7;
   Font monospace_font = 8;
-  ThemeShape shape = 9;
-  string icon_theme = 10;
-  string cursor_theme = 11;
-  // An asset name the host resolves, never a path.
-  string background = 12;
+  // Draft 27: shape, icon and cursor themes and the background went to
+  // `settings`, the desktop's to define.
+  reserved 9 to 12;
   // Light or dark follows the device of the viewer the user is driving
-  // (draft 16; its DeviceAppearance), instead of `dark` staying as set.
+  // (draft 16; its DeviceAppearance), instead of `color_scheme` staying as set.
   bool follow_device = 13;
+  // The desktop's own settings (draft 27), at most 128, one per namespace
+  // and key (the last given wins).
+  repeated Setting settings = 14;
+}
+
+// freedesktop's color-scheme.
+enum ColorScheme {
+  COLOR_SCHEME_NO_PREFERENCE = 0;
+  COLOR_SCHEME_DARK = 1;
+  COLOR_SCHEME_LIGHT = 2;
+}
+
+// A desktop's own setting (draft 27): an icon or cursor theme, a
+// background, gaps, a corner radius, anything its compositor, bar or apps
+// share. The host carries and broadcasts it and never interprets it; the
+// Wayland bridge serves it to legacy apps through the settings portal
+// (org.freedesktop.portal.Settings), whose shape it has. The namespace
+// org.freedesktop.appearance is the typed fields' and isn't carried.
+message Setting {
+  // Reverse-DNS, as the portal's (org.gnome.desktop.interface, say):
+  // ASCII letters, digits and "._-", 1 to 256 bytes; the key likewise.
+  string namespace = 1;
+  string key = 2;
+  oneof value {
+    // At most 1024 bytes. An asset's name, never a path.
+    string text = 3;
+    bool flag = 4;
+    int64 integer = 5;
+    // Finite.
+    double number = 6;
+  }
 }
 
 message ThemeColors {
@@ -391,14 +429,6 @@ message Font {
   uint32 weight = 3;
   // Antialiasing in grey (the default) rather than subpixel.
   bool subpixel = 4;
-}
-
-message ThemeShape {
-  double corner_radius = 1;
-  double border_width = 2;
-  // 1 = normal; lower is denser.
-  double density = 3;
-  double gaps = 4;
 }
 
 // Accessibility settings (decision 18): session state like the theme, so
@@ -446,6 +476,8 @@ enum Capability {
   CAPABILITY_ASSISTIVE_TECHNOLOGY = 7;
   CAPABILITY_MICROPHONE = 8;
   CAPABILITY_CLIPBOARD_HISTORY = 9;
+  // Set the session's theme (draft 27): the desktop's theme switcher.
+  CAPABILITY_THEME = 10;
 }
 
 // What a capability grant covers (draft 25): the apps it reaches and for

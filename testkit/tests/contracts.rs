@@ -593,14 +593,23 @@ fn records_contract(
     store: &mut dyn pw_session::ports::HostStore,
     read: &dyn Fn() -> Option<(pw_proto::common::Theme, pw_proto::common::AccessibilitySettings)>,
 ) {
-    let theme =
-        pw_proto::common::Theme { dark: true, follow_device: true, text_scale: 1.5, icon_theme: "Adwaita".into(), ..Default::default() };
+    let theme = pw_proto::common::Theme {
+        color_scheme: pw_proto::common::ColorScheme::Dark as i32,
+        follow_device: true,
+        text_scale: 1.5,
+        settings: vec![pw_proto::common::Setting {
+            namespace: "org.gnome.desktop.interface".into(),
+            key: "icon-theme".into(),
+            value: Some(pw_proto::common::SettingValue::Text("Adwaita".into())),
+        }],
+        ..Default::default()
+    };
     let settings = pw_proto::common::AccessibilitySettings { sticky_keys: true, magnifier: 2.0, ..Default::default() };
     store.store_records(&theme, &settings);
     assert_eq!(read(), Some((theme.clone(), settings)));
-    let lighter = pw_proto::common::Theme { dark: false, ..theme };
+    let lighter = pw_proto::common::Theme { color_scheme: pw_proto::common::ColorScheme::Light as i32, ..theme };
     store.store_records(&lighter, &settings);
-    assert_eq!(read().map(|r| r.0.dark), Some(false), "replaced");
+    assert_eq!(read().map(|r| r.0.color_scheme()), Some(pw_proto::common::ColorScheme::Light), "replaced");
 }
 
 #[test]

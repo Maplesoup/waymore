@@ -57,6 +57,7 @@ fn wants(c: Capability) -> &'static str {
         Capability::AssistiveTechnology => "read and control other apps (assistive technology)",
         Capability::Microphone => "use your microphone",
         Capability::ClipboardHistory => "read your clipboard history",
+        Capability::Theme => "change your desktop's theme",
         Capability::Unspecified => "do something unnamed",
     }
 }

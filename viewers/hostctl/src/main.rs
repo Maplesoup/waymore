@@ -349,7 +349,7 @@ fn capability_name(value: i32) -> &'static str {
     CAPABILITIES.iter().find(|(_, c)| *c as i32 == value).map_or("unknown", |(n, _)| n)
 }
 
-const CAPABILITIES: [(&str, Capability); 9] = [
+const CAPABILITIES: [(&str, Capability); 10] = [
     ("screen-capture", Capability::ScreenCapture),
     ("global-shortcut", Capability::GlobalShortcut),
     ("notify", Capability::Notify),
@@ -359,6 +359,7 @@ const CAPABILITIES: [(&str, Capability); 9] = [
     ("assistive-technology", Capability::AssistiveTechnology),
     ("microphone", Capability::Microphone),
     ("clipboard-history", Capability::ClipboardHistory),
+    ("theme", Capability::Theme),
 ];
 
 fn vp_role(role: i32) -> &'static str {

@@ -423,7 +423,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// The latest time `handle_at` was given, and the last wake asked for.
     now: u64,
     wake: Option<u64>,
-    /// Session-wide records (decisions 11, 12, 18).
+    /// Session-wide records (decisions 11, 12, 18). The theme's settings:
+    /// at most records::MAX_SETTINGS, refused past it when decoded.
     theme: pw_proto::common::Theme,
     settings: pw_proto::common::AccessibilitySettings,
     layout: vp::LayoutRecord,
@@ -916,6 +917,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::CaptureOpen { stream } => self.capture_open(app, stream, out),
             ap::AppMessage::Notify { id, summary, body, urgency } => {
                 self.notify(app, id, summary, body, urgency, out);
+                Ok(())
+            }
+            // The desktop's theme switcher: without the grant, ignored.
+            ap::AppMessage::SetTheme(theme) => {
+                if self.permissions.granted(asker(&self.apps, app), Capability::Theme) {
+                    self.set_theme(*theme, out);
+                }
                 Ok(())
             }
             ap::AppMessage::CloseNotification { id } => {
@@ -1534,8 +1542,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// A theme that follows the device takes `viewer`'s light or dark, if it's driving and said.
     fn follow_device(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let Some(dark) = self.viewers.get(&viewer).and_then(|v| v.dark) else { return };
-        if self.theme.follow_device && self.theme.dark != dark && self.driver() == Some(viewer) {
-            self.theme.dark = dark;
+        if self.theme.follow_device && self.theme.color_scheme() != v0::scheme(dark) && self.driver() == Some(viewer) {
+            self.theme.set_color_scheme(v0::scheme(dark));
             self.records_changed(true, out);
         }
     }

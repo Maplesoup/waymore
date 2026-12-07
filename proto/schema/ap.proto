@@ -76,6 +76,7 @@ message AppMessage {
     Notify notify = 41;
     CloseNotification close_notification = 42;
     SetWindowStatus set_window_status = 43;
+    SetTheme set_theme = 44;
   }
 }
 
@@ -348,6 +349,15 @@ message CloseNotification {
 message SetWindowStatus {
   uint32 window = 1;
   common.v0.StatusRecord record = 2;
+}
+
+// --- The theme (decision 12, capability THEME; draft 27) ---
+
+// Sets the session's theme, whole, as a viewer's SetTheme does: every app
+// and viewer is told (ThemeChanged), and it's kept across restarts. For the
+// desktop's theme switcher; needs the theme capability (else ignored).
+message SetTheme {
+  common.v0.Theme theme = 1;
 }
 
 // --- The permission prompt (decision 8; draft 18) ---

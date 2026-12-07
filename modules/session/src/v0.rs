@@ -5,7 +5,7 @@
 //! 21-23, 26-28).
 
 use pw_clipboard::{Effect as Clip, Party};
-use pw_proto::common::{ConstraintKind, Cursor, CursorKind, PixelFormat, Selection, StatusRecord};
+use pw_proto::common::{ColorScheme, ConstraintKind, Cursor, CursorKind, PixelFormat, Selection, Setting, StatusRecord, Theme};
 
 use super::*;
 
@@ -108,6 +108,28 @@ fn layout_windows(layout: &vp::LayoutRecord) -> Vec<WindowId> {
     out
 }
 
+/// A device's light or dark as a colour scheme.
+pub(crate) fn scheme(dark: bool) -> ColorScheme {
+    if dark { ColorScheme::Dark } else { ColorScheme::Light }
+}
+
+/// A theme's settings as carried: none in org.freedesktop.appearance (the
+/// typed fields are that namespace), and one per namespace and key, the
+/// last given, in the order given. At most the decoder's limit come in, so
+/// the quadratic search stays small.
+pub(crate) fn tidy_settings(settings: &mut Vec<Setting>) {
+    let mut i = 0;
+    while i < settings.len() {
+        let s = &settings[i];
+        let later = settings[i + 1..].iter().any(|t| t.namespace == s.namespace && t.key == s.key);
+        if later || s.namespace == "org.freedesktop.appearance" {
+            settings.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S, A, V> {
     fn greeted_apps(&self) -> Vec<AppId> {
         self.apps.iter().filter(|(_, a)| a.greeted).map(|(&id, _)| id).collect()
@@ -118,8 +140,20 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if self.theme.follow_device
             && let Some(dark) = self.viewers.get(&driver).and_then(|v| v.dark)
         {
-            self.theme.dark = dark;
+            self.theme.set_color_scheme(scheme(dark));
         }
+    }
+
+    /// The theme set whole (by a viewer that controls the session, or an app
+    /// granted the theme capability), its settings tidied, and told to all.
+    pub(crate) fn set_theme(&mut self, mut theme: Theme, out: &mut Vec<Effect>) {
+        tidy_settings(&mut theme.settings);
+        self.theme = theme;
+        // Following the device: the driving one's light or dark wins.
+        if let Some(driver) = self.driver() {
+            self.follow_device_quietly(driver);
+        }
+        self.records_changed(true, out);
     }
 
     pub(crate) fn to_greeted_apps(&self, out: &mut Vec<Effect>, msg: ap::HostMessage) {
@@ -531,14 +565,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             // A device that isn't driving keeps its clipboard to itself.
             vp::ViewerMessage::ClipboardOffer { .. } => {}
-            vp::ViewerMessage::SetTheme(theme) => {
-                self.theme = *theme;
-                // Following the device: the driving one's light or dark wins.
-                if let Some(driver) = self.driver() {
-                    self.follow_device_quietly(driver);
-                }
-                self.records_changed(true, out);
-            }
+            vp::ViewerMessage::SetTheme(theme) => self.set_theme(*theme, out),
             vp::ViewerMessage::SetAccessibilitySettings(settings) => {
                 self.settings = settings;
                 self.records_changed(false, out);

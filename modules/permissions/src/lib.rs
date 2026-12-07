@@ -378,6 +378,7 @@ pub fn name(c: Capability) -> &'static str {
         Capability::AssistiveTechnology => "assistive-technology",
         Capability::Microphone => "microphone",
         Capability::ClipboardHistory => "clipboard-history",
+        Capability::Theme => "theme",
     }
 }
 
@@ -387,7 +388,7 @@ pub fn by_name(name: &str) -> Option<Capability> {
 }
 
 /// Every capability there is.
-pub const ALL: [Capability; 9] = [
+pub const ALL: [Capability; 10] = [
     Capability::ScreenCapture,
     Capability::GlobalShortcut,
     Capability::Notify,
@@ -397,6 +398,7 @@ pub const ALL: [Capability; 9] = [
     Capability::AssistiveTechnology,
     Capability::Microphone,
     Capability::ClipboardHistory,
+    Capability::Theme,
 ];
 
 #[cfg(test)]

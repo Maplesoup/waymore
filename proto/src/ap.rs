@@ -88,6 +88,8 @@ pub enum AppMessage {
     CloseNotification {
         id: u32,
     },
+    /// Sets the session's theme, whole (draft 27; needs the theme capability).
+    SetTheme(Box<Theme>),
     /// A program status record for the window, or a clear (draft 24; OSC 7501's).
     SetWindowStatus {
         window: u32,
@@ -630,6 +632,7 @@ impl Message for AppMessage {
                 AppMessage::Notify { id: n.id, summary: n.summary, body: n.body, urgency: n.urgency }
             }
             Msg::CloseNotification(c) => AppMessage::CloseNotification { id: c.id },
+            Msg::SetTheme(t) => AppMessage::SetTheme(Box::new(records::theme(t.theme.unwrap_or_default())?)),
             Msg::SetWindowStatus(s) => {
                 let record = s.record.unwrap_or_default();
                 records::status_record(&record)?;
@@ -803,6 +806,7 @@ impl AppMessage {
                 Msg::Notify(w::Notify { id: *id, summary: summary.clone(), body: body.clone(), urgency: *urgency })
             }
             AppMessage::CloseNotification { id } => Msg::CloseNotification(w::CloseNotification { id: *id }),
+            AppMessage::SetTheme(t) => Msg::SetTheme(w::SetTheme { theme: Some((**t).clone()) }),
             AppMessage::SetWindowStatus { window, record } => {
                 Msg::SetWindowStatus(w::SetWindowStatus { window: *window, record: Some(record.clone()) })
             }
@@ -894,7 +898,7 @@ impl Message for HostMessage {
             Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
             Msg::A11yAction(a) => HostMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::A11yResync(r) => HostMessage::A11yResync { window: r.window },
-            Msg::Theme(t) => HostMessage::Theme(Box::new(t.theme.unwrap_or_default())),
+            Msg::Theme(t) => HostMessage::Theme(Box::new(records::theme(t.theme.unwrap_or_default())?)),
             Msg::AccessibilitySettings(s) => HostMessage::AccessibilitySettings(s.settings.unwrap_or_default()),
             Msg::KeyboardLayout(k) => HostMessage::KeyboardLayout(k.layout.unwrap_or_default()),
             Msg::PopupConfigured(p) => HostMessage::PopupConfigured { window: p.window, geometry: rect(p.geometry, "popup geometry")? },

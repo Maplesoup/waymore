@@ -508,7 +508,7 @@ mod v0 {
         app_with_window(&mut s);
         attach(&mut s, V1);
         attach(&mut s, V2);
-        let theme = Theme { dark: true, ..Default::default() };
+        let theme = Theme { color_scheme: pw_proto::common::ColorScheme::Dark as i32, ..Default::default() };
         let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetTheme(Box::new(theme.clone()))));
         assert!(to_app(&out).contains(&&ap::HostMessage::Theme(Box::new(theme.clone()))));
         assert!(to_viewer(&out, V2).contains(&&V::Theme(Box::new(theme))));
@@ -1483,14 +1483,18 @@ mod devices {
 
 mod records {
     use super::*;
-    use pw_proto::common::{AccessibilitySettings, Theme};
+    use pw_proto::common::{AccessibilitySettings, Capability, ColorScheme, Setting, SettingValue, Theme};
 
     const V1: ViewerId = ViewerId(1);
     const V2: ViewerId = ViewerId(2);
 
+    fn dark() -> i32 {
+        ColorScheme::Dark as i32
+    }
+
     fn theme_sent(out: &[Effect], viewer: ViewerId) -> Option<bool> {
         out.iter().find_map(|e| match e {
-            Effect::ToViewer(v, V::Theme(t)) if *v == viewer => Some(t.dark),
+            Effect::ToViewer(v, V::Theme(t)) if *v == viewer => Some(t.color_scheme() == ColorScheme::Dark),
             _ => None,
         })
     }
@@ -1499,7 +1503,7 @@ mod records {
     fn the_theme_and_settings_are_kept_and_come_back() {
         let mut s = session();
         attach(&mut s, V1);
-        let theme = Theme { dark: true, text_scale: 1.25, ..Default::default() };
+        let theme = Theme { color_scheme: dark(), text_scale: 1.25, ..Default::default() };
         let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetTheme(Box::new(theme.clone()))));
         assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(t, _) if **t == theme)), "kept: {out:?}");
         let settings = AccessibilitySettings { sticky_keys: true, ..Default::default() };
@@ -1517,13 +1521,13 @@ mod records {
         let mut s = session();
         attach(&mut s, V1);
         s.handle(Event::FromViewer(V1, ViewerMessage::DeviceAppearance { dark: true }));
-        assert!(!s.theme.dark, "not following yet");
+        assert_eq!(s.theme.color_scheme(), ColorScheme::NoPreference, "not following yet");
         let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetTheme(Box::new(Theme { follow_device: true, ..Default::default() }))));
         assert_eq!(theme_sent(&out, V1), Some(true), "following: the driving device is dark");
         attach(&mut s, V2);
         let out = s.handle(Event::FromViewer(V2, ViewerMessage::DeviceAppearance { dark: false }));
         assert_eq!(theme_sent(&out, V1), Some(false), "the new driver is light");
-        assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(t, _) if !t.dark)));
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(t, _) if t.color_scheme() == ColorScheme::Light)));
         let out = s.handle(Event::FromViewer(
             V1,
             ViewerMessage::Input(vp::Input { seq: 1, window: 1, event: InputEvent::PointerMotion { x: 0.0, y: 0.0 } }),
@@ -1532,6 +1536,56 @@ mod records {
         // A device that isn't driving doesn't change it.
         let out = s.handle(Event::FromViewer(V2, ViewerMessage::DeviceAppearance { dark: false }));
         assert_eq!(theme_sent(&out, V1), None);
+    }
+
+    fn setting(namespace: &str, key: &str, value: SettingValue) -> Setting {
+        Setting { namespace: namespace.into(), key: key.into(), value: Some(value) }
+    }
+
+    const SWITCHER: AppId = AppId(2);
+
+    /// A session with a window's app, the desktop's theme switcher (granted
+    /// the theme capability, or not) and V1 attached.
+    fn with_switcher(granted: bool) -> Session<Uncompressed> {
+        let grants = if granted { vec![("theme-switcher".to_string(), Capability::Theme)] } else { Vec::new() };
+        let mut s = session().with_permissions(Permissions::new(grants));
+        app_with_window(&mut s);
+        s.handle(Event::AppConnected(SWITCHER));
+        s.handle(Event::FromApp(SWITCHER, AppMessage::Hello { version: VERSION, app_id: "theme-switcher".into() }));
+        attach(&mut s, V1);
+        s
+    }
+
+    #[test]
+    fn an_app_granted_the_theme_sets_it_for_everyone() {
+        let mut s = with_switcher(true);
+        let icons = setting("org.gnome.desktop.interface", "icon-theme", SettingValue::Text("Yaru-blue".into()));
+        let theme = Theme { color_scheme: dark(), settings: vec![icons], ..Default::default() };
+        let out = s.handle(Event::FromApp(SWITCHER, AppMessage::SetTheme(Box::new(theme.clone()))));
+        let told = ap::HostMessage::Theme(Box::new(theme.clone()));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(APP, m) if *m == told)), "the other app is told: {out:?}");
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(SWITCHER, m) if *m == told)), "and the switcher");
+        assert!(to_viewer(&out, V1).contains(&&V::Theme(Box::new(theme.clone()))), "and the viewer");
+        assert!(out.iter().any(|e| matches!(e, Effect::StoreRecords(t, _) if **t == theme)), "kept");
+    }
+
+    #[test]
+    fn an_app_without_the_grant_changes_nothing() {
+        let mut s = with_switcher(false);
+        let out = s.handle(Event::FromApp(SWITCHER, AppMessage::SetTheme(Box::new(Theme { color_scheme: dark(), ..Default::default() }))));
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(s.theme, Theme::default());
+    }
+
+    #[test]
+    fn settings_are_one_per_key_the_last_given_and_never_the_typed_fields() {
+        let mut s = with_switcher(true);
+        let gaps = |n| setting("org.omarchy.theme", "gaps", SettingValue::Integer(n));
+        let radius = setting("org.omarchy.theme", "corner-radius", SettingValue::Number(8.0));
+        let appearance = setting("org.freedesktop.appearance", "color-scheme", SettingValue::Integer(1));
+        let theme = Theme { settings: vec![gaps(5), radius.clone(), appearance, gaps(10)], ..Default::default() };
+        s.handle(Event::FromApp(SWITCHER, AppMessage::SetTheme(Box::new(theme))));
+        assert_eq!(s.theme.settings, [radius, gaps(10)]);
     }
 }
 

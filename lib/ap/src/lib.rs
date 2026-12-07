@@ -533,6 +533,15 @@ impl Connection {
         self.send(&AppMessage::CloseNotification { id })
     }
 
+    /// Sets the session's theme, whole (draft 27), as the desktop's theme
+    /// switcher would: every app and viewer hears it as [`Event::Theme`]
+    /// (this one too), and the host keeps it. Needs [`Capability::Theme`]
+    /// (else ignored). A theme the protocol refuses (see
+    /// `pw_proto::records::theme`) closes the connection.
+    pub fn set_theme(&mut self, theme: Theme) -> Result<(), Error> {
+        self.send(&AppMessage::SetTheme(Box::new(theme)))
+    }
+
     /// Watch every window's accessibility tree (or stop), as an in-session
     /// screen reader would: [`Event::A11yTreeOf`] for each, whole, then each
     /// change. Needs [`Capability::AssistiveTechnology`].

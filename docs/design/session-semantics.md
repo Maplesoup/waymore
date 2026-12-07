@@ -211,6 +211,33 @@ Checked:
 - **Conformance case**, and the host-store records contract for the fake and the file adapter.
 - **The portal's values** (dark, light, none, wrapped by older portals); one read-only read of this desktop's preference by hand.
 
+## The theme set by the desktop (AP/VP draft 27, 2026-12-07)
+
+The plan's decision 12 now says we carry the theme and don't choose it (role A: we're the layer desktops build on, not a desktop). So:
+
+- **Who sets it.** A viewer that controls the session (as before), or an app granted the new `theme` capability: the desktop's theme switcher. It sends `SetTheme` with the whole record. Without the grant it's ignored. The prompt asks to "change your desktop's theme", and `hostctl grant APP theme` grants it.
+- **The hook.** Every app and viewer gets the whole record after its Welcome and on every change (`ThemeChanged` in AP, `Theme` in VP), as before. Each uses any subset or none, and its own settings win.
+- **What it holds.** Only what apps restyle themselves with, under freedesktop's appearance names where they exist:
+  - `color_scheme` replaces `dark`, as an enum with freedesktop's no preference, dark and light. The old `true` has the same encoding as dark, so records kept before draft 27 still read as dark.
+  - `high_contrast` is freedesktop's contrast, `reduce_motion` its reduced-motion, and `colors.accent` its accent-color.
+  - Text scale and fonts stay.
+- **The desktop's own settings.** Shape (corner radius, border width, density, gaps), icon and cursor themes and the background have left the record (fields 9 to 12 reserved). They're now `settings`: up to 128 entries, each a namespace, key and value (text, flag, integer or number), the shape of the settings portal's.
+  - The host carries and broadcasts them and never interprets them. A desktop defines its own (`org.omarchy.theme gaps`, say) or uses ones apps already read (`org.gnome.desktop.interface icon-theme`).
+  - On a set, the host keeps one entry per namespace and key (the last given, in the order given). It drops anything in `org.freedesktop.appearance`, since the typed fields are that namespace.
+- **Refused on decode:**
+  - an unknown colour scheme, a negative or non-finite text scale or font size, or a font name over 256 bytes;
+  - more than 16 terminal colours;
+  - more than 128 settings, or a namespace or key that isn't 1 to 256 bytes of ASCII letters, digits and "._-";
+  - a setting with no value, text over 1024 bytes, or a non-finite number.
+- **libap** has `set_theme`.
+
+Checked:
+- **Round trips and refusals** in `pw-proto`, including at each limit. An old record's bytes read as dark.
+- **Session tests:** a granted app's theme reaches the other app, itself and the viewer, and is kept. An ungranted one changes nothing. Duplicates and `org.freedesktop.appearance` are tidied away.
+- **A conformance case** for `SetTheme`, and the records contract kept with settings.
+
+Next: the Wayland bridge answers `org.freedesktop.portal.Settings` for its apps. It derives `org.freedesktop.appearance` from the typed fields and serves the desktop's settings as they are, so legacy apps follow the theme too.
+
 ## Desktop mode (2026-12-03)
 
 The plan's desktop mode: the whole session as one desktop, full screen, mirroring the session layout record. Layout authority passes to whichever desktop-mode viewer the user is driving.

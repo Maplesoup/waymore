@@ -23,9 +23,9 @@ use pw_frame::Uncompressed;
 use pw_proto::{
     Message, VERSION, ap,
     common::{
-        A11yAction, A11yNode, A11yUpdate, AccessibilitySettings, Capability, ConstraintKind, InputEvent, Key as KeyEvent, KeyLevels,
-        KeyboardLayout, Menu, MenuItem, Modifiers, PixelFormat, Positioner, Rect, ScrollArea, ScrollMode, Selection, TextCaret, TextEdit,
-        TextField, Theme, WindowRole,
+        A11yAction, A11yNode, A11yUpdate, AccessibilitySettings, Capability, ColorScheme, ConstraintKind, InputEvent, Key as KeyEvent,
+        KeyLevels, KeyboardLayout, Menu, MenuItem, Modifiers, PixelFormat, Positioner, Rect, ScrollArea, ScrollMode, Selection, TextCaret,
+        TextEdit, TextField, Theme, WindowRole,
     },
     vp,
 };
@@ -387,6 +387,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
         Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
         Case { name: "records: a theme that follows the device takes the driving viewer's light or dark", run: theme_follows_device },
+        Case { name: "records: an app granted the theme sets it, settings and all, for everyone", run: theme_set_by_an_app },
         Case {
             name: "system clients: windows marked, apps can't claim it; the permission prompt hears requests and decides",
             run: system_windows,
@@ -635,11 +636,16 @@ fn theme_follows_device(h: &mut Harness) -> Verdict {
     let follow = Theme { follow_device: true, ..Default::default() };
     let out = h.viewer_msg(v, vp::ViewerMessage::SetTheme(Box::new(follow)));
     check!(
-        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Theme(t) if t.dark && t.follow_device)),
+        to_app(&out, app)
+            .iter()
+            .any(|m| matches!(m, ap::HostMessage::Theme(t) if t.color_scheme() == ColorScheme::Dark && t.follow_device)),
         "the app's theme follows the dark device: {out:?}"
     );
     let out = h.viewer_msg(v, vp::ViewerMessage::DeviceAppearance { dark: false });
-    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Theme(t) if !t.dark)), "and its change to light: {out:?}");
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Theme(t) if t.color_scheme() == ColorScheme::Light)),
+        "and its change to light: {out:?}"
+    );
     Ok(())
 }
 
@@ -942,7 +948,7 @@ fn records(h: &mut Harness) -> Verdict {
         KeyboardLayout { keys: vec![KeyLevels { code: "KeyQ".into(), levels: vec!["a".into(), "A".into()], dead: vec![false, false] }] };
     let out = h.viewer_msg(v, vp::ViewerMessage::KeyboardLayout(layout.clone()));
     check!(to_app(&out, app) == [&ap::HostMessage::KeyboardLayout(layout)], "the driving viewer's layout to apps: {out:?}");
-    let theme = Theme { dark: true, ..Default::default() };
+    let theme = Theme { color_scheme: ColorScheme::Dark as i32, ..Default::default() };
     let out = h.viewer_msg(v, vp::ViewerMessage::SetTheme(Box::new(theme.clone())));
     check!(to_app(&out, app).contains(&&ap::HostMessage::Theme(Box::new(theme.clone()))), "theme to apps");
     check!(to_viewer(&out, v).contains(&&vp::HostMessage::Theme(Box::new(theme))), "and viewers");
@@ -1287,6 +1293,34 @@ fn notifications(h: &mut Harness) -> Verdict {
         to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::NotificationWithdrawn { .. })),
         "withdrawn from the viewer: {out:?}"
     );
+    Ok(())
+}
+
+fn theme_set_by_an_app(h: &mut Harness) -> Verdict {
+    use pw_proto::common::{Setting, SettingValue};
+    let (switcher, other) = (h.app(1)?, h.app(2)?);
+    let v = h.viewer(1)?;
+    let icons = Setting {
+        namespace: "org.gnome.desktop.interface".into(),
+        key: "icon-theme".into(),
+        value: Some(SettingValue::Text("Yaru".into())),
+    };
+    let theme = Theme { color_scheme: ColorScheme::Light as i32, settings: vec![icons], ..Default::default() };
+    let out = h.app_msg(switcher, ap::AppMessage::SetTheme(Box::new(theme.clone())));
+    check!(to_app(&out, other).is_empty() && to_viewer(&out, v).is_empty(), "ignored without the grant: {out:?}");
+    let grant = vp::ControlRequest {
+        id: 1,
+        command: Some(vp::control_request::Command::SetPermission(vp::SetPermission {
+            scope: None,
+            app_id: "org.example.App1".into(),
+            capability: Capability::Theme as i32,
+            granted: true,
+        })),
+    };
+    h.viewer_msg(v, vp::ViewerMessage::Control(grant));
+    let out = h.app_msg(switcher, ap::AppMessage::SetTheme(Box::new(theme.clone())));
+    check!(to_app(&out, other).contains(&&ap::HostMessage::Theme(Box::new(theme.clone()))), "the other app is told: {out:?}");
+    check!(to_viewer(&out, v).contains(&&vp::HostMessage::Theme(Box::new(theme))), "and the viewer: {out:?}");
     Ok(())
 }
 

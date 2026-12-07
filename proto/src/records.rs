@@ -123,6 +123,56 @@ pub fn name(s: String, what: &'static str) -> Result<String, DecodeError> {
     if s.len() > MAX_NAME { Err(DecodeError::Invalid(what)) } else { Ok(s) }
 }
 
+/// The most settings a theme carries (draft 27), and a text value's length.
+pub const MAX_SETTINGS: usize = 128;
+pub const MAX_SETTING_TEXT: usize = 1_024;
+/// The terminal colours a theme has at most.
+pub const MAX_TERMINAL_COLOURS: usize = 16;
+
+/// A setting's namespace or key: ASCII letters, digits and "._-", 1 to
+/// [`MAX_NAME`] bytes.
+fn setting_name(s: &str) -> bool {
+    (1..=MAX_NAME).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A theme as the schema allows it: a known colour scheme; finite,
+/// non-negative text scale and font sizes; fonts' names within [`MAX_NAME`];
+/// at most [`MAX_TERMINAL_COLOURS`]; at most [`MAX_SETTINGS`] settings,
+/// each with a good namespace and key and a value (text within
+/// [`MAX_SETTING_TEXT`], numbers finite).
+pub fn theme(t: crate::common::Theme) -> Result<crate::common::Theme, DecodeError> {
+    use crate::common::{ColorScheme, SettingValue};
+    ColorScheme::try_from(t.color_scheme).map_err(|_| DecodeError::Invalid("colour scheme"))?;
+    if finite(t.text_scale)? < 0.0 {
+        return Err(DecodeError::Invalid("text scale"));
+    }
+    for f in [&t.interface_font, &t.document_font, &t.monospace_font].into_iter().flatten() {
+        if f.family.len() > MAX_NAME || finite(f.size)? < 0.0 {
+            return Err(DecodeError::Invalid("a theme's font"));
+        }
+    }
+    if t.colors.as_ref().is_some_and(|c| c.terminal.len() > MAX_TERMINAL_COLOURS) {
+        return Err(DecodeError::Invalid("terminal colours"));
+    }
+    if t.settings.len() > MAX_SETTINGS {
+        return Err(DecodeError::Invalid("too many settings"));
+    }
+    for s in &t.settings {
+        if !setting_name(&s.namespace) || !setting_name(&s.key) {
+            return Err(DecodeError::Invalid("a setting's namespace or key"));
+        }
+        match &s.value {
+            None => return Err(DecodeError::Missing("a setting's value")),
+            Some(SettingValue::Text(v)) if v.len() > MAX_SETTING_TEXT => return Err(DecodeError::Invalid("a setting's text")),
+            Some(SettingValue::Number(v)) => {
+                finite(*v)?;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(t)
+}
+
 /// A title no longer than [`MAX_TITLE`].
 pub fn title(s: String) -> Result<String, DecodeError> {
     if s.len() > MAX_TITLE { Err(DecodeError::Invalid("window title")) } else { Ok(s) }

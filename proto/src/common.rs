@@ -6,9 +6,11 @@ use crate::{DecodeError, required, wire::common::v0 as w};
 // on decode where it matters; docs/design/schema-format.md).
 pub use w::{
     AccessibilitySettings, ColorFilter, Font, KeyLevels, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, PreeditSegment,
-    PreeditStyle, Rect, ScrollArea, ScrollMode, TextCaret, TextField, TextPurpose, Theme, ThemeColors, ThemeShape, WindowRole,
+    PreeditStyle, Rect, ScrollArea, ScrollMode, TextCaret, TextField, TextPurpose, Theme, ThemeColors, WindowRole,
 };
+// The theme's colour scheme and a desktop's own settings (draft 27).
 pub use w::{Capability, ConstraintKind, Selection};
+pub use w::{ColorScheme, Setting, setting::Value as SettingValue};
 // What a capability grant covers (draft 25).
 pub use w::GrantScope;
 // Program status records (draft 24): OSC 7501's.
