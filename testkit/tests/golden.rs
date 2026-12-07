@@ -10,10 +10,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     time::{Duration, Instant},
 };
 
+use pw_testkit::process::Running;
 use pw_viewer_sdk::{Effect, Viewer};
 
 const SETTLE: Duration = Duration::from_millis(1500);
@@ -50,15 +51,6 @@ fn apps() -> Vec<App> {
     vec![("foot", foot, vec![]), ("zenity", zenity, vec![("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory")])]
 }
 
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Runs the host and the bridge with `command`; the first window's picture
 /// once it has stopped changing: (width, height, BGRX).
 fn capture(bridge: &Path, command: &[String], env: &[(&str, &str)], dir: &Path) -> Option<(u32, u32, Vec<u8>)> {
@@ -80,7 +72,8 @@ fn capture(bridge: &Path, command: &[String], env: &[(&str, &str)], dir: &Path) 
     let mut cmd = Command::new(bridge);
     bus.apply(&mut cmd);
     cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--"]).args(command).envs(env.iter().copied());
-    let _bridge = Running(cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?);
+    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let _bridge = Running::spawn(cmd).ok()?;
     runtime.block_on(async {
         let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.ok()?;
         let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());

@@ -3,6 +3,8 @@
 //! - [`fakes`]: an in-memory fake for every session port.
 //! - [`FakeApp`] and [`FakeViewer`]: scripted ends of AP and VP.
 //! - [`latency`]: input-to-picture latency, as the probe (`pw-probe`) measures it.
+//! - [`process`]: the processes end-to-end tests run, each stopped with
+//!   all it started, never seeing the desktop's displays.
 //! - [`sim`]: the session core, one fake app and fake viewers wired together
 //!   by links that a seeded random schedule drives, with input that can
 //!   arrive out of order and twice. Same seed, same run.
@@ -16,6 +18,7 @@ pub mod conformance;
 pub mod fakes;
 pub mod fuzz;
 pub mod latency;
+pub mod process;
 pub mod sim;
 pub mod timed;
 

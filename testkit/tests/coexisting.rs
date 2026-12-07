@@ -36,7 +36,7 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,7 @@ use pw_proto::{
     common::{InputEvent, Rect, Selection, WindowRole},
     vp::{ViewerMessage, WindowId},
 };
+use pw_testkit::process::Running;
 use pw_viewer_sdk::{Effect, Viewer as Core};
 
 type Viewer = Core<pw_codec_zstd::Zstd>;
@@ -78,27 +79,6 @@ fn private_dir(name: &str) -> PathBuf {
     dir
 }
 
-struct Running(Child);
-
-impl Drop for Running {
-    /// Asks it to stop (the bridge then removes Xwayland's lock and sockets),
-    /// and kills it if it hasn't within a second.
-    fn drop(&mut self) {
-        if let Some(pid) = rustix::process::Pid::from_raw(self.0.id() as i32) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        }
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(1) {
-            if matches!(self.0.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Runs `cmd`, its output to `log`.
 /// Each test's own session and accessibility bus, by its directory: what a
 /// test runs never reaches the desktop's (`pw_testkit::bus`). Ended by
@@ -125,7 +105,8 @@ fn isolate(cmd: &mut Command, dir: &Path) {
 fn spawn(mut cmd: Command, log: &Path) -> Running {
     isolate(&mut cmd, log.parent().expect("logs are in the test's directory"));
     let log = std::fs::File::create(log).unwrap();
-    Running(cmd.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap())
+    cmd.stdout(log.try_clone().unwrap()).stderr(log);
+    Running::spawn(cmd).unwrap()
 }
 
 /// A host, wired as in host/src/main.rs: its app socket and certificate in
@@ -264,6 +245,22 @@ fn popup_shown(viewer: &Viewer, seen: &Seen) -> Option<WindowId> {
     seen.popup.map(|p| p.0).filter(|&id| seen.repositioned && viewer.window(id).is_some_and(|w| w.picture.is_some()))
 }
 
+/// The width the session's popup first asked for, from its bridge's log.
+fn first_popup_width(log: &Path) -> Option<f64> {
+    let log = std::fs::read_to_string(log).ok()?;
+    // Without the log's colours (escape sequences up to their `m`).
+    let mut plain = String::with_capacity(log.len());
+    let mut chars = log.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => while chars.next().is_some_and(|c| c != 'm') {},
+            c => plain.push(c),
+        }
+    }
+    let line = plain.lines().find(|l| l.contains("window opened") && l.contains("role=Popup"))?;
+    line.split_once(" width=")?.1.split_whitespace().next()?.parse().ok()
+}
+
 /// The popup and dialog belong to the window, the popup with its grab.
 fn check_family(seen: &Seen) -> Result<(), String> {
     let toplevel = seen.toplevel.ok_or("no window")?;
@@ -274,9 +271,6 @@ fn check_family(seen: &Seen) -> Result<(), String> {
     let (_, parent) = seen.dialog.ok_or("no dialog")?;
     if parent != toplevel {
         return Err(format!("the dialog's parent is {parent}, not the window {toplevel}"));
-    }
-    if !seen.repositioned {
-        return Err("the popup's new rules didn't arrive".into());
     }
     if !seen.popup_closed {
         return Err("dismissing the popup didn't close it".into());
@@ -451,7 +445,13 @@ fn popups_and_dialogs_are_windows_of_their_parent() {
             }
             seen.popup_closed && seen.dialog.is_some()
         }))
-        .and_then(|seen| check_family(&seen));
+        .and_then(|seen| {
+            check_family(&seen)?;
+            if !seen.repositioned {
+                return Err("the popup's new rules didn't arrive".into());
+            }
+            Ok(())
+        });
     // The placement reached the app as xdg_popup.configure.
     let log = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default();
     let outcome = outcome.and_then(|()| if log.contains("popup placed") { Ok(()) } else { Err("no placement reached the bridge".into()) });
@@ -469,18 +469,29 @@ fn the_viewer_shows_them_as_the_desktops_own_popups_and_dialogs() {
     let dir = private_dir("pwd");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "popups");
-    let mut dismissed = false;
+    let (mut dismissed, mut newer) = (false, false);
     let outcome = runtime
         .block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, seen, out| {
-            // The desktop dismisses the shown popup (as a click outside would).
-            if let Some(id) = popup_shown(viewer, seen).filter(|_| !dismissed) {
-                out.push(viewer.close(id));
-                dismissed = true;
+            // The desktop's popup has the app's newer rules: it was moved to
+            // them, or, if the app gave them before the viewer made the
+            // desktop's popup, it was made with them (wider than the first).
+            let shown = seen.popup.and_then(|p| viewer.window(p.0).filter(|w| w.picture.is_some()).map(|w| (p.0, w)));
+            if let Some((id, w)) = shown.filter(|_| !dismissed) {
+                let first = first_popup_width(&dir.join("bridge-app.log"));
+                newer = seen.repositioned || w.positioner.zip(first).is_some_and(|(p, first)| p.width > first);
+                if newer {
+                    // The desktop dismisses it (as a click outside would).
+                    out.push(viewer.close(id));
+                    dismissed = true;
+                }
             }
             seen.popup_closed && seen.dialog.is_some()
         }))
         .and_then(|seen| {
             check_family(&seen)?;
+            if !newer {
+                return Err("the desktop's popup never had the app's new rules".into());
+            }
             match seen.app_id.as_str() {
                 "org.waymore.PopupTest" => Ok(()),
                 other => Err(format!("the viewer's window has app id {other:?}, not the app's")),
@@ -592,23 +603,27 @@ fn a_whole_x11_screen_is_one_window_through_rootful_xwayland() {
     if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
         return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
     }
-    let Some(display) =
-        (50..200).find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
-    else {
-        return println!("coexisting: no free X display: skipped");
-    };
     let dir = private_dir("pwx");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
+    // Xwayland picks a free display itself and says which (-displayfd):
+    // one picked here could be taken before it starts, by another test's
+    // bridge.
+    let said = dir.join("display");
     let mut cmd = Command::new(&bridge);
-    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--wayland-socket", "x-0", "--"]);
-    cmd.args(["Xwayland", &format!(":{display}"), "-geometry", "640x480", "-noreset"]);
+    cmd.arg("--socket").arg(dir.join("app.sock")).args(["--x11", "off", "--wayland-socket", "x-0", "--"]);
+    cmd.args(["sh", "-c", "exec Xwayland -displayfd 3 -geometry 640x480 -noreset 3>\"$0\""]).arg(&said);
     cmd.env("XDG_RUNTIME_DIR", &dir).env("RUST_LOG", "debug");
     let _bridge = spawn(cmd, &dir.join("bridge-app.log"));
-    let socket = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
     let started = Instant::now();
-    while !socket.exists() && started.elapsed() < GIVE_UP {
+    let mut display = String::new();
+    while !display.ends_with('\n') && started.elapsed() < GIVE_UP {
         std::thread::sleep(Duration::from_millis(20));
+        display = std::fs::read_to_string(&said).unwrap_or_default();
+    }
+    let display = display.trim().to_string();
+    if display.is_empty() {
+        return finish(Err("Xwayland never said which display it took".into()), &dir, &["bridge-app.log"]);
     }
     // An X11 app on that screen (GTK's X11 backend; no window manager, so at the top left).
     let mut app = Command::new("python3");
@@ -696,7 +711,7 @@ fn killing_a_bridge_takes_only_its_windows() {
     cmd.arg("--socket").arg(dir.join("app.sock")).args(["--x11", "off", "--wayland-socket", "k-0", "--"]);
     cmd.arg("python3").arg(root().join("testkit/apps/gpu.py"));
     cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
-    let mut bridge = Some(spawn(cmd, &dir.join("bridge-app.log")));
+    let mut bridge = spawn(cmd, &dir.join("bridge-app.log"));
     // Both windows; then the bridge dies without a word (SIGKILL): its window goes, the native one stays.
     let (mut both, mut killed, mut after) = (false, false, false);
     let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, _, _| {
@@ -704,11 +719,8 @@ fn killing_a_bridge_takes_only_its_windows() {
         let (gtk, native) = (ids.contains(&"org.waymore.GpuTest"), ids.contains(&"org.waymore.Native"));
         if !both && gtk && native {
             both = true;
-            if let Some(mut b) = bridge.take() {
-                let _ = b.0.kill();
-                let _ = b.0.wait();
-                killed = true;
-            }
+            bridge.kill_head();
+            killed = true;
         }
         after = killed && native && !gtk;
         after
@@ -828,9 +840,20 @@ fn tone_wav(path: &Path, hz: f32, secs: u32) {
     std::fs::write(path, wav).unwrap();
 }
 
-/// The tone's frequency in decoded packets (stereo 10 ms frames), from the
-/// left channel's upward zero crossings, skipping the first few packets
-/// (Opus ramps in), and its loudness (RMS).
+/// The pitch of a tone in `samples` (mono, 48 kHz), from the median period
+/// between upward zero crossings: a glitch (the bridge's PipeWire missing a
+/// cycle on a loaded machine, heard as a click) adds crossings, enough to
+/// move a count of them by several percent, but not the median.
+fn pitch(samples: &[f32]) -> f32 {
+    let ups: Vec<usize> = samples.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
+    let mut periods: Vec<usize> = ups.windows(2).map(|w| w[1] - w[0]).collect();
+    periods.sort_unstable();
+    periods.get(periods.len() / 2).map_or(0.0, |&p| 48_000.0 / p as f32)
+}
+
+/// The tone's pitch in decoded packets (stereo 10 ms frames), from the left
+/// channel, skipping the first few packets (Opus ramps in), and its loudness
+/// (RMS).
 fn pitch_and_level(packets: &mut [pw_proto::vp::AudioPacket]) -> (f32, f32) {
     use pw_audio::{AudioCodec, AudioDecoder, FRAME_SAMPLES};
     packets.sort_by_key(|p| p.seq);
@@ -844,9 +867,7 @@ fn pitch_and_level(packets: &mut [pw_proto::vp::AudioPacket]) -> (f32, f32) {
             energy += out.iter().map(|s| s * s).sum::<f32>();
         }
     }
-    let crossings = left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
-    let secs = left.len() as f32 / 48_000.0;
-    (crossings as f32 / secs, (energy / (2 * left.len()).max(1) as f32).sqrt())
+    (pitch(&left), (energy / (2 * left.len()).max(1) as f32).sqrt())
 }
 
 #[test]
@@ -957,14 +978,10 @@ fn grabbed(log: &Path) -> bool {
 fn raw_pitch_and_level(path: &Path) -> (f32, f32, usize) {
     let bytes = std::fs::read(path).unwrap_or_default();
     let samples: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect();
-    let ups: Vec<usize> = samples.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
-    let mut periods: Vec<usize> = ups.windows(2).map(|w| w[1] - w[0]).collect();
-    periods.sort_unstable();
-    let pitch = periods.get(periods.len() / 2).map_or(0.0, |&p| 48_000.0 / p as f32);
     let blocks: Vec<f32> =
         samples.as_chunks::<480>().0.iter().map(|b| (b.iter().map(|s| s * s).sum::<f32>() / 480.0).sqrt()).filter(|&r| r > 0.01).collect();
     let level = if blocks.is_empty() { 0.0 } else { blocks.iter().sum::<f32>() / blocks.len() as f32 };
-    (pitch, level, samples.len())
+    (pitch(&samples), level, samples.len())
 }
 
 #[test]
@@ -999,7 +1016,8 @@ fn legacy_apps_record_the_driving_viewers_microphone() {
     parecord.env("PULSE_SERVER", format!("unix:{}", pulse.display())).env("XDG_RUNTIME_DIR", &dir);
     isolate(&mut parecord, &dir);
     let recorded = std::fs::File::create(dir.join("pulse.raw")).unwrap();
-    let parecord = Running(parecord.stdout(recorded).stderr(std::fs::File::create(dir.join("parecord.log")).unwrap()).spawn().unwrap());
+    parecord.stdout(recorded).stderr(std::fs::File::create(dir.join("parecord.log")).unwrap());
+    let parecord = Running::spawn(parecord).unwrap();
     // The viewer drives; once asked for both recorders, it sends 3 s of 440 Hz.
     let outcome = runtime.block_on(async {
         let mut host = pw_quic::client::connect(addr, &std::fs::read(dir.join("mic.der")).unwrap(), pw_fec_rs::ReedSolomon::default)

@@ -22,9 +22,11 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+use pw_testkit::process::Running;
 
 const GIVE_UP: Duration = Duration::from_secs(20);
 
@@ -42,26 +44,6 @@ fn gtk4_python() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
-}
-
-/// A process stopped when dropped (TERM, then KILL after a second).
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(pid) = rustix::process::Pid::from_raw(self.0.id() as i32) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        }
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(1) {
-            if matches!(self.0.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// What a [`Setup`] adds: the bridge's PipeWire (`--audio on`), the host's prompt.
@@ -145,7 +127,8 @@ impl Setup {
         cmd.arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
         cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
         let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
-        let bridge = Running(cmd.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+        cmd.stdout(log.try_clone().unwrap()).stderr(log);
+        let bridge = Running::spawn(cmd).unwrap();
         Some(Setup { dir, addr, hostctl, bridge: Some(bridge), _runtime: runtime, _bus: bus })
     }
 
