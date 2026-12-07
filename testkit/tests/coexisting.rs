@@ -1394,6 +1394,20 @@ impl FakeFileManager {
 /// shows it on the stand-in desktop, and a click comes back to the app as
 /// ActionInvoked. Its call to a desktop service the bridge forwards reaches
 /// the desktop's bus.
+/// A stand-in desktop portal (only so the desktop has one: the bridge then
+/// holds the portal's name on its bus and answers the portals it serves).
+struct FakePortal;
+
+#[zbus::interface(name = "org.freedesktop.portal.Settings")]
+impl FakePortal {
+    fn read_all(
+        &self,
+        _namespaces: Vec<String>,
+    ) -> std::collections::HashMap<String, std::collections::HashMap<String, zbus::zvariant::OwnedValue>> {
+        Default::default()
+    }
+}
+
 #[test]
 fn a_bridged_apps_notification_reaches_the_device_and_a_click_comes_back() {
     use pw_proto::common::Capability;
@@ -1414,8 +1428,10 @@ fn a_bridged_apps_notification_reaches_the_device_and_a_click_comes_back() {
             zbus::connection::Builder::address(bus.as_str())?
                 .name("org.freedesktop.Notifications")?
                 .name("org.freedesktop.FileManager1")?
+                .name("org.freedesktop.portal.Desktop")?
                 .serve_at("/org/freedesktop/Notifications", fake.clone())?
                 .serve_at("/org/freedesktop/FileManager1", files.clone())?
+                .serve_at("/org/freedesktop/portal/desktop", FakePortal)?
                 .build()
                 .await
         })
@@ -1453,6 +1469,28 @@ fn a_bridged_apps_notification_reaches_the_device_and_a_click_comes_back() {
             })
             .map_err(|e| e.to_string())?;
         wait("the click didn't reach the app", &|| logged("action: 1 default"))?;
+        // Once: the desktop's own signal isn't passed on as well (the
+        // stand-in owns several forwarded names; each would pass it on).
+        std::thread::sleep(Duration::from_millis(200));
+        let clicks = std::fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.trim() == "action: 1 default").count();
+        if clicks != 1 {
+            return Err(format!("the app heard the click {clicks} times"));
+        }
+        // Then GLib's GNotification, through the notification portal (the
+        // bridge answers it while the desktop has a portal).
+        let portal = || fake.shown.lock().unwrap().iter().find(|n| n.2 == "Upload done").cloned();
+        wait("the portal notification didn't reach the device", &|| portal().is_some())?;
+        let (id, app, _, body) = portal().expect("waited for");
+        if (app.as_str(), body.as_str()) != ("org.waymore.NotifierTest", "3 files") {
+            return Err(format!("the portal notification shown as {app:?}: {body:?}"));
+        }
+        runtime
+            .block_on(async {
+                let iface = service.object_server().interface::<_, FakeNotifications>("/org/freedesktop/Notifications").await?;
+                FakeNotifications::action_invoked(iface.signal_emitter(), id, "default").await
+            })
+            .map_err(|e| e.to_string())?;
+        wait("the click didn't reach the app as its default action", &|| logged("portal action: report"))?;
         Ok(())
     })();
     drop(service);

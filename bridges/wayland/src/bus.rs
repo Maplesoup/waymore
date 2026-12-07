@@ -26,6 +26,11 @@
 //!   host's prompt, and the window's pictures are a video source in the
 //!   bridge's PipeWire (`cast.rs`), named in `Start`'s response;
 //!   `OpenPipeWireRemote` hands the app a connection to that PipeWire.
+//! - **The notification portal**, for sandboxed apps (and GLib's
+//!   `GNotification` when it uses portals): `AddNotification` goes to the
+//!   session as `org.freedesktop.Notifications`' notifications do, numbered
+//!   with them, and a click comes back as the portal's `ActionInvoked` with
+//!   the notification's default action.
 //!
 //! The bus activates nothing (no service directories): an activated
 //! service would be the desktop's, started again here, and an accessibility
@@ -66,6 +71,37 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 /// Portal requests whose answer is awaited at once; past it the oldest goes.
 const PORTAL_REQUESTS: usize = 256;
 const REQUESTS: &str = "/org/freedesktop/portal/desktop/request/";
+
+/// Interfaces the bridge serves itself: the desktop's signals on them aren't passed on.
+const SERVED: [&str; 4] = [
+    "org.freedesktop.Notifications",
+    "org.freedesktop.portal.GlobalShortcuts",
+    "org.freedesktop.portal.ScreenCast",
+    "org.freedesktop.portal.Notification",
+];
+/// Signals remembered as passed on (to pass each on once).
+const PASSED: usize = 64;
+
+/// The desktop's signals passed on lately: each its sender and serial.
+#[derive(Default)]
+struct Passed {
+    /// Bound: PASSED (the oldest goes).
+    recent: std::collections::VecDeque<(String, u32)>,
+}
+
+impl Passed {
+    /// Whether this signal is new (it's remembered from now on).
+    fn first(&mut self, sender: String, serial: u32) -> bool {
+        if self.recent.iter().any(|(s, n)| *n == serial && *s == sender) {
+            return false;
+        }
+        if self.recent.len() >= PASSED {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((sender, serial));
+        true
+    }
+}
 
 /// What the bus asks of the bridge.
 pub(crate) enum FromBus {
@@ -119,8 +155,12 @@ pub(crate) enum ToBus {
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
-const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+const SHORTCUTS: &str = SERVED[1];
+const SCREENCAST: &str = SERVED[2];
+const NOTIFICATION: &str = SERVED[3];
+/// Portal notifications remembered for their clicks; past it the oldest is
+/// forgotten (a click on it does nothing).
+const MAX_NOTICES: usize = 256;
 /// What the screen-cast portal offers: windows and screens (in a session
 /// either is the window the user picks), the cursor left out (pictures are
 /// the window's own).
@@ -134,12 +174,26 @@ const SESSIONS: &str = "/org/freedesktop/portal/desktop/session/";
 /// Portal sessions at once; past it, a new one is refused.
 const MAX_SESSIONS: usize = 256;
 
-/// The global-shortcuts portal's sessions: each its caller's unique name.
+/// The portals' sessions (each its caller's unique name) and notifications.
 #[derive(Default)]
 struct Sessions {
     /// Bound: MAX_SESSIONS (another is refused).
     by_path: HashMap<String, Session>,
     next: u64,
+    /// Bound: MAX_NOTICES (past it the oldest goes). The notification
+    /// portal's notifications, by their number at the host.
+    notices: HashMap<u32, Notice>,
+    /// Notifications' numbers, the portal's and `org.freedesktop.Notifications`' alike.
+    numbers: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// A notification portal's notification: its caller, the caller's id for
+/// it, and its default action (with its parameter) for a click.
+struct Notice {
+    caller: String,
+    id: String,
+    action: String,
+    target: Option<OwnedValue>,
 }
 
 struct Session {
@@ -268,7 +322,9 @@ async fn run(
     mut from_bridge: mpsc::UnboundedReceiver<ToBus>,
 ) -> zbus::Result<()> {
     let out_for_portal = out.clone();
-    let notifications = Notifications { out, next: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)) };
+    let sessions = Shared::default();
+    let next = sessions.lock().unwrap().numbers.clone();
+    let notifications = Notifications { out, next };
     let served = zbus::connection::Builder::address(address)?
         .name("org.freedesktop.Notifications")?
         .serve_at("/org/freedesktop/Notifications", notifications)?
@@ -276,7 +332,6 @@ async fn run(
         .await?;
     // The desktop's bus: what the bridge itself was started with.
     let forwarding = zbus::connection::Builder::address(address)?.build().await?;
-    let sessions = Shared::default();
     match zbus::Connection::session().await {
         Ok(desktop) => {
             tokio::spawn(forward_all(forwarding.clone(), desktop, forward, sessions.clone(), pipewire, out_for_portal));
@@ -286,6 +341,14 @@ async fn run(
     while let Some(msg) = from_bridge.recv().await {
         match msg {
             ToBus::Closed { id, activated, reason } => {
+                // The portal's: a click is its default action.
+                let notice = sessions.lock().unwrap().notices.remove(&id);
+                if let Some(n) = notice {
+                    if activated {
+                        tokio::spawn(clicked(forwarding.clone(), n));
+                    }
+                    continue;
+                }
                 let iface = served.object_server().interface::<_, Notifications>("/org/freedesktop/Notifications").await?;
                 if activated {
                     Notifications::action_invoked(iface.signal_emitter(), id, "default").await?;
@@ -334,6 +397,61 @@ async fn run(
         }
     }
     Ok(())
+}
+
+/// A portal notification clicked: as the desktop portal does, an app
+/// action (`app.NAME`, GApplication's) is activated on the app
+/// (`org.freedesktop.Application`, at the name the caller owns that is its
+/// app id), and the app is activated when there's no action; any other
+/// action is the portal's `ActionInvoked` signal, to the caller.
+async fn clicked(bus: Connection, n: Notice) {
+    let parameter: Vec<OwnedValue> = n.target.into_iter().collect();
+    let platform = HashMap::<&str, Value>::new();
+    let app_action = n.action.strip_prefix("app.").map(str::to_string);
+    let done = async {
+        if app_action.is_none() && !n.action.is_empty() {
+            let signal = Message::signal(PORTAL_PATH, NOTIFICATION, "ActionInvoked")?.destination(n.caller.as_str())?.build(&(
+                "",
+                n.id.as_str(),
+                n.action.as_str(),
+                &parameter,
+            ))?;
+            return bus.send(&signal).await;
+        }
+        let Some(app_id) = app_id_of(&bus, &n.caller).await else {
+            debug!(caller = %n.caller, "bus: a clicked notification's app owns no app id on the bus");
+            return Ok(());
+        };
+        let path = format!("/{}", app_id.replace('.', "/").replace('-', "_"));
+        let app = Some("org.freedesktop.Application");
+        match app_action {
+            Some(action) => {
+                bus.call_method(Some(n.caller.as_str()), path.as_str(), app, "ActivateAction", &(action, &parameter, &platform)).await
+            }
+            None => bus.call_method(Some(n.caller.as_str()), path.as_str(), app, "Activate", &(&platform,)).await,
+        }
+        .map(|_| ())
+    };
+    if let Err(e) = done.await {
+        debug!(error = %e, "bus: a clicked notification's action failed");
+    }
+}
+
+/// The app id a caller goes by on the bus: a name it owns that looks like
+/// one (reverse DNS, as GApplication and Flatpak own theirs).
+async fn app_id_of(bus: &Connection, caller: &str) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(bus).await.ok()?;
+    for name in dbus.list_names().await.ok()? {
+        let name = name.as_str();
+        if name.starts_with(':') || name.starts_with("org.freedesktop.") || name.matches('.').count() < 2 {
+            continue;
+        }
+        let Ok(bus_name) = zbus::names::BusName::try_from(name) else { continue };
+        if dbus.get_name_owner(bus_name).await.is_ok_and(|o| o.as_str() == caller) {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 /// A screen-cast session's `Start` answered: its caller and the request
@@ -435,10 +553,11 @@ async fn forward_all(
         Err(e) => warn!(error = %e, "bus: can't see the desktop's names"),
     }
     let requests = std::sync::Arc::new(std::sync::Mutex::new(PortalRequests::default()));
+    let passed = std::sync::Arc::new(std::sync::Mutex::new(Passed::default()));
     for name in names.clone() {
-        let (private, desktop, requests) = (private.clone(), desktop.clone(), requests.clone());
+        let (private, desktop, requests, passed) = (private.clone(), desktop.clone(), requests.clone(), passed.clone());
         tokio::spawn(async move {
-            if let Err(e) = signals(&private, &desktop, &name, &requests).await {
+            if let Err(e) = signals(&private, &desktop, &name, &requests, &passed).await {
                 debug!(%name, error = %e, "bus: no signals forwarded");
             }
         });
@@ -477,7 +596,7 @@ async fn forward_all(
 fn portal_ours(msg: &Message, sessions: &Shared, cast: bool) -> bool {
     let header = msg.header();
     let iface = header.interface().map(|i| i.as_str().to_string()).unwrap_or_default();
-    let ours = |i: &str| i == SHORTCUTS || (cast && i == SCREENCAST);
+    let ours = |i: &str| i == SHORTCUTS || i == NOTIFICATION || (cast && i == SCREENCAST);
     match iface.as_str() {
         i if ours(i) => true,
         "org.freedesktop.DBus.Properties" => {
@@ -703,6 +822,49 @@ async fn portal(
                 Err(e) => private.send(&error("org.freedesktop.portal.Error.Failed", &format!("no PipeWire: {e}"))?).await,
             }
         }
+        (NOTIFICATION, "AddNotification") => {
+            let (id, notification): (String, Vardict) = body.deserialize()?;
+            let text = |key: &str| notification.get(key).and_then(|v| <&str>::try_from(v).ok()).unwrap_or("").to_string();
+            let urgency = match text("priority").as_str() {
+                "low" => 0,
+                "urgent" => 2,
+                _ => 1,
+            };
+            let action = text("default-action");
+            let target = notification.get("default-action-target").and_then(|v| v.try_clone().ok());
+            // The caller's id again replaces its notification.
+            let number = {
+                let mut s = sessions.lock().unwrap();
+                let known = s.notices.iter().find(|(_, n)| n.caller == caller && n.id == id).map(|(&k, _)| k);
+                let number = known.unwrap_or_else(|| s.numbers.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+                if known.is_none()
+                    && s.notices.len() >= MAX_NOTICES
+                    && let Some(&oldest) = s.notices.keys().min()
+                {
+                    s.notices.remove(&oldest);
+                }
+                s.notices.insert(number, Notice { caller: caller.clone(), id, action, target });
+                number
+            };
+            if let Some(pid) = pid_of(private, header.sender().cloned()).await {
+                let _ = out.send(FromBus::Notify { pid, id: number, summary: text("title"), body: text("body"), urgency });
+            }
+            private.send(&reply(&|b| b.build(&()))?).await
+        }
+        (NOTIFICATION, "RemoveNotification") => {
+            let (id,): (String,) = body.deserialize()?;
+            let gone = {
+                let mut s = sessions.lock().unwrap();
+                let number = s.notices.iter().find(|(_, n)| n.caller == caller && n.id == id).map(|(&k, _)| k);
+                number.inspect(|k| {
+                    s.notices.remove(k);
+                })
+            };
+            if let (Some(number), Some(pid)) = (gone, pid_of(private, header.sender().cloned()).await) {
+                let _ = out.send(FromBus::Close { pid, id: number });
+            }
+            private.send(&reply(&|b| b.build(&()))?).await
+        }
         _ => private.send(&Message::error(&header, "org.freedesktop.DBus.Error.UnknownMethod")?.build(&(format!("no {member}"),))?).await,
     }
 }
@@ -836,12 +998,28 @@ async fn forward_call(
 
 /// The name's signals on the desktop's bus, sent on here as its owner's
 /// (portal responses at the paths their apps expect).
-async fn signals(private: &Connection, desktop: &Connection, name: &str, requests: &std::sync::Mutex<PortalRequests>) -> zbus::Result<()> {
+async fn signals(
+    private: &Connection,
+    desktop: &Connection,
+    name: &str,
+    requests: &std::sync::Mutex<PortalRequests>,
+    passed: &std::sync::Mutex<Passed>,
+) -> zbus::Result<()> {
     let rule = MatchRule::builder().msg_type(Type::Signal).sender(name)?.build();
     let mut stream = MessageStream::for_match_rule(rule, desktop, Some(64)).await?;
     while let Some(Ok(msg)) = stream.next().await {
         let header = msg.header();
         let (Some(path), Some(iface), Some(member)) = (header.path(), header.interface(), header.member()) else { continue };
+        // The bridge's own interfaces' signals are its own to send.
+        if SERVED.contains(&iface.as_str()) {
+            continue;
+        }
+        // A process owning several forwarded names: its signal comes once
+        // for each (each name's stream hears it); it's passed on once.
+        let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+        if !passed.lock().unwrap().first(sender, header.primary().serial_num().get()) {
+            continue;
+        }
         let mut path = path.to_string();
         let mut to = None;
         if member.as_str() == "Response"
@@ -877,6 +1055,18 @@ mod tests {
         }
         assert_eq!(r.take("d0"), None, "the oldest went");
         assert_eq!(r.take("d1"), Some(("a1".into(), ":1.1".into())));
+    }
+
+    #[test]
+    fn a_signal_heard_for_several_names_is_passed_on_once() {
+        let mut p = super::Passed::default();
+        assert!(p.first(":1.5".into(), 7));
+        assert!(!p.first(":1.5".into(), 7), "the same signal, heard again for another name");
+        assert!(p.first(":1.6".into(), 7), "another sender's");
+        for n in 0..super::PASSED as u32 {
+            p.first(":1.9".into(), 100 + n);
+        }
+        assert!(p.first(":1.5".into(), 7), "forgotten past the limit");
     }
 
     #[test]
