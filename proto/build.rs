@@ -14,6 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
     std::fs::write(out.join("descriptors.bin"), prost::Message::encode_to_vec(&descriptors))?;
     // `bytes` fields decode as slices of the received buffer: pixels aren't copied.
-    prost_build::Config::new().bytes(["."]).compile_fds(descriptors)?;
+    // A theme in a control request or reply is boxed: those messages stay small.
+    prost_build::Config::new()
+        .bytes(["."])
+        .boxed(".vp.v0.ControlRequest.command.set_theme")
+        .boxed(".vp.v0.ControlReply.result.theme")
+        .compile_fds(descriptors)?;
     Ok(())
 }

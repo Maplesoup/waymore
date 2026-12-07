@@ -53,8 +53,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// with a scope (the apps they reach, and for how long) and apps in control;
 /// draft 26 grants for the program that asked (as the host knows it); draft
 /// 27 the theme set by the desktop (apps behind the capability), a colour
-/// scheme by freedesktop's names, and the desktop's own settings carried in it.
-pub const VERSION: u32 = 27;
+/// scheme by freedesktop's names, and the desktop's own settings carried in it;
+/// draft 28 the theme on the control channel (read, and set whole).
+pub const VERSION: u32 = 28;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

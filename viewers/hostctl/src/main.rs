@@ -19,6 +19,12 @@
 //! the host's machine, the host's local proof; elsewhere pair it once with
 //! `--pair CODE`. `hostctl pair` makes a code for another device, `devices`
 //! lists the paired ones and `revoke` unpairs one, ending its connections.
+//!
+//! The theme (draft 28): `hostctl theme` prints it as `key=value` lines,
+//! and `hostctl theme set key=value...` changes what it names, as a
+//! desktop's theme switcher would (see `theme.rs`).
+
+mod theme;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -109,7 +115,7 @@ enum Command {
     Permissions,
     /// Grant an app (by app id) a capability: screen-capture, global-shortcut,
     /// notify, file-pick, input-injection, window-control,
-    /// assistive-technology, microphone or clipboard-history.
+    /// assistive-technology, microphone, clipboard-history or theme.
     ///
     /// --only limits it to some apps' windows (app ids, comma-separated);
     /// --for makes it last a while (90s, 30m, 1h) instead of until revoked.
@@ -123,6 +129,35 @@ enum Command {
     },
     /// Revoke a capability from an app, or refuse its request.
     Deny { app_id: String, capability: String },
+    /// The session's theme, as key=value lines; or change it (every app
+    /// and viewer is told).
+    Theme {
+        #[command(subcommand)]
+        action: Option<ThemeAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ThemeAction {
+    /// Set fields and settings (key=value), keeping the rest: color-scheme
+    /// (dark, light, default), high-contrast, reduce-motion, follow-device,
+    /// text-scale, the colour roles (accent=#7aa2f7, background, foreground,
+    /// surface, muted, border, selection, link, success, warning, error,
+    /// cursor), terminal (16 colours, comma-separated), interface-font,
+    /// document-font, monospace-font ('Inter 11'); a name with dots is a
+    /// desktop's own setting (org.omarchy.theme.gaps=10).
+    Set {
+        /// Start from an empty theme instead of the session's.
+        #[arg(long)]
+        replace: bool,
+        #[arg(required = true)]
+        edits: Vec<String>,
+    },
+    /// Clear fields, or remove settings, by name.
+    Unset {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
 }
 
 /// How long the host has to answer.
@@ -226,6 +261,8 @@ fn request(command: &Command) -> Request {
             granted: false,
             scope: None,
         }),
+        // Read first; an edit is set once read (main).
+        Command::Theme { .. } => Request::GetTheme(vp::GetTheme {}),
         Command::Type { .. } | Command::Key { .. } | Command::Click { .. } => unreachable!("scripts are several requests"),
     }
 }
@@ -251,24 +288,26 @@ async fn main() -> Result<()> {
         code: args.pair.clone().unwrap_or_default(),
     };
     host.outgoing.send(hello)?;
-    // Several requests (a script) in order: the first error, or the last's reply.
-    let script = requests(&args.command)?;
-    let last = script.len() as u64;
-    for (i, command) in script.into_iter().enumerate() {
-        host.outgoing.send(vp::ViewerMessage::Control(vp::ControlRequest { id: i as u64 + 1, command: Some(command) }))?;
-    }
-    let reply = tokio::time::timeout(ANSWER, async {
-        while let Some(msg) = host.incoming.recv().await {
-            match msg {
-                vp::HostMessage::ControlReply(r) if matches!(r.result, Some(Reply::Error(_))) || r.id == last => return Ok(r.result),
-                vp::HostMessage::Welcome { version } if version != VERSION => bail!("the host speaks draft {version}, hostctl {VERSION}"),
-                _ => {}
+    let mut reply = ask(&mut host, requests(&args.command)?, 0).await?;
+    // A theme edit: the session's theme (or none), changed, set whole.
+    if let (Command::Theme { action: Some(action) }, Some(Reply::Theme(current))) = (&args.command, &reply) {
+        let mut edited = (**current).clone();
+        match action {
+            ThemeAction::Set { replace, edits } => {
+                if *replace {
+                    edited = Default::default();
+                }
+                theme::apply(&mut edited, edits)?;
+            }
+            ThemeAction::Unset { names } => {
+                for name in names {
+                    theme::edit(&mut edited, name, None)?;
+                }
             }
         }
-        bail!("the host closed the connection (this device may not be paired: pair it with --pair CODE; or an older host)")
-    })
-    .await
-    .context("the host didn't answer")??;
+        pw_proto::records::check_theme(&edited).map_err(|e| anyhow::anyhow!("the theme would be refused: {e}"))?;
+        reply = ask(&mut host, vec![Request::SetTheme(Box::new(edited))], 1).await?;
+    }
     host.close();
     match reply {
         Some(Reply::Ok(_)) => {}
@@ -335,9 +374,35 @@ async fn main() -> Result<()> {
                 println!("{}  {role:<8} {}{this}", d.id, d.name);
             }
         }
+        Some(Reply::Theme(t)) => {
+            for line in theme::lines(&t) {
+                println!("{line}");
+            }
+        }
         None => bail!("an empty reply"),
     }
     Ok(())
+}
+
+/// Sends requests (a script) in order, numbered after `after`: the first
+/// error, or the last's reply.
+async fn ask(host: &mut pw_quic::client::HostConnection, script: Vec<Request>, after: u64) -> Result<Option<Reply>> {
+    let last = after + script.len() as u64;
+    for (i, command) in script.into_iter().enumerate() {
+        host.outgoing.send(vp::ViewerMessage::Control(vp::ControlRequest { id: after + i as u64 + 1, command: Some(command) }))?;
+    }
+    tokio::time::timeout(ANSWER, async {
+        while let Some(msg) = host.incoming.recv().await {
+            match msg {
+                vp::HostMessage::ControlReply(r) if matches!(r.result, Some(Reply::Error(_))) || r.id == last => return Ok(r.result),
+                vp::HostMessage::Welcome { version } if version != VERSION => bail!("the host speaks draft {version}, hostctl {VERSION}"),
+                _ => {}
+            }
+        }
+        bail!("the host closed the connection (this device may not be paired: pair it with --pair CODE; or an older host)")
+    })
+    .await
+    .context("the host didn't answer")?
 }
 
 /// The protocol's capability named as people type it (unknown: unspecified, which the host refuses).

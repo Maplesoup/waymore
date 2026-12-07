@@ -623,7 +623,11 @@ impl Message for AppMessage {
                 description: records::name(r.description, "shortcut description")?,
             },
             Msg::UnregisterShortcut(u) => AppMessage::UnregisterShortcut { id: u.id },
-            Msg::HostControl(c) => AppMessage::HostControl(c.request.ok_or(DecodeError::Missing("control request"))?),
+            Msg::HostControl(c) => {
+                let request = c.request.ok_or(DecodeError::Missing("control request"))?;
+                records::control(&request)?;
+                AppMessage::HostControl(request)
+            }
             Msg::A11yWatch(w) => AppMessage::A11yWatch { on: w.on },
             Msg::Notify(n) => {
                 if n.summary.len() > MAX_SUMMARY || n.body.len() > MAX_BODY || n.urgency > 2 {
@@ -943,7 +947,11 @@ impl Message for HostMessage {
                 HostMessage::CapturePick { request: p.request, app_id: records::name(p.app_id, "app id")?, windows }
             }
             Msg::CaptureStarted(c) => HostMessage::CaptureStarted { stream: c.stream, title: records::title(c.title)? },
-            Msg::HostControlReply(r) => HostMessage::HostControlReply(r.reply.ok_or(DecodeError::Missing("control reply"))?),
+            Msg::HostControlReply(r) => {
+                let reply = r.reply.ok_or(DecodeError::Missing("control reply"))?;
+                records::control_reply(&reply)?;
+                HostMessage::HostControlReply(reply)
+            }
             Msg::A11yTreeOf(t) => HostMessage::A11yTreeOf {
                 window: t.window,
                 app_id: records::name(t.app_id, "app id")?,

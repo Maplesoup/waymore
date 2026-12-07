@@ -1514,9 +1514,9 @@ impl Bridge {
                     self.app_failed(&client, "the host closed the connection");
                 }
             }
-            // The seat's selections are the bridge connection's; the rest
-            // isn't mapped to Wayland yet (xdg-activation, the session theme
-            // as settings portals).
+            // The seat's selections and the theme (the settings portal) are
+            // the bridge connection's; the rest isn't mapped to Wayland yet
+            // (xdg-activation).
             ApEvent::ClipboardRequest { .. }
             | ApEvent::ClipboardOffered { .. }
             | ApEvent::ClipboardContents { .. }
@@ -1586,6 +1586,12 @@ impl Bridge {
                 None => debug!(request, "a paste's contents for no paste"),
             },
             ApEvent::Disconnected => self.signal.stop(),
+            // Its apps' settings portal answers from it.
+            ApEvent::Theme(theme) => {
+                if let Some(bus) = &self.bus {
+                    bus.tell(bus::ToBus::Theme(theme));
+                }
+            }
             _ => {}
         }
     }

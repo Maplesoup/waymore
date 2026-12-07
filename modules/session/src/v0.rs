@@ -631,10 +631,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ) => Some(Capability::WindowControl),
             Some(Command::Input(_)) => Some(Capability::InputInjection),
             Some(Command::Screenshot(_) | Command::PickColor(_)) => Some(Capability::ScreenCapture),
+            Some(Command::SetTheme(_)) => Some(Capability::Theme),
             _ => None,
         };
-        // Whether it acts on another app's window (rather than listing them).
-        let acts = !matches!(request.command, Some(Command::ListWindows(_)) | None);
+        // Whether it acts on another app's window (rather than listing them
+        // or reading and setting the theme).
+        let acts = !matches!(request.command, Some(Command::ListWindows(_) | Command::GetTheme(_) | Command::SetTheme(_)) | None);
         // The window it acts on, if one.
         let target = match &request.command {
             Some(Command::Focus(c) | Command::Close(c) | Command::ForceQuit(c) | Command::Screenshot(c)) => Some(c.window),
@@ -645,6 +647,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             _ => None,
         };
         let result = match needs {
+            // Every app is told the theme anyway.
+            None if matches!(request.command, Some(Command::GetTheme(_))) => R::Theme(Box::new(self.theme.clone())),
             None => R::Error("only devices that control the session may do that".into()),
             Some(c) if !self.permissions.granted(asker(&self.apps, app), c) => {
                 R::Error(format!("{} isn't granted to this app (RequestCapability first)", pw_permissions::name(c)))
@@ -720,6 +724,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 for id in live {
                     self.close_viewer(id, "this device was unpaired".into(), out);
                 }
+                R::Ok(true)
+            }
+            Command::GetTheme(_) => R::Theme(Box::new(self.theme.clone())),
+            // Checked when decoded (pw_proto::records::control).
+            Command::SetTheme(theme) => {
+                self.set_theme(*theme, out);
                 R::Ok(true)
             }
             Command::ListPermissions(_) => R::Permissions(vp::PermissionList {

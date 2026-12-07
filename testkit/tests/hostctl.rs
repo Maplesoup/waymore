@@ -114,5 +114,29 @@ fn hostctl_lists_screenshots_and_resizes_windows() {
     assert!(!ok && err.contains("capability"), "an unknown capability: {err}");
     let (ok, _, err) = run(&["close", "999"]);
     assert!(!ok && err.contains("no such window"), "a window that isn't there: {err}");
+    // The theme (draft 28), as a desktop's theme switcher sets it: the app
+    // is told, and it reads back as set.
+    let (ok, _, err) =
+        run(&["theme", "set", "color-scheme=dark", "accent=#7aa2f7", "interface-font=Inter 11", "org.omarchy.theme.gaps=10"]);
+    assert!(ok, "theme set: {err}");
+    let started = Instant::now();
+    let mut told = None;
+    while told.is_none() && started.elapsed() < Duration::from_secs(5) {
+        if let Some(pw_libap::Event::Theme(t)) = app.wait_event(Duration::from_millis(100))
+            && t.color_scheme() == pw_proto::common::ColorScheme::Dark
+        {
+            told = Some(t);
+        }
+    }
+    let told = told.expect("the app wasn't told the new theme");
+    assert_eq!(told.colors.as_ref().map(|c| c.accent), Some(0x7aa2f7ff));
+    assert_eq!(told.settings.len(), 1, "{told:?}");
+    let (ok, _, err) = run(&["theme", "unset", "org.omarchy.theme.gaps"]);
+    assert!(ok, "theme unset: {err}");
+    let (ok, out, err) = run(&["theme"]);
+    assert!(ok, "theme: {err}");
+    assert_eq!(out.lines().collect::<Vec<_>>(), ["color-scheme=dark", "accent=#7aa2f7ff", "interface-font=Inter 11"], "{out}");
+    let (ok, _, err) = run(&["theme", "set", "color-scheme=purple"]);
+    assert!(!ok && err.contains("colour scheme"), "nonsense: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

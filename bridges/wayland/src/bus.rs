@@ -26,6 +26,13 @@
 //!   host's prompt, and the window's pictures are a video source in the
 //!   bridge's PipeWire (`cast.rs`), named in `Start`'s response;
 //!   `OpenPipeWireRemote` hands the app a connection to that PipeWire.
+//! - **The settings portal** (`org.freedesktop.portal.Settings`), from the
+//!   session's theme (`settings.rs`) where it says something, from the
+//!   desktop's portal elsewhere: `Read` and `ReadOne` of a key the theme
+//!   sets, and every `ReadAll` (the desktop's answer with the theme's laid
+//!   over it), are answered here; the rest is forwarded. `SettingChanged`
+//!   comes for what the theme changes (back to the desktop's value for what
+//!   it no longer says), and the desktop's comes on for what it doesn't say.
 //! - **The notification portal**, for sandboxed apps (and GLib's
 //!   `GNotification` when it uses portals): `AddNotification` goes to the
 //!   session as `org.freedesktop.Notifications`' notifications do, numbered
@@ -151,6 +158,8 @@ pub(crate) enum ToBus {
     /// The sharing ended (the window went, the grant was revoked): the
     /// session closes.
     CastEnded { session: String },
+    /// The session's theme, after connecting and on every change.
+    Theme(Box<pw_proto::common::Theme>),
 }
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -158,6 +167,30 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SHORTCUTS: &str = SERVED[1];
 const SCREENCAST: &str = SERVED[2];
 const NOTIFICATION: &str = SERVED[3];
+const SETTINGS: &str = "org.freedesktop.portal.Settings";
+
+/// What the session's theme says, as settings (`settings.rs`). Bound: the
+/// record's settings (the protocol's 128) and eight of its own.
+type Overlay = std::sync::Arc<std::sync::Mutex<Vec<crate::settings::Entry>>>;
+
+/// A setting's value as D-Bus carries it.
+fn setting_value(v: &crate::settings::Value) -> Value<'static> {
+    use crate::settings::Value as V;
+    match v {
+        V::Text(t) => Value::from(t.clone()),
+        V::Flag(b) => Value::from(*b),
+        V::Int32(i) => Value::from(*i),
+        V::Int64(i) => Value::from(*i),
+        V::Number(n) => Value::from(*n),
+        V::Unsigned(u) => Value::from(*u),
+        V::Colour(r, g, b) => Value::from((*r, *g, *b)),
+    }
+}
+
+/// The settings portal's SettingChanged, to everyone on the bus.
+fn setting_changed(namespace: &str, key: &str, value: &Value<'_>) -> zbus::Result<Message> {
+    Message::signal(PORTAL_PATH, SETTINGS, "SettingChanged")?.build(&(namespace, key, value))
+}
 /// Portal notifications remembered for their clicks; past it the oldest is
 /// forgotten (a click on it does nothing).
 const MAX_NOTICES: usize = 256;
@@ -323,6 +356,8 @@ async fn run(
 ) -> zbus::Result<()> {
     let out_for_portal = out.clone();
     let sessions = Shared::default();
+    let overlay = Overlay::default();
+    let mut desktop_bus = None;
     let next = sessions.lock().unwrap().numbers.clone();
     let notifications = Notifications { out, next };
     let served = zbus::connection::Builder::address(address)?
@@ -334,7 +369,9 @@ async fn run(
     let forwarding = zbus::connection::Builder::address(address)?.build().await?;
     match zbus::Connection::session().await {
         Ok(desktop) => {
-            tokio::spawn(forward_all(forwarding.clone(), desktop, forward, sessions.clone(), pipewire, out_for_portal));
+            desktop_bus = Some(desktop.clone());
+            let portals = Portals { sessions: sessions.clone(), overlay: overlay.clone(), pipewire, out: out_for_portal };
+            tokio::spawn(forward_all(forwarding.clone(), desktop, forward, portals));
         }
         Err(e) => warn!(error = %e, "bus: no desktop session bus to forward to"),
     }
@@ -393,6 +430,31 @@ async fn run(
                     .destination(gone.caller.as_str())?
                     .build(&(HashMap::<&str, Value>::new(),))?;
                 forwarding.send(&signal).await?;
+            }
+            ToBus::Theme(theme) => {
+                let new = crate::settings::overlay(&theme);
+                let changes = {
+                    let mut o = overlay.lock().unwrap();
+                    let changes = crate::settings::changes(&o, &new);
+                    *o = new;
+                    changes
+                };
+                for (namespace, key, value) in changes {
+                    let value = match value {
+                        Some(v) => setting_value(&v),
+                        // No longer the theme's: the desktop's value again, if it has one.
+                        None => {
+                            let Some(desktop) = &desktop_bus else { continue };
+                            let asked =
+                                desktop.call_method(Some(PORTAL), PORTAL_PATH, Some(SETTINGS), "ReadOne", &(&namespace, &key)).await;
+                            match asked.and_then(|m| m.body().deserialize::<OwnedValue>()) {
+                                Ok(v) => Value::from(v),
+                                Err(_) => continue,
+                            }
+                        }
+                    };
+                    forwarding.send(&setting_changed(&namespace, &key, &value)?).await?;
+                }
             }
         }
     }
@@ -531,14 +593,19 @@ impl Notifications {
 /// the desktop's bus has it, so apps see the services the desktop has (one
 /// held without a service behind it would answer every call with an error,
 /// which apps take differently from its being absent).
-async fn forward_all(
-    private: Connection,
-    desktop: Connection,
-    names: Vec<String>,
+/// What the portals the bridge answers keep: their sessions and
+/// notifications, the theme's settings, the bridge's PipeWire, and where
+/// what apps ask goes.
+#[derive(Clone)]
+struct Portals {
     sessions: Shared,
+    overlay: Overlay,
     pipewire: Option<PathBuf>,
     out: Sender<FromBus>,
-) {
+}
+
+async fn forward_all(private: Connection, desktop: Connection, names: Vec<String>, portals: Portals) {
+    let Portals { sessions, pipewire, out, .. } = portals.clone();
     tokio::spawn(follow_callers(private.clone(), sessions.clone(), out.clone()));
     match zbus::fdo::DBusProxy::new(&desktop).await {
         Ok(dbus) => {
@@ -556,8 +623,9 @@ async fn forward_all(
     let passed = std::sync::Arc::new(std::sync::Mutex::new(Passed::default()));
     for name in names.clone() {
         let (private, desktop, requests, passed) = (private.clone(), desktop.clone(), requests.clone(), passed.clone());
+        let overlay = portals.overlay.clone();
         tokio::spawn(async move {
-            if let Err(e) = signals(&private, &desktop, &name, &requests, &passed).await {
+            if let Err(e) = signals(&private, &desktop, &name, &requests, &passed, &overlay).await {
                 debug!(%name, error = %e, "bus: no signals forwarded");
             }
         });
@@ -572,10 +640,11 @@ async fn forward_all(
         if !forwarded {
             continue;
         }
-        if header.destination().is_some_and(|d| d.as_str() == PORTAL) && portal_ours(&msg, &sessions, pipewire.is_some()) {
-            let (private, sessions, out, pipewire) = (private.clone(), sessions.clone(), out.clone(), pipewire.clone());
+        if header.destination().is_some_and(|d| d.as_str() == PORTAL) && portal_ours(&msg, &portals, pipewire.is_some()) {
+            let (private, desktop, portals) = (private.clone(), desktop.clone(), portals.clone());
             tokio::spawn(async move {
-                if let Err(e) = portal(&private, &msg, &sessions, pipewire.as_deref(), &out).await {
+                let Portals { sessions, overlay, pipewire, out } = &portals;
+                if let Err(e) = portal(&private, &desktop, &msg, sessions, overlay, pipewire.as_deref(), out).await {
                     debug!(error = %e, "bus: a portal call failed");
                 }
             });
@@ -592,13 +661,22 @@ async fn forward_all(
 
 /// Whether a call to the portal is the bridge's to answer: the
 /// global-shortcuts and (with a PipeWire) screen-cast interfaces, their
-/// properties, and their sessions' Close.
-fn portal_ours(msg: &Message, sessions: &Shared, cast: bool) -> bool {
+/// properties, and their sessions' Close; the settings the theme says.
+fn portal_ours(msg: &Message, portals: &Portals, cast: bool) -> bool {
     let header = msg.header();
     let iface = header.interface().map(|i| i.as_str().to_string()).unwrap_or_default();
     let ours = |i: &str| i == SHORTCUTS || i == NOTIFICATION || (cast && i == SCREENCAST);
+    let sessions = &portals.sessions;
     match iface.as_str() {
         i if ours(i) => true,
+        SETTINGS => match header.member().map(|m| m.as_str()) {
+            Some("ReadAll") => true,
+            Some("Read" | "ReadOne") => msg
+                .body()
+                .deserialize::<(String, String)>()
+                .is_ok_and(|(n, k)| crate::settings::find(&portals.overlay.lock().unwrap(), &n, &k).is_some()),
+            _ => false,
+        },
         "org.freedesktop.DBus.Properties" => {
             msg.body().deserialize::<(String, String)>().map(|(i, _)| ours(&i)).unwrap_or(false)
                 || msg.body().deserialize::<(String,)>().map(|(i,)| ours(&i)).unwrap_or(false)
@@ -649,8 +727,10 @@ fn properties(iface: &str) -> HashMap<&'static str, Value<'static>> {
 /// sources, starting, the PipeWire remote).
 async fn portal(
     private: &Connection,
+    desktop: &Connection,
     msg: &Message,
     sessions: &Shared,
+    overlay: &Overlay,
     pipewire: Option<&Path>,
     out: &Sender<FromBus>,
 ) -> zbus::Result<()> {
@@ -693,6 +773,32 @@ async fn portal(
         ("org.freedesktop.DBus.Properties", "GetAll") => {
             let (iface,): (String,) = body.deserialize()?;
             let all = properties(&iface);
+            private.send(&reply(&|b| b.build(&(&all,)))?).await
+        }
+        (SETTINGS, "Read" | "ReadOne") => {
+            let (namespace, key): (String, String) = body.deserialize()?;
+            let value = crate::settings::find(&overlay.lock().unwrap(), &namespace, &key).map(setting_value);
+            match value {
+                // Read (the older call) wraps the value in a variant once more.
+                Some(v) if member == "Read" => private.send(&reply(&|b| b.build(&(Value::Value(Box::new(v.try_clone()?)),)))?).await,
+                Some(v) => private.send(&reply(&|b| b.build(&(v.try_clone()?,)))?).await,
+                None => private.send(&error("org.freedesktop.portal.Error.NotFound", "no such setting")?).await,
+            }
+        }
+        (SETTINGS, "ReadAll") => {
+            let (namespaces,): (Vec<String>,) = body.deserialize()?;
+            // The desktop's, with the theme's laid over them.
+            let mut all: HashMap<String, HashMap<String, OwnedValue>> = desktop
+                .call_method(Some(PORTAL), PORTAL_PATH, Some(SETTINGS), "ReadAll", &(&namespaces,))
+                .await
+                .and_then(|m| m.body().deserialize())
+                .unwrap_or_default();
+            let ours: Vec<crate::settings::Entry> = overlay.lock().unwrap().clone();
+            for (namespace, key, value) in ours {
+                if crate::settings::wanted(&namespaces, &namespace) {
+                    all.entry(namespace).or_default().insert(key, OwnedValue::try_from(setting_value(&value))?);
+                }
+            }
             private.send(&reply(&|b| b.build(&(&all,)))?).await
         }
         ("org.freedesktop.portal.Session", "Close") => {
@@ -1004,6 +1110,7 @@ async fn signals(
     name: &str,
     requests: &std::sync::Mutex<PortalRequests>,
     passed: &std::sync::Mutex<Passed>,
+    overlay: &Overlay,
 ) -> zbus::Result<()> {
     let rule = MatchRule::builder().msg_type(Type::Signal).sender(name)?.build();
     let mut stream = MessageStream::for_match_rule(rule, desktop, Some(64)).await?;
@@ -1012,6 +1119,16 @@ async fn signals(
         let (Some(path), Some(iface), Some(member)) = (header.path(), header.interface(), header.member()) else { continue };
         // The bridge's own interfaces' signals are its own to send.
         if SERVED.contains(&iface.as_str()) {
+            continue;
+        }
+        // A setting the theme says stays the theme's.
+        if iface.as_str() == SETTINGS
+            && member.as_str() == "SettingChanged"
+            && msg
+                .body()
+                .deserialize::<(String, String, OwnedValue)>()
+                .is_ok_and(|(n, k, _)| crate::settings::find(&overlay.lock().unwrap(), &n, &k).is_some())
+        {
             continue;
         }
         // A process owning several forwarded names: its signal comes once

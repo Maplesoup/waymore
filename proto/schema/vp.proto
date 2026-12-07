@@ -184,8 +184,14 @@ message ControlRequest {
     // The capability broker (draft 15): grants, pending requests, the audit log.
     ListPermissions list_permissions = 15;
     SetPermission set_permission = 16;
+    // The theme (draft 28): read it, or set it whole as SetTheme does
+    // (an app needs the theme capability to set it; reading it, nothing).
+    GetTheme get_theme = 17;
+    common.v0.Theme set_theme = 18;
   }
 }
+
+message GetTheme {}
 
 message ListPermissions {}
 
@@ -252,6 +258,8 @@ message ControlReply {
     PairingCode pairing_code = 7;
     DeviceList devices = 8;
     PermissionList permissions = 9;
+    // GetTheme's answer (draft 28).
+    common.v0.Theme theme = 10;
   }
 }
 

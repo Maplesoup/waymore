@@ -141,6 +141,12 @@ fn setting_name(s: &str) -> bool {
 /// each with a good namespace and key and a value (text within
 /// [`MAX_SETTING_TEXT`], numbers finite).
 pub fn theme(t: crate::common::Theme) -> Result<crate::common::Theme, DecodeError> {
+    check_theme(&t)?;
+    Ok(t)
+}
+
+/// [`theme`]'s checks, on a borrowed theme.
+pub fn check_theme(t: &crate::common::Theme) -> Result<(), DecodeError> {
     use crate::common::{ColorScheme, SettingValue};
     ColorScheme::try_from(t.color_scheme).map_err(|_| DecodeError::Invalid("colour scheme"))?;
     if finite(t.text_scale)? < 0.0 {
@@ -170,7 +176,7 @@ pub fn theme(t: crate::common::Theme) -> Result<crate::common::Theme, DecodeErro
             Some(_) => {}
         }
     }
-    Ok(t)
+    Ok(())
 }
 
 /// A title no longer than [`MAX_TITLE`].
@@ -307,6 +313,15 @@ pub fn control(c: &crate::vp::ControlRequest) -> Result<(), DecodeError> {
     match c.command.as_ref().ok_or(DecodeError::Missing("control command"))? {
         Command::Input(i) => crate::common::InputEvent::from_wire(i.event.clone()).map(|_| ()),
         Command::Move(m) if !(m.x.is_finite() && m.y.is_finite()) => Err(DecodeError::Invalid("non-finite number")),
+        Command::SetTheme(t) => check_theme(t),
+        _ => Ok(()),
+    }
+}
+
+/// A control reply as a decoder takes it: a theme in it as [`theme`] allows.
+pub fn control_reply(r: &crate::vp::ControlReply) -> Result<(), DecodeError> {
+    match &r.result {
+        Some(crate::vp::control_reply::Result::Theme(t)) => check_theme(t),
         _ => Ok(()),
     }
 }

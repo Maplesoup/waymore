@@ -1578,6 +1578,25 @@ mod records {
     }
 
     #[test]
+    fn a_controlling_device_reads_and_sets_the_theme_on_the_control_channel() {
+        use vp::{control_reply::Result as R, control_request::Command};
+        let mut s = with_switcher(false);
+        let ask = |s: &mut Session<Uncompressed>, command| {
+            let out = s.handle(Event::FromViewer(V1, ViewerMessage::Control(vp::ControlRequest { id: 3, command: Some(command) })));
+            let reply = out.iter().find_map(|e| match e {
+                Effect::ToViewer(V1, V::ControlReply(r)) => r.result.clone(),
+                _ => None,
+            });
+            (reply, out)
+        };
+        let theme = Theme { color_scheme: dark(), text_scale: 1.5, ..Default::default() };
+        let (reply, out) = ask(&mut s, Command::SetTheme(Box::new(theme.clone())));
+        assert_eq!(reply, Some(R::Ok(true)));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(APP, ap::HostMessage::Theme(t)) if **t == theme)), "{out:?}");
+        assert_eq!(ask(&mut s, Command::GetTheme(vp::GetTheme {})).0, Some(R::Theme(Box::new(theme))));
+    }
+
+    #[test]
     fn settings_are_one_per_key_the_last_given_and_never_the_typed_fields() {
         let mut s = with_switcher(true);
         let gaps = |n| setting("org.omarchy.theme", "gaps", SettingValue::Integer(n));
@@ -2053,6 +2072,22 @@ mod app_control {
         // Screen capture wasn't granted: no screenshot.
         let (reply, _) = ask(&mut s, Command::Screenshot(vp::WindowCommand { window: 1 }));
         assert!(matches!(&reply, Some(R::Error(e)) if e.contains("screen-capture")), "{reply:?}");
+    }
+    #[test]
+    fn any_app_reads_the_theme_and_one_granted_it_sets_it() {
+        use pw_proto::common::{ColorScheme, Theme};
+        let dark = Theme { color_scheme: ColorScheme::Dark as i32, ..Default::default() };
+        let mut s = session(&[]);
+        let (reply, _) = ask(&mut s, Command::GetTheme(vp::GetTheme {}));
+        assert_eq!(reply, Some(R::Theme(Box::default())));
+        let (reply, out) = ask(&mut s, Command::SetTheme(Box::new(dark.clone())));
+        assert!(matches!(&reply, Some(R::Error(e)) if e.contains("theme")), "{reply:?}");
+        assert!(!out.iter().any(|e| matches!(e, Effect::StoreRecords(..))), "not set: {out:?}");
+        let mut s = session(&[Capability::Theme]);
+        let (reply, out) = ask(&mut s, Command::SetTheme(Box::new(dark.clone())));
+        assert_eq!(reply, Some(R::Ok(true)));
+        assert!(out.contains(&Effect::ToApp(APP, ap::HostMessage::Theme(Box::new(dark.clone())))), "told: {out:?}");
+        assert_eq!(ask(&mut s, Command::GetTheme(vp::GetTheme {})).0, Some(R::Theme(Box::new(dark))));
     }
 }
 

@@ -1601,3 +1601,229 @@ fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
     drop(running);
     finish(outcome, &dir, &["viewer.log"]);
 }
+
+/// A stand-in desktop portal's settings: what the desktop itself says.
+#[derive(Clone, Default)]
+struct DesktopSettings {
+    values: std::sync::Arc<std::sync::Mutex<SettingsMap>>,
+}
+
+type SettingsMap = std::collections::HashMap<String, std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
+
+#[zbus::interface(name = "org.freedesktop.portal.Settings")]
+impl DesktopSettings {
+    fn read_all(&self, namespaces: Vec<String>) -> SettingsMap {
+        let values = self.values.lock().unwrap();
+        values
+            .iter()
+            .filter(|(n, _)| {
+                namespaces.is_empty() || namespaces.iter().any(|w| w.strip_suffix('*').map_or(*w == **n, |p| n.starts_with(p)))
+            })
+            .map(|(n, keys)| (n.clone(), keys.iter().map(|(k, v)| (k.clone(), v.try_clone().unwrap())).collect()))
+            .collect()
+    }
+
+    fn read_one(&self, namespace: String, key: String) -> zbus::fdo::Result<zbus::zvariant::OwnedValue> {
+        let values = self.values.lock().unwrap();
+        let value =
+            values.get(&namespace).and_then(|keys| keys.get(&key)).ok_or_else(|| zbus::fdo::Error::Failed("no such setting".into()))?;
+        Ok(value.try_clone().unwrap())
+    }
+
+    #[zbus(signal)]
+    async fn setting_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        namespace: &str,
+        key: &str,
+        value: zbus::zvariant::Value<'_>,
+    ) -> zbus::Result<()>;
+}
+
+/// The session's theme through the settings portal (draft 27): a bridged
+/// app asks the bridge's bus, and gets the theme where it says something
+/// and the desktop's own settings elsewhere, laid together in ReadAll; it
+/// hears SettingChanged when the desktop's theme switcher (an app granted
+/// the theme capability) changes it, and when the desktop changes what the
+/// theme doesn't say, but not what it does; and the desktop's values come
+/// back when the theme stops saying them.
+#[test]
+fn bridged_apps_read_the_sessions_theme_through_the_settings_portal() {
+    use pw_proto::common::{Capability, ColorScheme, Setting, SettingValue, Theme, ThemeColors};
+    use zbus::zvariant::{OwnedValue, Value};
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built: skipped");
+    };
+    let dir = private_dir("pwbs");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let Some(bus) = bus_for(&dir) else {
+        return println!("coexisting: no dbus-daemon for a bus of the test's own: skipped");
+    };
+    const APPEARANCE: &str = "org.freedesktop.appearance";
+    const DESK: &str = "org.example.desktop";
+    let owned = |v: Value<'_>| OwnedValue::try_from(v).unwrap();
+    let desktop = DesktopSettings::default();
+    {
+        let mut values = desktop.values.lock().unwrap();
+        values.insert(APPEARANCE.into(), [("color-scheme".into(), owned(2u32.into())), ("contrast".into(), owned(0u32.into()))].into());
+        values.insert(DESK.into(), [("wallpaper".into(), owned("desk.png".into())), ("clock".into(), owned("24h".into()))].into());
+    }
+    let service = runtime
+        .block_on(async {
+            zbus::connection::Builder::address(bus.as_str())?
+                .name("org.freedesktop.portal.Desktop")?
+                .serve_at("/org/freedesktop/portal/desktop", desktop.clone())?
+                .build()
+                .await
+        })
+        .expect("the stand-in desktop portal");
+    let switcher_id = "org.waymore.ThemeSwitcher";
+    host_granting(&runtime, &dir, "settings", false, &[(switcher_id, Capability::Theme)]);
+    // The bridge runs a shell that says which bus its apps get.
+    let said = dir.join("bus-address");
+    let shell = format!("echo \"$DBUS_SESSION_BUS_ADDRESS\" > {}; exec sleep 60", said.display());
+    let running = bridged_command(&bridge, &dir, "settings", &["sh".into(), "-c".into(), shell.into()]);
+    let outcome = runtime.block_on(async {
+        let started = Instant::now();
+        let address = loop {
+            match std::fs::read_to_string(&said) {
+                Ok(a) if a.ends_with('\n') => break a.trim().to_string(),
+                _ if started.elapsed() > GIVE_UP => return Err("the bridge never ran its app".to_string()),
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let app = zbus::connection::Builder::address(address.as_str()).map_err(|e| e.to_string())?.build().await.map_err(|e| e.to_string())?;
+        let call = |method: &'static str, args: (String, String)| {
+            let app = app.clone();
+            async move {
+                let reply = app
+                    .call_method(Some("org.freedesktop.portal.Desktop"), "/org/freedesktop/portal/desktop", Some("org.freedesktop.portal.Settings"), method, &args)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                reply.body().deserialize::<OwnedValue>().map_err(|e| e.to_string())
+            }
+        };
+        let read = |ns: &str, key: &str| call("ReadOne", (ns.to_string(), key.to_string()));
+        let read_all = |namespaces: Vec<&'static str>| {
+            let app = app.clone();
+            async move {
+                let reply = app
+                    .call_method(
+                        Some("org.freedesktop.portal.Desktop"),
+                        "/org/freedesktop/portal/desktop",
+                        Some("org.freedesktop.portal.Settings"),
+                        "ReadAll",
+                        &(namespaces,),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                reply.body().deserialize::<SettingsMap>().map_err(|e| e.to_string())
+            }
+        };
+        // Before any theme: the desktop's (once the bridge holds the portal's name).
+        let started = Instant::now();
+        loop {
+            match read(APPEARANCE, "color-scheme").await {
+                Ok(v) if u32::try_from(&v) == Ok(2) => break,
+                _ if started.elapsed() > GIVE_UP => return Err("the desktop's colour scheme never read through the bridge".into()),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.portal.Settings")
+            .and_then(|r| r.member("SettingChanged"))
+            .map_err(|e| e.to_string())?
+            .build();
+        let mut changed = zbus::MessageStream::for_match_rule(rule, &app, Some(64)).await.map_err(|e| e.to_string())?;
+        let mut next_change = async || -> Result<(String, String, OwnedValue), String> {
+            let msg = tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(&mut changed))
+                .await
+                .map_err(|_| "no SettingChanged".to_string())?
+                .ok_or("the bus went")?
+                .map_err(|e| e.to_string())?;
+            msg.body().deserialize::<(String, String, OwnedValue)>().map_err(|e| e.to_string())
+        };
+        // The desktop's theme switcher sets the theme.
+        let socket = dir.join("settings.sock");
+        let mut switcher = pw_libap::Connection::connect_to(&socket, switcher_id).map_err(|e| e.to_string())?;
+        let setting = |namespace: &str, key: &str, value| Setting { namespace: namespace.into(), key: key.into(), value: Some(value) };
+        let theme = Theme {
+            color_scheme: ColorScheme::Dark as i32,
+            colors: Some(ThemeColors { accent: 0x3366ffff, ..Default::default() }),
+            settings: vec![
+                setting(DESK, "wallpaper", SettingValue::Text("ours.png".into())),
+                setting("org.omarchy.theme", "gaps", SettingValue::Integer(10)),
+            ],
+            ..Default::default()
+        };
+        switcher.set_theme(theme).map_err(|e| e.to_string())?;
+        let mut heard = Vec::new();
+        while heard.len() < 4 {
+            let (ns, key, value) = next_change().await.map_err(|e| format!("{e} (heard {heard:?})"))?;
+            heard.push((ns, key, format!("{value:?}")));
+        }
+        for (ns, key) in [(APPEARANCE, "color-scheme"), (APPEARANCE, "accent-color"), (DESK, "wallpaper"), ("org.omarchy.theme", "gaps")] {
+            if !heard.iter().any(|(n, k, _)| n == ns && k == key) {
+                return Err(format!("no SettingChanged for {ns} {key}: {heard:?}"));
+            }
+        }
+        // Read back: the theme's where it speaks, the desktop's elsewhere.
+        let checks = [
+            (u32::try_from(&read(APPEARANCE, "color-scheme").await?) == Ok(1), "the colour scheme is the theme's"),
+            (u32::try_from(&read(APPEARANCE, "contrast").await?) == Ok(0), "the contrast the desktop's"),
+            (<&str>::try_from(&read(DESK, "wallpaper").await?) == Ok("ours.png"), "the wallpaper the theme's"),
+            (<&str>::try_from(&read(DESK, "clock").await?) == Ok("24h"), "the clock the desktop's"),
+            (i32::try_from(&read("org.omarchy.theme", "gaps").await?) == Ok(10), "gaps are the theme's own"),
+            (
+                matches!(Value::from(call("Read", (APPEARANCE.into(), "color-scheme".into())).await?), Value::Value(v) if *v == Value::U32(1)),
+                "Read wraps it once more",
+            ),
+        ];
+        if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
+            return Err(format!("read back: {what}"));
+        }
+        let all = read_all(vec![]).await?;
+        let get = |ns: &str, key: &str| all.get(ns).and_then(|k| k.get(key)).map(|v| format!("{v:?}"));
+        if get(APPEARANCE, "contrast").is_none() || get(DESK, "clock").is_none() {
+            return Err(format!("ReadAll lost the desktop's: {all:?}"));
+        }
+        if get(DESK, "wallpaper") != Some(format!("{:?}", owned("ours.png".into()))) || get("org.omarchy.theme", "gaps").is_none() {
+            return Err(format!("ReadAll lacks the theme's: {all:?}"));
+        }
+        if get(APPEARANCE, "accent-color") != Some(format!("{:?}", owned((0.2f64, 0.4f64, 1.0f64).into()))) {
+            return Err(format!("the accent colour: {all:?}"));
+        }
+        let some = read_all(vec!["org.omarchy.*"]).await?;
+        if some.keys().collect::<Vec<_>>() != ["org.omarchy.theme"] {
+            return Err(format!("ReadAll of org.omarchy.*: {some:?}"));
+        }
+        // The desktop changes what the theme says (not passed on), then what it doesn't.
+        let iface = service.object_server().interface::<_, DesktopSettings>("/org/freedesktop/portal/desktop").await.map_err(|e| e.to_string())?;
+        DesktopSettings::setting_changed(iface.signal_emitter(), APPEARANCE, "color-scheme", 2u32.into()).await.map_err(|e| e.to_string())?;
+        desktop.values.lock().unwrap().get_mut(DESK).unwrap().insert("clock".into(), owned("12h".into()));
+        DesktopSettings::setting_changed(iface.signal_emitter(), DESK, "clock", "12h".into()).await.map_err(|e| e.to_string())?;
+        let (ns, key, _) = next_change().await?;
+        if (ns.as_str(), key.as_str()) != (DESK, "clock") {
+            return Err(format!("the desktop's change to what the theme says was passed on: {ns} {key}"));
+        }
+        // The theme says nothing again: the desktop's values come back.
+        switcher.set_theme(Theme::default()).map_err(|e| e.to_string())?;
+        let mut back = Vec::new();
+        while back.len() < 2 {
+            let (ns, key, value) = next_change().await.map_err(|e| format!("{e} (heard {back:?})"))?;
+            back.push((ns, key, value));
+        }
+        let scheme = back.iter().find(|(n, k, _)| n == APPEARANCE && k == "color-scheme").map(|(_, _, v)| u32::try_from(v));
+        let wallpaper = back.iter().find(|(n, k, _)| n == DESK && k == "wallpaper").map(|(_, _, v)| <&str>::try_from(v).map(str::to_string));
+        if scheme != Some(Ok(2)) || wallpaper != Some(Ok("desk.png".into())) {
+            return Err(format!("the desktop's values didn't come back: {back:?}"));
+        }
+        if u32::try_from(&read(APPEARANCE, "color-scheme").await?) != Ok(2) {
+            return Err("the colour scheme isn't the desktop's again".into());
+        }
+        Ok(())
+    });
+    drop(running);
+    drop(service);
+    finish(outcome, &dir, &["bridge-settings.log"]);
+}

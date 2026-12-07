@@ -299,9 +299,10 @@ pub struct AddedWindow {
 // types (checked on decode).
 pub use w::LayoutRecord;
 pub use w::{
-    AppCapability, ControlReply, ControlRequest, DeviceInfo, DeviceList, FloatingWindow, LayoutNode, ListDevices, ListPermissions,
-    ListWindows, MoveWindow, PairDevice, PairingCode, PendingCapability, PermissionList, PickColor, ResizeWindowCommand, Screenshot,
-    ScriptedInput, SetPermission, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply, control_request, layout_node,
+    AppCapability, ControlReply, ControlRequest, DeviceInfo, DeviceList, FloatingWindow, GetTheme, LayoutNode, ListDevices,
+    ListPermissions, ListWindows, MoveWindow, PairDevice, PairingCode, PendingCapability, PermissionList, PickColor, ResizeWindowCommand,
+    Screenshot, ScriptedInput, SetPermission, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply, control_request,
+    layout_node,
 };
 
 fn selection(v: i32) -> Result<Selection, DecodeError> {
@@ -875,7 +876,10 @@ impl Message for HostMessage {
                 records::layout(&record)?;
                 HostMessage::Layout { record, authority: l.authority }
             }
-            Msg::ControlReply(r) => HostMessage::ControlReply(r),
+            Msg::ControlReply(r) => {
+                records::control_reply(&r)?;
+                HostMessage::ControlReply(r)
+            }
             Msg::A11yAnnouncement(a) => {
                 if a.text.is_empty() || a.text.len() > crate::ap::MAX_ANNOUNCEMENT {
                     return Err(DecodeError::Invalid("announcement length"));

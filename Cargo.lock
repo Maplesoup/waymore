@@ -3349,6 +3349,7 @@ name = "pw-testkit"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "png",
  "proptest",
  "prost",

@@ -230,13 +230,24 @@ The plan's decision 12 now says we carry the theme and don't choose it (role A: 
   - more than 128 settings, or a namespace or key that isn't 1 to 256 bytes of ASCII letters, digits and "._-";
   - a setting with no value, text over 1024 bytes, or a non-finite number.
 - **libap** has `set_theme`.
+- **On the control channel (draft 28):** `GetTheme` (any app may read it; it's told the theme anyway) and `SetTheme` (whole; apps need the theme capability). Themes in control requests and replies are checked on decode like any other, and the control requests apps send are now checked as viewers' are.
+- **`hostctl theme`** prints the theme as `key=value` lines, only what's set, desktop settings last as `namespace.key=value`. `hostctl theme set key=value...` changes what it names and keeps the rest (`--replace` starts from empty), and `hostctl theme unset name...` clears fields or removes settings. What it prints reads back the same.
+  - A theme switcher's script can set everything at once: `hostctl theme set color-scheme=dark accent=#7aa2f7 interface-font='Inter 11' org.gnome.desktop.interface.icon-theme=Yaru-blue org.omarchy.theme.gaps=10`.
+  - A setting's value is a flag (`true`, `false`), an integer, a number, or text; `text:` forces text.
+
+- **The settings portal** (the Wayland bridge, `bridges/wayland/src/settings.rs`) answers bridged apps from the theme where it says something and from the desktop's portal elsewhere (`docs/design/parity.md`).
 
 Checked:
-- **Round trips and refusals** in `pw-proto`, including at each limit. An old record's bytes read as dark.
+- **Round trips and refusals** in `pw-proto`, including at each limit. An old record's bytes read as dark. Draft 28's control commands round-trip, and a bad theme is refused in a request, a reply, and an app's request.
 - **Session tests:** a granted app's theme reaches the other app, itself and the viewer, and is kept. An ungranted one changes nothing. Duplicates and `org.freedesktop.appearance` are tidied away.
 - **A conformance case** for `SetTheme`, and the records contract kept with settings.
+- **Session tests on the control channel:** any app reads the theme, only a granted one sets it, and a controlling device does both.
+- **`hostctl`:** unit tests for its words (edits, unsetting, read-back, refusals). End to end (`testkit/tests/hostctl.rs`), `hostctl theme set` reaches an app, and `hostctl theme` prints it back.
+- **The settings portal end to end** (`coexisting`), on a private bus with a stand-in desktop portal and no GTK needed:
+  - reads before and after the theme is set, `Read`'s extra wrapping, and `ReadAll` whole and by prefix;
+  - `SettingChanged` both ways, the desktop's change to a key the theme says not passed on, and the desktop's values back after the theme is cleared.
 
-Next: the Wayland bridge answers `org.freedesktop.portal.Settings` for its apps. It derives `org.freedesktop.appearance` from the typed fields and serves the desktop's settings as they are, so legacy apps follow the theme too.
+Not checked: real GTK, Qt or Electron apps following it. libadwaita, Qt 6.5+ and Chromium read `color-scheme` through the portal. Unsandboxed GTK reads fonts from GSettings (dconf, forwarded to the desktop) rather than the portal.
 
 ## Desktop mode (2026-12-03)
 

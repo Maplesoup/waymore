@@ -451,3 +451,33 @@ fn draft_27_the_theme_set_by_the_desktop() {
     let terminal = Some(ThemeColors { terminal: vec![0; 17], ..Default::default() });
     assert!(set(Theme { colors: terminal, ..Default::default() }).is_err(), "17 terminal colours");
 }
+
+#[test]
+fn draft_28_the_theme_on_the_control_channel() {
+    use crate::vp::{ControlReply, ControlRequest, GetTheme, control_reply, control_request::Command};
+    use crate::wire::vp::v0 as wvp;
+    let theme = Theme { color_scheme: ColorScheme::Light as i32, text_scale: 1.25, ..Default::default() };
+    rt(vp::ViewerMessage::Control(ControlRequest { id: 1, command: Some(Command::GetTheme(GetTheme {})) }));
+    rt(vp::ViewerMessage::Control(ControlRequest { id: 2, command: Some(Command::SetTheme(Box::new(theme.clone()))) }));
+    rt(vp::HostMessage::ControlReply(ControlReply { id: 1, result: Some(control_reply::Result::Theme(Box::new(theme.clone()))) }));
+    rt(ap::AppMessage::HostControl(ControlRequest { id: 3, command: Some(Command::SetTheme(Box::new(theme.clone()))) }));
+    rt(ap::HostMessage::HostControlReply(ControlReply { id: 3, result: Some(control_reply::Result::Theme(Box::new(theme))) }));
+    // A theme the protocol refuses is refused in a control request or reply too.
+    let bad = Theme { text_scale: f64::NAN, ..Default::default() };
+    let control = |c: Command| {
+        let m = wvp::ViewerMessage { msg: Some(wvp::viewer_message::Msg::Control(ControlRequest { id: 4, command: Some(c) })) };
+        vp::ViewerMessage::decode(Bytes::from(prost::Message::encode_to_vec(&m)))
+    };
+    assert!(control(Command::SetTheme(Box::new(bad.clone()))).is_err(), "in a request");
+    let reply = wvp::HostMessage {
+        msg: Some(wvp::host_message::Msg::ControlReply(ControlReply {
+            id: 4,
+            result: Some(control_reply::Result::Theme(Box::new(bad.clone()))),
+        })),
+    };
+    assert!(vp::HostMessage::decode(Bytes::from(prost::Message::encode_to_vec(&reply))).is_err(), "in a reply");
+    let set = app(crate::wire::ap::v0::app_message::Msg::HostControl(crate::wire::ap::v0::HostControl {
+        request: Some(ControlRequest { id: 5, command: Some(Command::SetTheme(Box::new(bad))) }),
+    }));
+    assert!(set.is_err(), "from an app");
+}
