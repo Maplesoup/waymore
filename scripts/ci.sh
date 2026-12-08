@@ -11,6 +11,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp
 cargo test --workspace --locked
 cargo xtask check-arch
+# The C ABIs against the last released ones: additions pass, breaks only
+# with the ABI version raised (lib/ap/include/pw_ap.abi, sdk/viewer/capi/include/pw_viewer.abi).
+cargo xtask check-abi
 # The C ABIs: their headers compile as C11 and C++17 with every warning an
 # error, and the C examples build against the libraries (the headers are
 # checked current by the crates' tests).

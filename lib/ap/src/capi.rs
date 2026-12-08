@@ -179,6 +179,18 @@ pub extern "C" fn pw_ap_version() -> u32 {
     pw_proto::VERSION
 }
 
+/// The C ABI's version. It goes up only with a deliberate break: a function,
+/// enum value or caller-allocated struct changed or removed (`cargo xtask
+/// check-abi` fails on any other). Additions keep it.
+pub const PW_AP_ABI: u32 = 1;
+
+/// The ABI version of the library loaded, to check against [`PW_AP_ABI`]
+/// as compiled in.
+#[unsafe(no_mangle)]
+pub extern "C" fn pw_ap_abi_version() -> u32 {
+    PW_AP_ABI
+}
+
 /// Why the last call on this thread failed (valid until the next failure).
 #[unsafe(no_mangle)]
 pub extern "C" fn pw_ap_last_error() -> *const c_char {

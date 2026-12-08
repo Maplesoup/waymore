@@ -25,6 +25,8 @@
 //!   messages are bounded by the limits it states and checks on decode.
 //!   The lint only asks for the statement; review judges it.
 
+mod abi;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -101,8 +103,13 @@ fn allowed(from: Layer, to: Layer, dev: bool) -> bool {
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("check-arch") => check_arch(),
+        Some("check-abi") => {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the workspace root");
+            let update = std::env::args().nth(2).as_deref() == Some("--update");
+            if abi::check(root, update) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-arch");
+            eprintln!("usage: cargo xtask check-arch | check-abi [--update]");
             ExitCode::FAILURE
         }
     }

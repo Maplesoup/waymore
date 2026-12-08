@@ -7,6 +7,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The C ABI's version. It goes up only with a deliberate break: a function,
+// enum value or caller-allocated struct changed or removed (`cargo xtask
+// check-abi` fails on any other). Additions keep it.
+#define PW_VIEWER_ABI 1
+
 // What an event is.
 typedef enum PwViewerEventKind {
   // Nothing happened before the timeout.
@@ -86,6 +91,10 @@ extern "C" {
 
 // The protocol draft this SDK speaks.
 uint32_t pw_viewer_version(void);
+
+// The ABI version of the SDK loaded, to check against [`PW_VIEWER_ABI`]
+// as compiled in.
+uint32_t pw_viewer_abi_version(void);
 
 // Why the last call on this thread failed (valid until the next failure).
 const char *pw_viewer_last_error(void);
