@@ -164,6 +164,16 @@ fn main() -> Result<()> {
     if bridge_audio(&bus, started_bridge) {
         app.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", bus.display()));
     }
+    // Its window takes focus when it opens (decision 28): a token from the
+    // user's recent input, if hostctl can mint one; else it asks for attention.
+    match activation_token() {
+        Some(token) => {
+            app.env("XDG_ACTIVATION_TOKEN", token);
+        }
+        None => {
+            app.env_remove("XDG_ACTIVATION_TOKEN");
+        }
+    }
     if args.serve_ssh {
         // Detached, so it outlives the SSH session that started it.
         let log = File::create(state.join("app.log"))?;
@@ -336,6 +346,28 @@ fn start_with(name: &str, args: &[OsString], state: &Path, env: &[(&str, &str)])
 }
 
 /// Beside this program (a build directory, an install prefix), else `PATH`.
+/// `hostctl token`'s token, if it gives one within two seconds.
+fn activation_token() -> Option<String> {
+    let mut child =
+        Command::new(find("hostctl")).arg("token").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if started.elapsed() < std::time::Duration::from_secs(2) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    let token = out.trim();
+    (!token.is_empty() && token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic())).then(|| token.to_string())
+}
+
 fn find(name: &str) -> PathBuf {
     std::env::current_exe()
         .ok()

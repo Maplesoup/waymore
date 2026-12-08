@@ -266,6 +266,21 @@ pub unsafe extern "C" fn pw_ap_destroy_window(conn: *mut PwApConnection, window:
     }
 }
 
+/// Takes focus for a window just opened, with the activation token the
+/// app was launched with (`XDG_ACTIVATION_TOKEN`; decision 28). 1: asked
+/// with it; 0: there was none; -1: failed.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_activate_with_startup_token(conn: *mut PwApConnection, window: u32) -> c_int {
+    // SAFETY: as documented.
+    match unsafe { connection(conn) } {
+        Ok(c) => c.activate_with_startup_token(window).map_or_else(fail, c_int::from),
+        Err(e) => e,
+    }
+}
+
 /// Sets a window's title.
 ///
 /// # Safety

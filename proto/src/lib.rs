@@ -57,8 +57,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// draft 28 the theme on the control channel (read, and set whole); draft 29
 /// seats (a viewer that's another person has a seat of its own, its input
 /// told apart from the others'); draft 30 the layout's screen (mirrors scale
-/// the authority's) and a fullscreen window per workspace.
-pub const VERSION: u32 = 30;
+/// the authority's) and a fullscreen window per workspace; draft 31
+/// activation tokens minted on the control channel (for launches).
+pub const VERSION: u32 = 31;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

@@ -140,3 +140,84 @@ fn hostctl_lists_screenshots_and_resizes_windows() {
     assert!(!ok && err.contains("colour scheme"), "nonsense: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `hostctl token` (draft 31): refused before the user has done anything,
+/// then minted from the driving viewer's input; an app launched with it
+/// takes focus once.
+#[test]
+fn hostctl_mints_activation_tokens_for_launches() {
+    let Some(hostctl) = hostctl() else { return println!("hostctl: not built (cargo build -p pw-hostctl): skipped") };
+    let dir = std::env::temp_dir().join(format!("pwt{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_token_seed(0x5eed);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let token = || {
+        let out = Command::new(&hostctl)
+            .args(["--connect", &addr.to_string(), "--cert"])
+            .arg(&cert)
+            .arg("token")
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .output()
+            .unwrap();
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let mut app = pw_libap::Connection::connect_to(&socket, "org.waymore.Launched").unwrap();
+    let window = app.create_window("Launched", 4, 2).unwrap();
+    app.commit(window, 4, 2, 1.0, &[7; 32], &[], 0).unwrap();
+    // A viewer, which the user hasn't touched yet.
+    let (mut host, mut viewer) = runtime.block_on(async {
+        let host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.unwrap();
+        let viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("desk")).unwrap();
+        (host, viewer)
+    });
+    // Until the viewer has the window; whether it was told to focus it.
+    let pump = |host: &mut pw_quic::client::HostConnection, viewer: &mut pw_viewer_sdk::Viewer<pw_codec_zstd::Zstd>, until_focus: bool| {
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, host.incoming.recv()).await {
+                let focus = matches!(msg, pw_proto::vp::HostMessage::FocusWindow { .. });
+                for effect in viewer.handle(msg).unwrap() {
+                    if let pw_viewer_sdk::Effect::Send(m) = effect {
+                        let _ = host.outgoing.send(m);
+                    }
+                }
+                if focus || (!until_focus && viewer.windows().next().is_some()) {
+                    return focus;
+                }
+            }
+            false
+        })
+    };
+    pump(&mut host, &mut viewer, false);
+    assert_eq!(token(), None, "no input yet: no token");
+    let id = viewer.windows().next().map(|w| w.id).unwrap();
+    host.outgoing.send(viewer.input(id, pw_libap::InputEvent::PointerMotion { x: 1.0, y: 1.0 })).unwrap();
+    // The input reaches the host asynchronously: ask until it has.
+    let started = Instant::now();
+    let minted = loop {
+        if let Some(t) = token() {
+            break t;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "never minted");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(minted.len(), 32, "{minted}");
+    app.activate(window, &minted).unwrap();
+    assert!(pump(&mut host, &mut viewer, true), "the viewer was told to focus the launched window");
+    let _ = std::fs::remove_dir_all(&dir);
+}

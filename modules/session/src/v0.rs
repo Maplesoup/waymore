@@ -360,11 +360,17 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     }
 
     fn mint_token(&mut self, app: AppId, input_serial: u64) -> Option<String> {
+        self.mint_from_input(app, Some(input_serial))
+    }
+
+    /// A token for `app` if the driving viewer's recent input includes the
+    /// one numbered `input_serial` (None: any of it, for a launch the user
+    /// asked for on the control channel).
+    fn mint_from_input(&mut self, app: AppId, input_serial: Option<u64>) -> Option<String> {
         let driver = self.driver()?;
-        let recent = self
-            .recent_input
-            .iter()
-            .any(|&(serial, v, at)| serial == input_serial && v == driver && self.now.saturating_sub(at) <= TOKEN_INPUT_AGE_US);
+        let recent = self.recent_input.iter().any(|&(serial, v, at)| {
+            input_serial.is_none_or(|s| s == serial) && v == driver && self.now.saturating_sub(at) <= TOKEN_INPUT_AGE_US
+        });
         if !recent {
             return None;
         }
@@ -713,6 +719,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let Some(command) = command else { return err("no command") };
         let window = |s: &Self, id: WindowId| s.windows.get(id).cloned();
         match command {
+            // For a launch (hostctl token): minted from the driving viewer's
+            // recent input, any of it; counted against app 0's limit.
+            Command::MintActivationToken(_) => match self.mint_from_input(AppId(0), None) {
+                Some(token) => R::ActivationToken(token),
+                None => err("no recent input on the driving viewer to mint a token from"),
+            },
             Command::PairDevice(p) => match self.identity.as_mut() {
                 None => err("this host doesn't pair devices"),
                 Some(identity) => {

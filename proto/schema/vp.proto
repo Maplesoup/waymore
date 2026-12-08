@@ -198,8 +198,14 @@ message ControlRequest {
     // (an app needs the theme capability to set it; reading it, nothing).
     GetTheme get_theme = 17;
     common.v0.Theme set_theme = 18;
+    // An activation token for an app about to be launched (draft 31,
+    // decision 28): minted from the driving viewer's recent input, as an
+    // app's own request is. Only from a device that controls the session.
+    MintActivationToken mint_activation_token = 19;
   }
 }
+
+message MintActivationToken {}
 
 message GetTheme {}
 
@@ -270,6 +276,8 @@ message ControlReply {
     PermissionList permissions = 9;
     // GetTheme's answer (draft 28).
     common.v0.Theme theme = 10;
+    // MintActivationToken's answer (draft 31).
+    string activation_token = 11;
   }
 }
 

@@ -79,6 +79,8 @@ impl Canvas {
 fn main() -> Result<(), pw_libap::Error> {
     let mut conn = Connection::connect("org.post-wayland.Paint")?;
     let window = conn.create_window("Paint", 800, 600)?;
+    // Launched by hostrun (or with `hostctl token`): take focus.
+    conn.activate_with_startup_token(window)?;
     let mut canvas = Canvas::new(800, 600);
     let (mut colour, mut drawing, mut pointer, mut typed) = (COLOURS[0], false, (0.0, 0.0), String::new());
     let (mut damage, mut waiting, mut serial): (Option<Rect>, bool, u64) = (None, true, 0);

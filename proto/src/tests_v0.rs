@@ -517,3 +517,10 @@ fn draft_29_seats() {
     assert!(seats(vec![seat(2), seat(2)]).is_err(), "twice");
     assert!(seats(vec![wap::Seat { id: 1, name: "x".repeat(crate::records::MAX_NAME + 1) }]).is_err(), "a name too long");
 }
+
+#[test]
+fn draft_31_activation_tokens_on_the_control_channel() {
+    use vp::{ControlReply, ControlRequest, MintActivationToken, control_reply, control_request::Command};
+    rt(vp::ViewerMessage::Control(ControlRequest { id: 1, command: Some(Command::MintActivationToken(MintActivationToken {})) }));
+    rt(vp::HostMessage::ControlReply(ControlReply { id: 1, result: Some(control_reply::Result::ActivationToken("0123abcd".into())) }));
+}

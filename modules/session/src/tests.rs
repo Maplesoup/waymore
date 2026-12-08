@@ -565,6 +565,49 @@ mod v0 {
         assert_eq!(to_app(&out), [&ap::HostMessage::ActivationToken { request: 2, token: None }]);
     }
 
+    /// hostctl token (draft 31): a token for a launch, from any recent input
+    /// on the driving viewer; the launched app spends it like its own.
+    #[test]
+    fn the_control_channel_mints_tokens_for_launches_from_recent_input() {
+        use vp::{control_reply::Result as R, control_request::Command};
+        const CTL: ViewerId = ViewerId(7);
+        let mut s = session().with_token_seed(9);
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        s.handle(Event::ViewerConnected(CTL));
+        let hello = ViewerMessage::Hello {
+            version: VERSION,
+            name: "hostctl".into(),
+            tiles: None,
+            control: true,
+            proof: Vec::new(),
+            code: String::new(),
+            own_seat: false,
+        };
+        s.handle(Event::FromViewer(CTL, hello));
+        let mint = |s: &mut Session<Uncompressed>, id, at| {
+            let request = vp::ControlRequest { id, command: Some(Command::MintActivationToken(vp::MintActivationToken {})) };
+            let out = s.handle_at(Event::FromViewer(CTL, ViewerMessage::Control(request)), at);
+            match &to_viewer(&out, CTL)[..] {
+                [V::ControlReply(vp::ControlReply { result: Some(r), .. })] => r.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(matches!(mint(&mut s, 1, 1_000_000), R::Error(_)), "no input yet: nothing to mint from");
+        input(&mut s, V1, 1, 2_000_000);
+        let R::ActivationToken(token) = mint(&mut s, 2, 3_000_000) else { panic!("a token") };
+        let out = s.handle(Event::FromApp(APP, AppMessage::Activate { window: 1, token }));
+        assert_eq!(to_viewer(&out, V1), [&V::FocusWindow { window: 1 }], "the launched app takes focus with it");
+        assert!(matches!(mint(&mut s, 3, 2_000_000 + crate::v0::TOKEN_INPUT_AGE_US + 1), R::Error(_)), "input too old");
+        // Apps ask with RequestActivationToken instead.
+        let request = vp::ControlRequest { id: 4, command: Some(Command::MintActivationToken(vp::MintActivationToken {})) };
+        let out = s.handle(Event::FromApp(APP, AppMessage::HostControl(request)));
+        assert!(
+            matches!(&to_app(&out)[..], [ap::HostMessage::HostControlReply(vp::ControlReply { result: Some(R::Error(_)), .. })]),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn recent_input_keeps_its_last_entries() {
         let mut s = session();

@@ -28,9 +28,12 @@ Checked:
 - **Conformance case** for control clients.
 - **End to end** (`testkit/tests/hostctl.rs`): a host, an app through libap and the real binary. `list` shows the window, `pick` and `screenshot` read its pixels (decoded from the PNG), `resize` reaches the app as a Configure, and an unknown window is an error.
 
+**Activation tokens for launches** (draft 31, 2026-12-08; decision 28). The control channel's `MintActivationToken` gives a token, like the one an app gets with `RequestActivationToken`. It's minted from the driving viewer's recent input (any input in the last 10 s, rather than a numbered one), counted against a limit of its own, and good once for 30 s. `hostctl token` prints it, and `hostrun` runs `hostctl token` before it starts an app and passes the token as `XDG_ACTIVATION_TOKEN`. libap apps spend it with `activate_with_startup_token` (C: `pw_ap_activate_with_startup_token`); the `paint` example does. Without recent input it's refused, and the app's window only demands attention. Only devices that control the session may mint one; apps ask with `RequestActivationToken` from their own input instead.
+- **Checked:** a session test (refused without input, minted after it, the launched app's window focused, refused once the input is too old, refused to apps), the conformance case for control clients, and end to end the real `hostctl token` minting after a viewer's input, the token focusing an app's window.
+- **Not yet: Wayland apps launched with the token.** Smithay ignores `xdg_activation_v1.activate` with a token it didn't make, so the bridge never sees a host token. It needs a small Smithay change (a hook for unknown tokens, which the bridge would pass to the host), carried in our fork and offered upstream.
+
 Not yet:
 - **Scripted input** is in: `hostctl type`, `key` and `click` (the workflow parity suite, `docs/design/parity.md`). Devices that control the session may send it; apps would need the input-injection capability, which nothing grants them a path for yet.
-- **Minting activation tokens** from hostctl (decision 28).
 - **Device identity.** Anyone holding the certificate can connect as a control client until devices are paired.
 
 ## Chaos (2026-12-03)

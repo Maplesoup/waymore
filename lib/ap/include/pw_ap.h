@@ -139,6 +139,14 @@ uint32_t pw_ap_create_window(struct PwApConnection *conn,
 // `conn` is from `pw_ap_connect`.
 int pw_ap_destroy_window(struct PwApConnection *conn, uint32_t window);
 
+// Takes focus for a window just opened, with the activation token the
+// app was launched with (`XDG_ACTIVATION_TOKEN`; decision 28). 1: asked
+// with it; 0: there was none; -1: failed.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_activate_with_startup_token(struct PwApConnection *conn, uint32_t window);
+
 // Sets a window's title.
 //
 // # Safety

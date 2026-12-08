@@ -696,6 +696,20 @@ fn control_clients(h: &mut Harness) -> Verdict {
         ),
         "the window list: {out:?}"
     );
+    // A token for a launch (draft 31), from the driving viewer's recent input;
+    // the app spends it and the viewer focuses its window.
+    let w = h.window(app, 2, v)?;
+    h.viewer_msg(v, input(1, w, InputEvent::PointerMotion { x: 1.0, y: 1.0 }));
+    let mint = vp::ControlRequest { id: 4, command: Some(vp::control_request::Command::MintActivationToken(vp::MintActivationToken {})) };
+    let out = h.viewer_msg(control, vp::ViewerMessage::Control(mint));
+    let token = match to_viewer(&out, control)[..] {
+        [vp::HostMessage::ControlReply(vp::ControlReply { id: 4, result: Some(vp::control_reply::Result::ActivationToken(t)) })] => {
+            t.clone()
+        }
+        _ => return Err(format!("no token: {out:?}")),
+    };
+    let out = h.app_msg(app, ap::AppMessage::Activate { window: 2, token });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::FocusWindow { window: w }], "the launched window takes focus: {out:?}");
     let out = h.viewer_msg(control, vp::ViewerMessage::ScreenReader { active: true });
     check!(out.iter().any(|e| matches!(e, Effect::CloseViewer(c, _) if *c == control)), "only control requests: {out:?}");
     Ok(())

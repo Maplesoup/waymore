@@ -302,9 +302,9 @@ pub struct AddedWindow {
 pub use w::LayoutRecord;
 pub use w::{
     AppCapability, ControlReply, ControlRequest, DeviceInfo, DeviceList, FloatingWindow, GetTheme, LayoutNode, ListDevices,
-    ListPermissions, ListWindows, MoveWindow, PairDevice, PairingCode, PendingCapability, PermissionList, PickColor, ResizeWindowCommand,
-    Screenshot, ScriptedInput, SetPermission, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply, control_request,
-    layout_node,
+    ListPermissions, ListWindows, MintActivationToken, MoveWindow, PairDevice, PairingCode, PendingCapability, PermissionList, PickColor,
+    ResizeWindowCommand, Screenshot, ScriptedInput, SetPermission, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply,
+    control_request, layout_node,
 };
 
 fn selection(v: i32) -> Result<Selection, DecodeError> {

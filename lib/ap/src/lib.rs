@@ -74,6 +74,11 @@ pub use pw_proto::{
     common::{Cursor, CursorImage, CursorKind, CursorShape},
 };
 
+/// The activation token this app was launched with (`XDG_ACTIVATION_TOKEN`), if any.
+pub fn startup_token() -> Option<String> {
+    std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
 /// How long [`Connection::connect`] waits for the host's Welcome.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -466,6 +471,17 @@ impl Connection {
     /// marked as wanting attention).
     pub fn activate(&mut self, window: Window, token: &str) -> Result<(), Error> {
         self.send(&AppMessage::Activate { window, token: token.to_string() })
+    }
+
+    /// Takes focus for a window just opened with the token the app was
+    /// launched with (`XDG_ACTIVATION_TOKEN`, which hostrun and `hostctl
+    /// token` provide; decision 28), if it has one. Returns whether it did.
+    /// Don't pass the variable on to programs this app starts.
+    pub fn activate_with_startup_token(&mut self, window: Window) -> Result<bool, Error> {
+        match startup_token() {
+            Some(token) => self.activate(window, &token).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     pub fn request_attention(&mut self, window: Window) -> Result<(), Error> {
