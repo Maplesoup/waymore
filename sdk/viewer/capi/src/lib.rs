@@ -23,7 +23,7 @@ use std::{
 
 use pw_proto::common::A11yUpdate;
 use pw_proto::{
-    common::{InputEvent, Key, Modifiers, TextEdit},
+    common::{InputEvent, Key, Modifiers, Selection, TextEdit},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, Speaker, UiEvent, Viewer};
@@ -40,6 +40,9 @@ pub struct PwViewer {
     /// (Bound: under 480).
     mic: Option<<pw_codec_opus::Opus as pw_audio::AudioCodec>::Encoder>,
     mic_pending: Vec<f32>,
+    /// The latest `PwViewerEventClipboardContents`' data (its request), for
+    /// `pw_viewer_clipboard_contents`. Bound: one, replaced by the next.
+    contents: Option<(u32, Vec<u8>)>,
 }
 
 /// What the viewer's thread reports.
@@ -55,6 +58,11 @@ enum Happened {
     Status { window: WindowId, state: u32, progress: i32, message: String },
     Alert { window: WindowId, text: String, urgency: u32 },
     InControl(Vec<String>),
+    ClipboardOffered { selection: u32, types: Vec<String> },
+    ClipboardRequest { request: u32, selection: u32, mime: String },
+    ClipboardContents { request: u32, data: Option<Vec<u8>> },
+    DragStarted { window: WindowId, types: Vec<String>, actions: u32 },
+    DragStatus { window: WindowId, accepted: bool, action: u32, finished: bool },
     Stopped(String),
 }
 
@@ -116,6 +124,29 @@ pub enum PwViewerEventKind {
     /// (empty: none any more): show it plainly while there are any.
     /// Control+Alt+Escape, sent as input, takes control back from them.
     PwViewerEventInControl = 12,
+    /// The session's selection changed: `state` the selection (0 the
+    /// clipboard, 1 the primary selection), `title` its types, one per line
+    /// (empty: nothing to paste). Offer them as the platform's own.
+    PwViewerEventClipboardOffered = 13,
+    /// The session wants type `title` of what the device offered for
+    /// selection `state` (2: the device's drag dropped in a session window):
+    /// answer request `input_seq` with `pw_viewer_clipboard_data`.
+    PwViewerEventClipboardRequest = 14,
+    /// The answer to `pw_viewer_clipboard_read`'s request `input_seq`: `on`
+    /// if there's data, `width` bytes of it; copy it with
+    /// `pw_viewer_clipboard_contents` before the next `pw_viewer_next_event`.
+    PwViewerEventClipboardContents = 15,
+    /// A session app started a drag in `window` of types `title` (one per
+    /// line) with actions `state` (bits: 1 copy, 2 move, 4 ask): run it as
+    /// the window's own drag on the platform (a program there reads a type
+    /// with `pw_viewer_clipboard_read`, selection 2). Over session windows
+    /// send `pw_viewer_drag_over` and `pw_viewer_drop`; when it ends
+    /// elsewhere, `pw_viewer_drag_done`.
+    PwViewerEventDragStarted = 16,
+    /// The app under a drag in `window` would take it (`on`) with action
+    /// `state` (for the cursor); `progress` 100: the app finished with a
+    /// drop of the device's (`on`: it took it), so finish the platform's.
+    PwViewerEventDragStatus = 17,
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
@@ -195,6 +226,28 @@ impl Presenter for Reporter {
         let _ = self.0.send(Happened::InControl(apps.to_vec()));
     }
 
+    fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
+        let _ = self.0.send(Happened::ClipboardOffered { selection: selection as u32, types: types.to_vec() });
+    }
+
+    /// C answers with `pw_viewer_clipboard_data`.
+    fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
+        self.0.send(Happened::ClipboardRequest { request, selection: selection as u32, mime: mime.to_string() }).is_ok()
+    }
+
+    fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
+        let _ = self.0.send(Happened::ClipboardContents { request, data: data.map(<[u8]>::to_vec) });
+    }
+
+    /// C runs it on the platform and says how it went with `pw_viewer_drag_done`.
+    fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, _icon: Option<&pw_proto::common::CursorImage>) -> bool {
+        self.0.send(Happened::DragStarted { window: w.id, types: types.to_vec(), actions }).is_ok()
+    }
+
+    fn drag_status(&mut self, window: WindowId, accepted: bool, action: u32, finished: bool) {
+        let _ = self.0.send(Happened::DragStatus { window, accepted, action, finished });
+    }
+
     /// Reported as the window's most pressing record, and an alert when the
     /// SDK's rule says to tell the user.
     fn status_changed(
@@ -234,6 +287,30 @@ unsafe fn text<'a>(s: *const c_char) -> Option<&'a str> {
     }
     // SAFETY: the caller promises a NUL-terminated string.
     unsafe { CStr::from_ptr(s) }.to_str().ok()
+}
+
+/// Types from C: one per line, empty lines skipped.
+fn types_from(types: &str) -> Vec<String> {
+    types.lines().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect()
+}
+
+/// Types into an event's `title`: one per line, whole lines only.
+fn types_into(types: &[String], out: &mut [c_char]) {
+    let mut joined = String::new();
+    for t in types {
+        if joined.len() + t.len() + usize::from(!joined.is_empty()) >= out.len() {
+            break;
+        }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(t);
+    }
+    copy_into(&joined, out);
+}
+
+fn selection_from(selection: u32) -> Result<Selection, c_int> {
+    i32::try_from(selection).ok().and_then(|s| Selection::try_from(s).ok()).ok_or_else(|| fail("no such selection"))
 }
 
 fn copy_into(s: &str, out: &mut [c_char]) {
@@ -436,6 +513,7 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
         cursors: BTreeMap::new(),
         mic,
         mic_pending: Vec::with_capacity(480),
+        contents: None,
     }))
 }
 
@@ -550,6 +628,27 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                     (e.kind, e.window, e.urgency) = (K::PwViewerEventAlert, window, urgency);
                     copy_into(&text, &mut e.title);
                 }
+                Happened::ClipboardOffered { selection, types } => {
+                    (e.kind, e.state) = (K::PwViewerEventClipboardOffered, selection);
+                    types_into(&types, &mut e.title);
+                }
+                Happened::ClipboardRequest { request, selection, mime } => {
+                    (e.kind, e.input_seq, e.state) = (K::PwViewerEventClipboardRequest, u64::from(request), selection);
+                    copy_into(&mime, &mut e.title);
+                }
+                Happened::ClipboardContents { request, data } => {
+                    (e.kind, e.input_seq, e.on) = (K::PwViewerEventClipboardContents, u64::from(request), data.is_some());
+                    e.width = data.as_ref().map_or(0, |d| u32::try_from(d.len()).unwrap_or(u32::MAX));
+                    v.contents = data.map(|d| (request, d));
+                }
+                Happened::DragStarted { window, types, actions } => {
+                    (e.kind, e.window, e.state) = (K::PwViewerEventDragStarted, window, actions);
+                    types_into(&types, &mut e.title);
+                }
+                Happened::DragStatus { window, accepted, action, finished } => {
+                    (e.kind, e.window, e.on, e.state) = (K::PwViewerEventDragStatus, window, accepted, action);
+                    e.progress = if finished { 100 } else { 0 };
+                }
                 Happened::Stopped(why) => {
                     e.kind = K::PwViewerEventStopped;
                     copy_into(&why, &mut e.title);
@@ -662,6 +761,129 @@ pub unsafe extern "C" fn pw_viewer_microphone(viewer: *mut PwViewer, samples: *c
         }
     }
     0
+}
+
+/// The device's copy changed (another program on it copied): `types`, one
+/// per line, of `selection` (0 the clipboard, 1 the primary selection). The
+/// session asks for a type with `PwViewerEventClipboardRequest`.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; `types` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_clipboard_offer(viewer: *mut PwViewer, selection: u32, types: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    let Some(types) = (unsafe { text(types) }) else { return fail("types aren't a UTF-8 string") };
+    let Ok(selection) = selection_from(selection) else { return -1 };
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::ClipboardOffer { selection, types: types_from(types) }) }
+}
+
+/// A program on the device pastes the session's `selection` (2: the
+/// session's drag, dropped there) as `mime`; the answer comes as
+/// `PwViewerEventClipboardContents` with `request`.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; `mime` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_clipboard_read(viewer: *mut PwViewer, request: u32, selection: u32, mime: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    let Some(mime) = (unsafe { text(mime) }) else { return fail("the type isn't a UTF-8 string") };
+    let Ok(selection) = selection_from(selection) else { return -1 };
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::ClipboardRead { request, selection, mime: mime.to_string() }) }
+}
+
+/// Answers `PwViewerEventClipboardRequest` `request` with `len` bytes at
+/// `data` (NULL: the device couldn't give that type).
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; `data` is NULL or points to `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_clipboard_data(viewer: *mut PwViewer, request: u32, data: *const u8, len: usize) -> c_int {
+    let data = if data.is_null() {
+        None
+    } else if len == 0 {
+        Some(bytes::Bytes::new())
+    } else {
+        // SAFETY: as documented.
+        Some(bytes::Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(data, len) }))
+    };
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::ClipboardData { request, data }) }
+}
+
+/// Copies the latest `PwViewerEventClipboardContents`' data, for
+/// `request`, into `out` (at most `capacity` bytes). Its whole length (more
+/// than `capacity`: cut), or -1 if there's none for that request.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; `out` is NULL (with `capacity` 0)
+/// or points to `capacity` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_clipboard_contents(viewer: *mut PwViewer, request: u32, out: *mut u8, capacity: usize) -> isize {
+    // SAFETY: as documented.
+    let Some(v) = (unsafe { viewer.as_ref() }) else { return fail("no viewer") as isize };
+    let Some((_, data)) = v.contents.as_ref().filter(|(r, _)| *r == request) else {
+        return fail("no contents for that request") as isize;
+    };
+    let n = data.len().min(capacity);
+    if n > 0 && !out.is_null() {
+        // SAFETY: as documented: `out` has room for `capacity` >= n bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), out, n) };
+    }
+    isize::try_from(data.len()).unwrap_or(isize::MAX)
+}
+
+/// A drag on the platform is over a session window at `x`, `y` (logical
+/// pixels). A drag from another program brings its `types` (one per line)
+/// and `actions` the first time; the session's own drag, NULL and 0.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`; `types` NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_drag_over(
+    viewer: *mut PwViewer,
+    window: u64,
+    x: f64,
+    y: f64,
+    types: *const c_char,
+    actions: u32,
+) -> c_int {
+    // SAFETY: as documented.
+    let types = unsafe { text(types) }.map(types_from).unwrap_or_default();
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::DragOver { window, x, y, types, actions }) }
+}
+
+/// The drag left a session window.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_drag_leave(viewer: *mut PwViewer, window: u64) -> c_int {
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::DragLeave { window }) }
+}
+
+/// The drag was dropped on a session window with `action` (one bit).
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_drop(viewer: *mut PwViewer, window: u64, x: f64, y: f64, action: u32) -> c_int {
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::Drop { window, x, y, action }) }
+}
+
+/// The session's drag (`PwViewerEventDragStarted`) ended outside the
+/// session's windows with `action` (0: cancelled, or nothing taken).
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_drag_done(viewer: *mut PwViewer, action: u32) -> c_int {
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::DragDone { action }) }
 }
 
 fn input(window: u64, event: InputEvent) -> UiEvent {

@@ -36,6 +36,31 @@ typedef enum PwApEventKind {
   PwApEventMicrophone = 8,
   // Microphone stream `stream` ended (not granted, revoked): `text` says why.
   PwApEventMicrophoneEnded = 9,
+  // The session's selection changed: `button` the selection (0 the
+  // clipboard, 1 the primary selection), `text` its types, one per line
+  // (empty: nothing to paste).
+  PwApEventClipboardOffered = 10,
+  // The host wants type `text` of what the app offered for selection
+  // `button` (2: its drag): answer request `serial` with
+  // `pw_ap_clipboard_data`.
+  PwApEventClipboardRequest = 11,
+  // The answer to `pw_ap_clipboard_read`'s request `serial`: `granted`
+  // if there's data, `width` bytes of it; copy it with
+  // `pw_ap_clipboard_contents` before the next `pw_ap_next_event`.
+  PwApEventClipboardContents = 12,
+  // A drag entered the window at `x`, `y` with types `text` (one per
+  // line) and actions `button` (bits: 1 copy, 2 move, 4 ask). Answer it,
+  // here and at each motion, with `pw_ap_drag_feedback`.
+  PwApEventDragEntered = 13,
+  // The drag moved to `x`, `y`.
+  PwApEventDragMotion = 14,
+  PwApEventDragLeft = 15,
+  // Dropped at `x`, `y` with action `button`: read the types wanted
+  // (`pw_ap_clipboard_read`, selection 2), then `pw_ap_finish_drop`.
+  PwApEventDropped = 16,
+  // The app's drag ended with action `button` (0: cancelled, or nothing
+  // taken; 2: moved, so delete what moved).
+  PwApEventDragEnded = 17,
 } PwApEventKind;
 
 // What an input event is.
@@ -316,6 +341,80 @@ void pw_ap_wake(const struct PwApWaker *waker);
 // # Safety
 // `waker` is from `pw_ap_waker` (or NULL) and isn't used again.
 void pw_ap_waker_free(struct PwApWaker *waker);
+
+// Offers the app's copy (`selection` 0 the clipboard, 1 the primary
+// selection) of `types`, one per line; `sensitive`: a password, which the
+// host keeps out of clipboard history. The host asks for a type with
+// `PwApEventClipboardRequest`.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `types` a NUL-terminated string.
+int pw_ap_clipboard_offer(struct PwApConnection *conn,
+                          uint32_t selection,
+                          const char *types,
+                          bool sensitive);
+
+// Pastes: asks for type `mime` of `selection` (2: the drop's drag, after
+// `PwApEventDropped`); the answer comes as `PwApEventClipboardContents`
+// with `request`.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `mime` a NUL-terminated string.
+int pw_ap_clipboard_read(struct PwApConnection *conn,
+                         uint32_t request,
+                         uint32_t selection,
+                         const char *mime);
+
+// Answers `PwApEventClipboardRequest` `request` with `len` bytes at
+// `data` (NULL: nothing of that type).
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `data` is NULL or points to `len` bytes.
+int pw_ap_clipboard_data(struct PwApConnection *conn,
+                         uint32_t request,
+                         const uint8_t *data,
+                         uintptr_t len);
+
+// Copies the latest `PwApEventClipboardContents`' data, for `request`,
+// into `out` (at most `capacity` bytes). Its whole length (more than
+// `capacity`: cut), or -1 if there's none for that request.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `out` is NULL (with `capacity` 0) or
+// points to `capacity` bytes.
+intptr_t pw_ap_clipboard_contents(struct PwApConnection *conn,
+                                  uint32_t request,
+                                  uint8_t *out,
+                                  uintptr_t capacity);
+
+// Starts a drag from `window` of `types` (one per line) with `actions`
+// (bits: 1 copy, 2 move, 4 ask), while the user holds a pointer button
+// in it. The device runs it; reads come as `PwApEventClipboardRequest`
+// (selection 2), and `PwApEventDragEnded` says how it went.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `types` a NUL-terminated string.
+int pw_ap_start_drag(struct PwApConnection *conn,
+                     uint32_t window,
+                     const char *types,
+                     uint32_t actions);
+
+// Answers `PwApEventDragEntered` and `PwApEventDragMotion`: a drop here
+// would be taken as `accepted_type` (NULL: not taken) with `action`.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `accepted_type` NULL or a NUL-terminated string.
+int pw_ap_drag_feedback(struct PwApConnection *conn,
+                        uint32_t window,
+                        const char *accepted_type,
+                        uint32_t action);
+
+// After `PwApEventDropped` and reading what it wanted: the action taken
+// (0: nothing).
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_finish_drop(struct PwApConnection *conn, uint32_t window, uint32_t action);
 
 #ifdef __cplusplus
 }  // extern "C"

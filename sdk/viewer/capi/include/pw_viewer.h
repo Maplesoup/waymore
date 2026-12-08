@@ -55,6 +55,29 @@ typedef enum PwViewerEventKind {
   // (empty: none any more): show it plainly while there are any.
   // Control+Alt+Escape, sent as input, takes control back from them.
   PwViewerEventInControl = 12,
+  // The session's selection changed: `state` the selection (0 the
+  // clipboard, 1 the primary selection), `title` its types, one per line
+  // (empty: nothing to paste). Offer them as the platform's own.
+  PwViewerEventClipboardOffered = 13,
+  // The session wants type `title` of what the device offered for
+  // selection `state` (2: the device's drag dropped in a session window):
+  // answer request `input_seq` with `pw_viewer_clipboard_data`.
+  PwViewerEventClipboardRequest = 14,
+  // The answer to `pw_viewer_clipboard_read`'s request `input_seq`: `on`
+  // if there's data, `width` bytes of it; copy it with
+  // `pw_viewer_clipboard_contents` before the next `pw_viewer_next_event`.
+  PwViewerEventClipboardContents = 15,
+  // A session app started a drag in `window` of types `title` (one per
+  // line) with actions `state` (bits: 1 copy, 2 move, 4 ask): run it as
+  // the window's own drag on the platform (a program there reads a type
+  // with `pw_viewer_clipboard_read`, selection 2). Over session windows
+  // send `pw_viewer_drag_over` and `pw_viewer_drop`; when it ends
+  // elsewhere, `pw_viewer_drag_done`.
+  PwViewerEventDragStarted = 16,
+  // The app under a drag in `window` would take it (`on`) with action
+  // `state` (for the cursor); `progress` 100: the app finished with a
+  // drop of the device's (`on`: it took it), so finish the platform's.
+  PwViewerEventDragStatus = 17,
 } PwViewerEventKind;
 
 // A viewer attached to a host (opaque).
@@ -179,6 +202,79 @@ int pw_viewer_cursor_picture(struct PwViewer *viewer,
 // # Safety
 // `viewer` is from `pw_viewer_connect`; `samples` points to `count` floats.
 int pw_viewer_microphone(struct PwViewer *viewer, const float *samples, uintptr_t count);
+
+// The device's copy changed (another program on it copied): `types`, one
+// per line, of `selection` (0 the clipboard, 1 the primary selection). The
+// session asks for a type with `PwViewerEventClipboardRequest`.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; `types` a NUL-terminated string.
+int pw_viewer_clipboard_offer(struct PwViewer *viewer, uint32_t selection, const char *types);
+
+// A program on the device pastes the session's `selection` (2: the
+// session's drag, dropped there) as `mime`; the answer comes as
+// `PwViewerEventClipboardContents` with `request`.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; `mime` a NUL-terminated string.
+int pw_viewer_clipboard_read(struct PwViewer *viewer,
+                             uint32_t request,
+                             uint32_t selection,
+                             const char *mime);
+
+// Answers `PwViewerEventClipboardRequest` `request` with `len` bytes at
+// `data` (NULL: the device couldn't give that type).
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; `data` is NULL or points to `len` bytes.
+int pw_viewer_clipboard_data(struct PwViewer *viewer,
+                             uint32_t request,
+                             const uint8_t *data,
+                             uintptr_t len);
+
+// Copies the latest `PwViewerEventClipboardContents`' data, for
+// `request`, into `out` (at most `capacity` bytes). Its whole length (more
+// than `capacity`: cut), or -1 if there's none for that request.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; `out` is NULL (with `capacity` 0)
+// or points to `capacity` bytes.
+intptr_t pw_viewer_clipboard_contents(struct PwViewer *viewer,
+                                      uint32_t request,
+                                      uint8_t *out,
+                                      uintptr_t capacity);
+
+// A drag on the platform is over a session window at `x`, `y` (logical
+// pixels). A drag from another program brings its `types` (one per line)
+// and `actions` the first time; the session's own drag, NULL and 0.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`; `types` NULL or a NUL-terminated string.
+int pw_viewer_drag_over(struct PwViewer *viewer,
+                        uint64_t window,
+                        double x,
+                        double y,
+                        const char *types,
+                        uint32_t actions);
+
+// The drag left a session window.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+int pw_viewer_drag_leave(struct PwViewer *viewer, uint64_t window);
+
+// The drag was dropped on a session window with `action` (one bit).
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+int pw_viewer_drop(struct PwViewer *viewer, uint64_t window, double x, double y, uint32_t action);
+
+// The session's drag (`PwViewerEventDragStarted`) ended outside the
+// session's windows with `action` (0: cancelled, or nothing taken).
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+int pw_viewer_drag_done(struct PwViewer *viewer, uint32_t action);
 
 // A key went down or up: `code` as W3C KeyboardEvent.code ("KeyA"), `key`
 // as the layout has it ("a"), `modifiers` (bits: 1 shift, 2 control, 4

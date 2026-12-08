@@ -8,9 +8,9 @@
 - the viewer SDK's plumbing (`Presenter::drag_started` and `drag_status`; `UiEvent::DragOver`, `DragLeave`, `Drop` and `DragDone`);
 - the bridge's `wl_data_device` side (`bridges/wayland/src/bridge/drag.rs`);
 - the reference viewer's Wayland drags (`adapters/desktop-window/src/wayland/clipboard.rs`).
+- both C ABIs, with the clipboard they read through (libap's `pw_ap_start_drag`, `pw_ap_drag_feedback`, `pw_ap_finish_drop` and `pw_ap_clipboard_*`; the viewer SDK's `pw_viewer_drag_over`, `pw_viewer_drop`, `pw_viewer_drag_done` and `pw_viewer_clipboard_*`). The events reuse the fixed event structs' fields, so the ABI version stays 1. Types travel one per line.
 
-They're checked by session tests, a conformance case, SDK tests, and two coexisting tests with a real GTK 4 app (`testkit/tests/coexisting.rs`, `drags_cross_*`). Each test runs three drags: the device's text dropped on a session window, a session window's text dropped on a desktop program (moved), and one session window's text dropped on another window of the same app. One test goes through the bridge alone; the other goes through the bridge, the reference viewer and a stand-in desktop. Not yet built:
-- libap's C ABI for drags;
+They're checked by session tests, a conformance case, SDK tests, and two coexisting tests with a real GTK 4 app (`testkit/tests/coexisting.rs`, `drags_cross_*`). Each test runs three drags: the device's text dropped on a session window, a session window's text dropped on a desktop program (moved), and one session window's text dropped on another window of the same app. One test goes through the bridge alone; the other goes through the bridge, the reference viewer and a stand-in desktop. `sdk/viewer/capi/tests/clipboard.rs` runs a copy, a drag out and a drag in between an app and a viewer that use only the C ABIs. Not yet built:
 - drag icons (the viewer shows the desktop's default drag cursor; the bridge doesn't send the client's icon surface);
 - winit's file drops as device drags;
 - drags on seats of their own (draft 29).

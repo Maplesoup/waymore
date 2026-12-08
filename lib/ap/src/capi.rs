@@ -15,11 +15,14 @@ use std::{
     time::Duration,
 };
 
-use crate::{Connection, Event, InputEvent, LogicalRect, Rect, TextCaret, TextEdit, TextField};
+use crate::{Connection, Event, InputEvent, LogicalRect, Rect, Selection, TextCaret, TextEdit, TextField};
 
 /// A connection to the host (opaque).
 pub struct PwApConnection {
     conn: Connection,
+    /// The latest `PwApEventClipboardContents`' data (its request), for
+    /// `pw_ap_clipboard_contents`. Bound: one, replaced by the next.
+    contents: Option<(u32, Vec<u8>)>,
 }
 
 /// A damaged rectangle, in buffer pixels.
@@ -58,6 +61,31 @@ pub enum PwApEventKind {
     PwApEventMicrophone = 8,
     /// Microphone stream `stream` ended (not granted, revoked): `text` says why.
     PwApEventMicrophoneEnded = 9,
+    /// The session's selection changed: `button` the selection (0 the
+    /// clipboard, 1 the primary selection), `text` its types, one per line
+    /// (empty: nothing to paste).
+    PwApEventClipboardOffered = 10,
+    /// The host wants type `text` of what the app offered for selection
+    /// `button` (2: its drag): answer request `serial` with
+    /// `pw_ap_clipboard_data`.
+    PwApEventClipboardRequest = 11,
+    /// The answer to `pw_ap_clipboard_read`'s request `serial`: `granted`
+    /// if there's data, `width` bytes of it; copy it with
+    /// `pw_ap_clipboard_contents` before the next `pw_ap_next_event`.
+    PwApEventClipboardContents = 12,
+    /// A drag entered the window at `x`, `y` with types `text` (one per
+    /// line) and actions `button` (bits: 1 copy, 2 move, 4 ask). Answer it,
+    /// here and at each motion, with `pw_ap_drag_feedback`.
+    PwApEventDragEntered = 13,
+    /// The drag moved to `x`, `y`.
+    PwApEventDragMotion = 14,
+    PwApEventDragLeft = 15,
+    /// Dropped at `x`, `y` with action `button`: read the types wanted
+    /// (`pw_ap_clipboard_read`, selection 2), then `pw_ap_finish_drop`.
+    PwApEventDropped = 16,
+    /// The app's drag ended with action `button` (0: cancelled, or nothing
+    /// taken; 2: moved, so delete what moved).
+    PwApEventDragEnded = 17,
 }
 
 /// What an input event is.
@@ -210,7 +238,7 @@ pub unsafe extern "C" fn pw_ap_connect(app_id: *const c_char) -> *mut PwApConnec
         return std::ptr::null_mut();
     };
     match Connection::connect(app_id) {
-        Ok(conn) => Box::into_raw(Box::new(PwApConnection { conn })),
+        Ok(conn) => Box::into_raw(Box::new(PwApConnection { conn, contents: None })),
         Err(e) => {
             fail(e);
             std::ptr::null_mut()
@@ -588,13 +616,13 @@ pub unsafe extern "C" fn pw_ap_close_microphone(conn: *mut PwApConnection, strea
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_ap_next_event(conn: *mut PwApConnection, out: *mut PwApEvent, timeout_ms: c_int) -> c_int {
     // SAFETY: as documented.
-    let (c, Some(out)) = (unsafe { connection(conn) }, unsafe { out.as_mut() }) else { return fail("no event to fill") };
-    let Ok(c) = c else { return -1 };
-    let Some(event) = c.wait(u64::try_from(timeout_ms).ok().map(Duration::from_millis)) else {
+    let (c, Some(out)) = (unsafe { conn.as_mut() }, unsafe { out.as_mut() }) else { return fail("no event to fill") };
+    let Some(c) = c else { return fail("no connection") };
+    let Some(event) = c.conn.wait(u64::try_from(timeout_ms).ok().map(Duration::from_millis)) else {
         *out = PwApEvent::empty();
         return 0;
     };
-    *out = to_c(event);
+    *out = to_c(event, &mut c.contents);
     if out.kind == PwApEventKind::PwApEventDisconnected { -1 } else { 1 }
 }
 
@@ -645,7 +673,141 @@ pub unsafe extern "C" fn pw_ap_waker_free(waker: *mut PwApWaker) {
     }
 }
 
-fn to_c(event: Event) -> PwApEvent {
+/// Types from C: one per line, empty lines skipped.
+fn types_from(types: &str) -> Vec<String> {
+    types.lines().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect()
+}
+
+/// Types into an event's `text`: one per line, whole lines only.
+fn types_into(types: &[String], out: &mut [c_char]) {
+    let mut joined = String::new();
+    for t in types {
+        if joined.len() + t.len() + usize::from(!joined.is_empty()) >= out.len() {
+            break;
+        }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(t);
+    }
+    copy_into(&joined, out);
+}
+
+fn selection_from(selection: u32) -> Result<Selection, c_int> {
+    i32::try_from(selection).ok().and_then(|s| Selection::try_from(s).ok()).ok_or_else(|| fail("no such selection"))
+}
+
+/// Offers the app's copy (`selection` 0 the clipboard, 1 the primary
+/// selection) of `types`, one per line; `sensitive`: a password, which the
+/// host keeps out of clipboard history. The host asks for a type with
+/// `PwApEventClipboardRequest`.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `types` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_clipboard_offer(conn: *mut PwApConnection, selection: u32, types: *const c_char, sensitive: bool) -> c_int {
+    // SAFETY: as documented.
+    let (Ok(c), Some(types)) = (unsafe { connection(conn) }, unsafe { text(types) }) else { return fail("no connection or types") };
+    let Ok(selection) = selection_from(selection) else { return -1 };
+    c.clipboard_offer(selection, types_from(types), sensitive).map_or_else(fail, |()| 0)
+}
+
+/// Pastes: asks for type `mime` of `selection` (2: the drop's drag, after
+/// `PwApEventDropped`); the answer comes as `PwApEventClipboardContents`
+/// with `request`.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `mime` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_clipboard_read(conn: *mut PwApConnection, request: u32, selection: u32, mime: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    let (Ok(c), Some(mime)) = (unsafe { connection(conn) }, unsafe { text(mime) }) else { return fail("no connection or type") };
+    let Ok(selection) = selection_from(selection) else { return -1 };
+    c.clipboard_read(request, selection, mime).map_or_else(fail, |()| 0)
+}
+
+/// Answers `PwApEventClipboardRequest` `request` with `len` bytes at
+/// `data` (NULL: nothing of that type).
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `data` is NULL or points to `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_clipboard_data(conn: *mut PwApConnection, request: u32, data: *const u8, len: usize) -> c_int {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return -1 };
+    let data = if data.is_null() {
+        None
+    } else if len == 0 {
+        Some(Vec::new())
+    } else {
+        // SAFETY: as documented.
+        Some(unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+    };
+    c.clipboard_data(request, data).map_or_else(fail, |()| 0)
+}
+
+/// Copies the latest `PwApEventClipboardContents`' data, for `request`,
+/// into `out` (at most `capacity` bytes). Its whole length (more than
+/// `capacity`: cut), or -1 if there's none for that request.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `out` is NULL (with `capacity` 0) or
+/// points to `capacity` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_clipboard_contents(conn: *mut PwApConnection, request: u32, out: *mut u8, capacity: usize) -> isize {
+    // SAFETY: as documented.
+    let Some(c) = (unsafe { conn.as_mut() }) else { return fail("no connection") as isize };
+    let Some((_, data)) = c.contents.as_ref().filter(|(r, _)| *r == request) else {
+        return fail("no contents for that request") as isize;
+    };
+    let n = data.len().min(capacity);
+    if n > 0 && !out.is_null() {
+        // SAFETY: as documented: `out` has room for `capacity` >= n bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), out, n) };
+    }
+    isize::try_from(data.len()).unwrap_or(isize::MAX)
+}
+
+/// Starts a drag from `window` of `types` (one per line) with `actions`
+/// (bits: 1 copy, 2 move, 4 ask), while the user holds a pointer button
+/// in it. The device runs it; reads come as `PwApEventClipboardRequest`
+/// (selection 2), and `PwApEventDragEnded` says how it went.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `types` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_start_drag(conn: *mut PwApConnection, window: u32, types: *const c_char, actions: u32) -> c_int {
+    // SAFETY: as documented.
+    let (Ok(c), Some(types)) = (unsafe { connection(conn) }, unsafe { text(types) }) else { return fail("no connection or types") };
+    c.start_drag(window, types_from(types), actions, None).map_or_else(fail, |()| 0)
+}
+
+/// Answers `PwApEventDragEntered` and `PwApEventDragMotion`: a drop here
+/// would be taken as `accepted_type` (NULL: not taken) with `action`.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `accepted_type` NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_drag_feedback(conn: *mut PwApConnection, window: u32, accepted_type: *const c_char, action: u32) -> c_int {
+    // SAFETY: as documented.
+    let (Ok(c), accepted) = (unsafe { connection(conn) }, unsafe { text(accepted_type) }) else { return -1 };
+    c.drag_feedback(window, accepted, action).map_or_else(fail, |()| 0)
+}
+
+/// After `PwApEventDropped` and reading what it wanted: the action taken
+/// (0: nothing).
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_finish_drop(conn: *mut PwApConnection, window: u32, action: u32) -> c_int {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return -1 };
+    c.finish_drop(window, action).map_or_else(fail, |()| 0)
+}
+
+/// An event in C's terms; a paste's data is kept in `contents`.
+fn to_c(event: Event, contents: &mut Option<(u32, Vec<u8>)>) -> PwApEvent {
     use PwApEventKind as K;
     use PwApInputKind as I;
     let mut e = PwApEvent::empty();
@@ -691,6 +853,27 @@ fn to_c(event: Event) -> PwApEvent {
             (e.kind, e.stream) = (K::PwApEventMicrophoneEnded, stream);
             copy_into(&reason, &mut e.text);
         }
+        Event::ClipboardOffered { selection, types } => {
+            (e.kind, e.button) = (K::PwApEventClipboardOffered, selection as u32);
+            types_into(&types, &mut e.text);
+        }
+        Event::ClipboardRequest { request, selection, mime } => {
+            (e.kind, e.serial, e.button) = (K::PwApEventClipboardRequest, u64::from(request), selection as u32);
+            copy_into(&mime, &mut e.text);
+        }
+        Event::ClipboardContents { request, data } => {
+            (e.kind, e.serial, e.granted) = (K::PwApEventClipboardContents, u64::from(request), data.is_some());
+            e.width = data.as_ref().map_or(0, |d| u32::try_from(d.len()).unwrap_or(u32::MAX));
+            *contents = data.map(|d| (request, d));
+        }
+        Event::DragEntered { window, x, y, types, actions } => {
+            (e.kind, e.window, e.x, e.y, e.button) = (K::PwApEventDragEntered, window, x, y, actions);
+            types_into(&types, &mut e.text);
+        }
+        Event::DragMotion { window, x, y } => (e.kind, e.window, e.x, e.y) = (K::PwApEventDragMotion, window, x, y),
+        Event::DragLeft { window } => (e.kind, e.window) = (K::PwApEventDragLeft, window),
+        Event::Dropped { window, x, y, action } => (e.kind, e.window, e.x, e.y, e.button) = (K::PwApEventDropped, window, x, y, action),
+        Event::DragEnded { action } => (e.kind, e.button) = (K::PwApEventDragEnded, action),
         _ => e.kind = K::PwApEventOther,
     }
     e
@@ -700,15 +883,53 @@ fn to_c(event: Event) -> PwApEvent {
 mod tests {
     use super::*;
 
+    fn to_c_(event: Event) -> PwApEvent {
+        to_c(event, &mut None)
+    }
+
+    #[test]
+    fn the_clipboard_and_drags_reach_c() {
+        let mut kept = None;
+        let types = vec!["text/plain;charset=utf-8".to_string(), "text/uri-list".to_string()];
+        let e = to_c(Event::ClipboardOffered { selection: Selection::Primary, types: types.clone() }, &mut kept);
+        assert_eq!((e.kind, e.button), (PwApEventKind::PwApEventClipboardOffered, 1));
+        let text: Vec<u8> = e.text.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        assert_eq!(text, b"text/plain;charset=utf-8\ntext/uri-list");
+        assert_eq!(types_from(std::str::from_utf8(&text).unwrap()), types);
+        // A list too long for `text` keeps whole lines.
+        let long: Vec<String> = (0..40).map(|i| format!("application/x-type-{i}")).collect();
+        let e = to_c_(Event::DragEntered { window: 4, x: 1.5, y: 2.0, types: long, actions: 3 });
+        assert_eq!((e.kind, e.window, e.x, e.y, e.button), (PwApEventKind::PwApEventDragEntered, 4, 1.5, 2.0, 3));
+        let text: String = e.text.iter().take_while(|&&c| c != 0).map(|&c| c as u8 as char).collect();
+        assert!(text.len() < 256 && text.lines().all(|l| l.starts_with("application/x-type-")), "{text}");
+        let e = to_c(Event::ClipboardContents { request: 7, data: Some(b"hello".to_vec()) }, &mut kept);
+        assert_eq!((e.kind, e.serial, e.granted, e.width), (PwApEventKind::PwApEventClipboardContents, 7, true, 5));
+        assert_eq!(kept, Some((7, b"hello".to_vec())));
+        let e = to_c(Event::ClipboardContents { request: 8, data: None }, &mut kept);
+        assert_eq!((e.granted, kept), (false, None));
+        let e = to_c_(Event::ClipboardRequest { request: 9, selection: Selection::Drag, mime: "text/plain".into() });
+        assert_eq!((e.kind, e.serial, e.button), (PwApEventKind::PwApEventClipboardRequest, 9, 2));
+        let e = to_c_(Event::Dropped { window: 4, x: 3.0, y: 4.0, action: 2 });
+        assert_eq!((e.kind, e.button), (PwApEventKind::PwApEventDropped, 2));
+        assert_eq!(to_c_(Event::DragEnded { action: 1 }).button, 1);
+        assert_eq!(to_c_(Event::DragLeft { window: 4 }).kind, PwApEventKind::PwApEventDragLeft);
+        // SAFETY: null connections and literals: refused, not dereferenced.
+        unsafe {
+            assert_eq!(pw_ap_start_drag(std::ptr::null_mut(), 1, c"text/plain".as_ptr(), 1), -1);
+            assert_eq!(pw_ap_clipboard_contents(std::ptr::null_mut(), 7, std::ptr::null_mut(), 0), -1);
+        }
+        assert!(selection_from(3).is_err());
+    }
+
     #[test]
     fn the_microphone_and_capability_answers_reach_c() {
         let samples: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 480.0).to_le_bytes()).collect();
-        let e = to_c(Event::Microphone { stream: 3, pts_us: 99, samples: bytes::Bytes::from(samples) });
+        let e = to_c_(Event::Microphone { stream: 3, pts_us: 99, samples: bytes::Bytes::from(samples) });
         assert_eq!((e.kind, e.stream, e.serial), (PwApEventKind::PwApEventMicrophone, 3, 99));
         assert_eq!((e.samples[0], e.samples[240]), (0.0, 0.5));
-        let e = to_c(Event::CapabilityResult { capability: crate::Capability::Microphone, granted: true });
+        let e = to_c_(Event::CapabilityResult { capability: crate::Capability::Microphone, granted: true });
         assert_eq!((e.kind, e.capability, e.granted), (PwApEventKind::PwApEventCapability, 8, true));
-        let e = to_c(Event::MicrophoneEnded { stream: 3, reason: "not granted".into() });
+        let e = to_c_(Event::MicrophoneEnded { stream: 3, reason: "not granted".into() });
         assert_eq!(e.kind, PwApEventKind::PwApEventMicrophoneEnded);
         // SAFETY: a NUL-terminated literal and a null connection, which is refused.
         assert_eq!(unsafe { pw_ap_request_capability(std::ptr::null_mut(), 8, c"calls".as_ptr()) }, -1);
@@ -721,7 +942,7 @@ mod tests {
         copy_into("héllo", &mut out);
         // "hé" is 3 bytes: it fits with the NUL.
         assert_eq!(out.map(|c| c as u8), [b'h', 0xc3, 0xa9, 0]);
-        let e = to_c(Event::Input {
+        let e = to_c_(Event::Input {
             window: 3,
             serial: 9,
             event: InputEvent::Key(crate::Key { code: "KeyA".into(), key: "a".into(), pressed: true, ..Default::default() }),
