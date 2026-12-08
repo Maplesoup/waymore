@@ -8,6 +8,9 @@
 //! popup with a grab) is dismissed as a desktop would: by a press in
 //! another of the session's windows, or its toplevel losing focus (a click
 //! anywhere else).
+//!
+//! Files dragged in from the desktop (winit gives their paths) are the
+//! session's device drags of `text/uri-list` (`crate::files`).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -57,6 +60,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         menus: Vec::new(),
         modifiers: ModifiersState::empty(),
         columns: Vec::new(),
+        files: Default::default(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -100,6 +104,8 @@ struct App {
     modifiers: ModifiersState,
     /// Painting's scratch.
     columns: Vec<Option<usize>>,
+    /// Files dragged in from the desktop.
+    files: crate::files::FileDrag,
 }
 
 impl App {
@@ -321,6 +327,11 @@ impl App {
 impl ApplicationHandler<Command> for App {
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
+    /// winit gives dropped files one at a time: the batch is complete now.
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        self.files.flush(|e| drop(self.ui.send(e)));
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         match command {
             Command::Add(new) => self.add(event_loop, new),
@@ -433,13 +444,18 @@ impl ApplicationHandler<Command> for App {
                 };
                 self.accessibility(event.window_id, request);
             }
+            // Only a drag's reads come here: the files dragged in.
+            Command::ClipboardRequest(request, _, mime) => {
+                let data = self.files.read(&mime).map(bytes::Bytes::from);
+                self.send(UiEvent::ClipboardData { request, data });
+            }
+            Command::DragStatus(window, _, _, true) => self.files.finished(window),
             // winit has no clipboard: the session's isn't carried to the device.
             // winit has no keyboard grab: the desktop keeps its shortcuts.
             Command::Grab(..)
             | Command::Constrain(..)
             | Command::Accessibility(..)
             | Command::ClipboardOffered(..)
-            | Command::ClipboardRequest(..)
             | Command::ClipboardContents(..)
             | Command::DragStarted(..)
             | Command::DragStatus(..) => {}
@@ -484,6 +500,7 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::KeyboardInput { event, .. } => self.key(remote, event),
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = logical(position);
+                self.files.pointer(remote, (x, y));
                 self.send(UiEvent::Input { window: remote, event: InputEvent::PointerMotion { x, y } });
             }
             WindowEvent::CursorLeft { .. } => self.send(UiEvent::Input { window: remote, event: InputEvent::PointerLeave }),
@@ -510,6 +527,9 @@ impl ApplicationHandler<Command> for App {
                 };
                 self.send(UiEvent::Input { window: remote, event: InputEvent::Scroll { dx, dy } });
             }
+            WindowEvent::HoveredFile(path) => self.files.hovered(remote, &path, |e| drop(self.ui.send(e))),
+            WindowEvent::HoveredFileCancelled => self.files.cancelled(remote, |e| drop(self.ui.send(e))),
+            WindowEvent::DroppedFile(path) => self.files.dropped(remote, &path, |e| drop(self.ui.send(e))),
             _ => {}
         }
     }

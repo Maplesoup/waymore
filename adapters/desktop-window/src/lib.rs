@@ -29,6 +29,7 @@ pub mod appearance;
 mod cursor;
 pub mod desktop_mode;
 pub mod echo;
+mod files;
 mod keys;
 pub mod notify;
 mod paint;
@@ -335,13 +336,14 @@ impl Presenter for DesktopPresenter {
         self.sink.send(Command::ClipboardOffered(selection, types.to_vec()));
     }
 
-    /// The Wayland backend has the desktop's clipboard; winit has none.
+    /// The Wayland backend has the desktop's clipboard; winit has none, but
+    /// answers for files dragged in from the desktop.
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
-        let wayland = matches!(self.sink, Sink::Wayland(_));
-        if wayland {
+        let answers = matches!(self.sink, Sink::Wayland(_)) || selection == Selection::Drag;
+        if answers {
             self.sink.send(Command::ClipboardRequest(request, selection, mime.to_string()));
         }
-        wayland
+        answers
     }
 
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
