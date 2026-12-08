@@ -375,6 +375,17 @@ impl ApplicationHandler<Command> for App {
                     self.windows.remove(&native);
                 }
             }
+            Command::State(id, state, on) => {
+                use pw_proto::common::WindowState as S;
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
+                    match state {
+                        S::Fullscreen => native.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None))),
+                        S::Maximized => native.window.set_maximized(on),
+                        S::Minimized if on => native.window.set_minimized(true),
+                        S::Minimized | S::None => {}
+                    }
+                }
+            }
             Command::Fullscreen(id) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
                     native.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
@@ -484,7 +495,11 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::Resized(size) if !popup => {
                 let (w, h) = ((f64::from(size.width) / scale).round() as u32, (f64::from(size.height) / scale).round() as u32);
                 if w > 0 && h > 0 {
-                    self.send(UiEvent::Resize { window: remote, width: w, height: h });
+                    let states = self.windows.get(&id).map_or_else(Default::default, |n| pw_proto::common::WindowStates {
+                        fullscreen: n.window.fullscreen().is_some(),
+                        maximized: n.window.is_maximized(),
+                    });
+                    self.send(UiEvent::Resize { window: remote, width: w, height: h, states });
                 }
             }
             WindowEvent::Focused(true) => self.focus.set(Some(remote)),

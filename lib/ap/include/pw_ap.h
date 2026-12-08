@@ -12,11 +12,19 @@
 // check-abi` fails on any other). Additions keep it.
 #define PW_AP_ABI 1
 
+// A configure event's state bit: the window is fullscreen.
+#define PW_AP_STATE_FULLSCREEN 1
+
+// A configure event's state bit: the window is maximized.
+#define PW_AP_STATE_MAXIMIZED 2
+
 // What an event is.
 typedef enum PwApEventKind {
   // Nothing happened before the timeout.
   PwApEventNone = 0,
-  // Draw at `width` x `height` logical pixels, `scale`.
+  // Draw at `width` x `height` logical pixels, `scale`, in the states
+  // `button` holds as bits (draft 34): `PW_AP_STATE_FULLSCREEN`,
+  // `PW_AP_STATE_MAXIMIZED`.
   PwApEventConfigure = 1,
   // The window's latest commit was taken: a good time to draw the next.
   PwApEventFrameDone = 2,
@@ -310,6 +318,17 @@ int pw_ap_remove_buffer(struct PwApConnection *conn, uint32_t buffer);
 // # Safety
 // `conn` is from `pw_ap_connect`; `text` a NUL-terminated string.
 int pw_ap_announce(struct PwApConnection *conn, uint32_t window, const char *text_, bool assertive);
+
+// Asks for a toplevel to enter (`on`) or leave a state (draft 34): `state`
+// 1 fullscreen, 2 maximized, 3 minimized (no leaving it by request). The
+// viewer decides; the states it gives come with `PwApEventConfigure`.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_request_window_state(struct PwApConnection *conn,
+                               uint32_t window,
+                               uint32_t state,
+                               bool on);
 
 // Asks for the device's keyboard shortcuts (the viewer's and the
 // desktop's, such as Alt+Tab) to go to `window` while it has focus

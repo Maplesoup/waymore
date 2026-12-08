@@ -255,6 +255,8 @@ struct Native {
     /// The buffer size and scale last drawn at (a change repaints it all),
     /// and whether predictions were drawn over it (the next paint covers them).
     drawn_at: (i32, i32, u64),
+    /// The states the desktop configured it in (draft 34).
+    states: pw_proto::common::WindowStates,
     /// The colour filter the kept buffer was painted through.
     drawn_filter: Option<pw_viewer_sdk::visual::Filter>,
     overlaid: bool,
@@ -420,6 +422,19 @@ impl State {
             Command::DragStarted(id, types, actions, icon) => self.start_session_drag(id, types, actions, icon),
             Command::DragStatus(id, accepted, action, finished) => self.drag_status(id, accepted, action, finished),
             Command::Remove(id) => self.remove(id),
+            Command::State(id, state, on) => {
+                use pw_proto::common::WindowState as S;
+                if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {
+                    match (state, on) {
+                        (S::Fullscreen, true) => w.set_fullscreen(None),
+                        (S::Fullscreen, false) => w.unset_fullscreen(),
+                        (S::Maximized, true) => w.set_maximized(),
+                        (S::Maximized, false) => w.unset_maximized(),
+                        (S::Minimized, true) => w.set_minimized(),
+                        (S::Minimized, false) | (S::None, _) => {}
+                    }
+                }
+            }
             Command::Fullscreen(id) => {
                 if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {
                     w.set_fullscreen(None);
@@ -610,6 +625,7 @@ impl State {
                 grafts: None,
                 damage: Some(None),
                 drawn_at: (0, 0, 0),
+                states: Default::default(),
                 drawn_filter: None,
                 overlaid: false,
                 announcer: Default::default(),
@@ -1053,9 +1069,14 @@ impl WindowHandler for State {
             (Some(w), Some(h)) => (w.get(), h.get()),
             _ => n.size,
         };
-        if size != n.size {
-            n.size = size;
-            let _ = self.ui.send(UiEvent::Resize { window: id, width: size.0, height: size.1 });
+        use smithay_client_toolkit::reexports::csd_frame::WindowState as Xdg;
+        let states = pw_proto::common::WindowStates {
+            fullscreen: configure.state.contains(Xdg::FULLSCREEN),
+            maximized: configure.state.contains(Xdg::MAXIMIZED),
+        };
+        if (size, states) != (n.size, n.states) {
+            (n.size, n.states) = (size, states);
+            let _ = self.ui.send(UiEvent::Resize { window: id, width: size.0, height: size.1, states });
         }
         let suspended = configure.state.contains(smithay_client_toolkit::reexports::csd_frame::WindowState::SUSPENDED);
         if suspended != n.suspended {

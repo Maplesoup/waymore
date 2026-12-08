@@ -118,6 +118,8 @@ enum Command {
     Remove(WindowId),
     /// Desktop mode's canvas covers the screen.
     Fullscreen(WindowId),
+    /// The window's app asks to enter (or leave) a state (draft 34).
+    State(WindowId, pw_proto::common::WindowState, bool),
     /// The window takes the desktop's keyboard shortcuts while it has the
     /// keys (its app asked: a VM client's, a remote desktop's), or no longer.
     Grab(WindowId, bool),
@@ -229,6 +231,13 @@ impl DesktopPresenter {
 impl Presenter for DesktopPresenter {
     fn settings_changed(&mut self, settings: &pw_proto::common::AccessibilitySettings) {
         self.filter = pw_viewer_sdk::visual::Filter::from_setting(settings.color_filter);
+    }
+
+    fn state_requested(&mut self, w: &RemoteWindow, state: pw_proto::common::WindowState, on: bool) {
+        // The desktop decides; its configure brings the states back with the size.
+        if w.role == WindowRole::Toplevel && w.parent == 0 {
+            self.sink.send(Command::State(w.id, state, on));
+        }
     }
 
     fn window_added(&mut self, w: &RemoteWindow) {

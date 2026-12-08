@@ -55,7 +55,7 @@ fn app_port_contract(h: &mut dyn AppPortHarness) {
     let app = h.app();
     let msgs = vec![
         ap::HostMessage::Welcome { version: VERSION, gpu_formats: vec![] },
-        ap::HostMessage::Configure { window: 1, width: 640, height: 480, scale: 1.0 },
+        ap::HostMessage::Configure { window: 1, width: 640, height: 480, scale: 1.0, states: Default::default() },
         ap::HostMessage::FrameDone { window: 1 },
     ];
     for m in &msgs {

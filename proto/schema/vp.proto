@@ -449,11 +449,24 @@ message FrameAck {
   uint64 seq = 2;
 }
 
-// The viewer's window for `window` is now this logical size.
+// The viewer's window for `window` is now this logical size, in these
+// states (draft 34).
 message ResizeWindow {
   uint64 window = 1;
   uint32 width = 2;
   uint32 height = 3;
+  bool fullscreen = 4;
+  bool maximized = 5;
+}
+
+// The window's app asks for it to enter (`on`) or leave a state (draft 34),
+// to the driving viewer only (and to a viewer becoming the driver, for
+// fullscreen and maximized as last asked). The viewer decides; the states
+// it gives go back in ResizeWindow.
+message WindowStateRequested {
+  uint64 window = 1;
+  common.v0.WindowState state = 2;
+  bool on = 3;
 }
 
 // The user asked to close the window (the app decides).
@@ -501,6 +514,7 @@ message HostMessage {
     SharedSlot shared_slot = 35;
     DragStarted drag_started = 36;
     DragStatus drag_status = 37;
+    WindowStateRequested window_state_requested = 38;
   }
 }
 

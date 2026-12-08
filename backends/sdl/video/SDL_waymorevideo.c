@@ -117,6 +117,9 @@ struct SDL_WindowData
        and its rectangle (empty: the whole window). */
     Uint32 constraint;
     SDL_Rect constraint_rect;
+    /* The states the viewer last gave the window (draft 34). */
+    bool is_fullscreen;
+    bool is_maximized;
 #ifdef SDL_VIDEO_OPENGL_EGL
     // An OpenGL ES window's surface (its size in pixels), and the buffers
     // committed that the host hasn't copied yet, oldest first.
@@ -255,6 +258,7 @@ static bool WAYMORE_HasType(const char *types, const char *mime)
 }
 
 static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev);
+static void WAYMORE_ConfigureStates(SDL_Window *window, bool fullscreen, bool maximized);
 
 // Reads type `mime` of `selection` from the session: waits for the answer
 // (other events are handled meanwhile). NUL-terminated; NULL if none.
@@ -502,6 +506,9 @@ static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
     {
         switch (e.kind) {
         case PwApEventConfigure:
+            if (window && window->internal) {
+                WAYMORE_ConfigureStates(window, (e.button & PW_AP_STATE_FULLSCREEN) != 0, (e.button & PW_AP_STATE_MAXIMIZED) != 0);
+            }
             // 0 x 0: the app's choice; keep the size it has.
             if (window && e.width > 0 && e.height > 0) {
                 SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, (int)e.width, (int)e.height);
@@ -770,6 +777,74 @@ static bool WAYMORE_SetWindowMouseGrab(SDL_VideoDevice *_this, SDL_Window *windo
         window->internal->grabbed = grabbed;
     }
     return WAYMORE_UpdateConstraint(_this, window);
+}
+
+/* Window states (draft 34): asked of the viewer, which decides; what it
+   gives comes with a configure. SDL's exclusive fullscreen modes are treated
+   as desktop fullscreen: a viewer never changes its display's mode for an
+   app. */
+static SDL_FullscreenResult WAYMORE_SetWindowFullscreen(SDL_VideoDevice *_this, SDL_Window *window, SDL_VideoDisplay *display,
+                                                        SDL_FullscreenOp op)
+{
+    (void)display;
+    SDL_WindowData *w = window->internal;
+    if (!w) {
+        return SDL_FULLSCREEN_FAILED;
+    }
+    bool want = op != SDL_FULLSCREEN_OP_LEAVE;
+    if (want == w->is_fullscreen) {
+        return SDL_FULLSCREEN_SUCCEEDED;
+    }
+    if (op == SDL_FULLSCREEN_OP_UPDATE) {
+        return SDL_FULLSCREEN_PENDING;
+    }
+    if (pw_ap_request_window_state(WAYMORE_Connection(_this), w->id, 1, want) != 0) {
+        SDL_SetError("waymore: %s", pw_ap_last_error());
+        return SDL_FULLSCREEN_FAILED;
+    }
+    return SDL_FULLSCREEN_PENDING;
+}
+
+static void WAYMORE_MaximizeWindow(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    if (window->internal) {
+        pw_ap_request_window_state(WAYMORE_Connection(_this), window->internal->id, 2, true);
+    }
+}
+
+static void WAYMORE_RestoreWindow(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    if (window->internal && window->internal->is_maximized) {
+        pw_ap_request_window_state(WAYMORE_Connection(_this), window->internal->id, 2, false);
+    }
+}
+
+static void WAYMORE_MinimizeWindow(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    if (window->internal) {
+        pw_ap_request_window_state(WAYMORE_Connection(_this), window->internal->id, 3, true);
+    }
+}
+
+/* The states a configure gives, as SDL's window events. */
+static void WAYMORE_ConfigureStates(SDL_Window *window, bool fullscreen, bool maximized)
+{
+    SDL_WindowData *w = window->internal;
+    if (fullscreen != w->is_fullscreen) {
+        w->is_fullscreen = fullscreen;
+        if (fullscreen) {
+            SDL_copyp(&window->current_fullscreen_mode, &window->requested_fullscreen_mode);
+            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_ENTER_FULLSCREEN, 0, 0);
+            SDL_UpdateFullscreenMode(window, SDL_FULLSCREEN_OP_ENTER, false);
+        } else {
+            SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_LEAVE_FULLSCREEN, 0, 0);
+            SDL_UpdateFullscreenMode(window, SDL_FULLSCREEN_OP_LEAVE, false);
+        }
+    }
+    if (maximized != w->is_maximized) {
+        w->is_maximized = maximized;
+        SDL_SendWindowEvent(window, (maximized && !fullscreen) ? SDL_EVENT_WINDOW_MAXIMIZED : SDL_EVENT_WINDOW_RESTORED, 0, 0);
+    }
 }
 
 /* A keyboard grab: the device's shortcuts go to the window while focused. */
@@ -1333,6 +1408,10 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     device->SetWindowMouseGrab = WAYMORE_SetWindowMouseGrab;
     device->SetWindowMouseRect = WAYMORE_SetWindowMouseRect;
     device->SetWindowKeyboardGrab = WAYMORE_SetWindowKeyboardGrab;
+    device->SetWindowFullscreen = WAYMORE_SetWindowFullscreen;
+    device->MaximizeWindow = WAYMORE_MaximizeWindow;
+    device->RestoreWindow = WAYMORE_RestoreWindow;
+    device->MinimizeWindow = WAYMORE_MinimizeWindow;
     device->SetWindowSize = WAYMORE_SetWindowSize;
     device->DestroyWindow = WAYMORE_DestroyWindow;
     device->CreateWindowFramebuffer = WAYMORE_CreateWindowFramebuffer;

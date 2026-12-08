@@ -368,6 +368,13 @@ pub enum Effect {
         action: u32,
         finished: bool,
     },
+    /// The window's app asks to enter (`on`) or leave a state (draft 34):
+    /// the presenter decides, and gives the states with the window's size.
+    StateRequested {
+        window: WindowId,
+        state: pw_proto::common::WindowState,
+        on: bool,
+    },
     ControlReply(vp::ControlReply),
     /// Say this through the platform's screen reader (`system`: from a
     /// host-made window, so say so).
@@ -438,10 +445,13 @@ pub enum UiEvent {
         window: WindowId,
         event: InputEvent,
     },
+    /// The platform's window is now this logical size, in these states
+    /// (draft 34; a presenter without states gives the default).
     Resize {
         window: WindowId,
         width: u32,
         height: u32,
+        states: pw_proto::common::WindowStates,
     },
     Close {
         window: WindowId,
@@ -661,6 +671,11 @@ pub trait Presenter {
     /// What the app under the drag said (show the right cursor), or with
     /// `finished` the outcome of the device's drop into the session.
     fn drag_status(&mut self, _window: WindowId, _accepted: bool, _action: u32, _finished: bool) {}
+    /// The window's app asks to enter (`on`) or leave a state (draft 34):
+    /// fullscreen, maximized or minimized. Do it if the platform can, and
+    /// give the states the window ends up in with its size
+    /// (`UiEvent::Resize`); or ignore it.
+    fn state_requested(&mut self, _window: &RemoteWindow, _state: pw_proto::common::WindowState, _on: bool) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -1277,6 +1292,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::DragStatus { window, accepted, action, finished } => {
                 out.push(Effect::DragStatus { window, accepted, action, finished })
             }
+            HostMessage::WindowStateRequested { window, state, on } => {
+                if self.windows.contains_key(&window) {
+                    out.push(Effect::StateRequested { window, state, on });
+                }
+            }
             HostMessage::ControlReply(reply) => out.push(Effect::ControlReply(reply)),
             HostMessage::Frame(frame) => {
                 if self.windows.contains_key(&frame.window) {
@@ -1546,11 +1566,22 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     pub fn resize(&mut self, window: WindowId, width: u32, height: u32) -> ViewerMessage {
+        self.resize_with_states(window, width, height, Default::default())
+    }
+
+    /// The platform's window is this size, in these states (draft 34).
+    pub fn resize_with_states(
+        &mut self,
+        window: WindowId,
+        width: u32,
+        height: u32,
+        states: pw_proto::common::WindowStates,
+    ) -> ViewerMessage {
         if let Some(w) = self.windows.get_mut(&window) {
             (w.width, w.height) = (width, height);
             w.geometry_scan = true;
         }
-        ViewerMessage::ResizeWindow { window, width, height }
+        ViewerMessage::ResizeWindow { window, width, height, states }
     }
 
     pub fn close(&self, window: WindowId) -> ViewerMessage {

@@ -2,8 +2,9 @@
 //! a "Press me" button and a "Pressed N times" text run. The button's Click
 //! action (from a viewer's screen reader) counts. It also follows the
 //! session's theme, shows a pointer cursor, and has a text field the input
-//! method knows about (its caret, purpose and surrounding text). Prints:
-//!   ready THEME | clicked N | theme THEME | quit
+//! method knows about (its caret, purpose and surrounding text). F2 asks
+//! for fullscreen, and again to leave it. Prints:
+//!   ready THEME | clicked N | theme THEME | fullscreen BOOL | quit
 
 use std::sync::mpsc;
 
@@ -79,6 +80,8 @@ struct App {
     adapter: Option<Adapter>,
     actions: (mpsc::Sender<ActionRequest>, mpsc::Receiver<ActionRequest>),
     count: u32,
+    /// Whether the window was fullscreen when last told its size.
+    fullscreen: bool,
 }
 
 impl ApplicationHandler for App {
@@ -136,6 +139,22 @@ impl ApplicationHandler for App {
                 println!("quit");
                 event_loop.exit();
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed()
+                    && !event.repeat
+                    && event.physical_key == winit_core::keyboard::PhysicalKey::Code(winit_core::keyboard::KeyCode::F2) =>
+            {
+                if let Some(w) = &self.window {
+                    w.set_fullscreen((!self.fullscreen).then_some(winit_core::monitor::Fullscreen::Borderless(None)));
+                }
+            }
+            WindowEvent::SurfaceResized(_) => {
+                let now = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+                if now != self.fullscreen {
+                    self.fullscreen = now;
+                    println!("fullscreen {now}");
+                }
+            }
             WindowEvent::ThemeChanged(theme) => {
                 let window = self.window.as_ref().and_then(|w| w.theme());
                 println!("theme {theme:?} {window:?}");
@@ -153,7 +172,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let app = App { window: None, adapter: None, actions: mpsc::channel(), count: 0 };
+    let app = App { window: None, adapter: None, actions: mpsc::channel(), count: 0, fullscreen: false };
     if let Err(e) = event_loop.run_app(app) {
         eprintln!("{e}");
         std::process::exit(1);

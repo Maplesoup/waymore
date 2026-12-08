@@ -265,6 +265,16 @@ message CursorImage {
 
 // A pointer constraint: locked in place (relative motion only) or confined
 // to a region, while the window has focus.
+// A window state an app can ask for (draft 34, docs/design/window-states.md).
+enum WindowState {
+  WINDOW_STATE_NONE = 0;
+  // Over the whole of the viewer's screen (or its workspace, in desktop mode).
+  WINDOW_STATE_FULLSCREEN = 1;
+  WINDOW_STATE_MAXIMIZED = 2;
+  // Hidden until the user brings it back; there's no leaving it by request.
+  WINDOW_STATE_MINIMIZED = 3;
+}
+
 enum ConstraintKind {
   CONSTRAINT_KIND_NONE = 0;
   CONSTRAINT_KIND_LOCK = 1;

@@ -966,6 +966,27 @@ fn a_winit_apps_accesskit_tree_theme_cursor_and_text_field_reach_the_viewer() {
         rig.send(set);
         expect_line(&rx, said);
     }
+    // Fullscreen (draft 34): F2 asks, the viewer does it, the app hears it; and back.
+    for (on, said) in [(true, "fullscreen true"), (false, "fullscreen false")] {
+        rig.input(InputEvent::Key(Key { code: "F2".into(), key: "F2".into(), pressed: true, ..Default::default() }));
+        rig.input(InputEvent::Key(Key { code: "F2".into(), key: "F2".into(), pressed: false, ..Default::default() }));
+        let mut asked = None;
+        rig.serve(
+            b"",
+            Box::new(|e| match e {
+                Some(Effect::StateRequested { state, on, .. }) => {
+                    asked = Some((*state, *on));
+                    true
+                }
+                _ => false,
+            }),
+        );
+        assert_eq!(asked, Some((pw_proto::common::WindowState::Fullscreen, on)), "asked the viewer");
+        let states = pw_proto::common::WindowStates { fullscreen: on, maximized: false };
+        let answer = rig.viewer.resize_with_states(window, 160, 128, states);
+        rig.send(answer);
+        expect_line(&rx, said);
+    }
     let close = rig.viewer.close(window);
     rig.send(close);
     expect_line(&rx, "quit");
@@ -1094,6 +1115,32 @@ fn an_sdl_apps_cursors_and_text_input_area_reach_the_viewer() {
         rig.input(InputEvent::Key(Key { code: "F1".into(), key: "F1".into(), pressed: false, ..Default::default() }));
         expect_line(&rx, line);
         assert!(inhibited(&mut rig, want), "shortcuts inhibited: {want}");
+    }
+    // Window states (draft 34): the viewer does what's asked, and the app hears it.
+    use pw_proto::common::{WindowState, WindowStates};
+    let asks = [
+        ("F2", WindowState::Fullscreen, true, WindowStates { fullscreen: true, maximized: false }, "fullscreen on"),
+        ("F2", WindowState::Fullscreen, false, WindowStates::default(), "fullscreen off"),
+        ("F3", WindowState::Maximized, true, WindowStates { fullscreen: false, maximized: true }, "maximized"),
+    ];
+    for (code, state, on, states, line) in asks {
+        rig.input(InputEvent::Key(Key { code: code.into(), key: code.into(), pressed: true, ..Default::default() }));
+        rig.input(InputEvent::Key(Key { code: code.into(), key: code.into(), pressed: false, ..Default::default() }));
+        let mut asked = None;
+        rig.serve(
+            b"",
+            Box::new(|e| match e {
+                Some(Effect::StateRequested { state, on, .. }) => {
+                    asked = Some((*state, *on));
+                    true
+                }
+                _ => false,
+            }),
+        );
+        assert_eq!(asked, Some((state, on)), "{code} asked the viewer");
+        let answer = rig.viewer.resize_with_states(window, 160, 128, states);
+        rig.send(answer);
+        expect_line(&rx, line);
     }
     let close = rig.viewer.close(window);
     rig.send(close);

@@ -44,6 +44,8 @@ pub enum ViewerMessage {
         window: WindowId,
         width: u32,
         height: u32,
+        /// The states the viewer has the window in (draft 34).
+        states: common::WindowStates,
     },
     CloseWindow {
         window: WindowId,
@@ -309,6 +311,12 @@ pub enum HostMessage {
         accepted: bool,
         action: u32,
         finished: bool,
+    },
+    /// The window's app asks to enter (`on`) or leave a state (draft 34).
+    WindowStateRequested {
+        window: WindowId,
+        state: common::WindowState,
+        on: bool,
     },
 }
 
@@ -721,7 +729,12 @@ impl Message for ViewerMessage {
                 ViewerMessage::Input(Input { seq: i.seq, window: i.window, event: InputEvent::from_wire(i.event)? })
             }
             Msg::FrameAck(a) => ViewerMessage::FrameAck { window: a.window, seq: a.seq },
-            Msg::ResizeWindow(r) => ViewerMessage::ResizeWindow { window: r.window, width: r.width, height: r.height },
+            Msg::ResizeWindow(r) => ViewerMessage::ResizeWindow {
+                window: r.window,
+                width: r.width,
+                height: r.height,
+                states: common::WindowStates { fullscreen: r.fullscreen, maximized: r.maximized },
+            },
             Msg::CloseWindow(c) => ViewerMessage::CloseWindow { window: c.window },
             Msg::A11yAction(a) => ViewerMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
             Msg::ScreenReader(s) => ViewerMessage::ScreenReader { active: s.active },
@@ -812,9 +825,13 @@ impl ViewerMessage {
             }),
             ViewerMessage::Input(i) => Msg::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
             ViewerMessage::FrameAck { window, seq } => Msg::FrameAck(w::FrameAck { window: *window, seq: *seq }),
-            ViewerMessage::ResizeWindow { window, width, height } => {
-                Msg::ResizeWindow(w::ResizeWindow { window: *window, width: *width, height: *height })
-            }
+            ViewerMessage::ResizeWindow { window, width, height, states } => Msg::ResizeWindow(w::ResizeWindow {
+                window: *window,
+                width: *width,
+                height: *height,
+                fullscreen: states.fullscreen,
+                maximized: states.maximized,
+            }),
             ViewerMessage::CloseWindow { window } => Msg::CloseWindow(w::CloseWindow { window: *window }),
             ViewerMessage::A11yAction { window, action } => {
                 Msg::A11yAction(w::A11yActionRequest { window: *window, action: Some(action.to_wire()) })
@@ -1029,6 +1046,9 @@ impl Message for HostMessage {
                 action: records::drag_action(d.action)?,
                 finished: d.finished,
             },
+            Msg::WindowStateRequested(r) => {
+                HostMessage::WindowStateRequested { window: r.window, state: common::window_state(r.state)?, on: r.on }
+            }
         })
     }
 
@@ -1156,6 +1176,9 @@ impl HostMessage {
             }
             HostMessage::DragStatus { window, accepted, action, finished } => {
                 Msg::DragStatus(w::DragStatus { window: *window, accepted: *accepted, action: *action, finished: *finished })
+            }
+            HostMessage::WindowStateRequested { window, state, on } => {
+                Msg::WindowStateRequested(w::WindowStateRequested { window: *window, state: *state as i32, on: *on })
             }
         };
         w::HostMessage { msg: Some(msg) }
@@ -1474,7 +1497,9 @@ mod tests {
         round_trip(ViewerMessage::Input(Input { seq: 12, window: 3, event: InputEvent::PointerRelative { dx: -1.5, dy: 2.0 } }));
         round_trip(ViewerMessage::Input(Input { seq: 10, window: 3, event: InputEvent::PointerLeave }));
         round_trip(ViewerMessage::FrameAck { window: 3, seq: 9 });
-        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600 });
+        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states: Default::default() });
+        let states = common::WindowStates { fullscreen: true, maximized: true };
+        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states });
         round_trip(ViewerMessage::CloseWindow { window: 3 });
         round_trip(HostMessage::Welcome { version: crate::VERSION });
         round_trip(HostMessage::WindowAdded(AddedWindow {

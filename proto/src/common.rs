@@ -17,6 +17,24 @@ pub use w::GrantScope;
 pub use w::{BlockedKind, StatusRecord, WorkState};
 // The pointer's look (draft 9): a CSS shape or the app's picture.
 pub use w::{Cursor, CursorImage, CursorShape, cursor::Cursor as CursorKind};
+// A window state an app can ask for (draft 34).
+pub use w::WindowState;
+
+/// The states a viewer has a window in (draft 34): told to apps with their
+/// size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WindowStates {
+    pub fullscreen: bool,
+    pub maximized: bool,
+}
+
+/// A window state from the wire: none isn't one.
+pub(crate) fn window_state(value: i32) -> Result<WindowState, DecodeError> {
+    match WindowState::try_from(value) {
+        Ok(WindowState::None) | Err(_) => Err(DecodeError::Invalid("window state")),
+        Ok(state) => Ok(state),
+    }
+}
 
 /// How a picture's bytes are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

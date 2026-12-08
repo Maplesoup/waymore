@@ -141,6 +141,28 @@ impl XwmHandler for Bridge {
     }
 
     fn new_window(&mut self, _: XwmId, _: X11Surface) {}
+
+    // Window states (draft 34): asked of the host; the viewer's answer comes
+    // with Configure, which sets _NET_WM_STATE.
+    fn fullscreen_request(&mut self, _: XwmId, window: X11Surface) {
+        self.x11_state_request(&window, pw_libap::WindowState::Fullscreen, true);
+    }
+
+    fn unfullscreen_request(&mut self, _: XwmId, window: X11Surface) {
+        self.x11_state_request(&window, pw_libap::WindowState::Fullscreen, false);
+    }
+
+    fn maximize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.x11_state_request(&window, pw_libap::WindowState::Maximized, true);
+    }
+
+    fn unmaximize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.x11_state_request(&window, pw_libap::WindowState::Maximized, false);
+    }
+
+    fn minimize_request(&mut self, _: XwmId, window: X11Surface) {
+        self.x11_state_request(&window, pw_libap::WindowState::Minimized, true);
+    }
     fn new_override_redirect_window(&mut self, _: XwmId, _: X11Surface) {}
 
     fn map_window_request(&mut self, _: XwmId, window: X11Surface) {

@@ -38,7 +38,7 @@ use std::{
 use anyhow::{Context, Result};
 use pw_libap::{
     BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, Positioner, Region, Source,
-    TextCaret, TextField, Window as ApWindow, WindowRole,
+    TextCaret, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
 };
 
 use crate::{
@@ -207,11 +207,26 @@ pub(crate) struct Window {
     shown: Option<Shown>,
     /// The size of the last picture the host has whole.
     sent: Option<(u32, u32)>,
+    /// The fullscreen and maximized states its app asked for (sent to the
+    /// host once the window shows, if asked before).
+    wanted: WindowStates,
 }
 
 impl Window {
     fn new(shell: Shell, client: AppKey, ratio: f64) -> Window {
-        Window { shell, client, ap: None, handle: 0, parent: None, grab: false, origin: (0, 0), ratio, shown: None, sent: None }
+        Window {
+            shell,
+            client,
+            ap: None,
+            handle: 0,
+            parent: None,
+            grab: false,
+            origin: (0, 0),
+            ratio,
+            shown: None,
+            sent: None,
+            wanted: WindowStates::default(),
+        }
     }
 
     fn surface(&self) -> &WlSurface {
@@ -1340,7 +1355,22 @@ impl Bridge {
         let Some(client) = surface.client().map(|c| c.id()) else { return };
         let process = window.pid().filter(|p| *p != 0).unwrap_or(u32::MAX);
         debug!(title = %window.title(), class = %window.class(), process, menu = window.is_override_redirect(), "X11 window");
-        self.windows.push(Window::new(Shell::X11(window, surface), (client, process), 1.0));
+        // _NET_WM_STATE set before mapping: asked for once it shows.
+        let wanted = WindowStates { fullscreen: window.is_fullscreen(), maximized: window.is_maximized() };
+        let mut w = Window::new(Shell::X11(window, surface), (client, process), 1.0);
+        w.wanted = wanted;
+        self.windows.push(w);
+    }
+
+    /// An X11 window's app asks for a state (EWMH's _NET_WM_STATE).
+    pub(crate) fn x11_state_request(&mut self, window: &X11Surface, state: WindowState, on: bool) {
+        let surface = self.windows.iter().find_map(|w| match &w.shell {
+            Shell::X11(x, s) if x == window => Some(s.clone()),
+            _ => None,
+        });
+        if let Some(surface) = surface {
+            self.state_request(&surface, state, on);
+        }
     }
 
     /// An X11 window went (unmapped or destroyed); its app closes with its last window.
@@ -1453,12 +1483,25 @@ impl Bridge {
         };
         match event {
             // Popups are sized by their positioner (PopupConfigured), not configured.
-            ApEvent::Configure { window, width, height, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
+            ApEvent::Configure { window, width, height, states, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
                 Some(Shell::Toplevel(t)) => {
-                    t.with_pending_state(|s| s.size = Some((width as i32, height as i32).into()));
+                    t.with_pending_state(|s| {
+                        s.size = Some((width as i32, height as i32).into());
+                        for (state, on) in
+                            [(xdg_toplevel::State::Fullscreen, states.fullscreen), (xdg_toplevel::State::Maximized, states.maximized)]
+                        {
+                            if on {
+                                s.states.set(state);
+                            } else {
+                                s.states.unset(state);
+                            }
+                        }
+                    });
                     t.send_pending_configure();
                 }
                 Some(Shell::X11(x, _)) if !x.is_override_redirect() => {
+                    let _ = x.set_fullscreen(states.fullscreen);
+                    let _ = x.set_maximized(states.maximized);
                     let _ = x.configure(root_rect(width as i32, height as i32));
                 }
                 _ => {}
@@ -1986,6 +2029,17 @@ impl Bridge {
         if let Some(&(_, kind)) = self.constrained.iter().find(|(s, _)| *s == surface) {
             self.pointer_constrained(&surface, kind);
         }
+        // States it asked for before it showed (a video player starting fullscreen).
+        let wanted = self.windows[index].wanted;
+        for (state, on) in [(WindowState::Fullscreen, wanted.fullscreen), (WindowState::Maximized, wanted.maximized)] {
+            if on
+                && let Some(app) = self.apps.get_mut(&client)
+                && let Err(e) = app.conn.request_window_state(ap, state, on)
+            {
+                self.app_failed(&client, e);
+                return None;
+            }
+        }
         // Find a toplevel's accessibility tree by its process.
         let pid = match &self.windows[index].shell {
             Shell::Toplevel(t) => self
@@ -2406,6 +2460,36 @@ impl XdgShellHandler for Bridge {
         }
     }
 
+    // Window states (draft 34): asked of the host; xdg wants a configure in
+    // reply at once, which says nothing has changed until the viewer decides.
+    fn fullscreen_request(
+        &mut self,
+        toplevel: ToplevelSurface,
+        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        self.state_request(toplevel.wl_surface(), WindowState::Fullscreen, true);
+        toplevel.send_configure();
+    }
+
+    fn unfullscreen_request(&mut self, toplevel: ToplevelSurface) {
+        self.state_request(toplevel.wl_surface(), WindowState::Fullscreen, false);
+        toplevel.send_configure();
+    }
+
+    fn maximize_request(&mut self, toplevel: ToplevelSurface) {
+        self.state_request(toplevel.wl_surface(), WindowState::Maximized, true);
+        toplevel.send_configure();
+    }
+
+    fn unmaximize_request(&mut self, toplevel: ToplevelSurface) {
+        self.state_request(toplevel.wl_surface(), WindowState::Maximized, false);
+        toplevel.send_configure();
+    }
+
+    fn minimize_request(&mut self, toplevel: ToplevelSurface) {
+        self.state_request(toplevel.wl_surface(), WindowState::Minimized, true);
+    }
+
     fn title_changed(&mut self, toplevel: ToplevelSurface) {
         let Some((client, ap)) = self.shown(toplevel.wl_surface()) else { return };
         let Some(app) = self.apps.get_mut(&client) else { return };
@@ -2777,6 +2861,25 @@ impl Bridge {
     }
 
     /// A window's app wants the keyboard's shortcuts (or no longer does).
+    /// A toplevel's app (Wayland or X11) asks to enter (`on`) or leave a
+    /// state: kept, and asked of the host if the window shows (else when it
+    /// does). The viewer's answer comes with Configure.
+    pub(crate) fn state_request(&mut self, surface: &WlSurface, state: WindowState, on: bool) {
+        let Some(index) = self.window_index(surface) else { return };
+        let w = &mut self.windows[index];
+        match state {
+            WindowState::Fullscreen => w.wanted.fullscreen = on,
+            WindowState::Maximized => w.wanted.maximized = on,
+            WindowState::Minimized | WindowState::None => {}
+        }
+        debug!(?state, on, "window state asked for");
+        let Some((client, ap)) = self.shown(surface) else { return };
+        let Some(app) = self.apps.get_mut(&client) else { return };
+        if let Err(e) = app.conn.request_window_state(ap, state, on) {
+            self.app_failed(&client, e);
+        }
+    }
+
     fn shortcuts_inhibited(&mut self, surface: &WlSurface, inhibit: bool) {
         let Some((client, window)) =
             self.window_index(surface).and_then(|i| self.windows[i].ap.map(|ap| (self.windows[i].client.clone(), ap)))

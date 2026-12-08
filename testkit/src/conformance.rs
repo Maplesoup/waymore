@@ -366,6 +366,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "window: commits from shared buffers are copied, and buffers forgotten", run: shared_buffers },
         Case { name: "window: GPU buffers in the layouts offered are read like shared memory; others refused", run: gpu_buffers },
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
+        Case { name: "window: states asked by the app, decided by the driving viewer, told with the size", run: window_states },
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
         Case {
@@ -730,13 +731,43 @@ fn resize_and_close(h: &mut Harness) -> Verdict {
     let app = h.app(1)?;
     let v = h.viewer(1)?;
     let w = h.window(app, 1, v)?;
-    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 8, height: 6 });
+    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 8, height: 6, states: Default::default() });
     check!(
         to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Configure { window: 1, width: 8, height: 6, .. })),
         "configure: {out:?}"
     );
     let out = h.viewer_msg(v, vp::ViewerMessage::CloseWindow { window: w });
     check!(to_app(&out, app) == [&ap::HostMessage::CloseRequested { window: 1 }], "close requested: {out:?}");
+    Ok(())
+}
+
+fn window_states(h: &mut Harness) -> Verdict {
+    use pw_proto::common::{WindowState, WindowStates};
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let asked = |state, on| vp::HostMessage::WindowStateRequested { window: w, state, on };
+    let out = h.app_msg(app, ap::AppMessage::RequestWindowState { window: 1, state: WindowState::Fullscreen, on: true });
+    check!(to_viewer(&out, v) == [&asked(WindowState::Fullscreen, true)], "asked of the driving viewer: {out:?}");
+    let fullscreen = WindowStates { fullscreen: true, maximized: false };
+    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 20, height: 10, states: fullscreen });
+    check!(
+        to_app(&out, app)
+            .iter()
+            .any(|m| matches!(m, ap::HostMessage::Configure { window: 1, width: 20, height: 10, states, .. } if *states == fullscreen)),
+        "told with its size: {out:?}"
+    );
+    // A viewer that attaches (and so drives) is asked what the app last wanted.
+    let (v2, out) = h.attach(2);
+    check!(to_viewer(&out, v2).contains(&&asked(WindowState::Fullscreen, true)), "the new driver asked: {out:?}");
+    // The viewer that no longer drives doesn't size windows or set states.
+    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 30, height: 10, states: WindowStates::default() });
+    check!(to_app(&out, app).is_empty(), "only the driver's states count: {out:?}");
+    // Asking to leave reaches only the driver; a window that isn't the app's is refused.
+    let out = h.app_msg(app, ap::AppMessage::RequestWindowState { window: 1, state: WindowState::Fullscreen, on: false });
+    check!(to_viewer(&out, v2) == [&asked(WindowState::Fullscreen, false)] && to_viewer(&out, v).is_empty(), "left: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::RequestWindowState { window: 9, state: WindowState::Maximized, on: true });
+    check!(closed_app(&out, app), "another window's state: {out:?}");
     Ok(())
 }
 

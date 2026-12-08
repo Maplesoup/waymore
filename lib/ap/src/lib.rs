@@ -68,7 +68,8 @@ pub use pw_proto::{
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
         AccessibilitySettings, Capability, ColorScheme, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner,
-        Rect as LogicalRect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
+        Rect as LogicalRect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole, WindowState,
+        WindowStates,
     },
     common::{BlockedKind, StatusRecord, WorkState},
     common::{Cursor, CursorImage, CursorKind, CursorShape},
@@ -112,6 +113,8 @@ pub enum Event {
         width: u32,
         height: u32,
         scale: f64,
+        /// The states the viewer has the window in (draft 34).
+        states: WindowStates,
     },
     /// The window's latest commit was taken: a good time to draw the next.
     FrameDone {
@@ -502,6 +505,13 @@ impl Connection {
 
     pub fn inhibit_shortcuts(&mut self, window: Window, inhibit: bool) -> Result<(), Error> {
         self.send(&AppMessage::InhibitShortcuts { window, inhibit })
+    }
+
+    /// Asks for a toplevel to enter (`on`) or leave a state (draft 34):
+    /// fullscreen, maximized or minimized. The viewer decides; the states
+    /// it gives come with `Event::Configure`.
+    pub fn request_window_state(&mut self, window: Window, state: WindowState, on: bool) -> Result<(), Error> {
+        self.send(&AppMessage::RequestWindowState { window, state, on })
     }
 
     /// Copies: offers these types for the selection (the host takes a copy).
@@ -1058,7 +1068,9 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                     let _ = welcome.send((version, gpu_formats));
                     continue;
                 }
-                ap::HostMessage::Configure { window, width, height, scale } => Event::Configure { window, width, height, scale },
+                ap::HostMessage::Configure { window, width, height, scale, states } => {
+                    Event::Configure { window, width, height, scale, states }
+                }
                 ap::HostMessage::FrameDone { window } => Event::FrameDone { window },
                 ap::HostMessage::Input { window, serial, event, seat } => Event::Input { window, serial, event, seat },
                 ap::HostMessage::SeatsChanged(seats) => Event::Seats(seats),

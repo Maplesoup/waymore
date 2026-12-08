@@ -104,6 +104,12 @@ pub enum AppMessage {
         action: u32,
     },
     /// The drop is handled: the action taken (0: nothing).
+    /// Enter (`on`) or leave a window state (draft 34).
+    RequestWindowState {
+        window: LocalWindow,
+        state: common::WindowState,
+        on: bool,
+    },
     FinishDrop {
         window: LocalWindow,
         action: u32,
@@ -355,6 +361,8 @@ pub enum HostMessage {
         width: u32,
         height: u32,
         scale: f64,
+        /// The states the driving viewer has it in (draft 34).
+        states: common::WindowStates,
     },
     FrameDone {
         window: LocalWindow,
@@ -712,6 +720,9 @@ impl Message for AppMessage {
                 action: records::drag_action(f.action)?,
             },
             Msg::FinishDrop(f) => AppMessage::FinishDrop { window: f.window, action: records::drag_action(f.action)? },
+            Msg::RequestWindowState(r) => {
+                AppMessage::RequestWindowState { window: r.window, state: common::window_state(r.state)?, on: r.on }
+            }
             Msg::SetWindowStatus(s) => {
                 let record = s.record.unwrap_or_default();
                 records::status_record(&record)?;
@@ -893,6 +904,9 @@ impl AppMessage {
                 Msg::DragFeedback(w::DragFeedback { window: *window, accepted_type: accepted_type.clone(), action: *action })
             }
             AppMessage::FinishDrop { window, action } => Msg::FinishDrop(w::FinishDrop { window: *window, action: *action }),
+            AppMessage::RequestWindowState { window, state, on } => {
+                Msg::RequestWindowState(w::RequestWindowState { window: *window, state: *state as i32, on: *on })
+            }
             AppMessage::SetWindowStatus { window, record } => {
                 Msg::SetWindowStatus(w::SetWindowStatus { window: *window, record: Some(record.clone()) })
             }
@@ -976,7 +990,8 @@ impl Message for HostMessage {
                 HostMessage::Welcome { version: m.version, gpu_formats }
             }
             Msg::Configure(c) => {
-                HostMessage::Configure { window: c.window, width: c.width, height: c.height, scale: common::scale(c.scale)? }
+                let states = common::WindowStates { fullscreen: c.fullscreen, maximized: c.maximized };
+                HostMessage::Configure { window: c.window, width: c.width, height: c.height, scale: common::scale(c.scale)?, states }
             }
             Msg::FrameDone(f) => HostMessage::FrameDone { window: f.window },
             Msg::Input(i) => {
@@ -1137,9 +1152,14 @@ impl HostMessage {
             HostMessage::Welcome { version, gpu_formats } => {
                 Msg::Welcome(w::Welcome { version: *version, gpu_formats: gpu_formats.iter().map(GpuFormat::to_wire).collect() })
             }
-            HostMessage::Configure { window, width, height, scale } => {
-                Msg::Configure(w::Configure { window: *window, width: *width, height: *height, scale: *scale })
-            }
+            HostMessage::Configure { window, width, height, scale, states } => Msg::Configure(w::Configure {
+                window: *window,
+                width: *width,
+                height: *height,
+                scale: *scale,
+                fullscreen: states.fullscreen,
+                maximized: states.maximized,
+            }),
             HostMessage::FrameDone { window } => Msg::FrameDone(w::FrameDone { window: *window }),
             HostMessage::Input { window, serial, event, seat } => {
                 Msg::Input(w::Input { window: *window, serial: *serial, event: Some(event.to_wire()), seat: *seat })

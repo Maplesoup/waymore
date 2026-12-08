@@ -961,7 +961,7 @@ pub unsafe extern "C" fn pw_viewer_scroll(viewer: *mut PwViewer, window: u64, dx
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_viewer_resize(viewer: *mut PwViewer, window: u64, width: u32, height: u32) -> c_int {
     // SAFETY: as documented.
-    unsafe { send(viewer, UiEvent::Resize { window, width, height }) }
+    unsafe { send(viewer, UiEvent::Resize { window, width, height, states: Default::default() }) }
 }
 
 /// The platform's screen reader started or stopped: the host sends

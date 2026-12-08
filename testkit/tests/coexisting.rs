@@ -189,6 +189,8 @@ struct Seen {
     /// Each drag's icon, if it came with one.
     drag_icons: Vec<Option<pw_proto::common::CursorImage>>,
     drag_status: Vec<(WindowId, bool, u32, bool)>,
+    /// Window states apps asked for (draft 34).
+    states: Vec<(WindowId, pw_proto::common::WindowState, bool)>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -232,6 +234,7 @@ async fn watch(
                     Effect::DragStatus { window, accepted, action, finished } => {
                         seen.drag_status.push((window, accepted, action, finished))
                     }
+                    Effect::StateRequested { window, state, on } => seen.states.push((window, state, on)),
                     Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
                     Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
@@ -588,6 +591,72 @@ fn drags_cross_the_viewer_onto_the_desktop_every_way() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "drag");
     let outcome = drag_round_trip(&runtime, desk_addr, &dir.join("desk.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
+/// Window states (draft 34) watched at `addr`, the watcher doing what each
+/// request asks as the driving viewer (or desktop) would, until the app's
+/// log (`log`, `testkit/apps/states.py`) says it heard fullscreen, out of
+/// it, then maximized.
+fn states_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &Path, log: &Path) -> Result<(), String> {
+    use pw_proto::common::{WindowState, WindowStates};
+    let printed = |line: &str| std::fs::read_to_string(log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let mut answered = 0;
+    let seen = runtime.block_on(watch(addr, cert, |viewer, seen, out| {
+        for &(window, state, on) in &seen.states[answered..] {
+            let states = match state {
+                WindowState::Fullscreen => WindowStates { fullscreen: on, maximized: false },
+                WindowState::Maximized => WindowStates { fullscreen: false, maximized: on },
+                _ => WindowStates::default(),
+            };
+            out.push(viewer.resize_with_states(window, 640, 400, states));
+        }
+        answered = seen.states.len();
+        printed("maximized True")
+    }))?;
+    let asked: Vec<_> = seen.states.iter().map(|&(_, state, on)| (state, on)).collect();
+    let want = [(WindowState::Fullscreen, true), (WindowState::Fullscreen, false), (WindowState::Maximized, true)];
+    if asked != want {
+        return Err(format!("asked {asked:?}, not {want:?}"));
+    }
+    for line in ["fullscreened True", "fullscreened False", "maximized True"] {
+        if !printed(line) {
+            return Err(format!("the app never printed {line:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn window_states_cross_the_bridge_both_ways() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwst");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let _bridge = bridged_app(&bridge, &dir, "app", "states");
+    let outcome = states_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// The reference viewer on a desktop: the app's requests become xdg's on
+/// the viewer's window, and the desktop's answer goes back to the app.
+#[test]
+fn window_states_cross_the_viewer_onto_the_desktop_both_ways() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsv");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "states");
+    let outcome = states_round_trip(&runtime, desk_addr, &dir.join("desk.der"), &dir.join("bridge-app.log"));
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 

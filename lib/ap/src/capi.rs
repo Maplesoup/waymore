@@ -41,7 +41,9 @@ pub struct PwApRect {
 pub enum PwApEventKind {
     /// Nothing happened before the timeout.
     PwApEventNone = 0,
-    /// Draw at `width` x `height` logical pixels, `scale`.
+    /// Draw at `width` x `height` logical pixels, `scale`, in the states
+    /// `button` holds as bits (draft 34): `PW_AP_STATE_FULLSCREEN`,
+    /// `PW_AP_STATE_MAXIMIZED`.
     PwApEventConfigure = 1,
     /// The window's latest commit was taken: a good time to draw the next.
     PwApEventFrameDone = 2,
@@ -615,6 +617,30 @@ pub unsafe extern "C" fn pw_ap_announce(conn: *mut PwApConnection, window: u32, 
     }
 }
 
+/// A configure event's state bit: the window is fullscreen.
+pub const PW_AP_STATE_FULLSCREEN: u32 = 1;
+/// A configure event's state bit: the window is maximized.
+pub const PW_AP_STATE_MAXIMIZED: u32 = 2;
+
+/// Asks for a toplevel to enter (`on`) or leave a state (draft 34): `state`
+/// 1 fullscreen, 2 maximized, 3 minimized (no leaving it by request). The
+/// viewer decides; the states it gives come with `PwApEventConfigure`.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_request_window_state(conn: *mut PwApConnection, window: u32, state: u32, on: bool) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match i32::try_from(state).ok().and_then(|s| crate::WindowState::try_from(s).ok()) {
+        Some(crate::WindowState::None) | None => fail("unknown window state"),
+        Some(state) => c.request_window_state(window, state, on).map_or_else(fail, |()| 0),
+    }
+}
+
 /// Asks for the device's keyboard shortcuts (the viewer's and the
 /// desktop's, such as Alt+Tab) to go to `window` while it has focus
 /// (`inhibit` true), or no longer. Viewers keep a way out of their own.
@@ -1007,8 +1033,9 @@ fn to_c(event: Event, contents: &mut Option<(u32, Vec<u8>)>) -> PwApEvent {
     use PwApInputKind as I;
     let mut e = PwApEvent::empty();
     match event {
-        Event::Configure { window, width, height, scale } => {
-            (e.kind, e.window, e.width, e.height, e.scale) = (K::PwApEventConfigure, window, width, height, scale)
+        Event::Configure { window, width, height, scale, states } => {
+            (e.kind, e.window, e.width, e.height, e.scale) = (K::PwApEventConfigure, window, width, height, scale);
+            e.button = (u32::from(states.fullscreen) * PW_AP_STATE_FULLSCREEN) | (u32::from(states.maximized) * PW_AP_STATE_MAXIMIZED);
         }
         Event::FrameDone { window } => (e.kind, e.window) = (K::PwApEventFrameDone, window),
         Event::CloseRequested { window } => (e.kind, e.window) = (K::PwApEventCloseRequested, window),

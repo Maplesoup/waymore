@@ -198,6 +198,11 @@ where
                             }
                         }
                         Effect::DragStatus { window, accepted, action, finished } => presenter.drag_status(window, accepted, action, finished),
+                        Effect::StateRequested { window, state, on } => {
+                            if let Some(w) = viewer.window(window) {
+                                presenter.state_requested(w, state, on);
+                            }
+                        }
                         Effect::ControlReply(reply) => tracing::info!(?reply, "control reply"),
                         Effect::AppIdChanged(id) => if let Some(w) = viewer.window(id) { presenter.app_id_changed(w) },
                         Effect::Cursor { window, cursor } => if let Some(w) = viewer.window(window) { presenter.cursor(w, &cursor) },
@@ -249,7 +254,7 @@ where
                     UiEvent::Microphone(_) => unreachable!("handled above"),
                     UiEvent::Input { .. } => unreachable!("handled above"),
                     UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
-                    UiEvent::Resize { window, width, height } => viewer.resize(window, width, height),
+                    UiEvent::Resize { window, width, height, states } => viewer.resize_with_states(window, width, height, states),
                     UiEvent::Close { window } => viewer.close(window),
                     UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
                                         UiEvent::ScreenReader { active } => viewer.screen_reader(active),

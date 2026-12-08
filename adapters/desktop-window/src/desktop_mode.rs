@@ -55,6 +55,8 @@ const START_SIZE: (u32, u32) = (1280, 800);
 struct Known {
     info: desktop::Shown,
     picture: Option<(u32, u32, Arc<Vec<u8>>)>,
+    /// The states last given the window (draft 34).
+    states: pw_proto::common::WindowStates,
 }
 
 /// What the presenter and the input translator share.
@@ -184,12 +186,18 @@ impl Canvas {
         if self.mirroring() {
             return;
         }
-        // Tiled windows take their tile's size; popups tell the host where they went.
+        // Tiled windows take their tile's size, the workspace's fullscreen
+        // window the screen's (and is told so); popups tell the host where they went.
+        let active = self.layout.active_workspace;
+        let fullscreen = self.layout.workspaces.iter().find(|ws| ws.id == active).map_or(0, |ws| ws.fullscreen);
         for p in &self.scene {
-            let Some(k) = self.windows.get(&p.id) else { continue };
+            let Some(k) = self.windows.get_mut(&p.id) else { continue };
             let (w, h) = (p.rect.width.round().max(1.0) as u32, p.rect.height.round().max(1.0) as u32);
-            if p.tiled && (k.info.width, k.info.height) != (w, h) {
-                let _ = self.shell.send(UiEvent::Resize { window: p.id, width: w, height: h });
+            let states = pw_proto::common::WindowStates { fullscreen: p.id == fullscreen, maximized: false };
+            let size = if p.tiled { (w, h) } else { (k.info.width, k.info.height) };
+            if (p.tiled && (k.info.width, k.info.height) != (w, h)) || k.states != states {
+                k.states = states;
+                let _ = self.shell.send(UiEvent::Resize { window: p.id, width: size.0, height: size.1, states });
             }
             if matches!(k.info.role, WindowRole::Popup | WindowRole::Tooltip)
                 && let Some(parent) = self.scene.iter().find(|q| q.id == k.info.parent)
@@ -445,6 +453,16 @@ impl Canvas {
         }
     }
 
+    /// Makes `window` its workspace's fullscreen window (`on`), or no longer
+    /// (an app asked, draft 34); only the layout's authority writes it.
+    pub fn set_fullscreen(&mut self, window: WindowId, on: bool) {
+        let active = self.layout.active_workspace;
+        let now = self.layout.workspaces.iter().find(|w| w.id == active).is_some_and(|ws| ws.fullscreen == window);
+        if self.authority && now != on {
+            self.toggle_fullscreen(window);
+        }
+    }
+
     /// Makes `window` its workspace's fullscreen window, or no longer.
     fn toggle_fullscreen(&mut self, window: WindowId) {
         let mut record = self.layout.clone();
@@ -584,7 +602,7 @@ impl Canvas {
                     target.map(|window| UiEvent::Input { window, event }).into_iter().collect()
                 }
             },
-            UiEvent::Resize { window: CANVAS, width, height } => {
+            UiEvent::Resize { window: CANVAS, width, height, .. } => {
                 self.size = (width.max(1), height.max(1));
                 // As the authority, the layout says its new screen.
                 self.manage();
@@ -736,6 +754,15 @@ impl DesktopMode {
 }
 
 impl Presenter for DesktopMode {
+    fn state_requested(&mut self, w: &RemoteWindow, state: pw_proto::common::WindowState, on: bool) {
+        // Fullscreen is the workspace's fullscreen window; tiles already fill
+        // their place (maximized) and minimizing isn't a layout's yet.
+        if state == pw_proto::common::WindowState::Fullscreen && w.role == WindowRole::Toplevel && w.parent == 0 {
+            self.canvas.lock().unwrap().set_fullscreen(w.id, on);
+            self.redraw(true);
+        }
+    }
+
     fn settings_changed(&mut self, settings: &pw_proto::common::AccessibilitySettings) {
         let before = self.inner.filter;
         self.inner.settings_changed(settings);
@@ -754,7 +781,8 @@ impl Presenter for DesktopMode {
             if let Some(p) = &w.picture {
                 c.scale = c.scale.max(p.scale);
             }
-            c.windows.insert(w.id, Known { info, picture });
+            let states = c.windows.get(&w.id).map(|k| k.states).unwrap_or_default();
+            c.windows.insert(w.id, Known { info, picture, states });
         }
         self.redraw(true);
     }
@@ -875,6 +903,7 @@ mod tests {
         Known {
             info: desktop::Shown { id, width: w, height: h, role: WindowRole::Toplevel, parent: 0, positioner: None },
             picture: Some((w, h, Arc::new(vec![id as u8; (w * h * 4) as usize]))),
+            states: Default::default(),
         }
     }
 
@@ -948,7 +977,7 @@ mod tests {
         c.windows.insert(2, known(2, 10, 10));
         // A dialog of window 1, centred on it and wide enough to cover both tiles' edge.
         let dialog = desktop::Shown { id: 3, width: 300, height: 50, role: WindowRole::Dialog, parent: 1, positioner: None };
-        c.windows.insert(3, Known { info: dialog, picture: Some((300, 50, Arc::new(vec![3; 300 * 50 * 4]))) });
+        c.windows.insert(3, Known { info: dialog, picture: Some((300, 50, Arc::new(vec![3; 300 * 50 * 4]))), states: Default::default() });
         c.manage();
         c.rescene();
         let before = c.compose();
@@ -1005,7 +1034,7 @@ mod tests {
         );
         c.rescene();
         let resizes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert!(resizes.contains(&UiEvent::Resize { window: 1, width: 100, height: 100 }), "{resizes:?}");
+        assert!(resizes.contains(&UiEvent::Resize { window: 1, width: 100, height: 100, states: Default::default() }), "{resizes:?}");
         // The canvas: the left half is window 1's, the right half 2's.
         let shown = c.compose();
         assert_eq!((shown.pixels[0], shown.pixels[(150 * 4) as usize]), (1, 2));
@@ -1084,7 +1113,7 @@ mod tests {
             |events: &[UiEvent]| events.iter().rev().find_map(|e| if let UiEvent::SetLayout(r) = e { Some(r.clone()) } else { None });
         let record = last_layout(&sent(&mut rx)).expect("written");
         assert_eq!((record.screen_width, record.screen_height), (200.0, 100.0), "its screen, for mirrors");
-        c.translate(UiEvent::Resize { window: CANVAS, width: 300, height: 120 });
+        c.translate(UiEvent::Resize { window: CANVAS, width: 300, height: 120, states: Default::default() });
         let record = last_layout(&sent(&mut rx)).expect("written again");
         assert_eq!((record.screen_width, record.screen_height), (300.0, 120.0), "and when it changes");
         let key = |code: &str| UiEvent::Input {
@@ -1104,9 +1133,27 @@ mod tests {
         c.translate(key("KeyF"));
         assert_eq!(c.layout.workspaces[0].fullscreen, 3);
         assert_eq!(c.scene.last().map(|p| (p.id, p.rect.width, p.rect.height)), Some((3, 300.0, 120.0)));
-        assert!(sent(&mut rx).contains(&UiEvent::Resize { window: 3, width: 300, height: 120 }));
+        let fullscreen = pw_proto::common::WindowStates { fullscreen: true, maximized: false };
+        assert!(
+            sent(&mut rx).contains(&UiEvent::Resize { window: 3, width: 300, height: 120, states: fullscreen }),
+            "told it's fullscreen"
+        );
         c.translate(key("KeyF"));
         assert_eq!(c.layout.workspaces[0].fullscreen, 0);
+        let back = sent(&mut rx);
+        assert!(
+            back.iter().any(|e| matches!(e, UiEvent::Resize { window: 3, states, .. } if *states == Default::default())),
+            "and that it's not: {back:?}"
+        );
+        // An app asks (draft 34): the same, and asking again changes nothing.
+        c.set_fullscreen(2, true);
+        assert_eq!(c.layout.workspaces[0].fullscreen, 2);
+        assert!(sent(&mut rx).contains(&UiEvent::Resize { window: 2, width: 300, height: 120, states: fullscreen }));
+        c.set_fullscreen(2, true);
+        assert!(sent(&mut rx).is_empty(), "already fullscreen");
+        c.set_fullscreen(2, false);
+        assert_eq!(c.layout.workspaces[0].fullscreen, 0);
+        sent(&mut rx);
         // Super+W asks the focused window's app to close it.
         assert!(c.translate(key("KeyW")).is_empty());
         assert!(sent(&mut rx).contains(&UiEvent::Close { window: 3 }));

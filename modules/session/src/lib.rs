@@ -236,8 +236,9 @@ struct Viewer<E> {
     /// another viewer takes over or it leaves.
     held: Vec<(WindowId, Held)>,
     /// Bound: one per window (Limits::windows), removed with the window.
-    /// The size it last gave each window: applied while it drives (the others scale).
-    sizes: BTreeMap<WindowId, (u32, u32)>,
+    /// The size and states it last gave each window: applied while it
+    /// drives (the others scale).
+    sizes: BTreeMap<WindowId, (u32, u32, pw_proto::common::WindowStates)>,
     /// Bound: one per window (Limits::windows), removed with the window.
     /// Windows it can't show now (draft 13): no frames for them until shown.
     hidden: std::collections::BTreeSet<WindowId>,
@@ -1180,7 +1181,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 vw.acked = vw.acked.max(seq);
                 self.pump(out);
             }
-            vp::ViewerMessage::ResizeWindow { window, width, height } => {
+            vp::ViewerMessage::ResizeWindow { window, width, height, states } => {
                 if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
                     return self.close_viewer(viewer, format!("window size {width}x{height} is out of range"), out);
                 }
@@ -1189,9 +1190,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if self.windows.get(window).is_none() {
                     return;
                 }
-                state.sizes.insert(window, (width, height));
+                state.sizes.insert(window, (width, height, states));
                 if self.driver() == Some(viewer) {
-                    self.apply_size(window, width, height, out);
+                    self.apply_size(window, width, height, states, out);
                 }
             }
             vp::ViewerMessage::Microphone(packet) => self.microphone_packet(viewer, packet, out),
@@ -1824,16 +1825,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn apply_sizes(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let Some(state) = self.viewers.get(&viewer) else { return };
         let sizes: Vec<_> = state.sizes.iter().map(|(&w, &s)| (w, s)).collect();
-        for (window, (width, height)) in sizes {
-            if self.windows.get(window).is_some_and(|w| (w.width, w.height) != (width, height)) {
-                self.apply_size(window, width, height, out);
+        for (window, (width, height, states)) in sizes {
+            if self.windows.get(window).is_some_and(|w| (w.width, w.height, w.states) != (width, height, states)) {
+                self.apply_size(window, width, height, states, out);
             }
         }
     }
 
-    fn apply_size(&mut self, window: WindowId, width: u32, height: u32, out: &mut Vec<Effect>) {
-        if let Ok(w) = self.windows.configure(window, width, height) {
-            out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale: 1.0 }));
+    fn apply_size(&mut self, window: WindowId, width: u32, height: u32, states: pw_proto::common::WindowStates, out: &mut Vec<Effect>) {
+        if let Ok(w) = self.windows.configure(window, width, height, states) {
+            out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale: 1.0, states }));
         }
     }
 }

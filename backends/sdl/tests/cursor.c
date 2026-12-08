@@ -4,9 +4,11 @@
    hotspot 2,3); a key hides the cursor. A secondary click turns relative
    mouse mode on, and again off; relative motion prints its deltas. A
    middle click confines the mouse to (10, 10, 50x40), and again lets go.
-   F1 grabs the keyboard, and again lets go. Prints
+   F1 grabs the keyboard, and again lets go. F2 asks for fullscreen, and
+   again to leave it; F3 asks to be maximized. Prints
      ready | custom | hidden | relative on|off | moved <dx> <dy> |
-     confined on|off | keyboard on|off | quit */
+     confined on|off | keyboard on|off | fullscreen on|off | maximized |
+     quit */
 #include <SDL3/SDL.h>
 #include <stdio.h>
 
@@ -20,7 +22,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_Window *window = SDL_CreateWindow("SDL cursor", 160, 128, 0);
+    SDL_Window *window = SDL_CreateWindow("SDL cursor", 160, 128, SDL_WINDOW_RESIZABLE);
     if (!window) {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
@@ -66,6 +68,19 @@ int main(int argc, char **argv)
             SDL_DestroySurface(s);
             SDL_SetCursor(custom);
             printf("custom\n");
+        } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F2) {
+            bool on = !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN);
+            if (!SDL_SetWindowFullscreen(window, on)) {
+                fprintf(stderr, "fullscreen: %s\n", SDL_GetError());
+            }
+        } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F3) {
+            SDL_MaximizeWindow(window);
+        } else if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN) {
+            printf("fullscreen on\n");
+        } else if (e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+            printf("fullscreen off\n");
+        } else if (e.type == SDL_EVENT_WINDOW_MAXIMIZED) {
+            printf("maximized\n");
         } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F1) {
             bool on = !SDL_GetWindowKeyboardGrab(window);
             if (!SDL_SetWindowKeyboardGrab(window, on)) {

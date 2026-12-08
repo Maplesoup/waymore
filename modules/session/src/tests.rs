@@ -175,8 +175,12 @@ fn resize_and_close_go_to_the_app() {
     let mut s = session();
     app_with_window(&mut s);
     attach(&mut s, VIEWER);
-    let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::ResizeWindow { window: 1, width: 300, height: 200 }));
-    assert_eq!(out, [Effect::ToApp(APP, ap::HostMessage::Configure { window: 1, width: 300, height: 200, scale: 1.0 })]);
+    let out =
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::ResizeWindow { window: 1, width: 300, height: 200, states: Default::default() }));
+    assert_eq!(
+        out,
+        [Effect::ToApp(APP, ap::HostMessage::Configure { window: 1, width: 300, height: 200, scale: 1.0, states: Default::default() })]
+    );
     let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::CloseWindow { window: 1 }));
     assert_eq!(out, [Effect::ToApp(APP, ap::HostMessage::CloseRequested { window: 1 })]);
 }
@@ -1245,7 +1249,7 @@ mod several_viewers {
     }
 
     fn resize(s: &mut Session<Uncompressed>, viewer: ViewerId, width: u32, height: u32) -> Vec<Effect> {
-        s.handle(Event::FromViewer(viewer, ViewerMessage::ResizeWindow { window: 1, width, height }))
+        s.handle(Event::FromViewer(viewer, ViewerMessage::ResizeWindow { window: 1, width, height, states: Default::default() }))
     }
 
     fn configures(out: &[Effect]) -> Vec<(u32, u32)> {
@@ -1591,7 +1595,7 @@ mod devices {
         let input = vp::Input { seq: 1, window: 1, event: InputEvent::PointerButton { button: 0, pressed: true } };
         for msg in [
             ViewerMessage::Input(input),
-            ViewerMessage::ResizeWindow { window: 1, width: 10, height: 10 },
+            ViewerMessage::ResizeWindow { window: 1, width: 10, height: 10, states: Default::default() },
             ViewerMessage::CloseWindow { window: 1 },
         ] {
             let out = s.handle(Event::FromViewer(PHONE, msg));

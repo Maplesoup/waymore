@@ -300,6 +300,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     pub(crate) fn driver_changed(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let Some(state) = self.viewers.get(&viewer) else { return };
         for w in self.windows.iter() {
+            // What apps asked for (draft 34), for the new driver to decide.
+            use pw_proto::common::WindowState as S;
+            for (kind, on) in [(S::Fullscreen, w.wanted.fullscreen), (S::Maximized, w.wanted.maximized)] {
+                if on && state.windows.contains_key(&w.id) {
+                    out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStateRequested { window: w.id, state: kind, on }));
+                }
+            }
             if let Some((field, serial)) = &w.text_field {
                 let input_seq = state.log.seq_at(*serial);
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::TextField { window: w.id, field: field.clone(), input_seq }));
@@ -452,6 +459,23 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::InhibitShortcuts { window, inhibit } => {
                 let id = self.windows.update(app, window, |w| w.inhibit_shortcuts = inhibit).map_err(|e| e.to_string())?;
                 self.to_viewers_of(id, out, |_| vp::HostMessage::ShortcutsInhibited { window: id, inhibit });
+            }
+            ap::AppMessage::RequestWindowState { window, state, on } => {
+                use pw_proto::common::WindowState as S;
+                let id = self
+                    .windows
+                    .update(app, window, |w| match state {
+                        S::Fullscreen => w.wanted.fullscreen = on,
+                        S::Maximized => w.wanted.maximized = on,
+                        S::Minimized | S::None => {}
+                    })
+                    .map_err(|e| e.to_string())?;
+                // The driving viewer decides (it sizes windows).
+                if let Some(driver) = self.driver()
+                    && self.viewers.get(&driver).is_some_and(|v| v.greeted && v.windows.contains_key(&id))
+                {
+                    out.push(Effect::ToViewer(driver, vp::HostMessage::WindowStateRequested { window: id, state, on }));
+                }
             }
             ap::AppMessage::SetWindowStatus { window, record } => {
                 let id = id_of(self, window)?;
@@ -885,11 +909,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if !(1..=MAX_DIMENSION).contains(&r.width) || !(1..=MAX_DIMENSION).contains(&r.height) {
                     return err("size out of range");
                 }
-                match self.windows.configure(r.window, r.width, r.height) {
+                let states = self.windows.get(r.window).map(|w| w.states).unwrap_or_default();
+                match self.windows.configure(r.window, r.width, r.height, states) {
                     Ok(w) => {
                         out.push(Effect::ToApp(
                             w.app,
-                            ap::HostMessage::Configure { window: w.local, width: r.width, height: r.height, scale: 1.0 },
+                            ap::HostMessage::Configure { window: w.local, width: r.width, height: r.height, scale: 1.0, states },
                         ));
                         R::Ok(true)
                     }

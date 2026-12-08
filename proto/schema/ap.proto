@@ -80,6 +80,7 @@ message AppMessage {
     StartDrag start_drag = 45;
     DragFeedback drag_feedback = 46;
     FinishDrop finish_drop = 47;
+    RequestWindowState request_window_state = 48;
   }
 }
 
@@ -133,6 +134,15 @@ message WarpPointer {
   uint32 window = 1;
   double x = 2;
   double y = 3;
+}
+
+// Asks for a toplevel window to enter (`on`) or leave a state (draft 34).
+// The driving viewer decides; the states it gives come in Configure. A
+// request it doesn't act on gets no answer.
+message RequestWindowState {
+  uint32 window = 1;
+  common.v0.WindowState state = 2;
+  bool on = 3;
 }
 
 // While the window has focus, the viewer passes its shortcuts (Alt+Tab, Super)
@@ -882,6 +892,9 @@ message Configure {
   uint32 width = 2;
   uint32 height = 3;
   double scale = 4;
+  // The states the driving viewer has the window in (draft 34).
+  bool fullscreen = 5;
+  bool maximized = 6;
 }
 
 // The window's latest commit has been taken for display: a good time to draw

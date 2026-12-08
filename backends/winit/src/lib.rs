@@ -206,8 +206,9 @@ impl EventLoop {
     fn dispatch<A: ApplicationHandler>(&self, app: &mut A, active: &Active, event: ApEvent) {
         let find = |window: u32| active.state.lock().unwrap().windows.get(&window).cloned();
         match event {
-            ApEvent::Configure { window, width, height, scale } => {
+            ApEvent::Configure { window, width, height, scale, states } => {
                 let Some(w) = find(window) else { return };
+                *w.states.lock().unwrap() = states;
                 let scale = if scale > 0.0 { scale } else { 1.0 };
                 let old_scale = f64::from_bits(w.scale.swap(scale.to_bits(), Ordering::AcqRel));
                 if width == 0 || height == 0 {
@@ -400,6 +401,7 @@ impl ActiveEventLoop for Active {
             theme: Mutex::default(),
             cursor: Mutex::new((Cursor::default(), true)),
             text_field: Mutex::default(),
+            states: Mutex::default(),
         });
         let first = {
             let mut s = self.state.lock().unwrap();
@@ -541,6 +543,8 @@ struct WindowState {
     cursor: Mutex<(Cursor, bool)>,
     /// The input method's text field, as last sent.
     text_field: Mutex<pw_libap::TextField>,
+    /// The states the viewer has it in (draft 34).
+    states: Mutex<pw_libap::WindowStates>,
 }
 
 impl WindowState {
@@ -922,17 +926,30 @@ impl CoreWindow for Window {
     fn enabled_buttons(&self) -> WindowButtons {
         WindowButtons::all()
     }
-    fn set_minimized(&self, _: bool) {}
+    // Window states (draft 34): asked of the viewer, which decides; what it
+    // gives comes with a configure (a SurfaceResized).
+    fn set_minimized(&self, minimized: bool) {
+        if minimized {
+            let _ = self.shared.conn.lock().unwrap().request_window_state(self.state.ap, pw_libap::WindowState::Minimized, true);
+        }
+    }
     fn is_minimized(&self) -> Option<bool> {
         None
     }
-    fn set_maximized(&self, _: bool) {}
-    fn is_maximized(&self) -> bool {
-        false
+    fn set_maximized(&self, maximized: bool) {
+        let _ = self.shared.conn.lock().unwrap().request_window_state(self.state.ap, pw_libap::WindowState::Maximized, maximized);
     }
-    fn set_fullscreen(&self, _: Option<Fullscreen>) {}
+    fn is_maximized(&self) -> bool {
+        self.state.states.lock().unwrap().maximized
+    }
+    /// Any fullscreen is the viewer's borderless one: a viewer never
+    /// changes its display's mode for an app.
+    fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+        let on = fullscreen.is_some();
+        let _ = self.shared.conn.lock().unwrap().request_window_state(self.state.ap, pw_libap::WindowState::Fullscreen, on);
+    }
     fn fullscreen(&self) -> Option<Fullscreen> {
-        None
+        self.state.states.lock().unwrap().fullscreen.then_some(Fullscreen::Borderless(None))
     }
     fn set_decorations(&self, _: bool) {}
     fn is_decorated(&self) -> bool {
@@ -1084,6 +1101,7 @@ mod tests {
             theme: Mutex::default(),
             cursor: Mutex::new((Cursor::default(), true)),
             text_field: Mutex::default(),
+            states: Mutex::default(),
         }
     }
 
