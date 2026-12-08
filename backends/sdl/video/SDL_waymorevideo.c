@@ -19,8 +19,11 @@
    host, through libap's C ABI (pw_ap.h). No Wayland or X11: the host
    holds the windows and any number of viewers show them, locally or over
    a network. Software framebuffers (SDL_GetWindowSurface, the software
-   renderer); pixels go to the host in shared memory. Input arrives as W3C
-   key codes, pointer and wheel events in logical pixels.
+   renderer) go to the host in its messages; OpenGL ES windows render
+   through EGL into a GBM surface on the GPU, and each swap's buffer goes
+   to the host as a dmabuf it reads on the GPU (when the host reads GPU
+   buffers). Input arrives as W3C key codes, pointer and wheel events in
+   logical pixels.
 
    Chosen when SDL_VIDEO_DRIVER names "waymore", or when POST_WAYLAND_SOCKET
    is set (an app the host started) and the host answers. */
@@ -38,6 +41,23 @@
 #include <pw_ap.h>
 
 #include "SDL_waymorekeys.h"
+
+#ifdef SDL_VIDEO_OPENGL_EGL
+#include "../SDL_egl_c.h"
+#include <fcntl.h>
+#include <gbm.h>
+#include <unistd.h>
+#ifndef EGL_PLATFORM_GBM_KHR
+#define EGL_PLATFORM_GBM_KHR 0x31D7
+#endif
+// The layouts (DRM modifiers) of the host's kept; GBM surfaces' buffers.
+#define WAYMORE_MAX_LAYOUTS 64
+#define WAYMORE_MAX_BOS     4
+// How long a swap waits for the host to finish with a buffer, or (swap
+// interval 1) for the host to say it handled the last frame.
+#define WAYMORE_SWAP_WAIT_MS 1000
+#define WAYMORE_FRAME_WAIT_MS 100
+#endif
 
 #define WAYMORE_DRIVER_NAME "waymore"
 #define WAYMORE_SURFACE     "SDL.internal.window.surface"
@@ -72,11 +92,30 @@ struct SDL_VideoData
     char drag_type[64];
     Uint32 drag_window;
     Uint32 drop_request;
+#ifdef SDL_VIDEO_OPENGL_EGL
+    // OpenGL ES: the render node and GBM device EGL runs on, and the
+    // layouts the host reads XRGB8888 buffers in.
+    int drm_fd;
+    struct gbm_device *gbm;
+    Uint64 layouts[WAYMORE_MAX_LAYOUTS];
+    int n_layouts;
+#endif
 };
 
 struct SDL_WindowData
 {
     Uint32 id;
+#ifdef SDL_VIDEO_OPENGL_EGL
+    // An OpenGL ES window's surface (its size in pixels), and the buffers
+    // committed that the host hasn't copied yet, oldest first.
+    EGLSurface egl_surface;
+    struct gbm_surface *gs;
+    int gl_w, gl_h;
+    struct gbm_bo *in_flight[WAYMORE_MAX_BOS];
+    int n_in_flight;
+    // A frame committed that the host hasn't said it handled (FrameDone).
+    bool frame_pending;
+#endif
 };
 
 static PwApConnection *WAYMORE_Connection(SDL_VideoDevice *_this)
@@ -469,6 +508,22 @@ static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
         case PwApEventDisconnected:
             SDL_SendQuit();
             break;
+#ifdef SDL_VIDEO_OPENGL_EGL
+        case PwApEventFrameDone:
+            if (window && window->internal) {
+                window->internal->frame_pending = false;
+            }
+            break;
+        case PwApEventCommitCopied:
+            // The host has the oldest GPU buffer's pixels: GBM may reuse it.
+            if (window && window->internal && window->internal->n_in_flight > 0) {
+                SDL_WindowData *w = window->internal;
+                gbm_surface_release_buffer(w->gs, w->in_flight[0]);
+                SDL_memmove(w->in_flight, w->in_flight + 1, sizeof(w->in_flight[0]) * (size_t)(w->n_in_flight - 1));
+                w->n_in_flight -= 1;
+            }
+            break;
+#endif
         case PwApEventClipboardOffered:
             WAYMORE_Offered(_this, e.button, e.text);
             break;
@@ -552,6 +607,278 @@ static void WAYMORE_SendWakeupEvent(SDL_VideoDevice *_this, SDL_Window *window)
     pw_ap_wake(_this->internal->waker);
 }
 
+#ifdef SDL_VIDEO_OPENGL_EGL
+
+// Waits up to `ms` for one of the host's events and handles it. False if
+// none came (or the host went away).
+static bool WAYMORE_WaitOne(SDL_VideoDevice *_this, int ms)
+{
+    PwApEvent e;
+    const int got = pw_ap_next_event(WAYMORE_Connection(_this), &e, ms);
+    if (got < 0) {
+        SDL_SendQuit();
+        return false;
+    }
+    if (got == 1) {
+        WAYMORE_Dispatch(_this, &e);
+    }
+    return got == 1;
+}
+
+// Opens the first render node that opens, and a GBM device on it.
+static bool WAYMORE_GL_OpenDevice(SDL_VideoData *d)
+{
+    const char *named = SDL_getenv("WAYMORE_RENDER_NODE");
+    for (int i = 0; i < 8 && !d->gbm; ++i) {
+        char path[32];
+        SDL_snprintf(path, sizeof(path), "/dev/dri/renderD%d", 128 + i);
+        d->drm_fd = open(named ? named : path, O_RDWR | O_CLOEXEC);
+        if (d->drm_fd >= 0) {
+            d->gbm = gbm_create_device(d->drm_fd);
+            if (!d->gbm) {
+                close(d->drm_fd);
+                d->drm_fd = -1;
+            }
+        }
+        if (named) {
+            break;
+        }
+    }
+    return d->gbm != NULL;
+}
+
+static bool WAYMORE_GLES_LoadLibrary(SDL_VideoDevice *_this, const char *path)
+{
+    SDL_VideoData *d = _this->internal;
+    const int n = pw_ap_gpu_layouts(d->conn, 0, d->layouts, WAYMORE_MAX_LAYOUTS);
+    if (n <= 0) {
+        return SDL_SetError("waymore: the host reads no GPU buffers, so no OpenGL");
+    }
+    d->n_layouts = SDL_min(n, WAYMORE_MAX_LAYOUTS);
+    if (!d->gbm && !WAYMORE_GL_OpenDevice(d)) {
+        return SDL_SetError("waymore: no GPU render node with GBM");
+    }
+    return SDL_EGL_LoadLibrary(_this, path, (NativeDisplayType)d->gbm, EGL_PLATFORM_GBM_KHR);
+}
+
+static void WAYMORE_GLES_UnloadLibrary(SDL_VideoDevice *_this)
+{
+    SDL_VideoData *d = _this->internal;
+    SDL_EGL_UnloadLibrary(_this);
+    if (d->gbm) {
+        gbm_device_destroy(d->gbm);
+        d->gbm = NULL;
+    }
+    if (d->drm_fd >= 0) {
+        close(d->drm_fd);
+        d->drm_fd = -1;
+    }
+}
+
+// Only OpenGL ES is built: contexts default to ES 2.0.
+static void WAYMORE_GLES_DefaultProfileConfig(SDL_VideoDevice *_this, int *mask, int *major, int *minor)
+{
+    *mask = SDL_GL_CONTEXT_PROFILE_ES;
+    *major = 2;
+    *minor = 0;
+}
+
+// The host's number for a GBM buffer, shared the first time it's seen.
+struct WAYMORE_Bo
+{
+    PwApConnection *conn;
+    Uint32 buffer;
+};
+
+static void WAYMORE_BoGone(struct gbm_bo *bo, void *data)
+{
+    struct WAYMORE_Bo *b = (struct WAYMORE_Bo *)data;
+    (void)bo;
+    pw_ap_remove_buffer(b->conn, b->buffer);
+    SDL_free(b);
+}
+
+static Uint32 WAYMORE_BufferFor(SDL_VideoDevice *_this, struct gbm_bo *bo)
+{
+    struct WAYMORE_Bo *b = (struct WAYMORE_Bo *)gbm_bo_get_user_data(bo);
+    if (b) {
+        return b->buffer;
+    }
+    const int planes = gbm_bo_get_plane_count(bo);
+    if (planes < 1 || planes > 4) {
+        return 0;
+    }
+    int fds[4] = { -1, -1, -1, -1 };
+    Uint32 offsets[4], strides[4];
+    for (int i = 0; i < planes; ++i) {
+        fds[i] = gbm_bo_get_fd_for_plane(bo, i);
+        offsets[i] = gbm_bo_get_offset(bo, i);
+        strides[i] = gbm_bo_get_stride_for_plane(bo, i);
+    }
+    Uint32 id = 0;
+    if (fds[planes - 1] >= 0) {
+        id = pw_ap_add_gpu_buffer(WAYMORE_Connection(_this), gbm_bo_get_width(bo), gbm_bo_get_height(bo), 0, gbm_bo_get_modifier(bo),
+                                  (Uint32)planes, fds, offsets, strides);
+    }
+    for (int i = 0; i < planes; ++i) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+        }
+    }
+    b = id ? (struct WAYMORE_Bo *)SDL_malloc(sizeof(*b)) : NULL;
+    if (!b) {
+        if (id) {
+            pw_ap_remove_buffer(WAYMORE_Connection(_this), id);
+        }
+        SDL_SetError("waymore: sharing a GPU buffer: %s", pw_ap_last_error());
+        return 0;
+    }
+    b->conn = WAYMORE_Connection(_this);
+    b->buffer = id;
+    gbm_bo_set_user_data(bo, b, WAYMORE_BoGone);
+    return id;
+}
+
+// A GBM surface the window's size in pixels, in a layout the host reads,
+// and an EGL surface on it.
+static bool WAYMORE_GL_CreateSurface(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_VideoData *d = _this->internal;
+    SDL_WindowData *w = window->internal;
+    if (!d->gbm) {
+        return SDL_SetError("waymore: OpenGL isn't loaded");
+    }
+    SDL_GetWindowSizeInPixels(window, &w->gl_w, &w->gl_h);
+    w->gl_w = SDL_max(w->gl_w, 1);
+    w->gl_h = SDL_max(w->gl_h, 1);
+    w->gs = gbm_surface_create_with_modifiers2(d->gbm, (Uint32)w->gl_w, (Uint32)w->gl_h, GBM_FORMAT_XRGB8888, d->layouts,
+                                               (unsigned int)d->n_layouts, GBM_BO_USE_RENDERING);
+    if (!w->gs) {
+        return SDL_SetError("waymore: no GBM surface in a layout the host reads");
+    }
+    SDL_EGL_SetRequiredVisualId(_this, GBM_FORMAT_XRGB8888);
+    w->egl_surface = SDL_EGL_CreateSurface(_this, window, (NativeWindowType)w->gs);
+    if (w->egl_surface == EGL_NO_SURFACE) {
+        gbm_surface_destroy(w->gs);
+        w->gs = NULL;
+        return false;
+    }
+    return true;
+}
+
+// Waits for the host to copy every buffer committed, then lets them go.
+static void WAYMORE_GL_Drain(SDL_VideoDevice *_this, SDL_WindowData *w)
+{
+    const Uint64 deadline = SDL_GetTicks() + WAYMORE_SWAP_WAIT_MS;
+    while (w->n_in_flight > 0 && SDL_GetTicks() < deadline) {
+        WAYMORE_WaitOne(_this, 10);
+    }
+    for (int i = 0; i < w->n_in_flight; ++i) {
+        gbm_surface_release_buffer(w->gs, w->in_flight[i]);
+    }
+    w->n_in_flight = 0;
+}
+
+static void WAYMORE_GL_DestroySurface(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_WindowData *w = window->internal;
+    if (!w || !w->gs) {
+        return;
+    }
+    WAYMORE_GL_Drain(_this, w);
+    if (w->egl_surface != EGL_NO_SURFACE) {
+        if (SDL_GL_GetCurrentWindow() == window) {
+            SDL_EGL_MakeCurrent(_this, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
+        SDL_EGL_DestroySurface(_this, w->egl_surface);
+        w->egl_surface = EGL_NO_SURFACE;
+    }
+    gbm_surface_destroy(w->gs);
+    w->gs = NULL;
+}
+
+SDL_EGL_CreateContext_impl(WAYMORE)
+SDL_EGL_MakeCurrent_impl(WAYMORE)
+
+static bool WAYMORE_GLES_SetSwapInterval(SDL_VideoDevice *_this, int interval)
+{
+    if (!_this->egl_data) {
+        return SDL_SetError("EGL not initialized");
+    }
+    if (interval != 0 && interval != 1) {
+        return SDL_SetError("waymore: swap intervals are 0 or 1");
+    }
+    _this->egl_data->egl_swapinterval = interval;
+    return true;
+}
+
+static bool WAYMORE_GLES_GetSwapInterval(SDL_VideoDevice *_this, int *interval)
+{
+    if (!_this->egl_data) {
+        return SDL_SetError("EGL not initialized");
+    }
+    *interval = _this->egl_data->egl_swapinterval;
+    return true;
+}
+
+// Shows what was drawn: the swap's buffer goes to the host, which reads it
+// on the GPU; GBM gets it back once the host has copied it.
+static bool WAYMORE_GLES_SwapWindow(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_WindowData *w = window->internal;
+    if (!w || !w->gs) {
+        return SDL_SetError("waymore: not an OpenGL window");
+    }
+    // Swap interval 1: one frame in flight, as a display would pace it.
+    if (_this->egl_data->egl_swapinterval > 0) {
+        const Uint64 deadline = SDL_GetTicks() + WAYMORE_FRAME_WAIT_MS;
+        while (w->frame_pending && SDL_GetTicks() < deadline) {
+            WAYMORE_WaitOne(_this, 5);
+        }
+    }
+    if (!SDL_EGL_SwapBuffers(_this, w->egl_surface)) {
+        return false;
+    }
+    struct gbm_bo *bo = gbm_surface_lock_front_buffer(w->gs);
+    if (!bo) {
+        return SDL_SetError("waymore: no buffer after the swap");
+    }
+    const Uint32 buffer = WAYMORE_BufferFor(_this, bo);
+    if (buffer == 0 || w->n_in_flight >= WAYMORE_MAX_BOS) {
+        gbm_surface_release_buffer(w->gs, bo);
+        return buffer == 0 ? false : SDL_SetError("waymore: too many buffers in flight");
+    }
+    const Uint32 width = gbm_bo_get_width(bo), height = gbm_bo_get_height(bo);
+    if (pw_ap_commit_gpu(WAYMORE_Connection(_this), w->id, buffer, width, height, 1.0, NULL, 0, _this->internal->input_serial) != 0) {
+        gbm_surface_release_buffer(w->gs, bo);
+        return SDL_SetError("waymore: committing: %s", pw_ap_last_error());
+    }
+    w->in_flight[w->n_in_flight++] = bo;
+    w->frame_pending = true;
+    // The next frame needs a buffer to draw into: wait for the host to be
+    // done with one if GBM has none.
+    const Uint64 deadline = SDL_GetTicks() + WAYMORE_SWAP_WAIT_MS;
+    while (!gbm_surface_has_free_buffers(w->gs) && w->n_in_flight > 0 && SDL_GetTicks() < deadline) {
+        WAYMORE_WaitOne(_this, 10);
+    }
+    // Resized: a new surface the new size, made current with the context.
+    int pw, ph;
+    SDL_GetWindowSizeInPixels(window, &pw, &ph);
+    if ((pw != w->gl_w || ph != w->gl_h) && pw > 0 && ph > 0) {
+        SDL_GLContext context = SDL_GL_GetCurrentContext();
+        WAYMORE_GL_DestroySurface(_this, window);
+        if (!WAYMORE_GL_CreateSurface(_this, window)) {
+            return false;
+        }
+        if (context && !SDL_EGL_MakeCurrent(_this, w->egl_surface, context)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#endif // SDL_VIDEO_OPENGL_EGL
+
 static bool WAYMORE_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props)
 {
     SDL_WindowData *data = (SDL_WindowData *)SDL_calloc(1, sizeof(*data));
@@ -565,6 +892,14 @@ static bool WAYMORE_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL
         return SDL_SetError("waymore: couldn't open a window: %s", pw_ap_last_error());
     }
     window->internal = data;
+#ifdef SDL_VIDEO_OPENGL_EGL
+    if ((window->flags & SDL_WINDOW_OPENGL) && !WAYMORE_GL_CreateSurface(_this, window)) {
+        pw_ap_destroy_window(WAYMORE_Connection(_this), data->id);
+        SDL_free(data);
+        window->internal = NULL;
+        return false;
+    }
+#endif
     // The first window a launched app opens takes focus with its launch's token.
     if (!_this->internal->activated) {
         _this->internal->activated = true;
@@ -592,6 +927,9 @@ static void WAYMORE_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
 static void WAYMORE_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     if (window->internal) {
+#ifdef SDL_VIDEO_OPENGL_EGL
+        WAYMORE_GL_DestroySurface(_this, window);
+#endif
         pw_ap_destroy_window(WAYMORE_Connection(_this), window->internal->id);
         SDL_free(window->internal);
         window->internal = NULL;
@@ -721,6 +1059,19 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     }
     data->conn = conn;
     data->waker = pw_ap_waker(conn);
+#ifdef SDL_VIDEO_OPENGL_EGL
+    data->drm_fd = -1;
+    device->GL_LoadLibrary = WAYMORE_GLES_LoadLibrary;
+    device->GL_GetProcAddress = SDL_EGL_GetProcAddressInternal;
+    device->GL_UnloadLibrary = WAYMORE_GLES_UnloadLibrary;
+    device->GL_CreateContext = WAYMORE_GLES_CreateContext;
+    device->GL_MakeCurrent = WAYMORE_GLES_MakeCurrent;
+    device->GL_SetSwapInterval = WAYMORE_GLES_SetSwapInterval;
+    device->GL_GetSwapInterval = WAYMORE_GLES_GetSwapInterval;
+    device->GL_SwapWindow = WAYMORE_GLES_SwapWindow;
+    device->GL_DestroyContext = SDL_EGL_DestroyContext;
+    device->GL_DefaultProfileConfig = WAYMORE_GLES_DefaultProfileConfig;
+#endif
     device->internal = data;
     device->VideoInit = WAYMORE_VideoInit;
     device->VideoQuit = WAYMORE_VideoQuit;

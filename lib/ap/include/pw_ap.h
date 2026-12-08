@@ -61,6 +61,9 @@ typedef enum PwApEventKind {
   // The app's drag ended with action `button` (0: cancelled, or nothing
   // taken; 2: moved, so delete what moved).
   PwApEventDragEnded = 17,
+  // The host copied what the window's oldest commit naming a shared or
+  // GPU buffer named: that buffer may change (or be reused) again.
+  PwApEventCommitCopied = 18,
 } PwApEventKind;
 
 // What an input event is.
@@ -240,6 +243,64 @@ int pw_ap_commit(struct PwApConnection *conn,
                  const struct PwApRect *damage,
                  uintptr_t n_damage,
                  uint64_t input_serial);
+
+// The layouts (on Linux, DRM format modifiers) the host reads GPU buffers
+// of pixel format `format` in (0 BGRX, 1 premultiplied BGRA; on Linux DRM's
+// XRGB8888 and ARGB8888): up to `capacity` into `out`. Their number (0: the
+// host reads no such GPU buffers: share memory), or -1 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `out` has room for `capacity` (or is NULL with 0).
+int pw_ap_gpu_layouts(struct PwApConnection *conn,
+                      uint32_t format,
+                      uint64_t *out,
+                      uintptr_t capacity);
+
+// Shares a GPU buffer (on Linux, a dmabuf: `planes` descriptors, 1 to 4,
+// with each plane's offset and stride) of `width` x `height` pixels of
+// `format` (as `pw_ap_gpu_layouts`) in `layout`, which the host must list.
+// The host keeps its own handles: the caller may close `fds` afterwards.
+// The buffer's number for `pw_ap_commit_gpu`, or 0 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `fds`, `offsets` and `strides` each
+// point to `planes` values; the descriptors are open.
+uint32_t pw_ap_add_gpu_buffer(struct PwApConnection *conn,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t format,
+                              uint64_t layout,
+                              uint32_t planes,
+                              const int *fds,
+                              const uint32_t *offsets,
+                              const uint32_t *strides);
+
+// Shows GPU buffer `buffer` (from `pw_ap_add_gpu_buffer`, `width` x
+// `height`) as the window's picture at `scale`; only the `damage`
+// rectangles changed (all of it if `n_damage` is 0). The host reads them
+// on the GPU and says so with `PwApEventCommitCopied`, after which the
+// buffer may be drawn into again. `input_serial` is the last input serial
+// the picture reflects.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `damage` points to `n_damage`
+// rectangles (or is NULL with 0).
+int pw_ap_commit_gpu(struct PwApConnection *conn,
+                     uint32_t window,
+                     uint32_t buffer,
+                     uint32_t width,
+                     uint32_t height,
+                     double scale,
+                     const struct PwApRect *damage,
+                     uintptr_t n_damage,
+                     uint64_t input_serial);
+
+// The host forgets buffer `buffer` once it has handled the commits before
+// this. 0, or -1 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_remove_buffer(struct PwApConnection *conn, uint32_t buffer);
 
 // Has screen readers say `text` now (`assertive` interrupts).
 //

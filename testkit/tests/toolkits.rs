@@ -56,19 +56,29 @@ impl Rig {
 
     /// As [`Rig::start`], with these apps granted these capabilities.
     fn granted(dir: &Path, grants: &[(&str, pw_proto::common::Capability)]) -> Rig {
+        Rig::new(dir, grants, false)
+    }
+
+    /// As [`Rig::start`], the host reading apps' GPU buffers.
+    fn gpu(dir: &Path) -> Rig {
+        Rig::new(dir, &[], true)
+    }
+
+    fn new(dir: &Path, grants: &[(&str, pw_proto::common::Capability)], gpu: bool) -> Rig {
         let grants: Vec<_> = grants.iter().map(|(app, c)| (app.to_string(), *c)).collect();
         let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let (host, viewer) = runtime.block_on(async {
             let (sink, events) = pw_session_shell::channel();
-            let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+            let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), gpu).unwrap();
             let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
             let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
             tokio::spawn(accept_apps);
             tokio::spawn(viewers.accept);
             let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
                 .with_audio(pw_codec_opus::Opus)
-                .with_permissions(pw_session::Permissions::new(grants));
+                .with_permissions(pw_session::Permissions::new(grants))
+                .with_gpu_formats(apps.gpu_formats());
             tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
             let host = pw_quic::client::connect(viewers.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)
                 .await
@@ -735,5 +745,53 @@ fn an_sdl_app_records_the_driving_viewers_microphone() {
     assert!(samples >= 28_800.0, "0.6 s heard: {said}");
     assert!((pitch - 440.0).abs() < 15.0, "the viewer's pitch: {said}");
     assert!((level - 0.354).abs() < 0.08, "the viewer's level (0.5 peak): {said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SDL's OpenGL ES through the waymore driver (`backends/sdl/tests/gl.c`):
+/// EGL on a GBM surface, each swap's buffer a dmabuf the host reads on the
+/// GPU. Its green, then blue after a click, reach the viewer exactly.
+#[test]
+fn an_sdl_apps_opengl_reaches_the_viewer_through_gpu_buffers() {
+    let app = root().join("target/sdl/gl");
+    if !app.exists() {
+        return println!("sdl gl: SDL with the waymore drivers isn't built (backends/sdl/build.sh): skipped");
+    }
+    if pw_ap_socket::render_node().is_none() {
+        return println!("sdl gl: no GPU render node here: skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwsdlg{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::gpu(&dir);
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_VIDEO_DRIVER", "waymore")
+        .env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    let ready = rx.recv_timeout(GIVE_UP).expect("the app's first line");
+    assert!(ready.starts_with("ready gl "), "the app said {ready:?}");
+    println!("sdl gl: {ready}");
+    const GREEN: [u8; 3] = [0, 0xff, 0];
+    const BLUE: [u8; 3] = [0, 0, 0xff];
+    let first = rig.until(None, |p| p.0 == 160 && p.1 == 128 && rgb(p, 80, 64) == GREEN).expect("the green picture");
+    let differ = first.2.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0, 0xff, 0]).count();
+    assert_eq!(differ, 0, "every pixel green");
+    rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
+    let sent = Instant::now();
+    rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+    let blue = rig.until(None, |p| rgb(p, 80, 64) == BLUE).expect("the blue picture");
+    println!("sdl gl: click to blue picture: {:?}", sent.elapsed());
+    let differ = blue.2.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0xff, 0, 0][..]).count();
+    assert_eq!(differ, 0, "every pixel blue (BGRX)");
+    expect_line(&rx, "click");
+    let close = rig.viewer.close(rig.window.unwrap());
+    rig.send(close);
+    expect_line(&rx, "quit");
     let _ = std::fs::remove_dir_all(&dir);
 }

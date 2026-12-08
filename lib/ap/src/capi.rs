@@ -86,6 +86,9 @@ pub enum PwApEventKind {
     /// The app's drag ended with action `button` (0: cancelled, or nothing
     /// taken; 2: moved, so delete what moved).
     PwApEventDragEnded = 17,
+    /// The host copied what the window's oldest commit naming a shared or
+    /// GPU buffer named: that buffer may change (or be reused) again.
+    PwApEventCommitCopied = 18,
 }
 
 /// What an input event is.
@@ -451,6 +454,148 @@ pub unsafe extern "C" fn pw_ap_commit(
             .collect()
     };
     c.commit(window, width, height, scale, pixels, &damage, input_serial).map_or_else(fail, |()| 0)
+}
+
+/// The layouts (on Linux, DRM format modifiers) the host reads GPU buffers
+/// of pixel format `format` in (0 BGRX, 1 premultiplied BGRA; on Linux DRM's
+/// XRGB8888 and ARGB8888): up to `capacity` into `out`. Their number (0: the
+/// host reads no such GPU buffers: share memory), or -1 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `out` has room for `capacity` (or is NULL with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_gpu_layouts(conn: *mut PwApConnection, format: u32, out: *mut u64, capacity: usize) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(format) = pixel_format(format) else { return fail("no such pixel format") };
+    let layouts = c.gpu_formats().iter().find(|f| f.format == format).map_or(&[][..], |f| &f.layouts[..]);
+    if !out.is_null() {
+        // SAFETY: the caller promises room for `capacity`.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
+        for (o, l) in out.iter_mut().zip(layouts) {
+            *o = *l;
+        }
+    }
+    c_int::try_from(layouts.len()).unwrap_or(c_int::MAX)
+}
+
+fn pixel_format(format: u32) -> Option<crate::PixelFormat> {
+    match format {
+        0 => Some(crate::PixelFormat::Bgrx8888),
+        1 => Some(crate::PixelFormat::Bgra8888Premultiplied),
+        _ => None,
+    }
+}
+
+/// Shares a GPU buffer (on Linux, a dmabuf: `planes` descriptors, 1 to 4,
+/// with each plane's offset and stride) of `width` x `height` pixels of
+/// `format` (as `pw_ap_gpu_layouts`) in `layout`, which the host must list.
+/// The host keeps its own handles: the caller may close `fds` afterwards.
+/// The buffer's number for `pw_ap_commit_gpu`, or 0 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `fds`, `offsets` and `strides` each
+/// point to `planes` values; the descriptors are open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_add_gpu_buffer(
+    conn: *mut PwApConnection,
+    width: u32,
+    height: u32,
+    format: u32,
+    layout: u64,
+    planes: u32,
+    fds: *const c_int,
+    offsets: *const u32,
+    strides: *const u32,
+) -> u32 {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return 0 };
+    let n = planes as usize;
+    if !(1..=crate::MAX_GPU_PLANES).contains(&n) || fds.is_null() || offsets.is_null() || strides.is_null() {
+        fail("a GPU buffer has one to four planes");
+        return 0;
+    }
+    let Some(format) = pixel_format(format) else {
+        fail("no such pixel format");
+        return 0;
+    };
+    // SAFETY: the caller promises `planes` of each, and open descriptors
+    // that outlive this call.
+    let (fds, offsets, strides) =
+        unsafe { (std::slice::from_raw_parts(fds, n), std::slice::from_raw_parts(offsets, n), std::slice::from_raw_parts(strides, n)) };
+    if fds.iter().any(|&fd| fd < 0) {
+        fail("a plane's descriptor isn't open");
+        return 0;
+    }
+    // SAFETY: as above: open for the call.
+    let borrowed: Vec<std::os::fd::BorrowedFd<'_>> = fds.iter().map(|&fd| unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }).collect();
+    let planes = offsets.iter().zip(strides).map(|(&offset, &stride)| crate::GpuPlane { offset, stride }).collect();
+    let buffer = crate::GpuBuffer { width, height, format, layout, planes };
+    match c.add_gpu_buffer(buffer, &borrowed) {
+        Ok(id) => id,
+        Err(e) => {
+            fail(e);
+            0
+        }
+    }
+}
+
+/// Shows GPU buffer `buffer` (from `pw_ap_add_gpu_buffer`, `width` x
+/// `height`) as the window's picture at `scale`; only the `damage`
+/// rectangles changed (all of it if `n_damage` is 0). The host reads them
+/// on the GPU and says so with `PwApEventCommitCopied`, after which the
+/// buffer may be drawn into again. `input_serial` is the last input serial
+/// the picture reflects.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `damage` points to `n_damage`
+/// rectangles (or is NULL with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_commit_gpu(
+    conn: *mut PwApConnection,
+    window: u32,
+    buffer: u32,
+    width: u32,
+    height: u32,
+    scale: f64,
+    damage: *const PwApRect,
+    n_damage: usize,
+    input_serial: u64,
+) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if damage.is_null() && n_damage > 0 {
+        return fail("null damage");
+    }
+    let full = [PwApRect { x: 0, y: 0, width, height }];
+    // SAFETY: the caller promises `n_damage` rectangles.
+    let damage = if n_damage == 0 { &full[..] } else { unsafe { std::slice::from_raw_parts(damage, n_damage) } };
+    let regions = damage
+        .iter()
+        .filter_map(|r| Rect { x: r.x, y: r.y, width: r.width, height: r.height }.clip(width, height))
+        .map(|r| crate::Region { x: r.x, y: r.y, width: r.width, height: r.height, source: crate::Source::Gpu { buffer, x: r.x, y: r.y } })
+        .collect();
+    c.commit_regions(window, width, height, scale, regions, input_serial).map_or_else(fail, |()| 0)
+}
+
+/// The host forgets buffer `buffer` once it has handled the commits before
+/// this. 0, or -1 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_remove_buffer(conn: *mut PwApConnection, buffer: u32) -> c_int {
+    // SAFETY: as documented.
+    match unsafe { connection(conn) } {
+        Ok(c) => c.remove_buffer(buffer).map_or_else(fail, |()| 0),
+        Err(e) => e,
+    }
 }
 
 /// Has screen readers say `text` now (`assertive` interrupts).
@@ -874,6 +1019,7 @@ fn to_c(event: Event, contents: &mut Option<(u32, Vec<u8>)>) -> PwApEvent {
         Event::DragLeft { window } => (e.kind, e.window) = (K::PwApEventDragLeft, window),
         Event::Dropped { window, x, y, action } => (e.kind, e.window, e.x, e.y, e.button) = (K::PwApEventDropped, window, x, y, action),
         Event::DragEnded { action } => (e.kind, e.button) = (K::PwApEventDragEnded, action),
+        Event::CommitCopied { window } => (e.kind, e.window) = (K::PwApEventCommitCopied, window),
         _ => e.kind = K::PwApEventOther,
     }
     e

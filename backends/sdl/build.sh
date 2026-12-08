@@ -45,7 +45,7 @@ if [ ! -f "$stamp" ] || [ -n "$(find "$here/video" "$here/audio" "$here/sdl-$VER
 fi
 cmake -S "$src" -B "$out/build" -DCMAKE_BUILD_TYPE=Release \
 	-DSDL_WAYMORE=ON -DSDL_WAYMORE_INCLUDE_DIR="$root/lib/ap/include" -DSDL_WAYMORE_LIBRARY="$libap" \
-	-DSDL_WAYLAND=OFF -DSDL_X11=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF -DSDL_VULKAN=OFF \
+	-DSDL_WAYLAND=OFF -DSDL_X11=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF -DSDL_OPENGLES=ON -DSDL_VULKAN=OFF \
 	-DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL=OFF >"$out/configure.log"
 cmake --build "$out/build" -j"$(nproc)" >"$out/build.log"
 # The test apps, against this SDL.
