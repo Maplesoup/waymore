@@ -199,3 +199,17 @@ Findings:
 6. **What the datagrams buy.** On loss in bursts, a focus move's stream packet may need a resend, a round trip. The datagram copies took the tail from 333 to 193 ms at 150 ms RTT. Without loss they change nothing, and cost about 100 bytes a move.
 
 Still to come: text direction on the wire; geometry for read-only text (only editable fields have runs); hit-testing requests; a host-made prompt through `SystemAppConnected`; and a listening test with Orca.
+
+## The accessibility lint (2026-12-08, Stage 3)
+
+Stage 3 asks that every first-party app pass a lint: every control has a name, a role and keyboard focus, and an app that fails doesn't ship. `pw_a11y::lint::lint` checks a window's tree as a viewer mirrors it, so it sees what assistive technology gets, whatever toolkit or language drew the window.
+
+- **Every node** has a role. Nodes unreachable from the root never get this far: the mirror drops them.
+- **Every control** has a name, a size and keyboard focus. Controls are the interactive roles (button, check box, text input, slider, list option, menu item, tab and the rest of AccessKit's) and any node with a click or set-value action, whatever its role. Keyboard focus means the focusable state plus the focus action.
+  - Disabled controls need no focus, since toolkits skip them in the focus order.
+  - Offscreen controls (a list scrolled past them) need no size.
+- **The focus** isn't on a control that can't take it.
+
+Where it runs: the permission prompt's end-to-end tests (`testkit/tests/prompt.rs`) lint both its dialogs, the request and the window picker, as a viewer with a screen reader receives them. A mutation check (taking the focus action off its buttons) fails them with both buttons named. `pw-prompt` is the only first-party app so far. The libap examples are test apps: `paint` and `click` publish no tree at all and would fail. Each new first-party app gets the same check in its own end-to-end test.
+
+Not yet: a way for third-party developers to lint their windows in a running session, such as a `hostctl` command (the control channel doesn't carry trees yet); and checks the static lint can't make, such as whether Tab reaches every control in order (the prompt's tests drive its keys separately).

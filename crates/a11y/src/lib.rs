@@ -12,9 +12,11 @@
 //! Changes are property-level ([`A11yNodeChange`]): [`diff`] makes the
 //! smallest change between two versions of a node (a splice for an edited
 //! value), and [`text_runs`] lays any text out as AccessKit text runs.
+//! [`lint::lint`] finds what assistive technology would get wrong in a tree.
 //!
 //! Pure.
 
+pub mod lint;
 mod text;
 
 use std::collections::BTreeMap;

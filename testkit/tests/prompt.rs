@@ -99,6 +99,11 @@ fn the_prompt_shows_requests_and_its_answer_reaches_the_app() {
                     if !labels.iter().any(|l| l.contains("org.waymore.PromptTest wants to use your microphone")) {
                         return Err(format!("the dialog doesn't say who wants what: {labels:?}"));
                     }
+                    // The accessibility lint: a first-party app that fails doesn't ship.
+                    let problems = pw_a11y::lint::lint(&w.a11y);
+                    if !problems.is_empty() {
+                        return Err(format!("the prompt fails the accessibility lint: {problems:?}"));
+                    }
                     let allow = w.a11y.nodes().find(|n| n.label == "Allow").map(|n| n.id).ok_or("no Allow button")?;
                     host.outgoing.send(viewer.a11y_action(w.id, A11yAction::Click { node: allow })).map_err(|e| e.to_string())?;
                     step = 1;
@@ -244,6 +249,10 @@ fn the_prompt_picks_the_window_a_capture_gets() {
                         "prompt: the picker lists {:?}",
                         w.a11y.nodes().filter(|n| n.role == "ListItem").map(|n| &n.label).collect::<Vec<_>>()
                     );
+                    let problems = pw_a11y::lint::lint(&w.a11y);
+                    if !problems.is_empty() {
+                        return Err(format!("the picker fails the accessibility lint: {problems:?}"));
+                    }
                     host.outgoing.send(viewer.a11y_action(w.id, A11yAction::Click { node: row })).map_err(|e| e.to_string())?;
                     step = 1;
                 }
