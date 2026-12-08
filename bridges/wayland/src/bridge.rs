@@ -210,6 +210,10 @@ pub(crate) struct Window {
     /// The fullscreen and maximized states its app asked for (sent to the
     /// host once the window shows, if asked before).
     wanted: WindowStates,
+    /// An activation token from elsewhere (the host's, through
+    /// `XDG_ACTIVATION_TOKEN`) its app spent before the window showed:
+    /// spent at the host once it does. Bound: one; a later one replaces it.
+    token: Option<String>,
 }
 
 impl Window {
@@ -226,6 +230,7 @@ impl Window {
             shown: None,
             sent: None,
             wanted: WindowStates::default(),
+            token: None,
         }
     }
 
@@ -2040,6 +2045,15 @@ impl Bridge {
                 return None;
             }
         }
+        // A launch token it spent before it showed (GTK spends
+        // XDG_ACTIVATION_TOKEN as it presents its first window).
+        if let Some(token) = self.windows[index].token.take()
+            && let Some(app) = self.apps.get_mut(&client)
+            && let Err(e) = app.conn.activate(ap, &token)
+        {
+            self.app_failed(&client, e);
+            return None;
+        }
         // Find a toplevel's accessibility tree by its process.
         let pid = match &self.windows[index].shell {
             Shell::Toplevel(t) => self
@@ -2774,6 +2788,24 @@ impl smithay::wayland::xdg_activation::XdgActivationHandler for Bridge {
         };
         if let Some(app) = self.apps.get_mut(&client)
             && let Err(e) = app.conn.request_attention(window)
+        {
+            self.app_failed(&client, e);
+        }
+    }
+
+    /// A token the bridge didn't make: one the host minted for a launch
+    /// (hostrun's `XDG_ACTIVATION_TOKEN`, draft 31), which only the host
+    /// can judge. Spent there for the window (held until it shows); a
+    /// token the host doesn't know focuses nothing.
+    fn request_unknown_activation(&mut self, token: smithay::wayland::xdg_activation::XdgActivationToken, surface: WlSurface) {
+        let Some(index) = self.window_index(&surface) else { return };
+        let client = self.windows[index].client.clone();
+        let Some(window) = self.windows[index].ap else {
+            self.windows[index].token = Some(token.as_str().to_owned());
+            return;
+        };
+        if let Some(app) = self.apps.get_mut(&client)
+            && let Err(e) = app.conn.activate(window, token.as_str())
         {
             self.app_failed(&client, e);
         }

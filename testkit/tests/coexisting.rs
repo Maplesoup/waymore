@@ -158,9 +158,15 @@ fn bridged_app(bridge: &Path, dir: &Path, name: &str, app: &str) -> Running {
 
 /// The bridge for the host at `<dir>/<name>.sock`, running `command`.
 fn bridged_command(bridge: &Path, dir: &Path, name: &str, command: &[std::ffi::OsString]) -> Running {
+    bridged_command_with(bridge, dir, name, command, &[])
+}
+
+/// As [`bridged_command`], with more of the environment for the app.
+fn bridged_command_with(bridge: &Path, dir: &Path, name: &str, command: &[std::ffi::OsString], env: &[(&str, &str)]) -> Running {
     let mut cmd = Command::new(bridge);
     cmd.arg("--socket").arg(dir.join(format!("{name}.sock"))).arg("--").args(command);
     cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug")]).env("XDG_RUNTIME_DIR", dir);
+    cmd.envs(env.iter().copied());
     spawn(cmd, &dir.join(format!("bridge-{name}.log")))
 }
 
@@ -191,6 +197,8 @@ struct Seen {
     drag_status: Vec<(WindowId, bool, u32, bool)>,
     /// Window states apps asked for (draft 34).
     states: Vec<(WindowId, pw_proto::common::WindowState, bool)>,
+    /// Windows the host told the watcher to focus.
+    focused: Vec<WindowId>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -235,6 +243,7 @@ async fn watch(
                         seen.drag_status.push((window, accepted, action, finished))
                     }
                     Effect::StateRequested { window, state, on } => seen.states.push((window, state, on)),
+                    Effect::FocusWindow(id) => seen.focused.push(id),
                     Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
                     Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
@@ -640,6 +649,64 @@ fn window_states_cross_the_bridge_both_ways() {
     let addr = host(&runtime, &dir, "app");
     let _bridge = bridged_app(&bridge, &dir, "app", "states");
     let outcome = states_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// A Wayland app launched with a token the host minted from the user's
+/// input (hostrun's `XDG_ACTIVATION_TOKEN`, draft 31) takes focus when its
+/// window opens: GTK spends the token through xdg-activation, and the
+/// bridge passes it to the host, which alone can judge it.
+#[test]
+fn a_wayland_app_launched_with_the_hosts_token_takes_focus() {
+    let (Some(bridge), Some(hostctl)) = (binary("pw-bridge-wayland"), binary("hostctl")) else {
+        return println!("coexisting: the bridge or hostctl isn't built (cargo build -p pw-bridge-wayland -p pw-hostctl): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwtk");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let cert = dir.join("app.der");
+    // A window the user is busy in: the token comes from their input.
+    let mut busy = pw_libap::Connection::connect_to(&dir.join("app.sock"), "org.waymore.Busy").unwrap();
+    let window = busy.create_window("Busy", 4, 4).unwrap();
+    busy.commit(window, 4, 4, 1.0, &[9; 64], &[], 0).unwrap();
+    let mint = || {
+        let out = Command::new(&hostctl)
+            .args(["--connect", &addr.to_string(), "--cert"])
+            .arg(&cert)
+            .arg("token")
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let script = root().join("testkit/apps/entry.py").into_os_string();
+    let (mut touched, mut launched, mut focused) = (false, None, false);
+    let outcome = runtime.block_on(watch(addr, &cert, |viewer, seen, out| {
+        let of = |app: &str| viewer.windows().find(|w| w.app_id == app).map(|w| w.id);
+        if launched.is_none() {
+            let Some(busy) = of("org.waymore.Busy") else { return false };
+            if !touched {
+                touched = true;
+                out.push(viewer.input(busy, InputEvent::PointerMotion { x: 1.0, y: 1.0 }));
+            } else if let Some(token) = mint() {
+                let command = ["python3".into(), script.clone()];
+                launched = Some(bridged_command_with(&bridge, &dir, "app", &command, &[("XDG_ACTIVATION_TOKEN", &token)]));
+            }
+            return false;
+        }
+        focused = of("org.waymore.EntryTest").is_some_and(|id| seen.focused.contains(&id));
+        focused
+    }));
+    let outcome = outcome.and_then(|seen| match (launched.is_some(), focused) {
+        (false, _) => Err("no token was minted from the viewer's input".into()),
+        (true, false) => Err(format!("the launched window was never focused (focused: {:?})", seen.focused)),
+        (true, true) => Ok(()),
+    });
+    drop(launched);
     finish(outcome, &dir, &["bridge-app.log"]);
 }
 

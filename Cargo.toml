@@ -136,13 +136,15 @@ debug = 1
 # on the fork's `waymore` branch, with its measurements, and is logged in
 # docs/upstream.md as a candidate upstream pull request.
 # - Smithay 0.7.0 plus an accessor for an SHM buffer's pool descriptor, so the
-#   Wayland bridge passes clients' buffers to the host instead of copying them.
+#   Wayland bridge passes clients' buffers to the host instead of copying them;
+#   and a hook for xdg-activation tokens it didn't make, so the bridge passes
+#   the host's launch tokens on.
 # - quinn 0.11.12 / quinn-proto 0.11.19 (the upstream commit tagged
 #   quinn-proto-0.11.19) plus: BBR skipping ProbeRTT when restarting from idle
 #   and refreshing its min-RTT stamp, as Linux BBR does; sent packets kept in a
 #   ring instead of a map; received datagrams copied into reused chunks.
 [patch.crates-io]
-smithay = { git = "https://github.com/Maplesoup/smithay", rev = "a83ed97e3646e847d429d742b4036562766634b3" }
+smithay = { git = "https://github.com/Maplesoup/smithay", rev = "6cdcd868df484cc8676e50d7f34c1e8f68f0796d" }
 quinn = { git = "https://github.com/Maplesoup/quinn", rev = "9902924b9b09018d3ef520605660d03787c8cac2" }
 quinn-proto = { git = "https://github.com/Maplesoup/quinn", rev = "9902924b9b09018d3ef520605660d03787c8cac2" }
 
