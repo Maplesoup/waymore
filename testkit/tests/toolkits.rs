@@ -47,6 +47,8 @@ struct Rig {
     viewer: Viewer<pw_codec_zstd::Zstd>,
     window: Option<pw_proto::vp::WindowId>,
     socket: PathBuf,
+    /// The last cursor the viewer was told of ([`Rig::until_tree`]).
+    cursor: Option<pw_proto::common::Cursor>,
 }
 
 impl Rig {
@@ -87,7 +89,7 @@ impl Rig {
             host.outgoing.send(viewer.hello("sdl")).unwrap();
             (host, viewer)
         });
-        Rig { runtime, host, viewer, window: None, socket }
+        Rig { runtime, host, viewer, window: None, socket, cursor: None }
     }
 
     /// Runs the viewer until `done` says so of the first window's picture,
@@ -179,7 +181,7 @@ impl Rig {
     /// Runs the viewer until `done` says so of the first window's
     /// accessibility tree, or time's up.
     fn until_tree(&mut self, mut done: impl FnMut(&pw_viewer_sdk::A11yTree) -> bool) -> bool {
-        let Rig { runtime, host, viewer, window, .. } = self;
+        let Rig { runtime, host, viewer, window, cursor, .. } = self;
         runtime.block_on(async {
             let started = Instant::now();
             while started.elapsed() < GIVE_UP {
@@ -188,6 +190,7 @@ impl Rig {
                         match effect {
                             Effect::Send(m) => host.outgoing.send(m).unwrap(),
                             Effect::Present(id) if window.is_none() => *window = Some(id),
+                            Effect::Cursor { cursor: c, .. } => *cursor = Some(c),
                             _ => {}
                         }
                     }
@@ -823,10 +826,12 @@ fn an_sdl_apps_opengl_reaches_the_viewer_through_gpu_buffers() {
 /// AccessKit through pw-winit (`backends/winit/examples/a11y.rs`): a viewer
 /// whose screen reader runs gets the window's tree (ids shifted, bounds
 /// logical), its text run's per-character geometry on request, and its
-/// Click goes back to the app's ActionHandler, whose new label arrives.
+/// Click goes back to the app's ActionHandler, whose new label arrives. The
+/// session's theme reaches it as winit's (`ThemeChanged`, `system_theme`);
+/// its cursor and its input method's text field reach the viewer.
 #[test]
-fn a_winit_apps_accesskit_tree_reaches_a_screen_reader() {
-    use pw_proto::common::{A11yAction, A11yNode};
+fn a_winit_apps_accesskit_tree_theme_cursor_and_text_field_reach_the_viewer() {
+    use pw_proto::common::{A11yAction, A11yNode, ColorScheme};
     let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/a11y")).find(|p| p.exists()) else {
         return println!("winit a11y: the example isn't built (cargo build -p pw-winit --example a11y): skipped");
     };
@@ -845,7 +850,7 @@ fn a_winit_apps_accesskit_tree_reaches_a_screen_reader() {
         .stderr(Stdio::inherit());
     let mut child = Running::spawn(cmd).unwrap();
     let rx = lines(&mut child);
-    expect_line(&rx, "ready");
+    expect_line(&rx, "ready None");
     let label = |t: &pw_viewer_sdk::A11yTree| t.get(3).map(|n| n.value.clone()).unwrap_or_default();
     assert!(
         rig.until_tree(|t| t.get(2).is_some_and(|b| b.label == "Press me") && !t.get(3).is_some_and(|n| n.character_widths.is_empty())),
@@ -861,13 +866,27 @@ fn a_winit_apps_accesskit_tree_reaches_a_screen_reader() {
         assert_eq!(b.actions, A11yNode::CAN_CLICK | A11yNode::CAN_FOCUS);
         assert_eq!((run.role.as_str(), run.value.as_str()), ("TextRun", "Pressed 0 times"));
         assert_eq!(run.character_widths, vec![64; 15], "8 px each, in eighths");
+        let (field, _) = rig.viewer.window(window).unwrap().text_field.clone().expect("the text field");
+        let rect = field.caret.and_then(|c| c.rect).unwrap();
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (20.0, 30.0, 2.0, 16.0));
+        assert_eq!((field.enabled, field.purpose), (true, pw_proto::common::TextPurpose::Email as i32));
+        assert_eq!((field.before.as_str(), field.after.as_str()), ("me@", "exämple"));
     }
+    let pointer = pw_proto::common::CursorKind::Shape(pw_proto::common::CursorShape::Pointer as i32);
+    assert_eq!(rig.cursor.as_ref().and_then(|c| c.cursor.clone()), Some(pointer), "the pointer cursor");
     for n in 1..=2 {
         let click = rig.viewer.a11y_action(window, A11yAction::Click { node: 2 });
         rig.send(click);
         expect_line(&rx, &format!("clicked {n}"));
         let want = format!("Pressed {n} times");
         assert!(rig.until_tree(|t| label(t) == want), "the label said {want:?}");
+    }
+    // A controlling viewer sets the theme: the app hears each scheme.
+    for (scheme, said) in [(ColorScheme::Dark, "theme Dark Some(Dark)"), (ColorScheme::Light, "theme Light Some(Light)")] {
+        let theme = pw_proto::common::Theme { color_scheme: scheme as i32, ..Default::default() };
+        let set = rig.viewer.set_theme(theme);
+        rig.send(set);
+        expect_line(&rx, said);
     }
     let close = rig.viewer.close(window);
     rig.send(close);

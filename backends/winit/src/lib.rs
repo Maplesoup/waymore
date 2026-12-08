@@ -96,6 +96,8 @@ struct Shared {
     input_serial: AtomicU64,
     /// The clipboard and drags (locked before `conn`).
     transfers: Mutex<transfer::Transfers>,
+    /// The session's colour scheme (its theme record), None for no preference.
+    theme: Mutex<Option<Theme>>,
     /// Windows' AccessKit adapters. Bound: one per window.
     a11y: Mutex<std::collections::BTreeMap<u32, Arc<a11y::A11yWindow>>>,
 }
@@ -130,6 +132,7 @@ impl EventLoop {
                 wake,
                 input_serial: AtomicU64::new(0),
                 transfers: Mutex::default(),
+                theme: Mutex::default(),
                 a11y: Mutex::default(),
             }),
             events,
@@ -140,6 +143,16 @@ impl EventLoop {
     pub fn run_app<A: ApplicationHandler>(self, mut app: A) -> Result<(), EventLoopError> {
         let active = Active { shared: self.shared.clone(), state: Arc::default() };
         app.new_events(&active, StartCause::Init);
+        // What the host sent with its Welcome (the theme record) is known
+        // before the app makes its windows, if it has come.
+        let early: Vec<Item> = self.events.try_iter().collect();
+        for item in early {
+            match item {
+                Item::Host(e) => self.dispatch(&mut app, &active, e),
+                Item::Proxy => app.proxy_wake_up(&active),
+                Item::Redraw => {}
+            }
+        }
         app.can_create_surfaces(&active);
         self.redraw(&mut app, &active);
         app.about_to_wait(&active);
@@ -221,6 +234,19 @@ impl EventLoop {
                 w.input(event, |e| app.window_event(active, w.id, e));
             }
             ApEvent::Disconnected => active.exit(),
+            ApEvent::Theme(theme) => {
+                let new = match theme.color_scheme() {
+                    pw_libap::ColorScheme::Dark => Some(Theme::Dark),
+                    pw_libap::ColorScheme::Light => Some(Theme::Light),
+                    pw_libap::ColorScheme::NoPreference => None,
+                };
+                let old = std::mem::replace(&mut *self.shared.theme.lock().unwrap(), new);
+                let Some(new) = new.filter(|n| Some(*n) != old) else { return };
+                let windows: Vec<Arc<WindowState>> = active.state.lock().unwrap().windows.values().cloned().collect();
+                for w in windows.iter().filter(|w| w.theme.lock().unwrap().is_none()) {
+                    app.window_event(active, w.id, WindowEvent::ThemeChanged(new));
+                }
+            }
             ApEvent::A11yAction { window, action } => {
                 let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
                 if let Some(a11y) = a11y {
@@ -371,6 +397,9 @@ impl ActiveEventLoop for Active {
             redraw: AtomicBool::new(true),
             pointer: Mutex::new(None),
             modifiers: Mutex::new(ModifiersState::empty()),
+            theme: Mutex::default(),
+            cursor: Mutex::new((Cursor::default(), true)),
+            text_field: Mutex::default(),
         });
         let first = {
             let mut s = self.state.lock().unwrap();
@@ -385,7 +414,16 @@ impl ActiveEventLoop for Active {
         Ok(Box::new(Window { shared: self.shared.clone(), state, loop_state: Arc::downgrade(&self.state) }))
     }
 
-    fn create_custom_cursor(&self, _: CustomCursorSource) -> Result<CustomCursor, CustomCursorError> {
+    fn create_custom_cursor(&self, source: CustomCursorSource) -> Result<CustomCursor, CustomCursorError> {
+        if let CustomCursorSource::Image(image) = source {
+            let picture = CursorPicture {
+                width: u32::from(image.width()),
+                height: u32::from(image.height()),
+                hotspot: (u32::from(image.hotspot_x()), u32::from(image.hotspot_y())),
+                pixels: premultiplied_bgra(image.buffer()),
+            };
+            return Ok(CustomCursor(Arc::new(picture)));
+        }
         Err(CustomCursorError::NotSupported)
     }
 
@@ -400,7 +438,7 @@ impl ActiveEventLoop for Active {
     fn listen_device_events(&self, _: DeviceEvents) {}
 
     fn system_theme(&self) -> Option<Theme> {
-        None
+        *self.shared.theme.lock().unwrap()
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {
@@ -497,6 +535,12 @@ struct WindowState {
     redraw: AtomicBool,
     pointer: Mutex<Option<PhysicalPosition<f64>>>,
     modifiers: Mutex<ModifiersState>,
+    /// The app's own theme for it (`set_theme`), over the session's.
+    theme: Mutex<Option<Theme>>,
+    /// The pointer's look over it, and whether it's shown.
+    cursor: Mutex<(Cursor, bool)>,
+    /// The input method's text field, as last sent.
+    text_field: Mutex<pw_libap::TextField>,
 }
 
 impl WindowState {
@@ -668,6 +712,131 @@ impl Window {
     pub fn ap_window(&self) -> u32 {
         self.state.ap
     }
+
+    /// Tells the host the pointer's look: hidden, a shape from the viewer's
+    /// theme, or the app's picture.
+    fn send_cursor(&self, (cursor, visible): &(Cursor, bool)) {
+        let mut conn = self.shared.conn.lock().unwrap();
+        let ap = self.state.ap;
+        let _ = match cursor {
+            _ if !visible => conn.set_cursor_shape(ap, pw_libap::CursorShape::None),
+            Cursor::Icon(icon) => conn.set_cursor_shape(ap, cursor_shape(*icon)),
+            Cursor::Custom(custom) => match custom.cast_ref::<CursorPicture>() {
+                Some(p) => conn.set_cursor_image(ap, p.width, p.height, self.state.scale(), p.hotspot, &p.pixels),
+                None => conn.set_cursor_shape(ap, pw_libap::CursorShape::Default),
+            },
+        };
+    }
+}
+
+/// A custom cursor's picture, premultiplied BGRA (`create_custom_cursor`).
+#[derive(Debug)]
+struct CursorPicture {
+    width: u32,
+    height: u32,
+    hotspot: (u32, u32),
+    pixels: Vec<u8>,
+}
+
+impl winit_core::cursor::CustomCursorProvider for CursorPicture {
+    fn is_animated(&self) -> bool {
+        false
+    }
+}
+
+/// winit's straight RGBA as the protocol's premultiplied BGRA.
+fn premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for p in rgba.as_chunks::<4>().0 {
+        let a = u16::from(p[3]);
+        let m = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+        out.extend_from_slice(&[m(p[2]), m(p[1]), m(p[0]), p[3]]);
+    }
+    out
+}
+
+/// A CSS cursor name as the protocol's shape (the same list).
+fn cursor_shape(icon: winit_core::cursor::CursorIcon) -> pw_libap::CursorShape {
+    use pw_libap::CursorShape as S;
+    use winit_core::cursor::CursorIcon as I;
+    match icon {
+        I::ContextMenu => S::ContextMenu,
+        I::Help => S::Help,
+        I::Pointer => S::Pointer,
+        I::Progress => S::Progress,
+        I::Wait => S::Wait,
+        I::Cell => S::Cell,
+        I::Crosshair => S::Crosshair,
+        I::Text => S::Text,
+        I::VerticalText => S::VerticalText,
+        I::Alias => S::Alias,
+        I::Copy => S::Copy,
+        I::Move => S::Move,
+        I::NoDrop => S::NoDrop,
+        I::NotAllowed => S::NotAllowed,
+        I::Grab => S::Grab,
+        I::Grabbing => S::Grabbing,
+        I::EResize => S::EResize,
+        I::NResize => S::NResize,
+        I::NeResize => S::NeResize,
+        I::NwResize => S::NwResize,
+        I::SResize => S::SResize,
+        I::SeResize => S::SeResize,
+        I::SwResize => S::SwResize,
+        I::WResize => S::WResize,
+        I::EwResize => S::EwResize,
+        I::NsResize => S::NsResize,
+        I::NeswResize => S::NeswResize,
+        I::NwseResize => S::NwseResize,
+        I::ColResize => S::ColResize,
+        I::RowResize => S::RowResize,
+        I::AllScroll => S::AllScroll,
+        I::ZoomIn => S::ZoomIn,
+        I::ZoomOut => S::ZoomOut,
+        _ => S::Default,
+    }
+}
+
+/// Up to this many characters each side of the caret (the protocol's limit).
+const SURROUNDING: usize = 1024;
+
+/// winit's IME data into the text field: the caret's area in logical
+/// pixels, purpose and hints, and the text around the caret (byte offsets
+/// in winit; characters in the protocol).
+fn text_field(field: &mut pw_libap::TextField, data: winit_core::window::ImeRequestData, scale: f64) {
+    use winit_core::window::{ImeHint, ImePurpose};
+    if let Some((position, size)) = data.cursor_area {
+        let (p, s) = (position.to_logical::<f64>(scale), size.to_logical::<f64>(scale));
+        let rect = pw_libap::LogicalRect { x: p.x, y: p.y, width: s.width, height: s.height };
+        field.caret.get_or_insert_with(Default::default).rect = Some(rect);
+    }
+    if let Some((hint, purpose)) = data.hint_and_purpose {
+        let (purpose, sensitive) = match purpose {
+            ImePurpose::Password | ImePurpose::Pin => (pw_libap::TextPurpose::Password, true),
+            ImePurpose::Terminal => (pw_libap::TextPurpose::Terminal, false),
+            ImePurpose::Number | ImePurpose::Phone => (pw_libap::TextPurpose::Number, false),
+            ImePurpose::Url => (pw_libap::TextPurpose::Url, false),
+            ImePurpose::Email => (pw_libap::TextPurpose::Email, false),
+            _ => (pw_libap::TextPurpose::Normal, false),
+        };
+        field.purpose = purpose as i32;
+        let sensitive = sensitive || hint.intersects(ImeHint::SENSITIVE_DATA | ImeHint::HIDDEN_TEXT);
+        let no_suggestions = !hint.intersects(ImeHint::COMPLETION | ImeHint::SPELLCHECK);
+        field.hints = u32::from(sensitive) | (u32::from(no_suggestions) << 1);
+    }
+    if let Some(text) = data.surrounding_text {
+        let all = text.text();
+        let at = |i: usize| all.get(..i).map_or(0, |t| t.chars().count());
+        let (cursor, anchor) = (at(text.cursor()), at(text.anchor()));
+        let chars: Vec<char> = all.chars().collect();
+        field.before = chars[cursor.saturating_sub(SURROUNDING)..cursor].iter().collect();
+        field.after = chars[cursor..(cursor + SURROUNDING).min(chars.len())].iter().collect();
+        field.selection_anchor = (anchor as i64 - cursor as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    }
+    if field.hints & 1 != 0 {
+        // Sensitive: nothing around the caret leaves the app.
+        (field.before, field.after, field.selection_anchor) = (String::new(), String::new(), 0);
+    }
 }
 
 impl Drop for Window {
@@ -771,11 +940,38 @@ impl CoreWindow for Window {
     }
     fn set_window_level(&self, _: WindowLevel) {}
     fn set_window_icon(&self, _: Option<Icon>) {}
-    fn request_ime_update(&self, _: ImeRequest) -> Result<(), ImeRequestError> {
-        Err(ImeRequestError::NotSupported)
+    /// The input method's text field: where the caret is (for the viewer's
+    /// candidate window and predictive echo), its purpose and hints, and the
+    /// text around it.
+    fn request_ime_update(&self, request: ImeRequest) -> Result<(), ImeRequestError> {
+        let mut field = self.state.text_field.lock().unwrap();
+        let revision = field.revision + 1;
+        match request {
+            ImeRequest::Enable(enable) => {
+                if field.enabled {
+                    return Err(ImeRequestError::AlreadyEnabled);
+                }
+                let (_, data) = enable.into_raw();
+                *field = pw_libap::TextField { enabled: true, ..Default::default() };
+                text_field(&mut field, data, self.state.scale());
+            }
+            ImeRequest::Update(data) => {
+                if !field.enabled {
+                    return Err(ImeRequestError::NotEnabled);
+                }
+                text_field(&mut field, data, self.state.scale());
+            }
+            ImeRequest::Disable => *field = pw_libap::TextField::default(),
+            _ => return Err(ImeRequestError::NotSupported),
+        }
+        field.revision = revision;
+        let serial = self.shared.input_serial.load(Ordering::Acquire);
+        let _ = self.shared.conn.lock().unwrap().set_text_field(self.state.ap, field.clone(), serial);
+        Ok(())
     }
     fn ime_capabilities(&self) -> Option<ImeCapabilities> {
-        None
+        let field = self.state.text_field.lock().unwrap();
+        field.enabled.then(|| ImeCapabilities::new().with_hint_and_purpose().with_cursor_area().with_surrounding_text())
     }
     fn focus_window(&self) {}
     fn has_focus(&self) -> bool {
@@ -786,22 +982,33 @@ impl CoreWindow for Window {
             let _ = self.shared.conn.lock().unwrap().request_attention(self.state.ap);
         }
     }
-    fn set_theme(&self, _: Option<Theme>) {}
+    /// The app's own choice for this window (viewers draw its chrome).
+    fn set_theme(&self, theme: Option<Theme>) {
+        *self.state.theme.lock().unwrap() = theme;
+    }
     fn theme(&self) -> Option<Theme> {
-        None
+        self.state.theme.lock().unwrap().or(*self.shared.theme.lock().unwrap())
     }
     fn set_content_protected(&self, _: bool) {}
     fn title(&self) -> String {
         self.state.title.lock().unwrap().clone()
     }
-    fn set_cursor(&self, _: Cursor) {}
+    fn set_cursor(&self, cursor: Cursor) {
+        let mut held = self.state.cursor.lock().unwrap();
+        held.0 = cursor;
+        self.send_cursor(&held);
+    }
     fn set_cursor_position(&self, _: Position) -> Result<(), RequestError> {
         Err(not_supported("warping the pointer"))
     }
     fn set_cursor_grab(&self, _: CursorGrabMode) -> Result<(), RequestError> {
         Err(not_supported("pointer grabs"))
     }
-    fn set_cursor_visible(&self, _: bool) {}
+    fn set_cursor_visible(&self, visible: bool) {
+        let mut held = self.state.cursor.lock().unwrap();
+        held.1 = visible;
+        self.send_cursor(&held);
+    }
     fn drag_window(&self) -> Result<(), RequestError> {
         Err(not_supported("viewers move windows"))
     }
@@ -833,6 +1040,37 @@ impl CoreWindow for Window {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ime_data_becomes_the_text_field_in_logical_pixels_and_characters() {
+        use winit_core::window::{ImeHint, ImePurpose, ImeRequestData, ImeSurroundingText};
+        let mut field = pw_libap::TextField { enabled: true, ..Default::default() };
+        let text = ImeSurroundingText::new("héllo wörld".into(), 7, 3).unwrap();
+        let data = ImeRequestData::default()
+            .with_cursor_area(PhysicalPosition::new(40.0, 60.0).into(), PhysicalSize::new(4.0, 32.0).into())
+            .with_hint_and_purpose(ImeHint::COMPLETION, ImePurpose::Email)
+            .with_surrounding_text(text);
+        text_field(&mut field, data, 2.0);
+        let rect = field.caret.as_ref().and_then(|c| c.rect).unwrap();
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (20.0, 30.0, 2.0, 16.0));
+        assert_eq!((field.purpose, field.hints), (pw_libap::TextPurpose::Email as i32, 0));
+        // Byte 7 is after "héllo " (é is two bytes): character 6; byte 3 is character 2.
+        assert_eq!((field.before.as_str(), field.after.as_str(), field.selection_anchor), ("héllo ", "wörld", -4));
+        let password = ImeRequestData::default().with_hint_and_purpose(ImeHint::NONE, ImePurpose::Password);
+        text_field(&mut field, password, 2.0);
+        assert_eq!(field.hints, 3, "sensitive, no suggestions");
+        assert!(field.before.is_empty() && field.after.is_empty(), "nothing around a password's caret leaves the app");
+    }
+
+    #[test]
+    fn cursors_map_by_css_name_and_pictures_premultiply() {
+        use winit_core::cursor::CursorIcon;
+        assert_eq!(cursor_shape(CursorIcon::Text), pw_libap::CursorShape::Text);
+        assert_eq!(cursor_shape(CursorIcon::NwseResize), pw_libap::CursorShape::NwseResize);
+        assert_eq!(cursor_shape(CursorIcon::Default), pw_libap::CursorShape::Default);
+        // Half-transparent red, then opaque blue: BGRA, colour times alpha.
+        assert_eq!(premultiplied_bgra(&[255, 0, 0, 128, 0, 0, 255, 255]), [0, 0, 128, 128, 255, 0, 0, 255]);
+    }
+
     fn state(scale: f64) -> WindowState {
         WindowState {
             id: WindowId::from_raw(1),
@@ -843,6 +1081,9 @@ mod tests {
             redraw: AtomicBool::new(false),
             pointer: Mutex::new(None),
             modifiers: Mutex::new(ModifiersState::empty()),
+            theme: Mutex::default(),
+            cursor: Mutex::new((Cursor::default(), true)),
+            text_field: Mutex::default(),
         }
     }
 

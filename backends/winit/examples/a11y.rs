@@ -1,7 +1,9 @@
 //! A winit app's AccessKit tree through pw-winit, for tests: a window with
 //! a "Press me" button and a "Pressed N times" text run. The button's Click
-//! action (from a viewer's screen reader) counts. Prints:
-//!   ready | clicked N | quit
+//! action (from a viewer's screen reader) counts. It also follows the
+//! session's theme, shows a pointer cursor, and has a text field the input
+//! method knows about (its caret, purpose and surrounding text). Prints:
+//!   ready THEME | clicked N | theme THEME | quit
 
 use std::sync::mpsc;
 
@@ -11,9 +13,12 @@ use accesskit::{
 use pw_winit::{EventLoop, a11y::Adapter};
 use winit_core::{
     application::ApplicationHandler,
+    cursor::CursorIcon,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoopProxy},
-    window::{WindowAttributes, WindowId},
+    window::{
+        ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, ImeSurroundingText, WindowAttributes, WindowId,
+    },
 };
 
 const WINDOW: NodeId = NodeId(0);
@@ -88,13 +93,23 @@ impl ApplicationHandler for App {
         };
         let actions = Actions(self.actions.0.clone(), event_loop.create_proxy());
         self.adapter = Adapter::with_direct_handlers(window.as_ref(), Initial, actions, Gone);
+        window.set_cursor(CursorIcon::Pointer.into());
+        let caps = ImeCapabilities::new().with_cursor_area().with_hint_and_purpose().with_surrounding_text();
+        let data = ImeRequestData::default()
+            .with_cursor_area(dpi::LogicalPosition::new(20.0, 30.0).into(), dpi::LogicalSize::new(2.0, 16.0).into())
+            .with_hint_and_purpose(ImeHint::COMPLETION, ImePurpose::Email)
+            .with_surrounding_text(ImeSurroundingText::new("me@exämple".into(), 3, 3).expect("short text"));
+        let enable = ImeEnableRequest::new(caps, data).expect("data for each capability");
+        if let Err(e) = window.request_ime_update(ImeRequest::Enable(enable)) {
+            eprintln!("ime: {e}");
+        }
         let size = window.surface_size();
         let pixels = vec![0xff; (size.width * size.height * 4) as usize];
         if let Some(w) = window.cast_ref::<pw_winit::Window>() {
             let _ = w.present(size.width, size.height, &pixels, &[]);
         }
         self.window = Some(window);
-        println!("ready");
+        println!("ready {:?}", event_loop.system_theme());
     }
 
     fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
@@ -116,9 +131,16 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if let WindowEvent::CloseRequested = event {
-            println!("quit");
-            event_loop.exit();
+        match event {
+            WindowEvent::CloseRequested => {
+                println!("quit");
+                event_loop.exit();
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let window = self.window.as_ref().and_then(|w| w.theme());
+                println!("theme {theme:?} {window:?}");
+            }
+            _ => {}
         }
     }
 }

@@ -67,8 +67,8 @@ pub use pw_proto::{
     common::GrantScope,
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
-        AccessibilitySettings, Capability, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner, Rect as LogicalRect,
-        ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
+        AccessibilitySettings, Capability, ColorScheme, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner,
+        Rect as LogicalRect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole,
     },
     common::{BlockedKind, StatusRecord, WorkState},
     common::{Cursor, CursorImage, CursorKind, CursorShape},
