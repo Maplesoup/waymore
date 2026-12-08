@@ -308,6 +308,7 @@ fn the_tile_cache_round_trips() {
         proof: Vec::new(),
         code: String::new(),
         own_seat: false,
+        shared_pictures: false,
     });
     // Holding a slot it doesn't have is refused.
     use crate::wire::vp::v0 as w;
@@ -502,6 +503,7 @@ fn draft_29_seats() {
         proof: Vec::new(),
         code: String::new(),
         own_seat: true,
+        shared_pictures: false,
     });
     rt(ap::HostMessage::Input { window: 1, serial: 2, event: InputEvent::PointerLeave, seat: 3 });
     rt(ap::HostMessage::SeatsChanged(vec![ap::Seat { id: 1, name: "guest".into() }, ap::Seat { id: 4, name: String::new() }]));
@@ -523,4 +525,31 @@ fn draft_31_activation_tokens_on_the_control_channel() {
     use vp::{ControlReply, ControlRequest, MintActivationToken, control_reply, control_request::Command};
     rt(vp::ViewerMessage::Control(ControlRequest { id: 1, command: Some(Command::MintActivationToken(MintActivationToken {})) }));
     rt(vp::HostMessage::ControlReply(ControlReply { id: 1, result: Some(control_reply::Result::ActivationToken("0123abcd".into())) }));
+}
+
+#[test]
+fn draft_32_shared_pictures() {
+    use vp::{Frame, HostMessage, RowRun, Update};
+    rt(HostMessage::SharedSlot { window: 3, slot: 2, size: 4096 });
+    let frame = |update| Frame {
+        window: 3,
+        seq: 1,
+        width: 8,
+        height: 8,
+        scale: 1.0,
+        format: crate::common::PixelFormat::Bgrx8888,
+        input_seq: 0,
+        pts_us: 0,
+        update,
+    };
+    rt(HostMessage::Frame(frame(Update::Shared { slot: 1, rows: vec![RowRun { first: 0, last: 2 }, RowRun { first: 5, last: 7 }] })));
+    // Rows out of order, past the picture, or a slot that isn't one: refused.
+    for bad in [
+        Update::Shared { slot: 0, rows: vec![RowRun { first: 4, last: 5 }, RowRun { first: 2, last: 3 }] },
+        Update::Shared { slot: 0, rows: vec![RowRun { first: 0, last: 8 }] },
+        Update::Shared { slot: vp::SHARED_SLOTS, rows: vec![] },
+    ] {
+        assert!(HostMessage::decode(Bytes::from(HostMessage::Frame(frame(bad)).encode())).is_err());
+    }
+    assert!(HostMessage::decode(Bytes::from(HostMessage::SharedSlot { window: 3, slot: 0, size: 0 }.encode())).is_err(), "empty");
 }

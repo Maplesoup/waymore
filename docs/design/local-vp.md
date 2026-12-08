@@ -15,37 +15,41 @@ Decision 9 says viewers on the host's own machine get VP without the network's c
 
 **hostrun and the C viewer SDK** (2026-12-08). hostrun starts its viewer with `--local` when the host serves a local socket, and over QUIC on loopback otherwise. The C viewer SDK has `pw_viewer_connect_local(socket_path, name)`, with NULL for the default path; it's admitted by the local proof and reconnects as `pw_viewer_connect` does. A test in `sdk/viewer/capi/tests/local.rs` attaches through the C ABI, sees a libap app's window and picture, and clicks into it.
 
-## The second slice: shared pictures (design, 2026-12-08)
+## The second slice: shared pictures (VP draft 32, built 2026-12-08)
 
 For a viewer on the local socket, the host stops encoding. Each window's picture goes to the viewer in shared memory that the host writes and the viewer reads, and frames say which rows changed.
 
-**VP draft 32.**
-- `Frame.update` gains `SharedPicture { uint32 slot; repeated RowRange rows; }`: the picture is in the viewer's shared slot `slot` for this window, packed BGRX at the frame's size, and only `rows` changed since that slot last held a picture.
-- `HostMessage` gains `SharedSlot { uint64 window; uint32 slot; uint64 size; }`: this slot's memory (at least `size` bytes) comes beside the message. The descriptor travels beside the message on the Unix socket, as AP draft 2 does for apps' buffers; the protocol only numbers slots (rule 2). A slot that's resized comes again.
-- A viewer asks with `Hello.shared_pictures`. The session honours it only when the transport says the viewer can take memory: the local adapter reports `Event::ViewerShares(viewer)`, and the network never does. So a viewer over QUIC never gets a `SharedPicture`.
+**The protocol.**
+- `Frame.update` has `SharedPicture { slot, rows }`: the whole picture is in the viewer's slot `slot` for the window, packed at the frame's size, and only `rows` differ from the window's previous frame. After a new size every row is listed.
+- `HostMessage.SharedSlot { window, slot, size }`: this slot's memory, at least `size` bytes, comes beside the message. The protocol only numbers slots (rule 2); the descriptor travels beside the message, as AP draft 2 does for apps' buffers. A slot that grows comes again.
+- A viewer asks with `Hello.shared_pictures`. The session honours it only when the transport reports `Event::ViewerShares(viewer)`. The local adapter does; QUIC never does, so a viewer over the network never gets a `SharedPicture`.
 
-**The session core** (pure) keeps, per local viewer and window, a ring of three slots. Bound: 3 per viewer-window, within the viewer and window limits. Each slot remembers the picture it last held (a `Pixels` clone, which shares its bands) and the frame that wrote it. When a window has a new commit, the session:
-1. picks a slot whose frame the viewer has acknowledged, and sends nothing if none is free (as with `MAX_UNACKED`);
-2. finds the changed rows by comparing band identity with that slot's old picture (`Pixels::shares_row`): rows the app never re-sent share their band and aren't copied;
-3. emits `Effect::SharePicture { viewer, window, slot, pixels, rows }` and then the `Frame`.
+**The session core** keeps, per sharing viewer and window, three slots (`vp::SHARED_SLOTS`, a fixed array). Each slot holds the picture it last got (a `Pixels` clone, sharing its bands), the frame that put it there, and its memory's size. For each new commit the session:
+1. picks a slot whose frame the viewer has acknowledged; with none free, the commit waits (it isn't taken, so the app isn't told `FrameDone`);
+2. sends a `SharedSlot` first if the slot's memory is too small, growing in 1 MiB steps so a window being resized doesn't get new memory every frame;
+3. emits `Effect::SharePicture` with the rows that differ from the slot's old picture, then the `Frame` with the rows that differ from the previous frame.
 
-Nothing is encoded, and there's no zstd, XOR, tile cache or lossy mode for these viewers.
+Rows are found by band identity (`Pixels::changed_since`, one pointer comparison per 16-row band, no pixels read), so bands the app didn't redraw are neither written nor copied. Nothing is encoded: no zstd, XOR, tile cache or lossy mode for these viewers.
 
-**The port.** `ViewerPort::share_picture(viewer, window, slot, &Pixels, rows)`, defaulting to unsupported. The local adapter keeps a memfd per slot (sealed against shrinking, mapped once), copies the changed rows into it, and passes the descriptor with `SharedSlot` the first time and after a resize. That's one copy of the damage, from the window model into the slot.
+**The adapter.** `ViewerPort::share_picture` defaults to doing nothing. The local adapter makes a sealed memfd for each `SharedSlot` (it can't shrink or grow), passes it with `SCM_RIGHTS`, and writes the changed bands with `pwrite`: one call per band, and nothing mapped, so no `unsafe`. Slots go with their window's `WindowRemoved` or with the connection.
 
-**The viewer SDK.** A `SharedMemory`-like port maps slots read-only. The core copies the frame's changed rows from the slot into its picture, so presenters are unchanged, and acknowledges the frame, which frees the slot. Copies per frame: app to window model (as today), window model to slot (damage only), slot to the viewer's picture (damage only), then the texture upload (as today). Compared with now, this removes the XOR, zstd compress and decompress, and the socket copy.
+**The viewer.** The SDK's `SharedSlots` port (the local adapter's `LocalSlots`) reads with `pread`. `HostChannels.shared` hands it to the core for each connection, and the Hello asks for shared pictures only when it's set. The core copies the frame's rows from the slot into its picture, so presenters are unchanged, and acknowledges the frame, which frees the slot. The C viewer SDK's `pw_viewer_connect_local` and `pw-viewer --local` take shared pictures this way.
+
+Copies per frame: app to window model (as before), window model to slot (changed bands), slot to the viewer's picture (changed rows), then the texture upload (as before). This removes the XOR, zstd compress and decompress, and the socket copy.
 
 **Checked by:**
-- session tests for slot choice, freeing on ack, damage by band identity, resizing, and never sharing with a QUIC viewer;
+- session tests: slot choice, reuse once acknowledged, rows by band, growth, and none for a transport that can't carry memory;
 - a conformance case;
-- the viewer port's contract test, with memory, on the local adapter;
-- end to end, the reference viewer on `--local` showing an app's window without a byte of zstd;
-- measurement: host and viewer CPU for a 4K window that changes every frame, local shared against local encoded and against a Wayland compositor (the Stage 3 budget).
+- the adapter's test that memory crosses the socket and only the shared rows are written;
+- the SDK's test of copying rows from slots;
+- end to end, `devices.rs` against the real `pw-host`: a local viewer gets every frame as a shared picture, with the app's pixels. Mutation-checked: with sharing turned off in the session, the test fails.
 
-**Later:** true zero copy, passing apps' own buffers and dmabufs through to the viewer, needs buffer release in AP (the viewer would hold the app's buffer). That's the slice after.
+**Still to measure:** host and viewer CPU for a 4K window changing every frame, local shared against local encoded and against a Wayland compositor (the Stage 3 budget). That needs the bare-metal runner.
+
+**Later:** true zero copy, passing apps' own buffers and dmabufs through to the viewer, needs buffer release in AP (the viewer would hold the app's buffer).
 
 ## Not yet
 
-- **Pictures still go encoded.** Frames are zstd-coded deltas copied into the socket, as on the network. Next: share each window's picture with a local viewer as memory, and apps' GPU buffers as dmabufs, passed beside messages as AP draft 2 does for apps. Damage would travel as rectangles, with nothing encoded or copied. That needs a VP schema change (buffers added and referred to by frames), the session to emit "this window's picture is in that buffer" rather than encode for such viewers, and the SDK's presenters to import the buffers.
+- **Apps' buffers and GPU buffers aren't passed through.** Pictures are copied once into the slots (see above); dmabufs passing straight to the viewer, imported by its presenter, needs buffer release in AP.
 - **Not measured against a Wayland compositor** (the Stage 3 budget), or with large, busy windows (4K video). That belongs with the shared-picture slice.
 

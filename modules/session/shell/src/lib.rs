@@ -93,6 +93,7 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
                 Effect::StoreDevices(devices) => store.store_devices(&devices),
                 Effect::StoreGrants(grants) => store.store_grants(&grants),
                 Effect::StoreRecords(theme, settings) => store.store_records(&theme, &settings),
+                Effect::SharePicture { viewer, window, slot, pixels, rows } => viewers.share_picture(viewer, window, slot, &pixels, &rows),
             }
         }
     }

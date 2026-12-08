@@ -421,6 +421,9 @@ message Hello {
   // device stay with the viewers sharing seat 0) unless no other viewer is
   // attached. Past 16 such viewers, and for view-only devices, it's ignored.
   bool own_seat = 7;
+  // Draft 32: send pictures as shared memory where the transport can carry
+  // it (the local socket), rather than encoded.
+  bool shared_pictures = 8;
 }
 
 // Numbered by the viewer from 1 on each connection, in the order events
@@ -491,7 +494,33 @@ message HostMessage {
     NotificationWithdrawn notification_withdrawn = 32;
     WindowStatusChanged window_status = 33;
     AppsInControl apps_in_control = 34;
+    SharedSlot shared_slot = 35;
   }
+}
+
+// Shared pictures (draft 32), for viewers on the host's machine whose Hello
+// asked for them and whose transport can carry memory (the local socket;
+// never the network). Each window has up to three slots per viewer: memory
+// the host writes and the viewer reads. The transport carries the memory
+// beside this message; the protocol only numbers slots. A slot that grows
+// comes again. The viewer may read a slot from its Frame until it
+// acknowledges that frame; the host writes a slot only once the frame that
+// last used it is acknowledged.
+message SharedSlot {
+  uint64 window = 1;
+  uint32 slot = 2;
+  // At least this many bytes.
+  uint64 size = 3;
+}
+
+// A frame's picture: the whole of it, packed at the frame's size and format
+// (stride: width times bytes per pixel), is in the viewer's slot `slot` for
+// the window. Only rows in `rows` (in order, not overlapping) differ from
+// the window's previous frame, so the viewer need copy only those; after a
+// new size, every row is listed.
+message SharedPicture {
+  uint32 slot = 1;
+  repeated RowRun rows = 2;
 }
 
 // A window's menu bar as data (empty: none).
@@ -840,6 +869,9 @@ message Frame {
     Delta delta = 9;
     LossyFrame lossy = 11;
     RefreshBand refresh = 12;
+    // Draft 32: the picture is in this viewer's shared memory (a local
+    // viewer that asked for it; never over the network).
+    SharedPicture shared = 13;
   }
 }
 

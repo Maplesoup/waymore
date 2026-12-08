@@ -176,6 +176,7 @@ fn main() -> anyhow::Result<()> {
                                     incoming: host.incoming,
                                     datagrams: host.datagrams,
                                     outgoing: host.outgoing,
+                                    shared: None,
                                 }
                             }
                             Route::Local(path) => {
@@ -185,6 +186,7 @@ fn main() -> anyhow::Result<()> {
                                     incoming: host.incoming,
                                     datagrams: host.datagrams,
                                     outgoing: host.outgoing,
+                                    shared: Some(Box::new(host.shared)),
                                 }
                             }
                         })

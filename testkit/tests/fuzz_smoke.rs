@@ -37,6 +37,7 @@ fn seeds() -> Vec<Vec<u8>> {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         }
         .encode(),
     );
@@ -72,6 +73,7 @@ fn seeds() -> Vec<Vec<u8>> {
             proof,
             code: code.into(),
             own_seat: false,
+            shared_pictures: false,
         };
         let mut seed = vec![1u8];
         seed.extend([7u8; 32]);

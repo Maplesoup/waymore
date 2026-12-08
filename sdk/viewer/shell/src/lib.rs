@@ -21,6 +21,9 @@ pub struct HostChannels {
     pub incoming: mpsc::UnboundedReceiver<vp::HostMessage>,
     pub datagrams: mpsc::UnboundedReceiver<vp::HostDatagram>,
     pub outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
+    /// The transport's shared pictures (VP draft 32), if it carries memory
+    /// (the local socket's); None over the network.
+    pub shared: Option<Box<dyn pw_viewer_sdk::SharedSlots>>,
 }
 
 /// Stays attached: runs on each connection `connect` makes, and when one
@@ -97,8 +100,9 @@ where
     P: Presenter,
     S: Speaker,
 {
-    let HostChannels { mut incoming, mut datagrams, outgoing } = host;
+    let HostChannels { mut incoming, mut datagrams, outgoing, shared } = host;
     let send = |msg| outgoing.send(msg).map_err(|_| ShellError::Disconnected);
+    viewer.set_shared_slots(shared);
     for msg in viewer.greeting(name) {
         send(msg)?;
     }

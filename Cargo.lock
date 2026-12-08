@@ -3480,8 +3480,10 @@ name = "pw-vp-local"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "pw-frame",
  "pw-proto",
  "pw-session",
+ "pw-viewer-sdk",
  "rustix 1.1.6",
  "sha2",
  "tokio",

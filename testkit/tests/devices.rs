@@ -369,6 +369,13 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
                     Ok(None) => return Ok(false),
                     Ok(Some(m)) => m,
                 };
+                // A viewer that takes shared pictures gets nothing encoded (draft 32).
+                if let pw_proto::vp::HostMessage::Frame(f) = &msg
+                    && matches!(viewer.hello(""), pw_proto::vp::ViewerMessage::Hello { shared_pictures: true, .. })
+                    && !matches!(f.update, pw_proto::vp::Update::Shared { .. })
+                {
+                    return Err(format!("a viewer taking shared pictures got {:?}", f.update));
+                }
                 for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
                     match effect {
                         Effect::Send(m) => {
@@ -392,9 +399,15 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
         let mut host = pw_vp_local::connect(&socket).await.map_err(|e| e.to_string())?;
         let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
         viewer.set_credentials(proof, String::new());
+        // With shared pictures: the app's 9s, from the slot.
+        viewer.set_shared_slots(Some(Box::new(host.shared.clone())));
         host.outgoing.send(viewer.hello("local")).unwrap();
         if !shown(&mut host, &mut viewer).await? {
             return Err("the local viewer with the proof was refused".into());
+        }
+        let picture = viewer.windows().next().and_then(|w| w.picture.clone()).ok_or("no picture")?;
+        if picture.pixels[..] != [9; 64] {
+            return Err(format!("the shared picture is {:?}", &picture.pixels[..]));
         }
         let window = viewer.windows().next().map(|w| w.id).ok_or("no window")?;
         host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();

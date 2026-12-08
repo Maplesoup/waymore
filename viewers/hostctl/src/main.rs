@@ -292,6 +292,7 @@ async fn main() -> Result<()> {
         proof,
         code: args.pair.clone().unwrap_or_default(),
         own_seat: false,
+        shared_pictures: false,
     };
     host.outgoing.send(hello)?;
     let mut reply = ask(&mut host, requests(&args.command)?, 0).await?;

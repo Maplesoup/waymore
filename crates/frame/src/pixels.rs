@@ -156,6 +156,33 @@ impl Pixels {
             .sum()
     }
 
+    /// Band `b`'s rows, packed: rows `b * BAND_ROWS` on (fewer in the last).
+    pub fn band(&self, b: usize) -> &[u8] {
+        &self.bands[b]
+    }
+
+    /// The rows that may differ from `old` (all of them without one of the
+    /// same size), as runs in order: those whose band isn't the very same
+    /// memory as `old`'s. Cheap: one comparison a band, no pixels read.
+    pub fn changed_since(&self, old: Option<&Pixels>) -> Vec<pw_proto::vp::RowRun> {
+        let last_row = self.height.saturating_sub(1);
+        let Some(old) = old.filter(|o| (o.width, o.height) == (self.width, self.height)) else {
+            return vec![pw_proto::vp::RowRun { first: 0, last: last_row }];
+        };
+        let mut runs: Vec<pw_proto::vp::RowRun> = Vec::new();
+        for b in 0..self.bands.len() {
+            if Arc::ptr_eq(&self.bands[b], &old.bands[b]) {
+                continue;
+            }
+            let (first, last) = ((b * BAND_ROWS) as u32, (((b + 1) * BAND_ROWS) as u32 - 1).min(last_row));
+            match runs.last_mut() {
+                Some(r) if r.last + 1 == first => r.last = last,
+                _ => runs.push(pw_proto::vp::RowRun { first, last }),
+            }
+        }
+        runs
+    }
+
     /// Appends the picture, packed, to `out`.
     pub fn pack_into(&self, out: &mut Vec<u8>) {
         out.reserve(self.stride() * self.height as usize);
@@ -173,6 +200,24 @@ impl Pixels {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changed_rows_are_the_bands_not_shared_with_the_old_picture() {
+        use pw_proto::vp::RowRun;
+        let rows = 3 * BAND_ROWS + 5;
+        let old = Pixels::from_packed(2, rows as u32, &vec![0; 2 * 4 * rows]);
+        assert_eq!(old.changed_since(None), vec![RowRun { first: 0, last: rows as u32 - 1 }]);
+        assert_eq!(old.changed_since(Some(&old)), vec![]);
+        let mut new = old.clone();
+        new.row_mut(1)[0] = 1;
+        new.row_mut(2 * BAND_ROWS + 1)[0] = 1;
+        new.row_mut(3 * BAND_ROWS)[0] = 1;
+        let b = BAND_ROWS as u32;
+        assert_eq!(new.changed_since(Some(&old)), vec![RowRun { first: 0, last: b - 1 }, RowRun { first: 2 * b, last: rows as u32 - 1 }]);
+        // Another size: all of it.
+        let small = Pixels::from_packed(1, 1, &[0; 4]);
+        assert_eq!(new.changed_since(Some(&small)), vec![RowRun { first: 0, last: rows as u32 - 1 }]);
+    }
+
     use super::*;
 
     #[test]

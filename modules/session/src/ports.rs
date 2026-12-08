@@ -52,6 +52,13 @@ pub trait ViewerPort {
     fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram);
     /// Closes the connection; the adapter then reports `ViewerGone`.
     fn close(&mut self, viewer: ViewerId, reason: &str);
+    /// Writes `rows` of `pixels` into the viewer's shared slot for the
+    /// window (draft 32), whose memory went with the `SharedSlot` message
+    /// sent before. Only transports that report `Event::ViewerShares` are
+    /// asked; others needn't implement it.
+    fn share_picture(&mut self, viewer: ViewerId, window: vp::WindowId, slot: u32, pixels: &pw_frame::Pixels, rows: &[vp::RowRun]) {
+        let _ = (viewer, window, slot, pixels, rows);
+    }
 }
 
 /// Set in the numbers of viewers a second transport carries (the local
@@ -73,5 +80,13 @@ impl<A: ViewerPort, B: ViewerPort> ViewerPort for Joined<A, B> {
 
     fn close(&mut self, viewer: ViewerId, reason: &str) {
         if viewer.0 & SECOND_PORT != 0 { self.1.close(viewer, reason) } else { self.0.close(viewer, reason) }
+    }
+
+    fn share_picture(&mut self, viewer: ViewerId, window: vp::WindowId, slot: u32, pixels: &pw_frame::Pixels, rows: &[vp::RowRun]) {
+        if viewer.0 & SECOND_PORT != 0 {
+            self.1.share_picture(viewer, window, slot, pixels, rows)
+        } else {
+            self.0.share_picture(viewer, window, slot, pixels, rows)
+        }
     }
 }

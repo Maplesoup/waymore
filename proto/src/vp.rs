@@ -32,6 +32,8 @@ pub enum ViewerMessage {
         code: String,
         /// Another person: input as a seat of its own (draft 29).
         own_seat: bool,
+        /// Pictures as shared memory where the transport carries it (draft 32).
+        shared_pictures: bool,
     },
     Input(Input),
     FrameAck {
@@ -263,7 +265,20 @@ pub enum HostMessage {
         window: u64,
         record: common::StatusRecord,
     },
+    /// This viewer's shared slot for a window: its memory (at least `size`
+    /// bytes) comes beside the message (draft 32).
+    SharedSlot {
+        window: WindowId,
+        slot: u32,
+        size: u64,
+    },
 }
+
+/// Shared slots a viewer has per window (draft 32).
+pub const SHARED_SLOTS: u32 = 3;
+
+/// The most a shared slot holds: the largest picture at 8 bytes a pixel.
+pub const MAX_SHARED_SIZE: u64 = crate::MAX_DIMENSION as u64 * crate::MAX_DIMENSION as u64 * 8;
 
 /// 10 ms of a viewer's microphone: Opus, 48 kHz mono (draft 17).
 #[derive(Clone, Debug, PartialEq)]
@@ -540,6 +555,12 @@ pub enum Update {
         last: u32,
         delta: Delta,
     },
+    /// The whole picture is in the viewer's shared slot `slot` for the
+    /// window; only `rows` differ from the previous frame (draft 32).
+    Shared {
+        slot: u32,
+        rows: Vec<RowRun>,
+    },
 }
 
 /// Where a lossy picture's rows sit: rows `first..first + len` form a ring
@@ -652,6 +673,7 @@ impl Message for ViewerMessage {
                     proof: h.local_proof.to_vec(),
                     code: h.pairing_code,
                     own_seat: h.own_seat,
+                    shared_pictures: h.shared_pictures,
                 }
             }
             Msg::Input(i) => {
@@ -725,9 +747,10 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name, tiles, control, proof, code, own_seat } => Msg::Hello(w::Hello {
+            ViewerMessage::Hello { version, name, tiles, control, proof, code, own_seat, shared_pictures } => Msg::Hello(w::Hello {
                 version: *version,
                 own_seat: *own_seat,
+                shared_pictures: *shared_pictures,
                 name: name.clone(),
                 control_only: *control,
                 local_proof: proof.clone().into(),
@@ -932,6 +955,12 @@ impl Message for HostMessage {
                 }
                 HostMessage::AppsInControl { apps: c.apps.into_iter().map(|a| records::name(a, "app id")).collect::<Result<_, _>>()? }
             }
+            Msg::SharedSlot(s) => {
+                if s.slot >= SHARED_SLOTS || s.size == 0 || s.size > MAX_SHARED_SIZE {
+                    return Err(DecodeError::Invalid("shared slot"));
+                }
+                HostMessage::SharedSlot { window: s.window, slot: s.slot, size: s.size }
+            }
         })
     }
 
@@ -1053,6 +1082,7 @@ impl HostMessage {
             HostMessage::WindowStatus { window, record } => {
                 Msg::WindowStatus(w::WindowStatusChanged { window: *window, record: Some(record.clone()) })
             }
+            HostMessage::SharedSlot { window, slot, size } => Msg::SharedSlot(w::SharedSlot { window: *window, slot: *slot, size: *size }),
         };
         w::HostMessage { msg: Some(msg) }
     }
@@ -1083,6 +1113,20 @@ impl Frame {
                 }
                 Update::Refresh { first: r.first, last: r.last, delta: Delta::from_wire(required(r.delta, "refresh delta")?)? }
             }
+            U::Shared(p) => {
+                // Rows in order, within the picture, not overlapping.
+                let mut next = 0u32;
+                for r in &p.rows {
+                    if r.first < next || r.first > r.last || r.last >= f.height {
+                        return Err(DecodeError::Invalid("shared rows"));
+                    }
+                    next = r.last + 1;
+                }
+                if p.slot >= SHARED_SLOTS {
+                    return Err(DecodeError::Invalid("shared slot"));
+                }
+                Update::Shared { slot: p.slot, rows: p.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect() }
+            }
         };
         Ok(Frame {
             window: f.window,
@@ -1111,6 +1155,9 @@ impl Frame {
             }),
             Update::Refresh { first, last, delta } => {
                 U::Refresh(w::RefreshBand { first: *first, last: *last, delta: Some(delta.to_wire()) })
+            }
+            Update::Shared { slot, rows } => {
+                U::Shared(w::SharedPicture { slot: *slot, rows: rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect() })
             }
         };
         w::Frame {
@@ -1316,6 +1363,7 @@ mod tests {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         });
         round_trip(ViewerMessage::Hello {
             version: crate::VERSION,
@@ -1325,6 +1373,7 @@ mod tests {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {

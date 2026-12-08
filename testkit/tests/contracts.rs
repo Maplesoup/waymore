@@ -479,6 +479,7 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         })
         .unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
@@ -547,6 +548,48 @@ fn the_local_adapter_meets_the_viewer_port_contract() {
     assert_ne!(viewer.0 & pw_vp_local::LOCAL_VIEWERS, 0);
     assert_eq!(key, Some(pw_vp_local::device_key(rustix::process::getuid().as_raw())));
     viewer_port_contract(&mut LocalViewers { port, viewer, host, sink, runtime });
+}
+
+/// The local socket carries memory (VP draft 32): it says so, a
+/// `SharedSlot` brings the slot's memory beside it, and the rows the session
+/// shares are there for the viewer to read, the rest untouched.
+#[test]
+fn the_local_adapter_shares_pictures_as_memory() {
+    use pw_viewer_sdk::SharedSlots;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = temp_dir("vp-local-shared");
+    let path = dir.join("viewer.sock");
+    let sink = VecSink::default();
+    let (mut port, accept) = {
+        let _guard = runtime.enter();
+        pw_vp_local::listen(&path, sink.clone()).unwrap()
+    };
+    runtime.spawn(accept);
+    let mut host = runtime.block_on(pw_vp_local::connect(&path)).unwrap();
+    let viewer = wait_for(&sink, |e| if let Event::ViewerShares(v) = e { Some(*v) } else { None });
+    // A 2 x 40 picture whose rows hold their number; rows 16 to 31 shared.
+    let (width, height, stride) = (2u32, 40u32, 8usize);
+    let packed: Vec<u8> = (0..height).flat_map(|y| [y as u8; 8]).collect();
+    let pixels = pw_frame::Pixels::from_packed(width, height, &packed);
+    port.send(viewer, vp::HostMessage::SharedSlot { window: 5, slot: 1, size: 4096 });
+    port.share_picture(viewer, 5, 1, &pixels, &[vp::RowRun { first: 16, last: 31 }]);
+    port.send(viewer, vp::HostMessage::WindowTitle { window: 5, title: "after".into() });
+    let got = runtime.block_on(async {
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            got.push(tokio::time::timeout(WAIT, host.incoming.recv()).await.unwrap().expect("open"));
+        }
+        got
+    });
+    assert_eq!(got[0], vp::HostMessage::SharedSlot { window: 5, slot: 1, size: 4096 });
+    let mut rows = vec![0xffu8; 40 * stride];
+    assert!(host.shared.read(5, 1, 0, &mut rows), "the slot's memory came with it");
+    assert_eq!(rows[16 * stride..32 * stride], packed[16 * stride..32 * stride], "the rows shared");
+    assert!(rows[..16 * stride].iter().chain(&rows[32 * stride..]).all(|&b| b == 0), "the rest untouched");
+    assert!(!host.shared.read(5, 1, 4090, &mut [0; 8]), "nothing past the slot");
+    assert!(!host.shared.read(5, 0, 0, &mut [0; 8]), "nor in a slot never sent");
+    host.shared.forget(5);
+    assert!(!host.shared.read(5, 1, 0, &mut [0; 8]), "a window forgotten has no slots");
 }
 
 /// AppPort: a buffer the app shared can be read until the session tells the

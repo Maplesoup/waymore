@@ -495,6 +495,17 @@ pub enum UiEvent {
 /// W3C code and the modifiers held, Control+Alt+Escape. See [`Viewer::take_back`].
 pub const TAKE_BACK: (&str, u32) = ("Escape", pw_proto::common::Modifiers::CONTROL | pw_proto::common::Modifiers::ALT);
 
+/// The memory of shared pictures (VP draft 32), on transports that carry
+/// it (the local socket's adapter implements it): the host's slots for each
+/// window, as their `SharedSlot` messages brought them.
+pub trait SharedSlots: Send {
+    /// Fills `out` from slot `slot` of `window`, from byte `offset`; false if
+    /// there's no such slot or it's too short.
+    fn read(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool;
+    /// The window is gone: its slots may go.
+    fn forget(&mut self, window: WindowId);
+}
+
 /// Shows remote windows (implemented by a platform adapter: one native window
 /// per remote window, decision 11's per-window mode).
 pub trait Presenter {
@@ -687,6 +698,8 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     desktop: bool,
     /// Another person: input as a seat of its own (draft 29), sent in every Hello.
     own_seat: bool,
+    /// The transport's shared pictures, on this connection (draft 32).
+    shared: Option<Box<dyn SharedSlots>>,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
@@ -809,6 +822,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             dark: None,
             desktop: false,
             own_seat: false,
+            shared: None,
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
@@ -826,7 +840,16 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     pub fn hello(&self, name: &str) -> ViewerMessage {
         let tiles = (self.tiles.capacity() > 0).then(|| vp::TileCacheOffer { slots: self.tiles.capacity(), held: self.tiles.held() });
         let (proof, code) = self.credentials.clone();
-        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles, control: false, proof, code, own_seat: self.own_seat }
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: name.to_string(),
+            tiles,
+            control: false,
+            proof,
+            code,
+            own_seat: self.own_seat,
+            shared_pictures: self.shared.is_some(),
+        }
     }
 
     /// Whether this viewer is another person (draft 29): its input reaches
@@ -834,6 +857,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// the others. Sent in every Hello.
     pub fn set_own_seat(&mut self, own: bool) {
         self.own_seat = own;
+    }
+
+    /// The connection's shared pictures (draft 32), if its transport carries
+    /// memory; set before each Hello (the next connection may not).
+    pub fn set_shared_slots(&mut self, slots: Option<Box<dyn SharedSlots>>) {
+        self.shared = slots;
     }
 
     /// What this device brings to be paired, if it isn't yet (draft 14): the
@@ -958,6 +987,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         }
         match msg {
             HostMessage::Welcome { .. } => {}
+            // Its memory came with it, to the transport's SharedSlots.
+            HostMessage::SharedSlot { .. } => {}
             HostMessage::WindowAdded(added) => {
                 let window = added.window;
                 if !self.windows.contains_key(&window) && self.windows.len() >= self.limits.windows {
@@ -973,6 +1004,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             }
             HostMessage::WindowRemoved { window } => {
                 self.early.remove(&window);
+                if let Some(shared) = self.shared.as_mut() {
+                    shared.forget(window);
+                }
                 self.video.remove(&window);
                 self.hidden.remove(&window);
                 if self.windows.remove(&window).is_some() {
@@ -1408,7 +1442,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     }
 
     fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
-        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, tiles, limits, .. } = self;
+        let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, tiles, limits, shared, .. } = self;
         let window = windows.get_mut(&frame.window).expect("caller checked");
         let expected = window.picture.as_ref().map_or(1, |p| p.seq + 1);
         if frame.seq != expected {
@@ -1423,7 +1457,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         // A lossless frame ends lossy mode: the window's video state (its
         // decoder, the picture kept for the refresh) goes, so decoders exist
         // only for windows lossy now.
-        let lossless_frame = matches!(frame.update, Update::Keyframe { .. } | Update::Delta(_));
+        let lossless_frame = matches!(frame.update, Update::Keyframe { .. } | Update::Delta(_) | Update::Shared { .. });
         let left_lossy = if lossless_frame { video.remove(&frame.window) } else { None };
         let decoders = video.values().filter(|v| v.decoder.is_some()).count();
         let prev = window.picture.take();
@@ -1538,6 +1572,32 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 let buf = Arc::get_mut(&mut target).expect("unshared");
                 buf.resize(len, 0);
                 video::unpack(&ring, &state.decoded, stride, buf);
+                target
+            }
+            Update::Shared { slot, rows } => {
+                // Rows that changed, from the slot; the rest as the picture before.
+                let Some(slots) = shared.as_mut() else { return Err(err(FrameError::NoReference)) };
+                let mut target = match prev.filter(same_size) {
+                    Some(p) => pictures.writable(p.pixels),
+                    None => {
+                        let mut t = pictures.reuse(None);
+                        let buf = Arc::get_mut(&mut t).expect("unshared");
+                        buf.clear();
+                        buf.resize(len, 0);
+                        t
+                    }
+                };
+                let buf = Arc::get_mut(&mut target).expect("unshared");
+                for r in &rows {
+                    let bytes = r.first as usize * stride..(r.last as usize + 1) * stride;
+                    if !slots.read(frame.window, slot, bytes.start as u64, &mut buf[bytes]) {
+                        return Err(err(FrameError::NoReference));
+                    }
+                }
+                changed_rows = Some(match (rows.first(), rows.last()) {
+                    (Some(a), Some(b)) => (a.first, b.last),
+                    _ => (1, 0),
+                });
                 target
             }
             Update::Refresh { first, last, delta: d } => {
@@ -1695,6 +1755,50 @@ mod tests {
         let mut v = Viewer::new(Uncompressed);
         assert_eq!(v.handle(HostMessage::Welcome { version: VERSION }), Ok(vec![Effect::Welcomed]));
         v
+    }
+
+    /// Slots in plain memory, and the windows forgotten.
+    type Slots = BTreeMap<(WindowId, u32), Vec<u8>>;
+    struct Memory(std::sync::Arc<std::sync::Mutex<(Slots, Vec<WindowId>)>>);
+
+    impl SharedSlots for Memory {
+        fn read(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+            let m = self.0.lock().unwrap();
+            let Some(mem) = m.0.get(&(window, slot)) else { return false };
+            let Some(src) = mem.get(offset as usize..offset as usize + out.len()) else { return false };
+            out.copy_from_slice(src);
+            true
+        }
+
+        fn forget(&mut self, window: WindowId) {
+            self.0.lock().unwrap().1.push(window);
+        }
+    }
+
+    #[test]
+    fn shared_pictures_copy_the_rows_that_changed_from_their_slot() {
+        let memory = std::sync::Arc::new(std::sync::Mutex::new((BTreeMap::new(), Vec::new())));
+        let mut v = Viewer::new(Uncompressed);
+        assert!(matches!(v.hello("v"), ViewerMessage::Hello { shared_pictures: false, .. }), "not asked without memory");
+        v.set_shared_slots(Some(Box::new(Memory(memory.clone()))));
+        assert!(matches!(v.hello("v"), ViewerMessage::Hello { shared_pictures: true, .. }));
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
+        // 1 x 2 pictures: slot 0 holds rows of 1s and 2s, slot 1 of 3s and 4s.
+        memory.lock().unwrap().0.insert((7, 0), [[1; 4], [2; 4]].concat());
+        memory.lock().unwrap().0.insert((7, 1), [[3; 4], [4; 4]].concat());
+        let out = v.handle(frame(1, Update::Shared { slot: 0, rows: vec![RowRun { first: 0, last: 1 }] })).unwrap();
+        assert_eq!(out, [Effect::Send(ViewerMessage::FrameAck { window: 7, seq: 1 }), Effect::Present(7)]);
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().pixels[..], [[1; 4], [2; 4]].concat());
+        // Only row 1 changed: row 0 stays as it was, though slot 1's differs.
+        v.handle(frame(2, Update::Shared { slot: 1, rows: vec![RowRun { first: 1, last: 1 }] })).unwrap();
+        let picture = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!(picture.pixels[..], [[1; 4], [4; 4]].concat());
+        assert_eq!(picture.damage, Some([0, 1, 1, 1]));
+        // A slot that isn't there is an error; a window removed is forgotten.
+        assert!(v.handle(frame(3, Update::Shared { slot: 2, rows: vec![RowRun { first: 0, last: 0 }] })).is_err());
+        v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
+        assert_eq!(memory.lock().unwrap().1, [7]);
     }
 
     #[test]

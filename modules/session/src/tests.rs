@@ -51,6 +51,7 @@ fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewe
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         },
     ))
 }
@@ -583,6 +584,7 @@ mod v0 {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         };
         s.handle(Event::FromViewer(CTL, hello));
         let mint = |s: &mut Session<Uncompressed>, id, at| {
@@ -882,6 +884,7 @@ fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_au
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         },
     ));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
@@ -1204,6 +1207,7 @@ fn control_clients_get_only_their_replies_and_never_drive() {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         },
     ));
     assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
@@ -1352,6 +1356,7 @@ mod several_viewers {
                 proof: Vec::new(),
                 code: String::new(),
                 own_seat: true,
+                shared_pictures: false,
             },
         ))
     }
@@ -1526,6 +1531,7 @@ mod devices {
             proof: proof.to_vec(),
             code: code.into(),
             own_seat: false,
+            shared_pictures: false,
         };
         s.handle(Event::FromViewer(viewer, hello))
     }
@@ -1685,6 +1691,7 @@ mod devices {
             proof: PROOF.to_vec(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         };
         let out = s.handle(Event::FromViewer(DESK, hello_msg));
         assert_eq!(added(&out, DESK), Some(prompt), "the new driver is shown it");
@@ -2885,5 +2892,126 @@ mod programs {
         // A program can't be named after Hello.
         s.handle(Event::AppProgram(FAKE, "/usr/bin/pw-mcp for claude".into()));
         assert_eq!(told(&ask(&mut s, FAKE), FAKE), None);
+    }
+}
+
+mod shared_pictures {
+    use super::*;
+
+    fn commit(width: u32, height: u32, y: u32, rows: u32, value: u8) -> AppMessage {
+        AppMessage::Commit(Commit {
+            window: 1,
+            width,
+            height,
+            scale: 1.0,
+            format: PixelFormat::Bgrx8888,
+            regions: vec![Region {
+                x: 0,
+                y,
+                width,
+                height: rows,
+                source: Source::Inline(Bytes::from(vec![value; (width * rows * 4) as usize])),
+            }],
+            input_serial: 0,
+            pts_us: 0,
+        })
+    }
+
+    fn attach_local(s: &mut Session<Uncompressed>, shares: bool) {
+        s.handle(Event::ViewerConnected(VIEWER));
+        if shares {
+            s.handle(Event::ViewerShares(VIEWER));
+        }
+        s.handle(Event::FromViewer(
+            VIEWER,
+            ViewerMessage::Hello {
+                version: VERSION,
+                name: "local".into(),
+                tiles: None,
+                control: false,
+                proof: Vec::new(),
+                code: String::new(),
+                own_seat: false,
+                shared_pictures: true,
+            },
+        ));
+    }
+
+    /// (slot, rows written into it, the frame's rows) of each picture shared.
+    fn shared(out: &[Effect]) -> Vec<(u32, Vec<vp::RowRun>, Vec<vp::RowRun>)> {
+        let writes =
+            out.iter().filter_map(|e| if let Effect::SharePicture { slot, rows, .. } = e { Some((*slot, rows.clone())) } else { None });
+        let frames = frames(out).into_iter().map(|f| match &f.update {
+            Update::Shared { slot, rows } => (*slot, rows.clone()),
+            other => panic!("not shared: {other:?}"),
+        });
+        writes
+            .zip(frames)
+            .map(|((ws, w), (fs, r))| {
+                assert_eq!(ws, fs, "the frame names the slot written");
+                (ws, w, r)
+            })
+            .collect()
+    }
+
+    fn slots_sent(out: &[Effect]) -> Vec<(u32, u64)> {
+        out.iter()
+            .filter_map(|e| if let Effect::ToViewer(_, V::SharedSlot { slot, size, .. }) = e { Some((*slot, *size)) } else { None })
+            .collect()
+    }
+
+    const fn run(first: u32, last: u32) -> vp::RowRun {
+        vp::RowRun { first, last }
+    }
+
+    #[test]
+    fn pictures_go_in_slots_reused_only_once_acknowledged_with_the_rows_that_changed() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach_local(&mut s, true);
+        let all = vec![run(0, 39)];
+        // Three slots, each given memory with its first picture; then none free.
+        let out = s.handle(Event::FromApp(APP, commit(4, 40, 0, 40, 1)));
+        assert_eq!(slots_sent(&out), [(0, SLOT_STEP)]);
+        assert_eq!(shared(&out), [(0, all.clone(), all.clone())]);
+        assert_eq!(frame_dones(&out), 1);
+        // Rows 20 and 21 change: band 1 (rows 16 to 31) for the viewer, all of the new slot.
+        let out = s.handle(Event::FromApp(APP, commit(4, 40, 20, 2, 2)));
+        assert_eq!(shared(&out), [(1, all.clone(), vec![run(16, 31)])]);
+        let out = s.handle(Event::FromApp(APP, commit(4, 40, 0, 1, 3)));
+        assert_eq!(shared(&out), [(2, all.clone(), vec![run(0, 15)])]);
+        assert_eq!(slots_sent(&out), [(2, SLOT_STEP)]);
+        let out = s.handle(Event::FromApp(APP, commit(4, 40, 0, 1, 4)));
+        assert!(frames(&out).is_empty(), "every slot is the viewer's still");
+        assert_eq!(frame_dones(&out), 0, "and the commit isn't taken");
+        // Frame 1 acknowledged: slot 0 again, its memory kept; written where it
+        // differs from its own picture (bands 0 and 1), the viewer told band 0.
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq: 1 }));
+        assert_eq!(slots_sent(&out), []);
+        assert_eq!(shared(&out), [(0, vec![run(0, 31)], vec![run(0, 15)])]);
+        assert_eq!(frames(&out)[0].seq, 4);
+    }
+
+    #[test]
+    fn a_slot_too_small_for_a_bigger_picture_gets_new_memory() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach_local(&mut s, true);
+        s.handle(Event::FromApp(APP, commit(4, 40, 0, 40, 1)));
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq: 1 }));
+        let out = s.handle(Event::FromApp(APP, commit(600, 600, 0, 600, 2)));
+        assert_eq!(slots_sent(&out), [(0, 2 * SLOT_STEP)], "600 x 600 x 4 bytes, in steps");
+        assert_eq!(shared(&out), [(0, vec![run(0, 599)], vec![run(0, 599)])]);
+    }
+
+    #[test]
+    fn a_viewer_whose_transport_cant_carry_memory_gets_encoded_frames() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach_local(&mut s, false);
+        let out = s.handle(Event::FromApp(APP, commit(4, 40, 0, 40, 1)));
+        assert!(slots_sent(&out).is_empty());
+        assert!(!out.iter().any(|e| matches!(e, Effect::SharePicture { .. })));
+        assert!(matches!(frames(&out)[0].update, Update::Keyframe { .. }));
     }
 }

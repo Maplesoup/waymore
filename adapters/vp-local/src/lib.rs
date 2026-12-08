@@ -16,13 +16,22 @@
 //! - **Viewer numbers** have [`LOCAL_VIEWERS`] set, so a host can serve these
 //!   and its QUIC viewers through one [`pw_session::ports::Joined`] port.
 //!
-//! Not yet: frames still go encoded as for the network (zstd), copied into
-//! the socket; sharing pictures as memory and GPU buffers beside messages
-//! (no encoding, no copies) is the next slice.
+//! - **Shared pictures** (VP draft 32): the host tells the session this
+//!   transport carries memory (`Event::ViewerShares`). For a viewer that asks,
+//!   each window's pictures go in up to three memfds per viewer, one per slot,
+//!   made when the session sends a `SharedSlot` and passed beside that message
+//!   (`SCM_RIGHTS`). The host writes changed bands into them with `pwrite`,
+//!   and the viewer reads the rows a frame names with `pread`. Nothing is
+//!   encoded and nothing is mapped. Slots go with their window or connection.
+//!
+//! Not yet: apps' own buffers and GPU buffers passed through to the viewer
+//! (no copy at all), which needs buffer release in AP.
 
 use std::{
-    collections::HashMap,
-    io,
+    collections::{HashMap, VecDeque},
+    io::{self, IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -34,7 +43,7 @@ use pw_proto::{Deframer, Message, vp};
 use pw_session::{Event, ViewerId, ports::EventSink};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, Interest},
     net::{UnixListener, UnixStream},
     sync::mpsc,
 };
@@ -45,6 +54,8 @@ pub const LOCAL_VIEWERS: u64 = pw_session::ports::SECOND_PORT;
 const TAG_MESSAGE: u8 = 0;
 const TAG_DATAGRAM: u8 = 1;
 const READ_SIZE: usize = 64 << 10;
+/// Descriptors one read may bring (a slot's memory each).
+const MAX_FDS_PER_READ: usize = 16;
 
 /// Where the host listens by default, and where viewers on its machine look:
 /// `$XDG_RUNTIME_DIR/post-wayland/viewer.sock`.
@@ -62,11 +73,14 @@ pub fn device_key(uid: u32) -> [u8; 32] {
 
 enum Outgoing {
     Msg(vp::HostMessage),
+    /// A message with a descriptor beside it (a shared slot's memory).
+    WithFd(vp::HostMessage, OwnedFd),
     Datagram(vp::HostDatagram),
     Close,
 }
 
 type Connections = Arc<Mutex<HashMap<ViewerId, mpsc::UnboundedSender<Outgoing>>>>;
+type HostSlots = Arc<Mutex<HashMap<(ViewerId, vp::WindowId, u32), OwnedFd>>>;
 
 /// The local VP server: the session's port to its local viewers.
 #[derive(Clone, Default)]
@@ -74,12 +88,81 @@ pub struct LocalServer {
     /// Bound: one per connection; the session closes connections past its
     /// viewer limit as they're reported.
     connections: Connections,
+    /// Bound: SHARED_SLOTS per window a connection has (the session's window
+    /// limit); removed with the window or the connection.
+    slots: HostSlots,
+}
+
+/// Memory for a shared slot of `size` bytes: a memfd that can't shrink or
+/// grow under either side.
+fn slot_memory(size: u64) -> io::Result<OwnedFd> {
+    use rustix::fs::{MemfdFlags, SealFlags};
+    let fd = rustix::fs::memfd_create("pw-shared-picture", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
+    rustix::fs::ftruncate(&fd, size)?;
+    rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+    Ok(fd)
+}
+
+/// Writes all of `bytes` at `offset`.
+fn write_at(fd: impl AsFd, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = rustix::io::pwrite(&fd, bytes, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 impl pw_session::ports::ViewerPort for LocalServer {
     fn send(&mut self, viewer: ViewerId, msg: vp::HostMessage) {
-        if let Some(tx) = self.connections.lock().unwrap().get(&viewer) {
-            let _ = tx.send(Outgoing::Msg(msg));
+        let Some(tx) = self.connections.lock().unwrap().get(&viewer).cloned() else { return };
+        match msg {
+            vp::HostMessage::SharedSlot { window, slot, size } => {
+                let memory = slot_memory(size).and_then(|fd| Ok((fd.try_clone()?, fd)));
+                match memory {
+                    Ok((mine, theirs)) => {
+                        self.slots.lock().unwrap().insert((viewer, window, slot), mine);
+                        let _ = tx.send(Outgoing::WithFd(msg, theirs));
+                    }
+                    Err(e) => {
+                        tracing::warn!(viewer = viewer.0, error = %e, "no memory for a shared slot: closing the viewer");
+                        let _ = tx.send(Outgoing::Close);
+                    }
+                }
+            }
+            vp::HostMessage::WindowRemoved { window } => {
+                self.slots.lock().unwrap().retain(|&(v, w, _), _| (v, w) != (viewer, window));
+                let _ = tx.send(Outgoing::Msg(msg));
+            }
+            msg => {
+                let _ = tx.send(Outgoing::Msg(msg));
+            }
+        }
+    }
+
+    fn share_picture(&mut self, viewer: ViewerId, window: vp::WindowId, slot: u32, pixels: &pw_frame::Pixels, rows: &[vp::RowRun]) {
+        use pw_frame::BAND_ROWS;
+        let slots = self.slots.lock().unwrap();
+        let Some(fd) = slots.get(&(viewer, window, slot)) else {
+            return tracing::warn!(viewer = viewer.0, window, slot, "a picture for a slot with no memory");
+        };
+        let stride = pixels.stride();
+        // A band at a time: its rows are contiguous in the picture and the slot.
+        for r in rows {
+            let mut y = r.first as usize;
+            while y <= r.last as usize {
+                let b = y / BAND_ROWS;
+                let band = pixels.band(b);
+                let top = b * BAND_ROWS;
+                let end = (top + band.len() / stride).min(r.last as usize + 1);
+                if let Err(e) = write_at(fd, &band[(y - top) * stride..(end - top) * stride], (y * stride) as u64) {
+                    return tracing::warn!(viewer = viewer.0, error = %e, "writing a shared picture");
+                }
+                y = end;
+            }
         }
     }
 
@@ -112,6 +195,7 @@ pub fn listen<S: EventSink + Clone + 'static>(path: &Path, sink: S) -> io::Resul
     let listener = UnixListener::bind(path)?;
     let server = LocalServer::default();
     let connections = server.connections.clone();
+    let slots = server.slots.clone();
     let me = rustix::process::getuid().as_raw();
     let next = AtomicU64::new(1);
     let accept = async move {
@@ -125,7 +209,7 @@ pub fn listen<S: EventSink + Clone + 'static>(path: &Path, sink: S) -> io::Resul
                         continue;
                     }
                     let viewer = ViewerId(LOCAL_VIEWERS | next.fetch_add(1, Ordering::Relaxed));
-                    tokio::spawn(serve(stream, viewer, me, sink.clone(), connections.clone()));
+                    tokio::spawn(serve(stream, viewer, me, sink.clone(), connections.clone(), slots.clone()));
                 }
                 Err(e) => tracing::warn!(error = %e, "accepting a local viewer"),
             }
@@ -134,12 +218,13 @@ pub fn listen<S: EventSink + Clone + 'static>(path: &Path, sink: S) -> io::Resul
     Ok((server, accept))
 }
 
-async fn serve<S: EventSink>(stream: UnixStream, viewer: ViewerId, uid: u32, sink: S, connections: Connections) {
+async fn serve<S: EventSink>(stream: UnixStream, viewer: ViewerId, uid: u32, sink: S, connections: Connections, slots: HostSlots) {
     let (mut read, mut write) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel();
     connections.lock().unwrap().insert(viewer, tx);
     sink.push(Event::ViewerConnected(viewer));
     sink.push(Event::ViewerDevice { viewer, key: Some(device_key(uid)) });
+    sink.push(Event::ViewerShares(viewer));
     let writer = tokio::spawn(async move {
         // One buffer for every message: nothing allocated per message.
         let mut out = Vec::new();
@@ -149,6 +234,25 @@ async fn serve<S: EventSink>(stream: UnixStream, viewer: ViewerId, uid: u32, sin
                 Outgoing::Msg(m) => {
                     out.push(TAG_MESSAGE);
                     m.encode_delimited_into(&mut out);
+                }
+                Outgoing::WithFd(m, fd) => {
+                    out.push(TAG_MESSAGE);
+                    m.encode_delimited_into(&mut out);
+                    // The descriptor rides on the message's first bytes.
+                    let sent = write
+                        .as_ref()
+                        .async_io(Interest::WRITABLE, || {
+                            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                            let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+                            let fds = [fd.as_fd()];
+                            control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+                            Ok(rustix::net::sendmsg(write.as_ref(), &[IoSlice::new(&out)], &mut control, rustix::net::SendFlags::DONTWAIT)?)
+                        })
+                        .await;
+                    match sent {
+                        Ok(n) => out.drain(..n),
+                        Err(_) => break,
+                    };
                 }
                 Outgoing::Datagram(d) => {
                     out.push(TAG_DATAGRAM);
@@ -184,6 +288,7 @@ async fn serve<S: EventSink>(stream: UnixStream, viewer: ViewerId, uid: u32, sin
         tracing::warn!(viewer = viewer.0, error = %e, "local viewer connection ended");
     }
     connections.lock().unwrap().remove(&viewer);
+    slots.lock().unwrap().retain(|&(v, _, _), _| v != viewer);
     sink.push(Event::ViewerGone(viewer));
 }
 
@@ -220,17 +325,50 @@ impl Envelopes {
 }
 
 /// A viewer's connection to a local host: as the QUIC client's, its
-/// messages, datagrams and a sender for its own.
+/// messages, datagrams and a sender for its own; and the memory of its
+/// shared pictures.
 pub struct LocalConnection {
     pub incoming: mpsc::UnboundedReceiver<vp::HostMessage>,
     pub datagrams: mpsc::UnboundedReceiver<vp::HostDatagram>,
     pub outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
+    pub shared: LocalSlots,
+}
+
+/// Slots a viewer may hold in all: a host naming more is refused.
+pub const MAX_VIEWER_SLOTS: usize = 3 * 1024;
+
+/// The host's shared slots as they came (the viewer's `SharedSlots` port).
+#[derive(Clone, Default)]
+pub struct LocalSlots {
+    /// Bound: MAX_VIEWER_SLOTS; the connection ends past it.
+    slots: Arc<Mutex<HashMap<(vp::WindowId, u32), OwnedFd>>>,
+}
+
+impl pw_viewer_sdk::SharedSlots for LocalSlots {
+    fn read(&mut self, window: vp::WindowId, slot: u32, mut offset: u64, mut out: &mut [u8]) -> bool {
+        let slots = self.slots.lock().unwrap();
+        let Some(fd) = slots.get(&(window, slot)) else { return false };
+        while !out.is_empty() {
+            match rustix::io::pread(fd, &mut *out, offset) {
+                Ok(n @ 1..) => {
+                    out = &mut out[n..];
+                    offset += n as u64;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn forget(&mut self, window: vp::WindowId) {
+        self.slots.lock().unwrap().retain(|&(w, _), _| w != window);
+    }
 }
 
 /// Connects to the host listening at `path` (in a tokio runtime).
 pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
     let stream = UnixStream::connect(path).await?;
-    let (mut read, mut write) = stream.into_split();
+    let (read, mut write) = stream.into_split();
     let (in_tx, incoming) = mpsc::unbounded_channel();
     let (dg_tx, datagrams) = mpsc::unbounded_channel();
     let (outgoing, mut out_rx) = mpsc::unbounded_channel::<vp::ViewerMessage>();
@@ -244,10 +382,41 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
             }
         }
     });
+    let shared = LocalSlots::default();
+    let slots = shared.slots.clone();
     tokio::spawn(async move {
         let mut envelopes = Envelopes { buf: bytes::BytesMut::new(), max: vp::HostMessage::MAX_LEN.max(vp::HostDatagram::MAX_LEN) };
         let mut buf = vec![0u8; READ_SIZE];
-        while let Ok(n @ 1..) = read.read(&mut buf).await {
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_READ))];
+        let mut fds: VecDeque<OwnedFd> = VecDeque::new();
+        loop {
+            let n = read
+                .as_ref()
+                .async_io(Interest::READABLE, || {
+                    let mut control = rustix::net::RecvAncillaryBuffer::new(&mut space);
+                    let mut iov = [IoSliceMut::new(&mut buf)];
+                    let msg = rustix::net::recvmsg(
+                        read.as_ref(),
+                        &mut iov,
+                        &mut control,
+                        rustix::net::RecvFlags::CMSG_CLOEXEC | rustix::net::RecvFlags::DONTWAIT,
+                    )?;
+                    for m in control.drain() {
+                        if let rustix::net::RecvAncillaryMessage::ScmRights(received) = m {
+                            fds.extend(received);
+                        }
+                    }
+                    if msg.flags.contains(rustix::net::ReturnFlags::CTRUNC) {
+                        return Err(io::Error::other("too many descriptors in one read"));
+                    }
+                    Ok(msg.bytes)
+                })
+                .await;
+            let n = match n {
+                Ok(n @ 1..) => n,
+                Ok(0) => break,
+                Err(e) => return tracing::warn!(error = %e, "reading from the local host"),
+            };
             envelopes.buf.extend_from_slice(&buf[..n]);
             loop {
                 let (tag, bytes) = match envelopes.next() {
@@ -257,7 +426,22 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
                 };
                 // A datagram nobody reads is dropped, as on the network.
                 let ok = match tag {
-                    TAG_MESSAGE => vp::HostMessage::decode(bytes).map(|m| in_tx.send(m).is_ok()),
+                    TAG_MESSAGE => vp::HostMessage::decode(bytes).map(|m| {
+                        // A slot's memory, kept before the frames naming it are read.
+                        if let vp::HostMessage::SharedSlot { window, slot, .. } = &m {
+                            let mut slots = slots.lock().unwrap();
+                            let Some(fd) = fds.pop_front() else {
+                                tracing::warn!("a shared slot came without its memory");
+                                return false;
+                            };
+                            if slots.len() >= MAX_VIEWER_SLOTS && !slots.contains_key(&(*window, *slot)) {
+                                tracing::warn!("the local host named too many shared slots");
+                                return false;
+                            }
+                            slots.insert((*window, *slot), fd);
+                        }
+                        in_tx.send(m).is_ok()
+                    }),
                     TAG_DATAGRAM => vp::HostDatagram::decode(bytes).map(|d| {
                         let _ = dg_tx.send(d);
                         true
@@ -272,5 +456,5 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
             }
         }
     });
-    Ok(LocalConnection { incoming, datagrams, outgoing })
+    Ok(LocalConnection { incoming, datagrams, outgoing, shared })
 }

@@ -397,6 +397,7 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
                                     incoming: host.incoming,
                                     datagrams: host.datagrams,
                                     outgoing: host.outgoing,
+                                    shared: None,
                                 })
                             }
                             Route::Local(path) => {
@@ -405,6 +406,7 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
                                     incoming: host.incoming,
                                     datagrams: host.datagrams,
                                     outgoing: host.outgoing,
+                                    shared: Some(Box::new(host.shared)),
                                 })
                             }
                         }

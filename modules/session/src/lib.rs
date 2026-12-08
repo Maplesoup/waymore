@@ -41,7 +41,7 @@ use pw_arena::Arena;
 use pw_audio::{AudioCodec, AudioEncoder, NoAudio, Packetizer};
 pub use pw_encode::{CodecMode, PathNow};
 use pw_encode::{EncodeScratch, WindowEncoder};
-use pw_frame::{Compressor, NoVideo, VideoCodec};
+use pw_frame::{Compressor, NoVideo, Pixels, VideoCodec};
 pub use pw_identity::{Device, DeviceKey, Identity, Role};
 use pw_input::{InputLog, Reorder};
 pub use pw_permissions::{Capability, Grant, GrantScope, Permissions};
@@ -91,6 +91,10 @@ pub enum Event {
         key: Option<DeviceKey>,
     },
     FromViewer(ViewerId, vp::ViewerMessage),
+    /// The transport can carry memory to this viewer (the local socket's;
+    /// never the network): it may have shared pictures (draft 32) if it
+    /// asks. Reported after `ViewerConnected`, before its Hello.
+    ViewerShares(ViewerId),
     ViewerGone(ViewerId),
     /// The transport can take more of this viewer's frames (`open`), or has
     /// as many bytes in flight as the path carries: frames wait at the
@@ -130,6 +134,16 @@ pub enum Effect {
     StoreGrants(Vec<pw_permissions::Grant>),
     /// The session's theme or accessibility settings changed: keep them.
     StoreRecords(Box<pw_proto::common::Theme>, pw_proto::common::AccessibilitySettings),
+    /// Write `rows` of `pixels` into the viewer's shared slot for the window
+    /// (draft 32), before the frame naming it is sent. The slot's memory went
+    /// with its `SharedSlot` message.
+    SharePicture {
+        viewer: ViewerId,
+        window: WindowId,
+        slot: u32,
+        pixels: Pixels,
+        rows: Vec<vp::RowRun>,
+    },
 }
 
 /// After a tree is refused for its size, the app is asked for it whole
@@ -241,6 +255,11 @@ struct Viewer<E> {
     /// with a seat of its own (1 to MAX_SEATS), named as it calls itself.
     seat: u32,
     seat_name: String,
+    /// Its transport carries memory ([`Event::ViewerShares`]), and whether
+    /// it asked for shared pictures there (draft 32): frames then go as
+    /// pictures in its slots, not encoded.
+    can_share: bool,
+    shared: bool,
 }
 
 /// A key or button a viewer holds down.
@@ -262,13 +281,32 @@ struct ViewerWindow<E> {
     acked: u64,
     /// The commit of the last frame sent.
     commit: u64,
+    /// Shared pictures (draft 32): the last picture sent, and the viewer's
+    /// slots for the window.
+    /// Bound: SHARED_SLOTS, fixed.
+    slots: [Slot; vp::SHARED_SLOTS as usize],
+    last: Option<Pixels>,
+}
+
+/// A viewer's shared slot for a window: the picture it holds, the frame
+/// that put it there (free once acknowledged), and its memory's size (0:
+/// none yet).
+#[derive(Debug, Default)]
+struct Slot {
+    pixels: Option<Pixels>,
+    frame: u64,
+    size: u64,
 }
 
 impl<E> Default for ViewerWindow<E> {
     fn default() -> Self {
-        Self { encoder: WindowEncoder::default(), sent: 0, acked: 0, commit: 0 }
+        Self { encoder: WindowEncoder::default(), sent: 0, acked: 0, commit: 0, slots: Default::default(), last: None }
     }
 }
+
+/// Slots' memory grows in steps of this much, so a window being resized
+/// doesn't get new memory at every frame.
+const SLOT_STEP: u64 = 1 << 20;
 
 /// Refresh bands a window may have unacknowledged: a new frame waits behind
 /// these at most.
@@ -803,6 +841,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         desktop: false,
                         seat: 0,
                         seat_name: String::new(),
+                        can_share: false,
+                        shared: false,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -821,6 +861,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Event::ViewerDevice { viewer, key } => {
                 if let Some(v) = self.viewers.get_mut(&viewer) {
                     v.device = key;
+                }
+            }
+            Event::ViewerShares(viewer) => {
+                if let Some(v) = self.viewers.get_mut(&viewer) {
+                    v.can_share = true;
                 }
             }
             Event::ViewerGone(viewer) => self.remove_viewer(viewer, out),
@@ -1013,8 +1058,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     state.control = true;
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
                 }
-                vp::ViewerMessage::Hello { version: VERSION, tiles, .. } => {
+                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, .. } => {
                     state.greeted = true;
+                    // Shared pictures only where the transport carries memory.
+                    state.shared = shared_pictures && state.can_share;
                     // Another person: a seat of its own, while there's one free
                     // (past MAX_SEATS, or watching only, it shares seat 0).
                     let taken: Vec<u32> = self.viewers.values().map(|v| v.seat).filter(|&s| s != 0).collect();
@@ -1359,6 +1406,51 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 let Some(window) = windows.get(id) else { continue };
                 let Some(picture) = &window.picture else { continue };
+                if state.shared {
+                    // Shared pictures: into a slot the viewer is done with; nothing encoded.
+                    if picture.commit <= vw.commit || vw.sent - vw.acked >= MAX_UNACKED {
+                        continue;
+                    }
+                    let Some(slot) = vw.slots.iter().position(|s| s.frame <= vw.acked) else { continue };
+                    let (width, height) = (picture.pixels.width(), picture.pixels.height());
+                    let size = u64::from(width) * u64::from(height) * picture.format.bytes_per_pixel() as u64;
+                    let held = &mut vw.slots[slot];
+                    if held.size < size {
+                        held.size = size.next_multiple_of(SLOT_STEP).min(vp::MAX_SHARED_SIZE);
+                        held.pixels = None;
+                        out.push(Effect::ToViewer(viewer, vp::HostMessage::SharedSlot { window: id, slot: slot as u32, size: held.size }));
+                    }
+                    // The slot is brought up to the picture; the viewer copies
+                    // what changed since the frame before.
+                    let write = picture.pixels.changed_since(held.pixels.as_ref());
+                    let rows = picture.pixels.changed_since(vw.last.as_ref());
+                    vw.sent += 1;
+                    vw.commit = picture.commit;
+                    held.frame = vw.sent;
+                    held.pixels = Some(picture.pixels.clone());
+                    vw.last = Some(picture.pixels.clone());
+                    out.push(Effect::SharePicture { viewer, window: id, slot: slot as u32, pixels: picture.pixels.clone(), rows: write });
+                    out.push(Effect::ToViewer(
+                        viewer,
+                        vp::HostMessage::Frame(vp::Frame {
+                            window: id,
+                            seq: vw.sent,
+                            width,
+                            height,
+                            scale: picture.scale,
+                            format: picture.format,
+                            input_seq: state.log.seq_at(picture.input_serial),
+                            pts_us: picture.pts_us,
+                            update: vp::Update::Shared { slot: slot as u32, rows },
+                        }),
+                    ));
+                    let last_taken = taken.entry(id).or_default();
+                    if *last_taken < picture.commit {
+                        *last_taken = picture.commit;
+                        out.push(Effect::ToApp(window.app, ap::HostMessage::FrameDone { window: window.local }));
+                    }
+                    continue;
+                }
                 if picture.commit <= vw.commit {
                     // Nothing new: a refresh band, if one is due and few are in flight.
                     let due = vw.encoder.refresh_at().is_some_and(|at| at <= now) && vw.sent - vw.acked < MAX_BANDS_AHEAD;

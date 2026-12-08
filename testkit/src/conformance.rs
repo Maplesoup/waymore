@@ -239,6 +239,7 @@ impl Harness {
                 proof: Vec::new(),
                 code: String::new(),
                 own_seat: false,
+                shared_pictures: false,
             },
         );
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
@@ -259,6 +260,7 @@ impl Harness {
                 proof: Vec::new(),
                 code: String::new(),
                 own_seat: false,
+                shared_pictures: false,
             },
         );
         (viewer, out)
@@ -366,6 +368,10 @@ pub fn cases() -> Vec<Case> {
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
+        Case {
+            name: "window: shared pictures only where the transport carries memory, in slots reused once acknowledged",
+            run: shared_pictures,
+        },
         Case { name: "window: app ids and cursors, kept for viewers that attach later", run: app_ids_and_cursors },
         Case { name: "window: a popup's new placement rules, kept for viewers that attach later", run: popup_rules },
         Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
@@ -448,6 +454,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         },
     );
     check!(
@@ -464,6 +471,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         },
     );
     check!(closed_viewer(&out, late), "a second hello accepted");
@@ -479,6 +487,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             proof: Vec::new(),
             code: String::new(),
             own_seat: false,
+            shared_pictures: false,
         },
     );
     check!(closed_viewer(&out, wrong), "a future draft accepted");
@@ -682,6 +691,7 @@ fn control_clients(h: &mut Harness) -> Verdict {
         proof: Vec::new(),
         code: String::new(),
         own_seat: false,
+        shared_pictures: false,
     };
     let out = h.viewer_msg(control, hello);
     check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
@@ -753,6 +763,53 @@ fn flow(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().all(|m| !matches!(m, vp::HostMessage::Frame(_))), "a frame sent while the transport is full");
     let out = h.event(Event::ViewerFlow { viewer: v, open: true });
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "the frame once it isn't: {out:?}");
+    Ok(())
+}
+
+fn shared_pictures(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let hello = |name: &str| vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: name.into(),
+        tiles: None,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: true,
+    };
+    // Asked for over a transport that can't carry memory: encoded frames.
+    let remote = ViewerId(1);
+    h.event(Event::ViewerConnected(remote));
+    h.viewer_msg(remote, hello("remote"));
+    let w = h.window(app, 1, remote)?;
+    let local = ViewerId(2);
+    h.event(Event::ViewerConnected(local));
+    h.event(Event::ViewerShares(local));
+    let out = h.viewer_msg(local, hello("local"));
+    let sent = to_viewer(&out, local);
+    let slot = sent
+        .iter()
+        .find_map(|m| if let vp::HostMessage::SharedSlot { window, slot, size } = m { Some((*window, *slot, *size)) } else { None });
+    check!(matches!(slot, Some((x, _, size)) if x == w && size >= 64), "the slot's memory before its first picture: {sent:?}");
+    let shared = |out: &[Effect]| {
+        to_viewer(out, local).iter().find_map(|m| match m {
+            vp::HostMessage::Frame(vp::Frame { update: vp::Update::Shared { slot, .. }, .. }) => Some(*slot),
+            _ => None,
+        })
+    };
+    let first = shared(&out).ok_or_else(|| format!("no shared picture: {out:?}"))?;
+    check!(
+        out.iter().any(|e| matches!(e, Effect::SharePicture { viewer, slot, .. } if *viewer == local && *slot == first)),
+        "the picture written into the slot it names"
+    );
+    // Until acknowledged, the next picture goes in another slot.
+    let out = h.app_msg(app, commit(1, 3, 0));
+    check!(shared(&out).is_some_and(|s| s != first), "another slot while the first is the viewer's: {out:?}");
+    check!(
+        to_viewer(&out, remote).iter().all(|m| !matches!(m, vp::HostMessage::Frame(vp::Frame { update: vp::Update::Shared { .. }, .. }))),
+        "nothing shared with a viewer whose transport can't carry it"
+    );
     Ok(())
 }
 
@@ -1361,6 +1418,7 @@ fn seats(h: &mut Harness) -> Verdict {
         proof: Vec::new(),
         code: String::new(),
         own_seat: true,
+        shared_pictures: false,
     };
     let out = h.viewer_msg(guest, hello);
     let seats = vec![ap::Seat { id: 1, name: "guest".into() }];
