@@ -1,0 +1,706 @@
+//! Input aids (decision 18: they live once, in the viewer SDK): the
+//! accessibility settings record's sticky, slow and bounce keys, mouse keys
+//! and dwell click, applied to a viewer's input before it goes to the host.
+//! Every viewer gets them without platform support, and they work the same
+//! everywhere.
+//!
+//! Pure: events come in with the time (milliseconds, any origin) and the
+//! events to send go out; [`InputAids::deadline`] says when
+//! [`InputAids::tick`] is next due (slow keys accepted, mouse keys moving,
+//! a dwell click).
+//!
+//! In order, each a stage the next sees the output of:
+//! - **Bounce keys:** a key pressed again within `bounce_keys_ms` of its
+//!   release is ignored, press and release.
+//! - **Slow keys:** a press counts once the key has been held
+//!   `slow_keys_ms`; released sooner, it's dropped.
+//! - **Mouse keys:** the numeric keypad moves the pointer (1 to 9 but 5, by
+//!   direction, faster the longer it's held), 5 clicks, + double-clicks,
+//!   0 presses and . releases; / * and - pick the primary, middle and
+//!   secondary button. Those keys don't reach the app.
+//! - **Sticky keys:** a modifier pressed and released alone is latched for
+//!   the next key (or click), and released after it; pressed alone again
+//!   while latched it locks, and a third time unlocks. A modifier held
+//!   while another key is pressed works as usual.
+//! - **Dwell click:** once the pointer has moved and then rests for
+//!   `dwell_click_ms`, it clicks the primary button there.
+//!
+//! Key repeat is the platform's (the settings' delays are for viewers that
+//! generate repeats themselves).
+
+use pw_proto::{
+    common::{AccessibilitySettings, InputEvent, Key, Modifiers},
+    vp::WindowId,
+};
+
+/// Keys held back (slow keys) or whose release is to be swallowed at once;
+/// past it, new presses pass straight through.
+pub const MAX_HELD: usize = 32;
+/// Keys whose last release bounce keys remembers; past it, the oldest is
+/// forgotten.
+pub const MAX_BOUNCE: usize = 32;
+
+/// Mouse keys: the first step on a press, then after `MOUSE_DELAY_MS` a step
+/// every `MOUSE_TICK_MS`, growing from `MOUSE_MIN` to `MOUSE_MAX` logical
+/// pixels over `MOUSE_ACCEL_MS` (GNOME's defaults, near enough).
+const MOUSE_FIRST: f64 = 1.0;
+const MOUSE_DELAY_MS: u64 = 160;
+const MOUSE_TICK_MS: u64 = 16;
+const MOUSE_MIN: f64 = 1.0;
+const MOUSE_MAX: f64 = 10.0;
+const MOUSE_ACCEL_MS: u64 = 1000;
+/// Dwell click: how far the pointer may wander and still rest (logical px).
+const DWELL_SLOP: f64 = 3.0;
+
+/// An event for a window.
+pub type Aided = (WindowId, InputEvent);
+
+/// The modifier a key code is, as a bit index (Modifiers' order).
+fn modifier(code: &str) -> Option<usize> {
+    Some(match code {
+        "ShiftLeft" | "ShiftRight" => 0,
+        "ControlLeft" | "ControlRight" => 1,
+        "AltLeft" | "AltRight" => 2,
+        "MetaLeft" | "MetaRight" => 3,
+        _ => return None,
+    })
+}
+
+const MODIFIER_BITS: [u32; 4] = [Modifiers::SHIFT, Modifiers::CONTROL, Modifiers::ALT, Modifiers::META];
+
+/// A sticky modifier's state.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Sticky {
+    #[default]
+    Off,
+    /// Pressed and released alone: held for the next key; its release, kept.
+    Latched(WindowId, Key),
+    Locked(WindowId, Key),
+}
+
+#[derive(Clone, Debug, Default)]
+struct StickyMod {
+    state: Sticky,
+    /// Physically held now.
+    down: bool,
+    /// Another key went down while it was held: its release passes.
+    chord: bool,
+    /// This press's release is swallowed (it latched-to-locked or unlocks).
+    swallow_up: bool,
+    /// This press's release unlocks it.
+    unlock: bool,
+}
+
+/// What a pressed mouse key does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MouseKey {
+    Move(i8, i8),
+    Click,
+    Double,
+    Press,
+    Release,
+    Button(u32),
+}
+
+fn mouse_key(code: &str) -> Option<MouseKey> {
+    use MouseKey::*;
+    Some(match code {
+        "Numpad1" => Move(-1, 1),
+        "Numpad2" => Move(0, 1),
+        "Numpad3" => Move(1, 1),
+        "Numpad4" => Move(-1, 0),
+        "Numpad6" => Move(1, 0),
+        "Numpad7" => Move(-1, -1),
+        "Numpad8" => Move(0, -1),
+        "Numpad9" => Move(1, -1),
+        "Numpad5" => Click,
+        "NumpadAdd" => Double,
+        "Numpad0" => Press,
+        "NumpadDecimal" => Release,
+        "NumpadDivide" => Button(0),
+        "NumpadMultiply" => Button(1),
+        "NumpadSubtract" => Button(2),
+        _ => return None,
+    })
+}
+
+/// The aids' state for one viewer.
+#[derive(Debug, Default)]
+pub struct InputAids {
+    sticky: bool,
+    slow_ms: u64,
+    bounce_ms: u64,
+    mouse: bool,
+    dwell_ms: u64,
+    /// Bounce keys: each key's last release.
+    /// Bound: [`MAX_BOUNCE`] (the oldest forgotten).
+    released: Vec<(String, u64)>,
+    /// Keys whose release is swallowed (their press was).
+    /// Bound: [`MAX_HELD`] (past it, the press passes instead).
+    swallowed: Vec<String>,
+    /// Slow keys: presses held back until due.
+    /// Bound: [`MAX_HELD`] (past it, presses pass at once).
+    pending: Vec<(u64, WindowId, Key)>,
+    mods: [StickyMod; 4],
+    /// Where the pointer is, and in which window (for mouse keys and dwell).
+    pointer: Option<(WindowId, f64, f64)>,
+    /// Mouse keys: directions held, since when, and when the next step is due.
+    /// Bound: the eight direction keys (each once).
+    moving: Vec<(i8, i8)>,
+    moving_since: u64,
+    next_step: u64,
+    button: u32,
+    /// Mouse keys' button held down (0 key).
+    holding: Option<u32>,
+    /// Dwell: the point it rests near, since when, and whether it moved
+    /// since the last click.
+    rest: (f64, f64),
+    rested_at: u64,
+    armed: bool,
+}
+
+impl InputAids {
+    /// Takes the aids the settings turn on. Turning one off lets go of what
+    /// it held (latched modifiers released, held-back presses dropped, the
+    /// mouse keys' button released): onto `out`.
+    pub fn configure(&mut self, settings: &AccessibilitySettings, out: &mut Vec<Aided>) {
+        if self.sticky && !settings.sticky_keys {
+            self.release_latched(true, out);
+            for m in &mut self.mods {
+                (m.swallow_up, m.unlock, m.chord) = (false, false, false);
+            }
+        }
+        if settings.slow_keys_ms == 0 {
+            self.pending.clear();
+        }
+        if self.mouse && !settings.mouse_keys {
+            self.moving.clear();
+            if let (Some(button), Some((w, ..))) = (self.holding.take(), self.pointer) {
+                out.push((w, InputEvent::PointerButton { button, pressed: false }));
+            }
+        }
+        self.sticky = settings.sticky_keys;
+        self.slow_ms = u64::from(settings.slow_keys_ms);
+        self.bounce_ms = u64::from(settings.bounce_keys_ms);
+        self.mouse = settings.mouse_keys;
+        self.dwell_ms = u64::from(settings.dwell_click_ms);
+        if self.dwell_ms == 0 {
+            self.armed = false;
+        }
+    }
+
+    /// Whether any aid is on (else events pass unchanged).
+    pub fn active(&self) -> bool {
+        self.sticky || self.slow_ms > 0 || self.bounce_ms > 0 || self.mouse || self.dwell_ms > 0
+    }
+
+    /// One of the user's events at `now`: the events to send, onto `out`.
+    pub fn input(&mut self, now: u64, window: WindowId, event: InputEvent, out: &mut Vec<Aided>) {
+        match event {
+            InputEvent::Key(key) => self.bounce(now, window, key, out),
+            InputEvent::PointerMotion { x, y } => {
+                self.pointer = Some((window, x, y));
+                self.dwell_moved(now, x, y);
+                out.push((window, InputEvent::PointerMotion { x, y }));
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                self.armed = false;
+                out.push((window, InputEvent::PointerButton { button, pressed }));
+                if !pressed {
+                    self.release_latched(false, out);
+                }
+            }
+            other => out.push((window, other)),
+        }
+    }
+
+    /// Time passed: what's due by `now`, onto `out`.
+    pub fn tick(&mut self, now: u64, out: &mut Vec<Aided>) {
+        // Slow keys: held long enough.
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].0 <= now {
+                let (_, window, key) = self.pending.remove(i);
+                self.mouse_stage(now, window, key, out);
+            } else {
+                i += 1;
+            }
+        }
+        // Mouse keys: a step each tick while a direction is held.
+        while !self.moving.is_empty() && self.next_step <= now {
+            let t = self.next_step.saturating_sub(self.moving_since + MOUSE_DELAY_MS);
+            let speed = MOUSE_MIN + (MOUSE_MAX - MOUSE_MIN) * (t.min(MOUSE_ACCEL_MS) as f64 / MOUSE_ACCEL_MS as f64);
+            self.step(speed, out);
+            self.next_step += MOUSE_TICK_MS;
+        }
+        // Dwell: at rest long enough.
+        if self.armed && self.dwell_ms > 0 && self.rested_at + self.dwell_ms <= now {
+            self.armed = false;
+            if let Some((w, ..)) = self.pointer {
+                out.push((w, InputEvent::PointerButton { button: 0, pressed: true }));
+                out.push((w, InputEvent::PointerButton { button: 0, pressed: false }));
+                self.release_latched(false, out);
+            }
+        }
+    }
+
+    /// When [`InputAids::tick`] is next due, if anything waits.
+    pub fn deadline(&self) -> Option<u64> {
+        let slow = self.pending.iter().map(|p| p.0).min();
+        let mouse = (!self.moving.is_empty()).then_some(self.next_step);
+        let dwell = (self.armed && self.dwell_ms > 0).then_some(self.rested_at + self.dwell_ms);
+        [slow, mouse, dwell].into_iter().flatten().min()
+    }
+
+    fn dwell_moved(&mut self, now: u64, x: f64, y: f64) {
+        if self.dwell_ms == 0 {
+            return;
+        }
+        let (rx, ry) = self.rest;
+        if !self.armed || (x - rx).hypot(y - ry) > DWELL_SLOP {
+            // Moved: it rests from here, now.
+            (self.rest, self.rested_at) = ((x, y), now);
+            self.armed = self.armed || (x - rx).hypot(y - ry) > DWELL_SLOP;
+        }
+    }
+
+    /// Swallows `code`'s release later (its press was swallowed).
+    fn swallow(&mut self, code: &str) -> bool {
+        if self.swallowed.len() >= MAX_HELD {
+            return false;
+        }
+        self.swallowed.push(code.to_string());
+        true
+    }
+
+    /// Takes `code` off the swallowed list: true if it was on it.
+    fn swallowed(&mut self, code: &str) -> bool {
+        match self.swallowed.iter().position(|c| c == code) {
+            Some(i) => {
+                self.swallowed.swap_remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn bounce(&mut self, now: u64, window: WindowId, key: Key, out: &mut Vec<Aided>) {
+        if self.bounce_ms > 0 {
+            if key.pressed && !key.repeat {
+                let bounced = self.released.iter().any(|(c, t)| *c == key.code && now.saturating_sub(*t) < self.bounce_ms);
+                if bounced && self.swallow(&key.code) {
+                    return;
+                }
+            } else if !key.pressed {
+                if self.swallowed(&key.code) {
+                    return;
+                }
+                match self.released.iter_mut().find(|(c, _)| *c == key.code) {
+                    Some(r) => r.1 = now,
+                    None => {
+                        if self.released.len() >= MAX_BOUNCE {
+                            self.released.remove(0);
+                        }
+                        self.released.push((key.code.clone(), now));
+                    }
+                }
+            } else if self.swallowed.contains(&key.code) {
+                return; // a bounced key's repeats
+            }
+        }
+        self.slow(now, window, key, out);
+    }
+
+    fn slow(&mut self, now: u64, window: WindowId, key: Key, out: &mut Vec<Aided>) {
+        if self.slow_ms > 0 {
+            let waiting = self.pending.iter().position(|p| p.2.code == key.code);
+            match (key.pressed, waiting) {
+                // Released before it counted: dropped, press and release.
+                (false, Some(i)) => {
+                    self.pending.remove(i);
+                    return;
+                }
+                // Repeats while it waits: dropped.
+                (true, Some(_)) => return,
+                (true, None) if !key.repeat && self.pending.len() < MAX_HELD => {
+                    self.pending.push((now + self.slow_ms, window, key));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.mouse_stage(now, window, key, out);
+    }
+
+    fn mouse_stage(&mut self, now: u64, window: WindowId, key: Key, out: &mut Vec<Aided>) {
+        let action = if self.mouse { mouse_key(&key.code) } else { None };
+        let Some(action) = action else { return self.sticky_stage(window, key, out) };
+        let at = match self.pointer {
+            Some((w, x, y)) if w == window => (x, y),
+            _ => (0.0, 0.0),
+        };
+        self.pointer = Some((window, at.0, at.1));
+        // A click while the 0 key holds a button lets go of it first.
+        if matches!(action, MouseKey::Click | MouseKey::Double)
+            && key.pressed
+            && !key.repeat
+            && let Some(button) = self.holding.take()
+        {
+            out.push((window, InputEvent::PointerButton { button, pressed: false }));
+        }
+        let click = |out: &mut Vec<Aided>, button| {
+            out.push((window, InputEvent::PointerButton { button, pressed: true }));
+            out.push((window, InputEvent::PointerButton { button, pressed: false }));
+        };
+        match (action, key.pressed) {
+            (MouseKey::Move(dx, dy), true) if !key.repeat => {
+                if !self.moving.contains(&(dx, dy)) {
+                    if self.moving.is_empty() {
+                        (self.moving_since, self.next_step) = (now, now + MOUSE_DELAY_MS);
+                    }
+                    self.moving.push((dx, dy));
+                }
+                self.step(MOUSE_FIRST, out);
+            }
+            (MouseKey::Move(dx, dy), false) => self.moving.retain(|m| *m != (dx, dy)),
+            (MouseKey::Click, true) if !key.repeat => {
+                click(out, self.button);
+                self.release_latched(false, out);
+            }
+            (MouseKey::Double, true) if !key.repeat => {
+                click(out, self.button);
+                click(out, self.button);
+                self.release_latched(false, out);
+            }
+            (MouseKey::Press, true) if self.holding.is_none() => {
+                self.holding = Some(self.button);
+                out.push((window, InputEvent::PointerButton { button: self.button, pressed: true }));
+            }
+            (MouseKey::Release, true) => {
+                if let Some(button) = self.holding.take() {
+                    out.push((window, InputEvent::PointerButton { button, pressed: false }));
+                    self.release_latched(false, out);
+                }
+            }
+            (MouseKey::Button(b), true) => self.button = b,
+            _ => {}
+        }
+    }
+
+    /// Moves the pointer `speed` logical pixels along the held directions.
+    fn step(&mut self, speed: f64, out: &mut Vec<Aided>) {
+        let Some((window, x, y)) = self.pointer else { return };
+        let (dx, dy) = self.moving.iter().fold((0i8, 0i8), |(ax, ay), (x, y)| (ax + x, ay + y));
+        let (dx, dy) = (f64::from(dx.signum()), f64::from(dy.signum()));
+        let (x, y) = ((x + dx * speed).max(0.0), (y + dy * speed).max(0.0));
+        self.pointer = Some((window, x, y));
+        out.push((window, InputEvent::PointerMotion { x, y }));
+    }
+
+    fn sticky_stage(&mut self, window: WindowId, mut key: Key, out: &mut Vec<Aided>) {
+        if !self.sticky {
+            return out.push((window, InputEvent::Key(key)));
+        }
+        if let Some(m) = modifier(&key.code) {
+            let s = &mut self.mods[m];
+            if key.pressed {
+                if key.repeat {
+                    if s.swallow_up || s.state != Sticky::Off {
+                        return; // held for the app already
+                    }
+                    return out.push((window, InputEvent::Key(key)));
+                }
+                s.down = true;
+                s.chord = false;
+                match std::mem::take(&mut s.state) {
+                    Sticky::Off => out.push((window, InputEvent::Key(key))),
+                    Sticky::Latched(w, up) => {
+                        s.state = Sticky::Locked(w, up);
+                        s.swallow_up = true;
+                    }
+                    Sticky::Locked(w, up) => {
+                        s.state = Sticky::Locked(w, up);
+                        s.swallow_up = true;
+                        s.unlock = true;
+                    }
+                }
+            } else {
+                s.down = false;
+                if s.unlock {
+                    if let Sticky::Locked(w, up) = std::mem::take(&mut s.state) {
+                        out.push((w, InputEvent::Key(up)));
+                    }
+                    (s.swallow_up, s.unlock) = (false, false);
+                } else if s.swallow_up {
+                    s.swallow_up = false;
+                } else if s.chord {
+                    out.push((window, InputEvent::Key(key)));
+                } else {
+                    // Alone: latched for the next key.
+                    s.state = Sticky::Latched(window, key);
+                }
+            }
+            return;
+        }
+        let held: u32 = self.mods.iter().zip(MODIFIER_BITS).filter(|(m, _)| m.state != Sticky::Off).map(|(_, b)| b).sum();
+        key.modifiers = Modifiers(key.modifiers.0 | held);
+        let released = !key.pressed;
+        if key.pressed {
+            for m in self.mods.iter_mut().filter(|m| m.down) {
+                m.chord = true;
+            }
+        }
+        out.push((window, InputEvent::Key(key)));
+        if released {
+            self.release_latched(false, out);
+        }
+    }
+
+    /// Releases latched modifiers (and locked ones too with `all`).
+    fn release_latched(&mut self, all: bool, out: &mut Vec<Aided>) {
+        for m in &mut self.mods {
+            let release = match &m.state {
+                Sticky::Latched(..) => true,
+                Sticky::Locked(..) => all,
+                Sticky::Off => false,
+            };
+            if release && let Sticky::Latched(w, up) | Sticky::Locked(w, up) = std::mem::take(&mut m.state) {
+                out.push((w, InputEvent::Key(up)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn key(code: &str, pressed: bool) -> InputEvent {
+        InputEvent::Key(Key { code: code.into(), key: code.into(), pressed, ..Default::default() })
+    }
+
+    fn aids(f: impl FnOnce(&mut AccessibilitySettings)) -> InputAids {
+        let mut s = AccessibilitySettings::default();
+        f(&mut s);
+        let mut a = InputAids::default();
+        a.configure(&s, &mut Vec::new());
+        a
+    }
+
+    /// Key codes, pressed or not, and their modifier bits, as sent.
+    fn keys(out: &[Aided]) -> Vec<(String, bool, u32)> {
+        out.iter()
+            .filter_map(|(_, e)| match e {
+                InputEvent::Key(k) => Some((k.code.clone(), k.pressed, k.modifiers.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn feed(a: &mut InputAids, events: &[(u64, InputEvent)]) -> Vec<Aided> {
+        let mut out = Vec::new();
+        for (t, e) in events {
+            a.tick(*t, &mut out);
+            a.input(*t, 1, e.clone(), &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn nothing_on_passes_everything() {
+        let mut a = aids(|_| {});
+        assert!(!a.active());
+        let out = feed(&mut a, &[(0, key("KeyA", true)), (1, key("KeyA", false))]);
+        assert_eq!(keys(&out), [("KeyA".into(), true, 0), ("KeyA".into(), false, 0)]);
+    }
+
+    #[test]
+    fn bounce_keys_ignore_a_quick_second_press() {
+        let mut a = aids(|s| s.bounce_keys_ms = 100);
+        let out = feed(
+            &mut a,
+            &[
+                (0, key("KeyA", true)),
+                (10, key("KeyA", false)),
+                (50, key("KeyA", true)),
+                (60, key("KeyA", false)),
+                (200, key("KeyA", true)),
+            ],
+        );
+        assert_eq!(keys(&out), [("KeyA".into(), true, 0), ("KeyA".into(), false, 0), ("KeyA".into(), true, 0)]);
+    }
+
+    #[test]
+    fn slow_keys_count_a_press_once_held_long_enough() {
+        let mut a = aids(|s| s.slow_keys_ms = 300);
+        let out = feed(&mut a, &[(0, key("KeyA", true)), (100, key("KeyA", false))]);
+        assert!(keys(&out).is_empty(), "a tap is dropped");
+        let mut out = feed(&mut a, &[(1000, key("KeyB", true))]);
+        assert_eq!(a.deadline(), Some(1300));
+        a.tick(1299, &mut out);
+        assert!(keys(&out).is_empty());
+        a.tick(1300, &mut out);
+        a.input(1500, 1, key("KeyB", false), &mut out);
+        assert_eq!(keys(&out), [("KeyB".into(), true, 0), ("KeyB".into(), false, 0)]);
+        assert_eq!(a.deadline(), None);
+    }
+
+    #[test]
+    fn sticky_shift_latches_for_one_key_locks_on_a_second_tap_and_unlocks_on_a_third() {
+        let mut a = aids(|s| s.sticky_keys = true);
+        // Shift tapped alone: its press goes, its release waits for the next key.
+        let out =
+            feed(&mut a, &[(0, key("ShiftLeft", true)), (1, key("ShiftLeft", false)), (2, key("KeyA", true)), (3, key("KeyA", false))]);
+        let s = Modifiers::SHIFT;
+        assert_eq!(
+            keys(&out),
+            [("ShiftLeft".into(), true, 0), ("KeyA".into(), true, s), ("KeyA".into(), false, s), ("ShiftLeft".into(), false, 0)]
+        );
+        // Tapped twice: locked across keys, until a third tap.
+        let out = feed(
+            &mut a,
+            &[
+                (10, key("ShiftLeft", true)),
+                (11, key("ShiftLeft", false)),
+                (12, key("ShiftLeft", true)),
+                (13, key("ShiftLeft", false)),
+                (14, key("KeyA", true)),
+                (15, key("KeyA", false)),
+                (16, key("KeyB", true)),
+                (17, key("KeyB", false)),
+                (18, key("ShiftLeft", true)),
+                (19, key("ShiftLeft", false)),
+            ],
+        );
+        assert_eq!(
+            keys(&out),
+            [
+                ("ShiftLeft".into(), true, 0),
+                ("KeyA".into(), true, s),
+                ("KeyA".into(), false, s),
+                ("KeyB".into(), true, s),
+                ("KeyB".into(), false, s),
+                ("ShiftLeft".into(), false, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_modifier_chords_as_usual_and_turning_sticky_off_releases() {
+        let mut a = aids(|s| s.sticky_keys = true);
+        let out =
+            feed(&mut a, &[(0, key("ControlLeft", true)), (1, key("KeyC", true)), (2, key("KeyC", false)), (3, key("ControlLeft", false))]);
+        assert_eq!(keys(&out).last(), Some(&("ControlLeft".into(), false, 0)), "released at once: {out:?}");
+        let mut out = feed(&mut a, &[(10, key("AltLeft", true)), (11, key("AltLeft", false))]);
+        a.configure(&AccessibilitySettings::default(), &mut out);
+        assert_eq!(keys(&out), [("AltLeft".into(), true, 0), ("AltLeft".into(), false, 0)]);
+    }
+
+    #[test]
+    fn mouse_keys_move_click_and_drag_and_dont_reach_the_app() {
+        let mut a = aids(|s| s.mouse_keys = true);
+        let mut out = Vec::new();
+        a.input(0, 1, InputEvent::PointerMotion { x: 100.0, y: 100.0 }, &mut out);
+        a.input(0, 1, key("Numpad6", true), &mut out);
+        assert_eq!(a.deadline(), Some(MOUSE_DELAY_MS));
+        a.tick(MOUSE_DELAY_MS + 5 * MOUSE_TICK_MS, &mut out);
+        a.input(400, 1, key("Numpad6", false), &mut out);
+        assert_eq!(a.deadline(), None);
+        let last = out.iter().rev().find_map(|(_, e)| match e {
+            InputEvent::PointerMotion { x, y } => Some((*x, *y)),
+            _ => None,
+        });
+        let (x, y) = last.unwrap();
+        assert!(x > 106.0 && y == 100.0, "moved right, accelerating: {x}");
+        out.clear();
+        for (code, pressed) in [("NumpadSubtract", true), ("Numpad5", true), ("Numpad5", false), ("Numpad0", true), ("NumpadDecimal", true)]
+        {
+            a.input(500, 1, key(code, pressed), &mut out);
+        }
+        let buttons: Vec<_> = out
+            .iter()
+            .filter_map(|(_, e)| match e {
+                InputEvent::PointerButton { button, pressed } => Some((*button, *pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons, [(2, true), (2, false), (2, true), (2, false)], "secondary click, then press and release");
+        assert!(keys(&out).is_empty(), "keypad keys don't reach the app");
+    }
+
+    #[test]
+    fn dwell_clicks_once_where_the_pointer_rests_after_moving() {
+        let mut a = aids(|s| s.dwell_click_ms = 500);
+        let mut out = Vec::new();
+        a.input(0, 1, InputEvent::PointerMotion { x: 10.0, y: 10.0 }, &mut out);
+        a.input(100, 1, InputEvent::PointerMotion { x: 50.0, y: 50.0 }, &mut out);
+        a.input(200, 1, InputEvent::PointerMotion { x: 51.0, y: 50.0 }, &mut out);
+        assert_eq!(a.deadline(), Some(600), "rests from where it stopped moving far");
+        a.tick(600, &mut out);
+        a.tick(5000, &mut out);
+        let clicks = out.iter().filter(|(_, e)| matches!(e, InputEvent::PointerButton { pressed: true, .. })).count();
+        assert_eq!(clicks, 1, "once, until it moves again");
+    }
+
+    fn arb_event() -> impl Strategy<Value = (u64, InputEvent)> {
+        let codes = ["KeyA", "KeyB", "ShiftLeft", "ControlRight", "Numpad4", "Numpad5", "Numpad0", "NumpadDecimal"];
+        (0u64..400, 0usize..codes.len(), any::<bool>(), any::<bool>()).prop_map(move |(dt, c, pressed, repeat)| {
+            (dt, InputEvent::Key(Key { code: codes[c].into(), pressed, repeat: repeat && pressed, ..Default::default() }))
+        })
+    }
+
+    proptest! {
+        /// Whatever the aids and the keys: once every key is released and
+        /// time has passed, no key the app saw pressed is still down, none is
+        /// released that wasn't pressed, and every button press is released.
+        #[test]
+        fn presses_and_releases_stay_balanced(
+            sticky in any::<bool>(), slow in prop_oneof![Just(0u32), 1u32..300], bounce in prop_oneof![Just(0u32), 1u32..300],
+            mouse in any::<bool>(), events in proptest::collection::vec(arb_event(), 0..60),
+        ) {
+            let mut a = aids(|s| {
+                (s.sticky_keys, s.slow_keys_ms, s.bounce_keys_ms, s.mouse_keys) = (sticky, slow, bounce, mouse);
+            });
+            let mut out = Vec::new();
+            let mut now = 0;
+            let mut physically: Vec<String> = Vec::new();
+            for (dt, e) in events {
+                now += dt;
+                a.tick(now, &mut out);
+                // Only well-formed streams: a release follows a press.
+                if let InputEvent::Key(k) = &e {
+                    let held = physically.contains(&k.code);
+                    if k.pressed == held && !k.repeat || k.repeat && !held { continue; }
+                    if k.repeat {} else if k.pressed { physically.push(k.code.clone()) } else { physically.retain(|c| *c != k.code) }
+                }
+                a.input(now, 1, e, &mut out);
+            }
+            for code in physically {
+                now += 1;
+                a.input(now, 1, InputEvent::Key(Key { code, pressed: false, ..Default::default() }), &mut out);
+            }
+            now += 10_000;
+            a.tick(now, &mut out);
+            a.input(now, 1, InputEvent::Key(Key { code: "NumpadDecimal".into(), pressed: true, ..Default::default() }), &mut out);
+            a.input(now, 1, InputEvent::Key(Key { code: "NumpadDecimal".into(), pressed: false, ..Default::default() }), &mut out);
+            a.input(now, 1, InputEvent::Key(Key { code: "KeyZ".into(), pressed: true, ..Default::default() }), &mut out);
+            a.input(now, 1, InputEvent::Key(Key { code: "KeyZ".into(), pressed: false, ..Default::default() }), &mut out);
+            a.configure(&AccessibilitySettings::default(), &mut out);
+            let mut down: Vec<String> = Vec::new();
+            let mut buttons = 0i32;
+            for (_, e) in &out {
+                match e {
+                    InputEvent::Key(k) if k.repeat => prop_assert!(down.contains(&k.code), "a repeat of a key not down: {}", k.code),
+                    InputEvent::Key(k) if k.pressed => { prop_assert!(!down.contains(&k.code), "pressed twice: {}", k.code); down.push(k.code.clone()) }
+                    InputEvent::Key(k) => { prop_assert!(down.contains(&k.code), "released, not pressed: {}", k.code); down.retain(|c| *c != k.code) }
+                    InputEvent::PointerButton { pressed, .. } => { buttons += if *pressed { 1 } else { -1 }; prop_assert!((0..=1).contains(&buttons)) }
+                    _ => {}
+                }
+            }
+            prop_assert!(down.is_empty(), "still down: {down:?}");
+            prop_assert_eq!(buttons, 0);
+        }
+    }
+}

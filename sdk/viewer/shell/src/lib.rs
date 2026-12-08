@@ -106,10 +106,27 @@ where
     for msg in viewer.greeting(name) {
         send(msg)?;
     }
-    // One list of effects, drained and reused for every message.
+    // One list of effects, drained and reused for every message, and one of
+    // the input aids' messages.
     let mut effects = Vec::new();
+    let mut aided = Vec::new();
+    // The input aids' clock: milliseconds since this connection began.
+    let epoch = tokio::time::Instant::now();
+    let now_ms = || epoch.elapsed().as_millis() as u64;
     loop {
+        let aids_due = viewer.aids_deadline().map(|ms| epoch + std::time::Duration::from_millis(ms));
         tokio::select! {
+            () = async {
+                match aids_due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                viewer.aids_tick(now_ms(), &mut aided);
+                for msg in aided.drain(..) {
+                    send(msg)?;
+                }
+            }
             msg = incoming.recv() => {
                 let msg = msg.ok_or(ShellError::Disconnected)?;
                 effects.clear();
@@ -202,6 +219,20 @@ where
                     }
                     continue;
                 }
+                // Input goes through the settings' input aids (none, one or a few messages).
+                if let UiEvent::Input { window, event: input } = event {
+                    // Predictive echo shows at once: redraw if it changed.
+                    let predicted = |v: &Viewer<D, V>| v.window(window).map(|w| (w.text_prediction.clone(), w.scroll_prediction));
+                    let before = predicted(viewer);
+                    viewer.input_aided(now_ms(), window, input, &mut aided);
+                    for msg in aided.drain(..) {
+                        send(msg)?;
+                    }
+                    if predicted(viewer) != before && let Some(w) = viewer.window(window) {
+                        presenter.present(w);
+                    }
+                    continue;
+                }
                 if let UiEvent::Microphone(data) = event {
                     if let Some(msg) = viewer.microphone(data) {
                         send(msg)?;
@@ -210,16 +241,7 @@ where
                 }
                 send(match event {
                     UiEvent::Microphone(_) => unreachable!("handled above"),
-                    UiEvent::Input { window, event } => {
-                        // Predictive echo shows at once: redraw if it changed.
-                        let predicted = |v: &Viewer<D, V>| v.window(window).map(|w| (w.text_prediction.clone(), w.scroll_prediction));
-                        let before = predicted(viewer);
-                        let msg = viewer.input(window, event);
-                        if predicted(viewer) != before && let Some(w) = viewer.window(window) {
-                            presenter.present(w);
-                        }
-                        msg
-                    }
+                    UiEvent::Input { .. } => unreachable!("handled above"),
                     UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
                     UiEvent::Resize { window, width, height } => viewer.resize(window, width, height),
                     UiEvent::Close { window } => viewer.close(window),

@@ -22,6 +22,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub mod aids;
 pub mod desktop;
 pub mod place;
 pub mod predict;
@@ -782,6 +783,12 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     stale: std::collections::BTreeSet<WindowId>,
     theme: Theme,
     settings: AccessibilitySettings,
+    /// The settings' input aids (sticky, slow and bounce keys, mouse keys,
+    /// dwell click).
+    aids: aids::InputAids,
+    /// The events the aids give, reused.
+    /// Bound: what one event or tick gives (a few events), drained at once.
+    aided: Vec<aids::Aided>,
     layout: (vp::LayoutRecord, bool),
     decompressor: D,
     /// Measures text for predictive echo (the platform's fonts).
@@ -903,6 +910,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
+            aids: aids::InputAids::default(),
+            aided: Vec::new(),
             layout: (vp::LayoutRecord::default(), false),
             decompressor,
             measure: Box::new(predict::CaretCells),
@@ -1236,6 +1245,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 }
             }
             HostMessage::AccessibilitySettings(settings) => {
+                let mut aided = std::mem::take(&mut self.aided);
+                self.aids.configure(&settings, &mut aided);
+                for (window, event) in aided.drain(..) {
+                    out.push(Effect::Send(self.input(window, event)));
+                }
+                self.aided = aided;
                 self.settings = settings;
                 out.push(Effect::SettingsChanged);
             }
@@ -1479,6 +1494,32 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             w.predict(self.measure.as_ref());
         }
         ViewerMessage::Input(vp::Input { seq, window, event })
+    }
+
+    /// The user's input at `now_ms` (any origin, the same as for
+    /// [`Viewer::aids_tick`]), through the settings' input aids
+    /// ([`aids`]): the messages to send, onto `out` (none, one or a few).
+    pub fn input_aided(&mut self, now_ms: u64, window: WindowId, event: InputEvent, out: &mut Vec<ViewerMessage>) {
+        if !self.aids.active() {
+            return out.push(self.input(window, event));
+        }
+        let mut aided = std::mem::take(&mut self.aided);
+        self.aids.input(now_ms, window, event, &mut aided);
+        out.extend(aided.drain(..).map(|(w, e)| self.input(w, e)));
+        self.aided = aided;
+    }
+
+    /// Time passed for the input aids: what's due by `now_ms`, onto `out`.
+    pub fn aids_tick(&mut self, now_ms: u64, out: &mut Vec<ViewerMessage>) {
+        let mut aided = std::mem::take(&mut self.aided);
+        self.aids.tick(now_ms, &mut aided);
+        out.extend(aided.drain(..).map(|(w, e)| self.input(w, e)));
+        self.aided = aided;
+    }
+
+    /// When [`Viewer::aids_tick`] is next due, if the aids wait for time.
+    pub fn aids_deadline(&self) -> Option<u64> {
+        self.aids.deadline()
     }
 
     /// How many tiles to keep for frames to refer to (each 16 KB; 0: none).

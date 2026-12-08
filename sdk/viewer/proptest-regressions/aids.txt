@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 61f52a20665f80084c78ea584240ad5d347d3366f07740afdf9c0ec743f2ba64 # shrinks to sticky = false, slow = 0, bounce = 0, mouse = false, events = [(0, Key(Key { code: "Numpad4", key: "", pressed: true, repeat: false, modifiers: Modifiers(0), shortcut_key: "", composing: false })), (0, Key(Key { code: "Numpad4", key: "", pressed: true, repeat: true, modifiers: Modifiers(0), shortcut_key: "", composing: false }))]
+cc e1a7e60f39208d20c17740d4d61fbbea4d2ade1ba066b37194bc87074b0fd814 # shrinks to sticky = false, slow = 0, bounce = 0, mouse = true, events = [(0, Key(Key { code: "Numpad0", key: "", pressed: true, repeat: false, modifiers: Modifiers(0), shortcut_key: "", composing: false })), (0, Key(Key { code: "Numpad5", key: "", pressed: true, repeat: false, modifiers: Modifiers(0), shortcut_key: "", composing: false }))]
