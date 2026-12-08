@@ -60,6 +60,8 @@ struct Shown {
     /// What changed since the picture before it, in picture pixels (x, y,
     /// width, height); None: anything may have.
     damage: Option<[u32; 4]>,
+    /// The colour filter painted over it (the settings' visual aid).
+    filter: Option<pw_viewer_sdk::visual::Filter>,
 }
 
 /// A predicted scroll: the region's rows shifted up `offset` picture rows
@@ -185,6 +187,8 @@ pub struct DesktopPresenter {
     notifier: Option<notify::Notifier>,
     /// The window that has the device's keys, kept by the backend.
     focus: Focus,
+    /// The settings' colour filter, painted over every picture.
+    filter: Option<pw_viewer_sdk::visual::Filter>,
 }
 
 /// Which of the session's windows has the device's keys (none: another
@@ -223,6 +227,10 @@ impl DesktopPresenter {
 }
 
 impl Presenter for DesktopPresenter {
+    fn settings_changed(&mut self, settings: &pw_proto::common::AccessibilitySettings) {
+        self.filter = pw_viewer_sdk::visual::Filter::from_setting(settings.color_filter);
+    }
+
     fn window_added(&mut self, w: &RemoteWindow) {
         self.sink.send(Command::Add(NewNative {
             id: w.id,
@@ -300,6 +308,7 @@ impl Presenter for DesktopPresenter {
                 scroll,
                 // The frame's changed rows (a repeat for a prediction-only redraw: harmless).
                 damage: p.damage,
+                filter: self.filter,
             };
             self.sink.send(Command::Present(w.id, shown));
         }

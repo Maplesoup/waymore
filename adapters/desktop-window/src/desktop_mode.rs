@@ -277,7 +277,16 @@ impl Canvas {
             let (x1, y1) = ((x + w).clamp(0, i64::from(size.0)), (y + h).clamp(0, i64::from(size.1)));
             [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
         });
-        Shown { width: b.size.0, height: b.size.1, scale: self.scale, pixels: b.pixels.clone(), text: None, scroll: None, damage }
+        Shown {
+            width: b.size.0,
+            height: b.size.1,
+            scale: self.scale,
+            pixels: b.pixels.clone(),
+            text: None,
+            scroll: None,
+            damage,
+            filter: None,
+        }
     }
 
     /// Composes canvas `buffer` within `clip` (buffer pixels; None: all of it).
@@ -711,6 +720,7 @@ impl DesktopMode {
             (places, c.focus.unwrap_or(0))
         });
         drop(c);
+        let shown = Shown { filter: self.inner.filter, ..shown };
         self.inner.sink.send(Command::Present(CANVAS, shown));
         if let Some((places, focus)) = places {
             self.inner.sink.send(Command::GraftPlaces(CANVAS, places, focus));
@@ -720,11 +730,21 @@ impl DesktopMode {
     /// A window's new picture, in its place on the canvas.
     fn redraw_window(&self, id: WindowId) {
         let shown = self.canvas.lock().unwrap().compose_window(id);
+        let shown = Shown { filter: self.inner.filter, ..shown };
         self.inner.sink.send(Command::Present(CANVAS, shown));
     }
 }
 
 impl Presenter for DesktopMode {
+    fn settings_changed(&mut self, settings: &pw_proto::common::AccessibilitySettings) {
+        let before = self.inner.filter;
+        self.inner.settings_changed(settings);
+        if self.inner.filter != before {
+            // The canvas again (the backend repaints it all through the new filter).
+            self.redraw(false);
+        }
+    }
+
     fn window_added(&mut self, w: &RemoteWindow) {
         {
             let mut c = self.canvas.lock().unwrap();

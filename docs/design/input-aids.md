@@ -1,6 +1,6 @@
 # Input aids in the viewer SDK
 
-Decision 18 puts input and visual aids in the viewer SDK, once, so that every viewer has them whether or not its platform does, and they behave the same everywhere. The session's accessibility settings record (v0 schema) already carries them; this note covers the input aids that act on it (built 2026-12-08). Visual aids (magnifier, colour filters, large cursors, visual alerts) and the on-screen keyboard are presenters' work and aren't built yet.
+Decision 18 puts input and visual aids in the viewer SDK, once, so that every viewer has them whether or not its platform does, and they behave the same everywhere. The session's accessibility settings record (v0 schema) already carries them; this note covers the input aids that act on it and the colour filters (built 2026-12-08). The other visual aids (magnifier, large cursors, visual alerts) and the on-screen keyboard aren't built yet.
 
 ## What they do
 
@@ -20,6 +20,14 @@ The core is pure: events come in with the time in milliseconds, events to send g
 
 State is bounded (decision 31). At most 32 keys can be held back or have their release swallowed; past that, presses pass straight through. Bounce keys remembers the last 32 releases and forgets the oldest. Sticky state is fixed at four modifiers.
 
+## Colour filters
+
+`sdk/viewer/src/visual.rs` (`Filter`) turns the record's `color_filter` into a transform that presenters apply to pixels as they paint. Grayscale uses Rec. 709 luma, and invert takes each channel's complement. Protanopia, deuteranopia and tritanopia use daltonization (Fidaner et al.): what a viewer with that deficiency would lose is shifted into channels they see, `I + S·(I − Sim)` with Viénot-style simulation matrices in sRGB. These are approximate corrections, not simulations, and they leave greys alone. The arithmetic is fixed point, with no allocation.
+
+Presenters hear new settings through `Presenter::settings_changed`, and the shell presents every window again after it. The reference viewer (`adapters/desktop-window`) paints through the filter in its shared `paint_rows`, so both its Wayland and winit paths apply it, and desktop mode applies it to the whole canvas. On Wayland, where only damaged rows are repainted into the kept buffer, a change of filter repaints all of it.
+
+Checked by unit tests: grayscale, invert, and protanopia correction separating red from green in blue; a property test that greys stay grey under every filter; painting through a filter, and a damaged region repainted through it matching a whole paint (mutation-checked); and a shell test that a presenter hears the settings and windows are presented after.
+
 ## Checked by
 
 - Unit tests for each aid, including chords, locking and the release when sticky keys is turned off.
@@ -28,6 +36,6 @@ State is bounded (decision 31). At most 32 keys can be held back or have their r
 
 ## Not yet
 
-- Visual aids and the on-screen keyboard in the reference viewer's presenter.
+- The magnifier, large cursors, visual alerts and the on-screen keyboard in the reference viewer's presenter.
 - Viewer-local settings: today the aids follow the session's record, which a controlling viewer sets. A device that needs aids that others in the session don't (an own-seat viewer, draft 29) would want its own.
 - Mouse keys and sticky keys feedback (a sound or an on-screen indicator of latched modifiers), which presenters would show.

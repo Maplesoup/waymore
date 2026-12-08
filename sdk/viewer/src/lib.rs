@@ -27,6 +27,7 @@ pub mod desktop;
 pub mod place;
 pub mod predict;
 pub mod status;
+pub mod visual;
 
 pub use pw_a11y::{Tree as A11yTree, TreeError};
 use pw_frame::{
@@ -570,6 +571,10 @@ pub trait SharedSlots: Send {
 /// Shows remote windows (implemented by a platform adapter: one native window
 /// per remote window, decision 11's per-window mode).
 pub trait Presenter {
+    /// The session's accessibility settings changed (their visual aids,
+    /// such as the colour filter, are the presenter's to apply); each
+    /// window is presented again after.
+    fn settings_changed(&mut self, _settings: &AccessibilitySettings) {}
     fn window_added(&mut self, window: &RemoteWindow);
     fn window_removed(&mut self, id: WindowId);
     fn title_changed(&mut self, window: &RemoteWindow);

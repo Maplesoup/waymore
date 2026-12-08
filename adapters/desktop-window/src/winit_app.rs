@@ -47,6 +47,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         in_control: Default::default(),
         notifier: None,
         focus: focus.clone(),
+        filter: None,
     });
     let mut app = App {
         focus,

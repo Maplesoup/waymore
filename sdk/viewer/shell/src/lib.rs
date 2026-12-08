@@ -175,7 +175,13 @@ where
                             let (record, authority) = viewer.layout();
                             presenter.layout_changed(record, authority);
                         }
-                        Effect::ThemeChanged | Effect::SettingsChanged => tracing::debug!(?effect_name, "session record changed"),
+                        Effect::SettingsChanged => {
+                            presenter.settings_changed(viewer.accessibility_settings());
+                            for w in viewer.windows() {
+                                presenter.present(w);
+                            }
+                        }
+                        Effect::ThemeChanged => tracing::debug!(?effect_name, "session record changed"),
                         // The device's clipboard is the presenter's (a presenter without one has nothing).
                         Effect::ClipboardOffered { selection, types } => presenter.clipboard_offered(selection, &types),
                         Effect::ClipboardRequest { request, selection, mime } => {

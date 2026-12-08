@@ -154,6 +154,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         in_control: Default::default(),
         notifier: None,
         focus: focus.clone(),
+        filter: None,
     });
     let mut state = State {
         registry: RegistryState::new(&globals),
@@ -254,6 +255,8 @@ struct Native {
     /// The buffer size and scale last drawn at (a change repaints it all),
     /// and whether predictions were drawn over it (the next paint covers them).
     drawn_at: (i32, i32, u64),
+    /// The colour filter the kept buffer was painted through.
+    drawn_filter: Option<pw_viewer_sdk::visual::Filter>,
     overlaid: bool,
 }
 
@@ -607,6 +610,7 @@ impl State {
                 grafts: None,
                 damage: Some(None),
                 drawn_at: (0, 0, 0),
+                drawn_filter: None,
                 overlaid: false,
                 announcer: Default::default(),
             },
@@ -738,9 +742,11 @@ impl State {
         // frame drawn last: only what changed since needs painting; a new one
         // needs everything.
         let mut damage = n.damage.take().unwrap_or(Some([0, 0, 0, 0]));
-        if n.buffer.is_none() || n.drawn_at != (bw, bh, scale.to_bits()) || n.overlaid {
+        let filter = n.shown.as_ref().and_then(|s| s.filter);
+        if n.buffer.is_none() || n.drawn_at != (bw, bh, scale.to_bits()) || n.overlaid || n.drawn_filter != filter {
             damage = None;
         }
+        n.drawn_filter = filter;
         n.drawn_at = (bw, bh, scale.to_bits());
         n.overlaid = n.shown.as_ref().is_some_and(|s| s.text.is_some() || s.scroll.is_some());
         if n.buffer.is_none() {

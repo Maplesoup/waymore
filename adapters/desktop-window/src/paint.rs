@@ -88,6 +88,12 @@ pub fn paint_rows(
     if let Some(text) = &shown.text {
         fonts.draw(buffer, width, height, scale, text);
     }
+    // The colour filter over what was painted (text overlays force a whole paint).
+    if let Some(filter) = shown.filter {
+        for y in ry0..ry1 {
+            filter.apply(&mut buffer[y * width..][rx0..rx1]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,7 +106,8 @@ mod tests {
     fn a_picture_at_twice_the_windows_scale_is_halved_and_the_rest_is_background() {
         // 4 x 2 picture at scale 2 (2 x 1 logical), drawn into 3 x 2 at scale 1.
         let pixels: Vec<u8> = (0..8u8).flat_map(|i| [i, 0, 0, 0xff]).collect();
-        let shown = Shown { width: 4, height: 2, scale: 2.0, pixels: Arc::new(pixels), text: None, scroll: None, damage: None };
+        let shown =
+            Shown { width: 4, height: 2, scale: 2.0, pixels: Arc::new(pixels), text: None, scroll: None, damage: None, filter: None };
         let mut buffer = vec![0; 6];
         paint(&mut buffer, 3, 2, 1.0, Some(&shown), &Fonts::default(), &mut Vec::new());
         // Columns 0, 2 of row 0; the third column and the second row are past the picture.
@@ -121,7 +128,16 @@ mod tests {
                     })
                 })
                 .collect();
-            Shown { width: 40, height: 30, scale: 1.0, pixels: Arc::new(pixels), text: None, scroll: None, damage: Some([5, 10, 20, 10]) }
+            Shown {
+                width: 40,
+                height: 30,
+                scale: 1.0,
+                pixels: Arc::new(pixels),
+                text: None,
+                scroll: None,
+                damage: Some([5, 10, 20, 10]),
+                filter: None,
+            }
         };
         let (fonts, mut columns) = (Fonts::default(), Vec::new());
         let (before, after) = (picture(7), picture(200));
@@ -133,5 +149,33 @@ mod tests {
         let mut whole = vec![0; 60 * 45];
         paint(&mut whole, 60, 45, 1.5, Some(&after), &fonts, &mut columns);
         assert!(kept == whole, "the damage painted over the last frame differs from a whole paint");
+    }
+
+    #[test]
+    fn the_colour_filter_goes_over_what_is_painted_whole_or_in_part() {
+        use pw_viewer_sdk::visual::Filter;
+        let invert = Filter::new(pw_proto::common::ColorFilter::Invert);
+        let pixels: Vec<u8> = (0..20u32 * 10).flat_map(|i| [i as u8, (i * 7) as u8, 0x40, 0xff]).collect();
+        let shown = |filter, damage| Shown {
+            width: 20,
+            height: 10,
+            scale: 1.0,
+            pixels: Arc::new(pixels.clone()),
+            text: None,
+            scroll: None,
+            damage,
+            filter,
+        };
+        let (fonts, mut columns) = (Fonts::default(), Vec::new());
+        let (mut plain, mut filtered) = (vec![0; 200], vec![0; 200]);
+        paint(&mut plain, 20, 10, 1.0, Some(&shown(None, None)), &fonts, &mut columns);
+        paint(&mut filtered, 20, 10, 1.0, Some(&shown(invert, None)), &fonts, &mut columns);
+        assert!(plain.iter().zip(&filtered).all(|(p, f)| *f == !p & 0x00ff_ffff), "every pixel inverted");
+        // A damaged region repainted through the filter matches a whole paint.
+        let mut kept = filtered.clone();
+        let part = shown(invert, Some([2, 3, 5, 4]));
+        let region = damaged(&part, part.damage, 20, 10, 1.0);
+        paint_rows(&mut kept, 20, 10, 1.0, Some(&part), &fonts, &mut columns, region);
+        assert_eq!(kept, filtered, "a part repainted isn't filtered twice");
     }
 }
