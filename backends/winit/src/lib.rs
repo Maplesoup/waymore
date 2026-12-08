@@ -25,8 +25,11 @@
 //! `KeyCode` *is* the W3C code), with the logical key, text and modifiers;
 //! the input method's commits; a viewer's close; the host going away ends
 //! the loop. The first window takes focus with the launch's activation token.
-//! Not yet: popups and child windows, cursors, pointer grabs, the clipboard
-//! and drag and drop, monitors (there are none: viewers have the screens),
+//! winit's data transfer is the session's (see `transfer`): the clipboard,
+//! drops onto the app's windows and its own drags, by MIME type ([`Mime`];
+//! winit's type hints map to the usual MIME types).
+//! Not yet: popups and child windows, cursors, pointer grabs, the primary
+//! selection, drag icons, monitors (there are none: viewers have the screens),
 //! the theme, accessibility (AccessKit through libap), GPU surfaces.
 
 use std::{
@@ -40,6 +43,10 @@ use std::{
     time::Instant,
 };
 
+mod transfer;
+
+pub use transfer::Mime;
+
 use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
 use pw_libap::{Connection, Event as ApEvent, InputEvent, Rect};
 use raw_window_handle as rwh;
@@ -47,12 +54,16 @@ use smol_str::SmolStr;
 use winit_core::{
     application::ApplicationHandler,
     cursor::{Cursor, CustomCursor, CustomCursorSource},
-    error::{CreateWindowError, CustomCursorError, EventLoopError, NotSupportedError, OsError, RequestError},
+    data_transfer::{DataTransfer, DataTransferId, DataTransferSend, TransferType},
+    error::{CreateWindowError, CustomCursorError, EventLoopError, NotSupportedError, OsError, RequestError, TransferError},
     event::{
         ButtonSource, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, PointerKind, PointerSource, ScrollSource,
         StartCause, SurfaceSizeWriter, TouchPhase, WindowEvent,
     },
-    event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoopProxy, EventLoopProxyProvider, OwnedDisplayHandle},
+    event_loop::{
+        ActiveEventLoop, AsyncRequestSerial, ControlFlow, DeviceEvents, DndAction, DragIcon, EventLoopProxy, EventLoopProxyProvider,
+        OwnedDisplayHandle,
+    },
     icon::Icon,
     keyboard::{Key, KeyCode, KeyLocation, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode, PhysicalKey},
     monitor::{Fullscreen, MonitorHandle},
@@ -80,6 +91,8 @@ struct Shared {
     wake: mpsc::Sender<Item>,
     /// The last input serial delivered: presents say they reflect it.
     input_serial: AtomicU64,
+    /// The clipboard and drags (locked before `conn`).
+    transfers: Mutex<transfer::Transfers>,
 }
 
 impl fmt::Debug for Shared {
@@ -106,7 +119,10 @@ impl EventLoop {
             let _ = to_loop.send(Item::Host(e));
         })
         .map_err(|e| os(&e))?;
-        Ok(EventLoop { shared: Arc::new(Shared { conn: Mutex::new(conn), wake, input_serial: AtomicU64::new(0) }), events })
+        Ok(EventLoop {
+            shared: Arc::new(Shared { conn: Mutex::new(conn), wake, input_serial: AtomicU64::new(0), transfers: Mutex::default() }),
+            events,
+        })
     }
 
     /// Runs `app` until it calls `exit` or the host goes away.
@@ -194,6 +210,63 @@ impl EventLoop {
                 w.input(event, |e| app.window_event(active, w.id, e));
             }
             ApEvent::Disconnected => active.exit(),
+            ApEvent::ClipboardOffered { selection, types } => self.shared.transfers.lock().unwrap().offered(selection, types),
+            ApEvent::ClipboardRequest { request, selection, mime } => {
+                let transfers = self.shared.transfers.lock().unwrap();
+                transfers.answer(&mut self.shared.conn.lock().unwrap(), request, selection, &mime);
+            }
+            ApEvent::ClipboardContents { request, data } => {
+                let got = {
+                    let mut transfers = self.shared.transfers.lock().unwrap();
+                    transfers.contents(&mut self.shared.conn.lock().unwrap(), request, data)
+                };
+                if let Some((window, event)) = got {
+                    app.window_event(active, window, event);
+                }
+            }
+            ApEvent::DragEntered { window, x, y, types, actions } => {
+                let Some(w) = find(window) else { return };
+                let (id, proposed_action) = self.shared.transfers.lock().unwrap().entered(window, w.id, types, actions);
+                let position = w.physical(x, y);
+                app.window_event(active, w.id, WindowEvent::DragEntered { id, position: Some(position) });
+                app.window_event(active, w.id, WindowEvent::DragPosition { id, position, proposed_action });
+            }
+            ApEvent::DragMotion { window, x, y } => {
+                let Some(w) = find(window) else { return };
+                let moved = {
+                    let mut transfers = self.shared.transfers.lock().unwrap();
+                    transfers.moved(&mut self.shared.conn.lock().unwrap(), window)
+                };
+                if let Some((id, proposed_action)) = moved {
+                    app.window_event(active, w.id, WindowEvent::DragPosition { id, position: w.physical(x, y), proposed_action });
+                }
+            }
+            ApEvent::DragLeft { window } => {
+                let Some(w) = find(window) else { return };
+                if let Some(id) = self.shared.transfers.lock().unwrap().left(window) {
+                    app.window_event(active, w.id, WindowEvent::DragLeft { id });
+                }
+            }
+            ApEvent::Dropped { window, action, .. } => {
+                let Some(w) = find(window) else { return };
+                let event = {
+                    let mut transfers = self.shared.transfers.lock().unwrap();
+                    transfers.dropped(&mut self.shared.conn.lock().unwrap(), window, action)
+                };
+                if let Some(event) = event {
+                    app.window_event(active, w.id, event);
+                }
+                // Fetches made while handling it finish it when they're in;
+                // with none, it's finished now.
+                let mut transfers = self.shared.transfers.lock().unwrap();
+                transfers.finish_if_done(&mut self.shared.conn.lock().unwrap());
+            }
+            ApEvent::DragEnded { action } => {
+                let ended = self.shared.transfers.lock().unwrap().ended(action);
+                if let Some((window, event)) = ended {
+                    app.window_event(active, window, event);
+                }
+            }
             _ => {}
         }
     }
@@ -319,6 +392,44 @@ impl ActiveEventLoop for Active {
 
     fn owned_display_handle(&self) -> OwnedDisplayHandle {
         OwnedDisplayHandle::new(Arc::new(NoDisplay))
+    }
+
+    fn fetch_data_transfer(&self, id: DataTransferId, type_: &dyn TransferType) -> Result<AsyncRequestSerial, TransferError> {
+        // The clipboard's data comes to the app's first window.
+        let window = self.state.lock().unwrap().windows.values().min_by_key(|w| w.ap).map(|w| w.id);
+        let mut transfers = self.shared.transfers.lock().unwrap();
+        transfers.fetch(&mut self.shared.conn.lock().unwrap(), id, type_, window)
+    }
+
+    fn data_transfer(&self, id: DataTransferId) -> Result<Box<dyn DataTransfer>, TransferError> {
+        self.shared.transfers.lock().unwrap().data_transfer(id)
+    }
+
+    fn set_valid_dnd_actions(&self, id: DataTransferId, actions: &[DndAction]) -> Result<(), TransferError> {
+        let mut transfers = self.shared.transfers.lock().unwrap();
+        transfers.set_valid_dnd_actions(&mut self.shared.conn.lock().unwrap(), id, actions)
+    }
+
+    fn start_drag(
+        &self,
+        source: WindowId,
+        send_data: Box<dyn DataTransferSend>,
+        actions: &[DndAction],
+        _icon: Option<DragIcon>,
+    ) -> Result<DataTransferId, TransferError> {
+        let ap = self.state.lock().unwrap().windows.values().find(|w| w.id == source).map(|w| w.ap);
+        let ap = ap.ok_or(TransferError::Failed)?;
+        let mut transfers = self.shared.transfers.lock().unwrap();
+        transfers.start_drag(&mut self.shared.conn.lock().unwrap(), ap, source, send_data, actions)
+    }
+
+    fn clipboard(&self) -> Result<Option<DataTransferId>, TransferError> {
+        Ok(self.shared.transfers.lock().unwrap().clipboard())
+    }
+
+    fn set_clipboard(&self, send_data: Box<dyn DataTransferSend>) -> Result<(), TransferError> {
+        let mut transfers = self.shared.transfers.lock().unwrap();
+        transfers.set_clipboard(&mut self.shared.conn.lock().unwrap(), send_data)
     }
 
     fn rwh_06_handle(&self) -> &dyn rwh::HasDisplayHandle {

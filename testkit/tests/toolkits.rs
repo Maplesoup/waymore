@@ -122,6 +122,70 @@ impl Rig {
         let msg = self.viewer.input(self.window.unwrap(), event);
         self.host.outgoing.send(msg).unwrap();
     }
+
+    fn send(&mut self, msg: pw_proto::vp::ViewerMessage) {
+        self.host.outgoing.send(msg).unwrap();
+    }
+
+    /// Runs the viewer until `step` is done with an effect, or with none
+    /// (between them), or time's up; answers the broker's reads of the
+    /// device with `answer`.
+    fn serve(&mut self, answer: &[u8], mut step: Step<'_>) -> bool {
+        let Rig { runtime, host, viewer, .. } = self;
+        runtime.block_on(async {
+            let started = Instant::now();
+            while started.elapsed() < GIVE_UP {
+                let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else {
+                    if step(None) {
+                        return true;
+                    }
+                    continue;
+                };
+                for effect in viewer.handle(msg).unwrap() {
+                    match &effect {
+                        Effect::Send(m) => host.outgoing.send(m.clone()).unwrap(),
+                        Effect::ClipboardRequest { request, .. } => {
+                            let data = Some(bytes::Bytes::copy_from_slice(answer));
+                            host.outgoing.send(viewer.clipboard_data(*request, data)).unwrap();
+                        }
+                        _ => {}
+                    }
+                    if step(Some(&effect)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    /// Serves (as [`Rig::serve`]) until the app says `want`.
+    fn serve_until_line(&mut self, rx: &mpsc::Receiver<String>, answer: &[u8], want: &str) {
+        let mut said = Vec::new();
+        let heard = self.serve(
+            answer,
+            Box::new(|_| {
+                said.extend(rx.try_iter());
+                said.iter().any(|l| l == want)
+            }),
+        );
+        assert!(heard, "the app never said {want:?}; it said {said:?}");
+    }
+
+    /// Reads `selection` as `mime` on the device: its data.
+    fn read(&mut self, request: u32, selection: pw_proto::common::Selection, mime: &str) -> Option<bytes::Bytes> {
+        let msg = self.viewer.clipboard_read(request, selection, mime.into());
+        self.send(msg);
+        let mut got = None;
+        let answered = self.serve(
+            b"",
+            Box::new(
+                |e| matches!(e, Some(Effect::ClipboardContents { request: r, data }) if *r == request && { got = data.clone(); true }),
+            ),
+        );
+        assert!(answered, "the {selection:?} read answered");
+        got
+    }
 }
 
 /// Clicks the middle of each square in row `row` in turn; the median time
@@ -446,83 +510,29 @@ fn an_sdl_apps_clipboard_and_drops_cross_the_session() {
     rig.until(None, |_| true).expect("the window's picture");
     let window = rig.window.unwrap();
 
-    // Runs the viewer until `step` is done with an effect, or with none
-    // (between them), or time's up; answers the broker's reads of the
-    // device with `answer`.
-    let run = |rig: &mut Rig, answer: &[u8], mut step: Step<'_>| -> bool {
-        let Rig { runtime, host, viewer, .. } = rig;
-        runtime.block_on(async {
-            let started = Instant::now();
-            while started.elapsed() < GIVE_UP {
-                let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else {
-                    if step(None) {
-                        return true;
-                    }
-                    continue;
-                };
-                for effect in viewer.handle(msg).unwrap() {
-                    match &effect {
-                        Effect::Send(m) => host.outgoing.send(m.clone()).unwrap(),
-                        Effect::ClipboardRequest { request, .. } => {
-                            let data = Some(bytes::Bytes::copy_from_slice(answer));
-                            host.outgoing.send(viewer.clipboard_data(*request, data)).unwrap();
-                        }
-                        _ => {}
-                    }
-                    if step(Some(&effect)) {
-                        return true;
-                    }
-                }
-            }
-            false
-        })
-    };
-
     // The app's copy and primary selection, read on the device.
     for (selection, want) in [(Selection::Clipboard, "copied in SDL"), (Selection::Primary, "selected in SDL")] {
-        let msg = rig.viewer.clipboard_read(selection as u32 + 1, selection, TEXT.into());
-        rig.host.outgoing.send(msg).unwrap();
-        let mut got = None;
-        let request = selection as u32 + 1;
-        assert!(
-            run(
-                &mut rig,
-                b"",
-                Box::new(
-                    |e| matches!(e, Some(Effect::ClipboardContents { request: r, data }) if *r == request && { got = data.clone(); true })
-                )
-            ),
-            "the {selection:?} read answered"
-        );
+        let got = rig.read(selection as u32 + 1, selection, TEXT);
         assert_eq!(got.as_deref(), Some(want.as_bytes()), "the app's {selection:?}");
     }
 
     // The device's copy, pasted in the app.
     let msg = rig.viewer.clipboard_offer(Selection::Clipboard, vec![TEXT.into()]);
-    rig.host.outgoing.send(msg).unwrap();
-    let mut said = Vec::new();
-    let pasted = run(
-        &mut rig,
-        b"from the device",
-        Box::new(|_| {
-            said.extend(rx.try_iter());
-            said.iter().any(|l| l == "pasted: from the device")
-        }),
-    );
-    assert!(pasted, "the app pasted the device's copy; it said {said:?}");
+    rig.send(msg);
+    rig.serve_until_line(&rx, b"from the device", "pasted: from the device");
 
     // Files dropped from the device: SDL drop events with their paths.
     let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec!["text/uri-list".into(), TEXT.into()], 1);
     rig.host.outgoing.send(msg).unwrap();
     assert!(
-        run(&mut rig, b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, action: 1, finished: false, .. })))),
+        rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, action: 1, finished: false, .. })))),
         "the app would take the files"
     );
     let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
     rig.host.outgoing.send(msg).unwrap();
     let list = b"file:///tmp/a%20b.txt\r\n# a comment\r\nfile://localhost/tmp/c.txt\r\n";
     assert!(
-        run(&mut rig, list, Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: true, .. })))),
+        rig.serve(list, Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: true, .. })))),
         "the app took the drop"
     );
     expect_line(&rx, "dropped file: /tmp/a b.txt");
@@ -532,14 +542,117 @@ fn an_sdl_apps_clipboard_and_drops_cross_the_session() {
     // Text dropped.
     let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec![TEXT.into()], 3);
     rig.host.outgoing.send(msg).unwrap();
-    assert!(run(&mut rig, b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: false, .. })))), "text taken");
+    assert!(rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: false, .. })))), "text taken");
     let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
     rig.host.outgoing.send(msg).unwrap();
-    assert!(run(&mut rig, b"some words", Box::new(|e| matches!(e, Some(Effect::DragStatus { finished: true, .. })))), "dropped");
+    assert!(rig.serve(b"some words", Box::new(|e| matches!(e, Some(Effect::DragStatus { finished: true, .. })))), "dropped");
     expect_line(&rx, "dropped text: some words");
 
     let close = rig.viewer.close(window);
     rig.host.outgoing.send(close).unwrap();
     rig.pump(Duration::from_millis(200));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// winit's data transfer through pw-winit (`backends/winit/examples/transfer.rs`),
+/// the viewer core standing for the device: the app's copy read on the
+/// device and the device's pasted in it; the device's files and text
+/// dropped on its window; its own drag read and moved by the device.
+#[test]
+fn a_winit_apps_clipboard_and_drags_cross_the_session() {
+    use pw_proto::common::Selection;
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/transfer")).find(|p| p.exists())
+    else {
+        return println!("winit transfer: the example isn't built (cargo build -p pw-winit --example transfer): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwwinitt{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "copied");
+    rig.until(None, |_| true).expect("the window's picture");
+    let window = rig.window.unwrap();
+
+    // The app's copy, read on the device.
+    assert_eq!(rig.read(1, Selection::Clipboard, TEXT).as_deref(), Some(b"copied in winit".as_slice()));
+
+    // The device's copy, pasted in the app at a key.
+    // (Served, not pumped: the host fetches a copy as it's offered.)
+    let msg = rig.viewer.clipboard_offer(Selection::Clipboard, vec![TEXT.into(), "text/html".into()]);
+    rig.send(msg);
+    let offered = Instant::now();
+    rig.serve(b"from the device", Box::new(|_| offered.elapsed() > Duration::from_millis(100)));
+    // Clicked into first: keys go to the window with focus.
+    rig.input(InputEvent::PointerMotion { x: 40.0, y: 40.0 });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+    let key = |pressed| InputEvent::Key(Key { code: "KeyV".into(), key: "v".into(), pressed, ..Default::default() });
+    rig.input(key(true));
+    rig.input(key(false));
+    rig.serve_until_line(&rx, b"from the device", "pasted: from the device");
+
+    // Files dropped from the device.
+    let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec!["text/uri-list".into()], 3);
+    rig.send(msg);
+    assert!(
+        rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, action: 1, finished: false, .. })))),
+        "the app would take the files"
+    );
+    let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
+    rig.send(msg);
+    let list = b"file:///tmp/a%20b.txt\r\nfile:///tmp/c.txt\r\n";
+    assert!(rig.serve(list, Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: true, .. })))), "taken");
+    expect_line(&rx, "dropped file: file:///tmp/a%20b.txt");
+    expect_line(&rx, "dropped file: file:///tmp/c.txt");
+
+    // Text the app wouldn't take as files is taken as text; a type it takes
+    // neither way isn't taken, and the drop finishes with nothing.
+    let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec![TEXT.into()], 1);
+    rig.send(msg);
+    assert!(rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, .. })))), "text taken");
+    let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
+    rig.send(msg);
+    assert!(rig.serve(b"some words", Box::new(|e| matches!(e, Some(Effect::DragStatus { finished: true, .. })))), "dropped");
+    expect_line(&rx, "dropped text: some words");
+    let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec!["application/x-thing".into()], 1);
+    rig.send(msg);
+    rig.pump(Duration::from_millis(100));
+    let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
+    rig.send(msg);
+    assert!(rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: false, finished: true, .. })))), "not taken");
+
+    // The app's drag from a held secondary button: read and moved by the device.
+    rig.input(InputEvent::PointerMotion { x: 40.0, y: 40.0 });
+    rig.input(InputEvent::PointerButton { button: 2, pressed: true });
+    let mut started = None;
+    assert!(
+        rig.serve(
+            b"",
+            Box::new(
+                |e| matches!(e, Some(Effect::DragStarted { types, actions, .. }) if { started = Some((types.clone(), *actions)); true })
+            )
+        ),
+        "the device runs the app's drag"
+    );
+    assert_eq!(started, Some((vec![TEXT.to_string(), "text/plain".to_string()], 3)));
+    expect_line(&rx, "drag started");
+    assert_eq!(rig.read(2, Selection::Drag, "text/plain").as_deref(), Some(b"dragged from winit".as_slice()));
+    let msg = rig.viewer.drag_done(2);
+    rig.send(msg);
+    rig.serve_until_line(&rx, b"", "drag ended Some(Move)");
+
+    let close = rig.viewer.close(window);
+    rig.send(close);
+    expect_line(&rx, "quit");
     let _ = std::fs::remove_dir_all(&dir);
 }
