@@ -17,7 +17,8 @@
 //! - Pure crates depend only on allow-listed external crates (no tokio,
 //!   quinn, zstd, rand, ...); shells only on the async runtime and logging.
 //! - No crate reaches `wayland-*` or Smithay, except the Wayland bridge, the
-//!   Linux guest viewer and its window adapter.
+//!   Linux guest viewer and its window adapter, and the winit twin (a test
+//!   app, the bridge's client).
 //! - Bounded state (decision 31): every struct field in a pure crate whose
 //!   type holds a collection (`Vec`, `VecDeque`, maps, sets, heaps, boxed
 //!   slices) has a doc line starting `Bound:` saying what limits it and what
@@ -45,8 +46,10 @@ const PURE_BUILD: &[&str] = &["prost", "prost-build", "protox"];
 const PURE_DEV: &[&str] = &["bytes", "proptest"];
 /// External crates shells may use.
 const SHELL_EXTERNAL: &[&str] = &["tokio", "tracing", "thiserror"];
-/// Crates allowed to reach Wayland: the Linux guest viewer and its window adapter.
-const WAYLAND_EXCEPTIONS: &[&str] = &["pw-bridge-wayland", "pw-viewer-linux", "pw-desktop-window"];
+/// Crates allowed to reach Wayland: the bridge, the Linux guest viewer and
+/// its window adapter, and the winit twin (a test app on real winit, never
+/// shipped, there only to be the bridge's Wayland client; decided 2026-12-11).
+const WAYLAND_EXCEPTIONS: &[&str] = &["pw-bridge-wayland", "pw-viewer-linux", "pw-desktop-window", "pw-winit-twin"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Layer {

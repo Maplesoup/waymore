@@ -11,6 +11,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-probe
 # The winit backend's test app (testkit/tests/toolkits.rs).
 cargo build --locked -p pw-winit --example checkers --example transfer --example a11y
+cargo build --locked -p pw-winit-twin
 # SDL with the waymore video driver (testkit/tests/toolkits.rs runs an SDL app on
 # it, and through the bridge): built from SDL's pinned release tarball.
 if command -v cmake >/dev/null && command -v cc >/dev/null; then

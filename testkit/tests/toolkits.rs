@@ -384,15 +384,7 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
     let latency = click_latency(&mut rig, 6);
     println!("sdl: bridged: click to picture, median of 10: {latency:?}");
     let bridged_costs = measured(&mut rig, bridge_process.id(), "sdl: bridged");
-    // Stage 3: native is equal or better on every metric (latency, CPU,
-    // memory, bandwidth), with room for noise in time and CPU on a shared
-    // machine.
-    let (n, b) = (native_costs, bridged_costs);
-    assert!(n.latency <= b.latency + b.latency / 10, "native click latency {:?} against bridged {:?}", n.latency, b.latency);
-    assert!(n.app.cpu_ns <= b.app.cpu_ns + b.app.cpu_ns / 4, "native app side CPU {:?} against bridged {:?}", n.app, b.app);
-    assert!(n.app.rss_kib <= b.app.rss_kib, "native app side memory {:?} against bridged {:?}", n.app, b.app);
-    assert!(n.host.cpu_ns <= b.host.cpu_ns + b.host.cpu_ns / 4, "native host CPU {:?} against bridged {:?}", n.host, b.host);
-    assert!(n.sent <= b.sent + b.sent / 20, "native bytes to the viewer {} against bridged {}", n.sent, b.sent);
+    native_beats_bridged(native_costs, bridged_costs);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -468,6 +460,17 @@ fn measured(rig: &mut Rig, pid: u32, label: &str) -> Costs {
     Costs { latency: median, app, host, sent }
 }
 
+/// Stage 3: native is equal or better on every metric (latency, CPU,
+/// memory, bandwidth), with room for noise in time and CPU on a shared
+/// machine.
+fn native_beats_bridged(n: Costs, b: Costs) {
+    assert!(n.latency <= b.latency + b.latency / 10, "native click latency {:?} against bridged {:?}", n.latency, b.latency);
+    assert!(n.app.cpu_ns <= b.app.cpu_ns + b.app.cpu_ns / 4, "native app side CPU {:?} against bridged {:?}", n.app, b.app);
+    assert!(n.app.rss_kib <= b.app.rss_kib, "native app side memory {:?} against bridged {:?}", n.app, b.app);
+    assert!(n.host.cpu_ns <= b.host.cpu_ns + b.host.cpu_ns / 4, "native host CPU {:?} against bridged {:?}", n.host, b.host);
+    assert!(n.sent <= b.sent + b.sent / 20, "native bytes to the viewer {} against bridged {}", n.sent, b.sent);
+}
+
 /// A path's costs for the click workload ([`measured`]).
 #[derive(Clone, Copy, Debug)]
 struct Costs {
@@ -493,7 +496,7 @@ impl TapMkdir for PathBuf {
 }
 
 #[test]
-fn a_winit_app_runs_natively_on_the_host() {
+fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() {
     let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/checkers")).find(|p| p.exists())
     else {
         return println!("winit: the checkers example isn't built (cargo build -p pw-winit --example checkers): skipped");
@@ -551,9 +554,56 @@ fn a_winit_app_runs_natively_on_the_host() {
     }
     let latency = click_latency(&mut rig, 6);
     println!("winit: native: click to picture, median of 10: {latency:?}");
+    let native_costs = measured(&mut rig, child.id(), "winit: native");
     let close = rig.viewer.close(rig.window.unwrap());
     rig.host.outgoing.send(close).unwrap();
     expect_line(&rx, "quit");
+
+    // Through the bridge: the same app on real winit 0.31 (testkit/winit-twin,
+    // softbuffer), as a Wayland client. Its pictures match pixel for pixel.
+    let twin = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-winit-twin")).find(|p| p.exists());
+    let (Some(twin), Some(bridge)) = (twin, bridge()) else {
+        return println!(
+            "winit: the twin or the bridge isn't built (cargo build -p pw-winit-twin -p pw-bridge-wayland): the bridged half skipped"
+        );
+    };
+    let case = dir.join("bridged").tap_mkdir();
+    let mut rig = Rig::start(&case);
+    let Some(bus) = pw_testkit::bus::PrivateBus::start(&case) else {
+        return println!("winit: no dbus-daemon: the bridged half skipped");
+    };
+    let mut cmd = Command::new(bridge);
+    bus.apply(&mut cmd);
+    cmd.arg("--socket")
+        .arg(&rig.socket)
+        .args(["--x11", "off", "--"])
+        .arg(&twin)
+        .env("WINIT_UNIX_BACKEND", "wayland")
+        .env_remove("POST_WAYLAND_SOCKET")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut bridged_child = Running::spawn(cmd).unwrap();
+    let bridged_rx = lines(&mut bridged_child);
+    expect_line(&bridged_rx, "ready winit 160 128");
+    // The bridge offers new windows a size until a viewer gives one (winit
+    // takes it; pw-winit lets the app choose): the viewer sizes it.
+    rig.until(None, |_| true).expect("the bridged window");
+    let resize = rig.viewer.resize(rig.window.unwrap(), 160, 128);
+    rig.send(resize);
+    let bridged = rig.until(None, |p| p.0 == 160 && p.1 == 128 && rgb(p, 0, 0) == LIGHT).expect("a bridged picture");
+    let differ =
+        |a: &Picture, b: &Picture| a.2.as_chunks::<4>().0.iter().zip(b.2.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
+    assert_eq!(differ(&bridged, &first), 0, "pixels differ between native and bridged");
+    rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+    expect_line(&bridged_rx, "click 40 70");
+    let bridged_click = rig.until(None, |p| rgb(p, 40, 70) == RED).expect("the bridged click drawn");
+    assert_eq!(differ(&bridged_click, &clicked), 0, "the clicked pictures differ between native and bridged");
+    let latency = click_latency(&mut rig, 6);
+    println!("winit: bridged: click to picture, median of 10: {latency:?}");
+    let bridged_costs = measured(&mut rig, bridged_child.id(), "winit: bridged");
+    native_beats_bridged(native_costs, bridged_costs);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

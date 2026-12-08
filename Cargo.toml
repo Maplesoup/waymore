@@ -39,6 +39,7 @@ members = [
     "viewers/reference-linux",
     "viewers/hostctl",
     "testkit",
+    "testkit/winit-twin",
     "testkit/probe",
     "tools/hostrun",
     "bridges/status-relay",
