@@ -110,6 +110,8 @@ where
     // the input aids' messages.
     let mut effects = Vec::new();
     let mut aided = Vec::new();
+    // Visual alerts' flashes, kept to three a second (draft 36).
+    let mut flashes = pw_viewer_sdk::visual::Flashes::default();
     // The input aids' clock: milliseconds since this connection began.
     let epoch = tokio::time::Instant::now();
     let now_ms = || epoch.elapsed().as_millis() as u64;
@@ -171,6 +173,17 @@ where
                         Effect::WarpPointer { window, x, y } => if let Some(w) = viewer.window(window) { presenter.warp_pointer(w, x, y) },
                         Effect::FocusWindow(id) => if let Some(w) = viewer.window(id) { presenter.focus(w) },
                         Effect::DemandsAttention(id) => if let Some(w) = viewer.window(id) { presenter.demand_attention(w) },
+                        Effect::Bell { window, audible, visual } => {
+                            if audible {
+                                presenter.bell(viewer.window(window));
+                            }
+                            if visual && flashes.flash(now_ms()) {
+                                let shown = viewer.windows().filter(|w| w.id == window || (window == 0 && w.parent == 0));
+                                for w in shown {
+                                    presenter.flash(w);
+                                }
+                            }
+                        }
                         Effect::LayoutChanged => {
                             let (record, authority) = viewer.layout();
                             presenter.layout_changed(record, authority);

@@ -519,6 +519,25 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = id_of(self, window)?;
                 self.to_viewers_of(id, out, |_| vp::HostMessage::DemandsAttention { window: id });
             }
+            // The system bell (draft 36): to the viewers showing the window,
+            // or every viewer for none; too soon after the last, dropped.
+            ap::AppMessage::RingBell { window } => {
+                let id = if window == 0 { 0 } else { id_of(self, window)? };
+                let now = self.now;
+                let Some(a) = self.apps.get_mut(&app) else { return Ok(()) };
+                if a.last_bell_us.is_some_and(|last| now.saturating_sub(last) < crate::BELL_INTERVAL_US) {
+                    return Ok(());
+                }
+                a.last_bell_us = Some(now);
+                match id {
+                    0 => {
+                        for (&viewer, _) in self.viewers.iter().filter(|(_, v)| v.greeted) {
+                            out.push(Effect::ToViewer(viewer, vp::HostMessage::Bell { window: 0 }));
+                        }
+                    }
+                    id => self.to_viewers_of(id, out, |_| vp::HostMessage::Bell { window: id }),
+                }
+            }
             // The broker: a remembered grant is answered at once; anything
             // else waits for a controlling device to decide (SetPermission).
             ap::AppMessage::RequestCapability { capability, reason, scope } => {

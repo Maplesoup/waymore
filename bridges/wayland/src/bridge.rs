@@ -476,6 +476,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     let _outputs = OutputManagerState::new_with_xdg_output::<Bridge>(&dh);
     let _viewporter = ViewporterState::new::<Bridge>(&dh);
     let _fractional_scale = FractionalScaleManagerState::new::<Bridge>(&dh);
+    // Clients' system bells (draft 36): a terminal's BEL, GTK's beep.
+    let _system_bell = smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Bridge>(&dh);
     let _cursor_shape = CursorShapeManagerState::new::<Bridge>(&dh);
 
     let mut seat_state = SeatState::new();
@@ -2742,6 +2744,31 @@ impl Bridge {
 }
 
 impl OutputHandler for Bridge {}
+
+/// A client rang the system bell: its app rings it at the host for the
+/// window (draft 36). A bell for no surface can't be told apart by client,
+/// so the bridge's own connection rings it for no window.
+impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for Bridge {
+    fn ring(&mut self, surface: Option<WlSurface>) {
+        let shown = surface.as_ref().and_then(|s| self.shown(s));
+        debug!(window = shown.as_ref().map(|(_, ap)| *ap), "a client rang the bell");
+        match shown {
+            Some((client, window)) => {
+                if let Some(app) = self.apps.get_mut(&client)
+                    && let Err(e) = app.conn.ring_bell(window)
+                {
+                    self.app_failed(&client, e);
+                }
+            }
+            None => {
+                if let Err(e) = self.main.ring_bell(0) {
+                    warn!(error = %e, "ringing the bell");
+                }
+            }
+        }
+    }
+}
+smithay::delegate_xdg_system_bell!(Bridge);
 
 /// Tells a client the scale to draw a surface at (draft 35): exactly,
 /// through wp_fractional_scale, for clients that use it, and rounded up

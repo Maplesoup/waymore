@@ -472,6 +472,14 @@ message WindowStateRequested {
   bool on = 3;
 }
 
+// An app rang the system bell (draft 36), for `window` (0: none), to the
+// viewers showing it (all viewers, for none). A viewer rings its device's
+// bell if the session's audio plays there, and flashes the window if the
+// accessibility settings' visual alerts are on.
+message Bell {
+  uint64 window = 1;
+}
+
 // The user asked to close the window (the app decides).
 message CloseWindow {
   uint64 window = 1;
@@ -518,6 +526,7 @@ message HostMessage {
     DragStarted drag_started = 36;
     DragStatus drag_status = 37;
     WindowStateRequested window_state_requested = 38;
+    Bell bell = 39;
   }
 }
 

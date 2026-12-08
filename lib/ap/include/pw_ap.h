@@ -319,6 +319,13 @@ int pw_ap_remove_buffer(struct PwApConnection *conn, uint32_t buffer);
 // `conn` is from `pw_ap_connect`; `text` a NUL-terminated string.
 int pw_ap_announce(struct PwApConnection *conn, uint32_t window, const char *text_, bool assertive);
 
+// Rings the system bell for `window` (0: none; draft 36): viewers ring
+// their device's bell, and flash the window for users with visual alerts on.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_ring_bell(struct PwApConnection *conn, uint32_t window);
+
 // Asks for a toplevel to enter (`on`) or leave a state (draft 34): `state`
 // 1 fullscreen, 2 maximized, 3 minimized (no leaving it by request). The
 // viewer decides; the states it gives come with `PwApEventConfigure`.

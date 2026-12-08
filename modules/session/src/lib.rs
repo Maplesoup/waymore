@@ -198,7 +198,16 @@ struct App {
     system: bool,
     /// The program it is, as the host knows it ([`Event::AppProgram`]; empty: not known).
     program: String,
+    /// When it last rang the bell that viewers were told of (draft 36).
+    last_bell_us: Option<u64>,
 }
+
+/// Bells from one app closer together than this are dropped (draft 36): a
+/// terminal printing a stream of BELs flashes a viewer ten times a second at
+/// most, which stays under the three flashes a second WCAG's seizure
+/// guideline allows only for flashes this small and short (a window, a
+/// tenth of a second); viewers keep their own flash rate lower still.
+pub const BELL_INTERVAL_US: u64 = 100_000;
 
 /// Who an app is, to the broker: its app id and its program.
 pub(crate) fn asker(apps: &BTreeMap<AppId, App>, app: AppId) -> pw_permissions::Asker<'_> {

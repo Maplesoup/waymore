@@ -131,6 +131,11 @@ enum Command {
     Announce(WindowId, String, bool),
     /// Flash or badge the window (the desktop marks it urgent); don't focus it.
     Attention(WindowId),
+    /// Ring the desktop's bell, for the window (0: none; draft 36).
+    Bell(WindowId),
+    /// A visual alert: the window's next pictures are painted inverted for
+    /// a moment ([`pw_viewer_sdk::visual::FLASH_MS`]); its picture follows.
+    Flash(WindowId),
     /// Focus the window: the user clicked its notification (with the
     /// notification service's activation token, if it gave one).
     Activate(WindowId, Option<String>),
@@ -333,6 +338,15 @@ impl Presenter for DesktopPresenter {
 
     fn demand_attention(&mut self, w: &RemoteWindow) {
         self.sink.send(Command::Attention(w.id));
+    }
+
+    fn bell(&mut self, w: Option<&RemoteWindow>) {
+        self.sink.send(Command::Bell(w.map_or(0, |w| w.id)));
+    }
+
+    fn flash(&mut self, w: &RemoteWindow) {
+        self.sink.send(Command::Flash(w.id));
+        self.present(w);
     }
 
     fn status_changed(&mut self, w: &RemoteWindow, record: &StatusRecord, before: Option<&StatusRecord>) {

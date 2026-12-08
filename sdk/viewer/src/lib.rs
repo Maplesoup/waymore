@@ -333,6 +333,15 @@ pub enum Effect {
     FocusWindow(WindowId),
     /// Flash or badge this window; don't focus it.
     DemandsAttention(WindowId),
+    /// An app rang the system bell for this window (0: none; draft 36):
+    /// ring the device's bell if `audible` (the session's audio plays
+    /// here), and flash the window (every window, for none) if `visual`
+    /// (the settings' visual alerts are on).
+    Bell {
+        window: WindowId,
+        audible: bool,
+        visual: bool,
+    },
     /// The theme, accessibility settings or layout record changed.
     ThemeChanged,
     SettingsChanged,
@@ -603,6 +612,12 @@ pub trait Presenter {
     fn warp_pointer(&mut self, _window: &RemoteWindow, _x: f64, _y: f64) {}
     fn focus(&mut self, _window: &RemoteWindow) {}
     fn demand_attention(&mut self, _window: &RemoteWindow) {}
+    /// Ring the device's bell (draft 36), for the window if there is one.
+    fn bell(&mut self, _window: Option<&RemoteWindow>) {}
+    /// Flash the window for a visual alert (draft 36): briefly, about
+    /// [`visual::FLASH_MS`]. The shell keeps flashes at most
+    /// [`visual::Flashes`] allows.
+    fn flash(&mut self, _window: &RemoteWindow) {}
     /// Have the platform's screen reader say `text` now (interrupting if
     /// assertive). A system window's announcements must be told apart.
     fn announce(&mut self, _window: &RemoteWindow, _text: &str, _assertive: bool) {}
@@ -1258,6 +1273,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::WarpPointer { window, x, y } => out.push(Effect::WarpPointer { window, x, y }),
             HostMessage::FocusWindow { window } => out.push(Effect::FocusWindow(window)),
             HostMessage::DemandsAttention { window } => out.push(Effect::DemandsAttention(window)),
+            HostMessage::Bell { window } => out.push(Effect::Bell { window, audible: self.listening, visual: self.settings.visual_alerts }),
             HostMessage::Theme(theme) => {
                 self.theme = *theme;
                 out.push(Effect::ThemeChanged);

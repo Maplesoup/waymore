@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroU32,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use pw_proto::{
@@ -28,7 +29,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
     event::{ElementState, KeyEvent as WinitKey, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, PhysicalKey},
     window::{Window, WindowId as NativeId},
 };
@@ -85,6 +86,8 @@ struct Native {
     announcer: a11y::Announcer,
     /// Desktop mode's canvas: the windows grafted under it.
     grafts: Option<a11y::Grafts>,
+    /// A visual alert shows until then (draft 36).
+    flash_until: Option<Instant>,
 }
 
 struct App {
@@ -216,6 +219,7 @@ impl App {
                 tree: pw_a11y::Tree::default(),
                 grafts: None,
                 announcer: Default::default(),
+                flash_until: None,
             },
         );
     }
@@ -248,12 +252,24 @@ impl App {
         }
         let Ok(mut buffer) = native.surface.buffer_mut() else { return };
         let (bw, bh) = (size.width as usize, size.height as usize);
+        // Painted through the flash's filter while a visual alert shows.
+        let flashing = native.flash_until.is_some();
+        let base = native.shown.as_ref().and_then(|s| s.filter);
+        if let Some(s) = native.shown.as_mut().filter(|_| flashing) {
+            s.filter = Some(pw_viewer_sdk::visual::flashed(base));
+        }
         paint::paint(&mut buffer, bw, bh, native.window.scale_factor(), native.shown.as_ref(), fonts, columns);
+        if let Some(s) = native.shown.as_mut() {
+            s.filter = base;
+        }
         match buffer.present() {
             Ok(()) => {
                 native.drawn = true;
-                // Let the SDK have the picture back.
-                native.shown = None;
+                // Let the SDK have the picture back (kept while a flash
+                // shows, to paint it plainly after).
+                if !flashing {
+                    native.shown = None;
+                }
             }
             Err(e) => tracing::warn!(error = %e, "presenting"),
         }
@@ -329,8 +345,22 @@ impl ApplicationHandler<Command> for App {
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
     /// winit gives dropped files one at a time: the batch is complete now.
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    /// Flashes that are over are painted plainly; the loop wakes for the next.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.files.flush(|e| drop(self.ui.send(e)));
+        let now = Instant::now();
+        let mut next = None;
+        for native in self.windows.values_mut() {
+            match native.flash_until {
+                Some(t) if t <= now => {
+                    native.flash_until = None;
+                    native.window.request_redraw();
+                }
+                Some(t) => next = Some(next.map_or(t, |n: Instant| n.min(t))),
+                None => {}
+            }
+        }
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
@@ -435,6 +465,13 @@ impl ApplicationHandler<Command> for App {
                     native.announcer.say(&text, assertive);
                     let (tree, announcer) = (&native.tree, &native.announcer);
                     native.accesskit.update_if_active(|| a11y::announcement(tree, announcer));
+                }
+            }
+            // winit has no system bell; visual alerts still flash.
+            Command::Bell(id) => tracing::debug!(window = id, "a bell (no bell here)"),
+            Command::Flash(id) => {
+                if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                    native.flash_until = Some(Instant::now() + Duration::from_millis(pw_viewer_sdk::visual::FLASH_MS));
                 }
             }
             Command::Attention(id) => {

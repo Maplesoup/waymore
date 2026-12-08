@@ -321,6 +321,10 @@ pub enum HostMessage {
         state: common::WindowState,
         on: bool,
     },
+    /// An app rang the system bell, for a window (0: none; draft 36).
+    Bell {
+        window: WindowId,
+    },
 }
 
 /// Shared slots a viewer has per window (draft 32).
@@ -1051,6 +1055,7 @@ impl Message for HostMessage {
                 action: records::drag_action(d.action)?,
                 finished: d.finished,
             },
+            Msg::Bell(b) => HostMessage::Bell { window: b.window },
             Msg::WindowStateRequested(r) => {
                 HostMessage::WindowStateRequested { window: r.window, state: common::window_state(r.state)?, on: r.on }
             }
@@ -1182,6 +1187,7 @@ impl HostMessage {
             HostMessage::DragStatus { window, accepted, action, finished } => {
                 Msg::DragStatus(w::DragStatus { window: *window, accepted: *accepted, action: *action, finished: *finished })
             }
+            HostMessage::Bell { window } => Msg::Bell(w::Bell { window: *window }),
             HostMessage::WindowStateRequested { window, state, on } => {
                 Msg::WindowStateRequested(w::WindowStateRequested { window: *window, state: *state as i32, on: *on })
             }
@@ -1563,6 +1569,7 @@ mod tests {
         round_trip(ViewerMessage::Microphone(packet));
         round_trip(HostMessage::MicrophoneWanted { on: true, apps: vec!["org.example.Call".into()] });
         round_trip(HostMessage::AppsInControl { apps: vec!["org.waymore.claude".into()] });
+        round_trip(HostMessage::Bell { window: 3 });
         let crowd = HostMessage::AppsInControl { apps: vec!["a".into(); MAX_IN_CONTROL + 1] };
         assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps in control are bounded");
         round_trip(HostMessage::Notification {

@@ -129,6 +129,18 @@ fn host_granting(
     gpu: bool,
     grants: &[(&str, pw_proto::common::Capability)],
 ) -> (SocketAddr, bool) {
+    host_configured(runtime, dir, name, gpu, grants, Default::default())
+}
+
+/// As [`host_granting`], starting with these accessibility settings.
+fn host_configured(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    name: &str,
+    gpu: bool,
+    grants: &[(&str, pw_proto::common::Capability)],
+    settings: pw_proto::common::AccessibilitySettings,
+) -> (SocketAddr, bool) {
     let grants: Vec<(String, pw_proto::common::Capability)> = grants.iter().map(|(a, c)| (a.to_string(), *c)).collect();
     let (socket, cert) = (dir.join(format!("{name}.sock")), dir.join(format!("{name}.der")));
     runtime.block_on(async {
@@ -143,7 +155,8 @@ fn host_granting(
         let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
             .with_gpu_formats(formats)
             .with_audio(pw_codec_opus::Opus)
-            .with_permissions(pw_session::Permissions::new(grants));
+            .with_permissions(pw_session::Permissions::new(grants))
+            .with_records(Default::default(), settings);
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         (viewers.local_addr, reads_gpu)
     })
@@ -199,6 +212,8 @@ struct Seen {
     states: Vec<(WindowId, pw_proto::common::WindowState, bool)>,
     /// Windows the host told the watcher to focus.
     focused: Vec<WindowId>,
+    /// Bells rung (their windows; draft 36).
+    bells: Vec<WindowId>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -244,6 +259,7 @@ async fn watch(
                     }
                     Effect::StateRequested { window, state, on } => seen.states.push((window, state, on)),
                     Effect::FocusWindow(id) => seen.focused.push(id),
+                    Effect::Bell { window, .. } => seen.bells.push(window),
                     Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
                     Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
@@ -348,7 +364,22 @@ fn on_a_desktop_running(
     grants: &[(&str, pw_proto::common::Capability)],
     adjust: impl FnOnce(&mut Command),
 ) -> (Vec<Running>, SocketAddr) {
-    let app_addr = host_granting(runtime, dir, "app", false, grants).0;
+    on_a_desktop_configured(runtime, dir, bridge, viewer, command, grants, Default::default(), adjust)
+}
+
+/// As [`on_a_desktop_running`], the session starting with these settings.
+#[allow(clippy::too_many_arguments)]
+fn on_a_desktop_configured(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    bridge: &Path,
+    viewer: &Path,
+    command: &[std::ffi::OsString],
+    grants: &[(&str, pw_proto::common::Capability)],
+    settings: pw_proto::common::AccessibilitySettings,
+    adjust: impl FnOnce(&mut Command),
+) -> (Vec<Running>, SocketAddr) {
+    let app_addr = host_configured(runtime, dir, "app", false, grants, settings).0;
     let desk_addr = host(runtime, dir, "desk");
     let mut running = vec![bridged_command(bridge, dir, "app", command)];
     let mut desk = Command::new(bridge);
@@ -650,6 +681,72 @@ fn window_states_cross_the_bridge_both_ways() {
     let _bridge = bridged_app(&bridge, &dir, "app", "states");
     let outcome = states_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
     finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// A bridged app's system bell (draft 36): GTK rings it through
+/// xdg-system-bell, and the session tells the viewer, for the window.
+#[test]
+fn a_bridged_apps_bell_reaches_the_viewer() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwbl");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let _bridge = bridged_app(&bridge, &dir, "app", "bell");
+    let seen = runtime.block_on(watch(addr, &dir.join("app.der"), |_, seen, _| !seen.bells.is_empty()));
+    let outcome = seen.and_then(|seen| match (seen.toplevel, &seen.bells[..]) {
+        (Some(window), [rung]) if *rung == window => Ok(()),
+        (window, bells) => Err(format!("bells {bells:?}, not one for the window {window:?}")),
+    });
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// The whole way, with visual alerts on: the reference viewer rings the
+/// desktop's bell for its window, and flashes the window, painting it
+/// inverted for a moment and then plainly again.
+#[test]
+fn a_bell_rings_the_desktops_bell_and_flashes_the_window() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwbf");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let script = root().join("testkit/apps/bell.py");
+    let command = ["python3".into(), script.into_os_string()];
+    let settings = pw_proto::common::AccessibilitySettings { visual_alerts: true, ..Default::default() };
+    let (_running, desk_addr) = on_a_desktop_configured(&runtime, &dir, &bridge, &viewer, &command, &[], settings, |v| {
+        v.arg("--no-notifications");
+    });
+    // The middle of the viewer's window, as the desktop sees it: light
+    // (GTK's background), dark while it flashes, light again.
+    let (mut lightness, mut changes) = (Vec::new(), Vec::new());
+    let seen = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, seen, _| {
+        let Some(picture) = seen.toplevel.and_then(|id| viewer.window(id)).and_then(|w| w.picture.as_ref()) else { return false };
+        let at = ((picture.height / 2 * picture.width + picture.width / 2) * 4) as usize;
+        let light = picture.pixels.get(at..at + 3).is_some_and(|p| p.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128);
+        if lightness.last() != Some(&light) {
+            lightness.push(light);
+            changes.push(seen.bells.len());
+        }
+        !seen.bells.is_empty() && lightness.ends_with(&[true, false, true])
+    }));
+    let outcome = seen.and_then(|seen| {
+        if seen.bells.is_empty() {
+            return Err("the desktop's bell never rang".into());
+        }
+        if !lightness.ends_with(&[true, false, true]) {
+            return Err(format!("never flashed: light {lightness:?} (bells rung by then {changes:?})"));
+        }
+        Ok(())
+    });
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 
 /// The driving viewer's scale (draft 35) reaches a bridged app with its

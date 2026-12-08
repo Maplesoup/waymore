@@ -81,6 +81,7 @@ message AppMessage {
     DragFeedback drag_feedback = 46;
     FinishDrop finish_drop = 47;
     RequestWindowState request_window_state = 48;
+    RingBell ring_bell = 49;
   }
 }
 
@@ -143,6 +144,14 @@ message RequestWindowState {
   uint32 window = 1;
   common.v0.WindowState state = 2;
   bool on = 3;
+}
+
+// The app rings the system bell (draft 36): a terminal's BEL, an error
+// beep. `window` is the window it's for, or 0 for none. Viewers ring their
+// device's bell, and flash the window for users with visual alerts on. Bells
+// closer together than the session's interval are dropped.
+message RingBell {
+  uint32 window = 1;
 }
 
 // While the window has focus, the viewer passes its shortcuts (Alt+Tab, Super)

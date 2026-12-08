@@ -622,6 +622,21 @@ pub const PW_AP_STATE_FULLSCREEN: u32 = 1;
 /// A configure event's state bit: the window is maximized.
 pub const PW_AP_STATE_MAXIMIZED: u32 = 2;
 
+/// Rings the system bell for `window` (0: none; draft 36): viewers ring
+/// their device's bell, and flash the window for users with visual alerts on.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_ring_bell(conn: *mut PwApConnection, window: u32) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    c.ring_bell(window).map_or_else(fail, |()| 0)
+}
+
 /// Asks for a toplevel to enter (`on`) or leave a state (draft 34): `state`
 /// 1 fullscreen, 2 maximized, 3 minimized (no leaving it by request). The
 /// viewer decides; the states it gives come with `PwApEventConfigure`.

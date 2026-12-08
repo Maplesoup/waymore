@@ -35,7 +35,10 @@ use smithay_client_toolkit::{
     delegate_shm, delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
-        calloop::{EventLoop, channel},
+        calloop::{
+            EventLoop, LoopHandle, channel,
+            timer::{TimeoutAction, Timer},
+        },
         calloop_wayland_source::WaylandSource,
         client::{
             Connection, Dispatch, EventQueue, Proxy, QueueHandle,
@@ -65,6 +68,7 @@ use smithay_client_toolkit::{
                 viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
             },
             xdg::shell::client::{xdg_positioner, xdg_surface},
+            xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -146,6 +150,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let clipboard = clipboard::Clipboard::bind(&globals, &qh);
     let fonts = echo::Fonts::default();
     let activation = ActivationState::bind(&globals, &qh).ok();
+    let bell = globals.bind::<XdgSystemBellV1, State, ()>(&qh, 1..=1, ()).ok();
     let focus = crate::Focus::default();
     start(DesktopPresenter {
         sink: Sink::Wayland(tx.clone()),
@@ -195,6 +200,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         input_serial: 0,
         reposition_token: 0,
         clipboard,
+        bell,
+        handle: event_loop.handle(),
         screen_reader: false,
         exit: false,
     };
@@ -260,8 +267,13 @@ struct Native {
     /// The size, states and scale (as bits) last told the host, which
     /// starts a window at scale 1.
     told: ((u32, u32), pw_proto::common::WindowStates, u64),
-    /// The colour filter the kept buffer was painted through.
+    /// The colour filter the kept buffer was painted through (a flash's,
+    /// while flashing).
     drawn_filter: Option<pw_viewer_sdk::visual::Filter>,
+    /// A visual alert is showing (draft 36), and which: a later flash's
+    /// timer ends it, not an earlier one's.
+    flashing: bool,
+    flashes: u64,
     overlaid: bool,
 }
 
@@ -392,6 +404,10 @@ pub struct State {
     reposition_token: u32,
     /// The desktop's clipboard and primary selection.
     clipboard: clipboard::Clipboard,
+    /// The desktop's system bell, if it has one (draft 36).
+    bell: Option<XdgSystemBellV1>,
+    /// The event loop, for flashes' timers.
+    handle: LoopHandle<'static, State>,
     screen_reader: bool,
     exit: bool,
 }
@@ -515,6 +531,12 @@ impl State {
                     adapter.update_if_active(|| a11y::announcement(tree, announcer));
                 }
             }
+            Command::Bell(id) => {
+                if let Some(bell) = &self.bell {
+                    bell.ring(self.natives.get(&id).map(|n| n.surface()));
+                }
+            }
+            Command::Flash(id) => self.flash(id),
             Command::Attention(id) => {
                 if let (Some(activation), Some(n)) = (&self.activation, self.natives.get(&id)) {
                     let data = RequestData { app_id: None, seat_and_serial: None, surface: Some(n.surface().clone()) };
@@ -631,6 +653,8 @@ impl State {
                 states: Default::default(),
                 told: ((new.width.max(1), new.height.max(1)), Default::default(), 1f64.to_bits()),
                 drawn_filter: None,
+                flashing: false,
+                flashes: 0,
                 overlaid: false,
                 announcer: Default::default(),
             },
@@ -762,7 +786,8 @@ impl State {
         // frame drawn last: only what changed since needs painting; a new one
         // needs everything.
         let mut damage = n.damage.take().unwrap_or(Some([0, 0, 0, 0]));
-        let filter = n.shown.as_ref().and_then(|s| s.filter);
+        let base = n.shown.as_ref().and_then(|s| s.filter);
+        let filter = if n.flashing { Some(pw_viewer_sdk::visual::flashed(base)) } else { base };
         if n.buffer.is_none() || n.drawn_at != (bw, bh, scale.to_bits()) || n.overlaid || n.drawn_filter != filter {
             damage = None;
         }
@@ -781,7 +806,14 @@ impl State {
             return tracing::warn!("a misaligned shared-memory buffer");
         };
         let region = n.shown.as_ref().and_then(|s| paint::damaged(s, damage, bw as usize, bh as usize, scale));
+        // Painted through the flash's filter while it shows.
+        if let Some(s) = n.shown.as_mut() {
+            s.filter = filter;
+        }
         paint::paint_rows(pixels, bw as usize, bh as usize, scale, n.shown.as_ref(), &self.fonts, &mut self.columns, region);
+        if let Some(s) = n.shown.as_mut() {
+            s.filter = base;
+        }
         let surface = n.surface().clone();
         match region {
             Some([x0, y0, x1, y1]) => surface.damage_buffer(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32),
@@ -798,8 +830,9 @@ impl State {
         surface.commit();
         n.waiting = true;
         n.dirty = false;
-        if n.scale_known {
-            // Let the SDK have the picture back.
+        if n.scale_known && !n.flashing {
+            // Let the SDK have the picture back (kept while a flash shows,
+            // to paint it plainly after).
             n.shown = None;
         }
         if !std::mem::replace(&mut n.mapped, true) {
@@ -820,6 +853,37 @@ impl State {
             n.shown = None;
         }
         self.tell_size(id);
+    }
+
+    /// Starts a visual alert on a window: its next paint (the picture the
+    /// presenter sends after) is inverted, and a timer ends it.
+    fn flash(&mut self, id: WindowId) {
+        let Some(n) = self.natives.get_mut(&id) else { return };
+        n.flashing = true;
+        n.flashes += 1;
+        let which = n.flashes;
+        let timer = Timer::from_duration(std::time::Duration::from_millis(pw_viewer_sdk::visual::FLASH_MS));
+        let ends = self.handle.insert_source(timer, move |_, _, state| {
+            state.unflash(id, which);
+            TimeoutAction::Drop
+        });
+        if let Err(e) = ends {
+            tracing::warn!(error = %e, "a flash's timer");
+            self.unflash(id, which);
+        }
+    }
+
+    /// Ends a flash (unless a later one started), painting the window plainly.
+    fn unflash(&mut self, id: WindowId, which: u64) {
+        let Some(n) = self.natives.get_mut(&id) else { return };
+        if n.flashes != which {
+            return;
+        }
+        n.flashing = false;
+        if n.shown.is_some() {
+            n.dirty = true;
+            self.draw(id);
+        }
     }
 
     /// Tells the host a toplevel's size, states and scale (draft 35: the
@@ -1432,6 +1496,10 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
             _ => {}
         }
     }
+}
+
+impl Dispatch<XdgSystemBellV1, ()> for State {
+    fn event(_: &mut Self, _: &XdgSystemBellV1, _: <XdgSystemBellV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WpViewporter, ()> for State {

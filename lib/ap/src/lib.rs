@@ -585,6 +585,13 @@ impl Connection {
         self.send(&AppMessage::RequestAttention { window })
     }
 
+    /// Rings the system bell (draft 36), for `window` (0: none): viewers
+    /// ring their device's bell, and flash the window for users with visual
+    /// alerts on. Bells closer together than a tenth of a second are dropped.
+    pub fn ring_bell(&mut self, window: Window) -> Result<(), Error> {
+        self.send(&AppMessage::RingBell { window })
+    }
+
     pub fn request_capability(&mut self, capability: Capability, reason: &str) -> Result<(), Error> {
         self.request_capability_for(capability, reason, &GrantScope::default())
     }

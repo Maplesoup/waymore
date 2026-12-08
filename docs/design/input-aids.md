@@ -28,6 +28,17 @@ Presenters hear new settings through `Presenter::settings_changed`, and the shel
 
 Checked by unit tests: grayscale, invert, and protanopia correction separating red from green in blue; a property test that greys stay grey under every filter; painting through a filter, and a damaged region repainted through it matching a whole paint (mutation-checked); and a shell test that a presenter hears the settings and windows are presented after.
 
+## The system bell and visual alerts (draft 36)
+
+Apps ring the system bell (a terminal's BEL, an error beep) with AP's `RingBell { window }`, 0 for no window: libap's `ring_bell`, C `pw_ap_ring_bell`. The Wayland bridge serves `xdg_system_bell_v1`, which GTK 4 and foot use, and passes each ring on for the window it names. A ring for no surface goes from the bridge's own connection. The session sends VP's `Bell { window }` to the viewers showing the window, or to every viewer for none. It drops an app's bells closer together than `BELL_INTERVAL_US` (100 ms), so a stream of BELs costs nothing.
+
+In the viewer SDK, a bell is `Effect::Bell { window, audible, visual }`. `audible` means the session's audio plays on this viewer, and `visual` means the settings' `visual_alerts` is on. The shell calls `Presenter::bell` to ring the device's bell, and `Presenter::flash` for the window (every toplevel, for no window). `visual::Flashes` keeps flashes to three a second, WCAG 2.3.1's general flash threshold, whatever the window's size. The reference viewer rings the Wayland desktop's own `xdg_system_bell_v1` for its window; winit has no bell to ring. A flash paints the window through `visual::flashed`, which is the colour filter in use, if any, then inverted, for `FLASH_MS` (100 ms). It then paints the picture plainly again, keeping the picture until the flash ends. Desktop mode flashes the whole canvas.
+
+Checked by:
+- The conformance case "bell": a bell reaches the viewers showing the window, one too soon is dropped, a bell for no window reaches every viewer, and another app's window is refused. Mutation-checked twice: no rate limit, and no viewers for no window.
+- `testkit/tests/coexisting.rs`: a GTK 4 app's beep (`testkit/apps/bell.py`) reaches the viewer through the bridge for its window. The whole way, with visual alerts on, the reference viewer rings a stand-in desktop's bell, and the desktop sees the window go dark (inverted) and light again. Each mutation-checked: the bridge not passing the ring, the viewer not flashing, the viewer not ringing.
+- Unit tests: a flash inverts whatever filter is in use, within one step of rounding, across the colour cube; and flashes stay under three a second for a stream of bells.
+
 ## Checked by
 
 - Unit tests for each aid, including chords, locking and the release when sticky keys is turned off.
@@ -36,6 +47,6 @@ Checked by unit tests: grayscale, invert, and protanopia correction separating r
 
 ## Not yet
 
-- The magnifier, large cursors, visual alerts and the on-screen keyboard in the reference viewer's presenter.
+- The magnifier, large cursors and the on-screen keyboard in the reference viewer's presenter.
 - Viewer-local settings: today the aids follow the session's record, which a controlling viewer sets. A device that needs aids that others in the session don't (an own-seat viewer, draft 29) would want its own.
 - Mouse keys and sticky keys feedback (a sound or an on-screen indicator of latched modifiers), which presenters would show.

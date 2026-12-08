@@ -368,6 +368,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
         Case { name: "window: states asked by the app, decided by the driving viewer, told with the size", run: window_states },
         Case { name: "window: the driving viewer's scale, told with the size", run: window_scale },
+        Case { name: "bell: to the viewers showing the window, or all; too soon, dropped", run: bell },
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
         Case {
@@ -798,6 +799,25 @@ fn window_scale(h: &mut Harness) -> Verdict {
     // A scale beyond any desktop's is nonsense.
     let out = h.viewer_msg(v, resize(20, 9.0));
     check!(closed_viewer(&out, v), "scale 9: {out:?}");
+    Ok(())
+}
+
+fn bell(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let (v2, _) = h.attach(2);
+    let rung = |out: &[Effect], viewer, window| to_viewer(out, viewer) == [&vp::HostMessage::Bell { window }];
+    let out = h.app_msg(app, ap::AppMessage::RingBell { window: 1 });
+    check!(rung(&out, v, w) && rung(&out, v2, w), "to the viewers showing it: {out:?}");
+    let out = h.app_msg(app, ap::AppMessage::RingBell { window: 1 });
+    check!(to_viewer(&out, v).is_empty(), "too soon after the last: {out:?}");
+    h.wait(pw_session::BELL_INTERVAL_US / 1000);
+    let out = h.app_msg(app, ap::AppMessage::RingBell { window: 0 });
+    check!(rung(&out, v, 0) && rung(&out, v2, 0), "for no window, to every viewer: {out:?}");
+    h.wait(pw_session::BELL_INTERVAL_US / 1000);
+    let out = h.app_msg(app, ap::AppMessage::RingBell { window: 9 });
+    check!(closed_app(&out, app), "another app's window: {out:?}");
     Ok(())
 }
 

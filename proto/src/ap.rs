@@ -110,6 +110,10 @@ pub enum AppMessage {
         state: common::WindowState,
         on: bool,
     },
+    /// Ring the system bell, for a window (0: none; draft 36).
+    RingBell {
+        window: LocalWindow,
+    },
     FinishDrop {
         window: LocalWindow,
         action: u32,
@@ -787,6 +791,7 @@ impl Message for AppMessage {
             Msg::RequestActivationToken(r) => AppMessage::RequestActivationToken { request: r.request, input_serial: r.input_serial },
             Msg::Activate(a) => AppMessage::Activate { window: a.window, token: a.token },
             Msg::RequestAttention(r) => AppMessage::RequestAttention { window: r.window },
+            Msg::RingBell(r) => AppMessage::RingBell { window: r.window },
             Msg::RequestCapability(r) => AppMessage::RequestCapability {
                 capability: Capability::try_from(r.capability)
                     .ok()
@@ -955,6 +960,7 @@ impl AppMessage {
             }
             AppMessage::Activate { window, token } => Msg::Activate(w::Activate { window: *window, token: token.clone() }),
             AppMessage::RequestAttention { window } => Msg::RequestAttention(w::RequestAttention { window: *window }),
+            AppMessage::RingBell { window } => Msg::RingBell(w::RingBell { window: *window }),
             AppMessage::RequestCapability { capability, reason, scope } => Msg::RequestCapability(w::RequestCapability {
                 capability: *capability as i32,
                 reason: reason.clone(),
@@ -1347,6 +1353,8 @@ mod tests {
     fn every_message_round_trips() {
         let msgs = [
             AppMessage::Hello { version: crate::VERSION, app_id: "a".into() },
+            AppMessage::RingBell { window: 2 },
+            AppMessage::RingBell { window: 0 },
             AppMessage::AddBuffer { buffer: 3, gpu: None },
             AppMessage::AddBuffer {
                 buffer: 4,

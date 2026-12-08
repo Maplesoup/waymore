@@ -1,5 +1,6 @@
 //! Visual aids (decision 18), the viewer SDK's part: the settings record's
-//! colour filter as a transform presenters apply to pixels as they paint.
+//! colour filter as a transform presenters apply to pixels as they paint,
+//! and how often visual alerts may flash.
 //!
 //! - Grayscale: Rec. 709 luma.
 //! - Invert: each channel's complement.
@@ -66,6 +67,44 @@ impl Filter {
             *p = self.pixel(*p);
         }
     }
+
+    /// This filter, then inverted (within one step of rounding per
+    /// channel: inverting a clamped channel is clamping the inverted one).
+    pub fn inverted(self) -> Filter {
+        Filter { m: self.m.map(|row| row.map(|v| -v)), offset: self.offset.map(|o| 255 - o) }
+    }
+}
+
+/// What a visual alert's flash paints through (draft 36): the colour
+/// filter in use, if any, then inverted.
+pub fn flashed(filter: Option<Filter>) -> Filter {
+    let invert = Filter::new(ColorFilter::Invert).expect("a filter");
+    filter.map_or(invert, Filter::inverted)
+}
+
+/// How long a visual alert's flash lasts (draft 36).
+pub const FLASH_MS: u64 = 100;
+/// The least time from one flash's start to the next: three flashes a
+/// second at most, WCAG 2.3.1's general flash threshold, whatever the
+/// window's size.
+pub const FLASH_GAP_MS: u64 = 334;
+
+/// When visual alerts may flash: bells that come faster than
+/// [`FLASH_GAP_MS`] flash once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Flashes {
+    last_ms: Option<u64>,
+}
+
+impl Flashes {
+    /// A bell at `now_ms` (any monotonic clock): whether it flashes.
+    pub fn flash(&mut self, now_ms: u64) -> bool {
+        if self.last_ms.is_some_and(|last| now_ms.saturating_sub(last) < FLASH_GAP_MS) {
+            return false;
+        }
+        self.last_ms = Some(now_ms);
+        true
+    }
 }
 
 /// `I + S·(I − Sim)`: the error a deficiency loses, shifted into the
@@ -106,6 +145,33 @@ mod tests {
         // they differ in blue, which they see.
         let (red, green) = (f.pixel(0x00ff_0000), f.pixel(0x0000_ff00));
         assert!((red & 0xff) > 60 && (green & 0xff) < 10, "red {red:06x}, green {green:06x}");
+    }
+
+    #[test]
+    fn a_flash_inverts_whatever_filter_is_in_use() {
+        let invert = Filter::new(ColorFilter::Invert).unwrap();
+        assert_eq!(flashed(None), invert);
+        for f in ALL {
+            let f = Filter::new(f).unwrap();
+            for p in (0..0x0100_0000u32).step_by(997) {
+                let (a, b) = (flashed(Some(f)).pixel(p), invert.pixel(f.pixel(p)));
+                for shift in [16, 8, 0] {
+                    assert!(((a >> shift) & 0xff).abs_diff((b >> shift) & 0xff) <= 1, "{f:?} {p:06x}: {a:06x} {b:06x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flashes_stay_under_three_a_second() {
+        let mut f = Flashes::default();
+        assert!(f.flash(1_000));
+        assert!(!f.flash(1_100) && !f.flash(1_333), "too soon");
+        assert!(f.flash(1_334));
+        // A stream of bells every 50 ms for two seconds: at most 3 a second.
+        let mut f = Flashes::default();
+        let flashed: Vec<u64> = (0..40).map(|i| i * 50).filter(|&t| f.flash(t)).collect();
+        assert!(flashed.windows(4).all(|w| w[3] - w[0] >= 1_000), "{flashed:?}");
     }
 
     proptest! {

@@ -762,6 +762,17 @@ impl DesktopMode {
 }
 
 impl Presenter for DesktopMode {
+    /// The desktop's bell, for the canvas, whichever window rang.
+    fn bell(&mut self, _w: Option<&RemoteWindow>) {
+        self.inner.sink.send(Command::Bell(CANVAS));
+    }
+
+    /// A visual alert flashes the whole canvas: the screen, as the setting says.
+    fn flash(&mut self, _w: &RemoteWindow) {
+        self.inner.sink.send(Command::Flash(CANVAS));
+        self.redraw(false);
+    }
+
     fn state_requested(&mut self, w: &RemoteWindow, state: pw_proto::common::WindowState, on: bool) {
         // Fullscreen is the workspace's fullscreen window; tiles already fill
         // their place (maximized) and minimizing isn't a layout's yet.
