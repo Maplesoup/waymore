@@ -69,10 +69,13 @@ pub struct Clipboard {
     last_paste: u32,
 }
 
-fn index(selection: Selection) -> usize {
+/// The clipboard's or primary selection's slot; None for a drag's (draft
+/// 33), which the session never offers as a selection.
+fn index(selection: Selection) -> Option<usize> {
     match selection {
-        Selection::Clipboard => 0,
-        Selection::Primary => 1,
+        Selection::Clipboard => Some(0),
+        Selection::Primary => Some(1),
+        Selection::Drag => None,
     }
 }
 
@@ -100,7 +103,8 @@ impl State {
     /// The session's selection changed: the viewer's own on the desktop, now
     /// if it has the keyboard, else when it next does.
     pub(super) fn session_selection(&mut self, selection: Selection, types: Vec<String>) {
-        self.clipboard.waiting[index(selection)] = Some(types);
+        let Some(i) = index(selection) else { return };
+        self.clipboard.waiting[i] = Some(types);
         if self.keyboard_focus.is_some() {
             self.set_waiting_selections();
         }
@@ -143,6 +147,8 @@ impl State {
         let pipe: Option<ReadPipe> = match selection {
             Selection::Clipboard => c.device.as_ref().and_then(|d| d.data().selection_offer()).and_then(|o| o.receive(mime).ok()),
             Selection::Primary => c.primary_device.as_ref().and_then(|d| d.data().selection_offer()).and_then(|o| o.receive(mime).ok()),
+            // Drags from the desktop aren't carried yet: nothing to read.
+            Selection::Drag => None,
         };
         let Some(pipe) = pipe else {
             let _ = self.ui.send(UiEvent::ClipboardData { request, data: None });
@@ -193,6 +199,7 @@ impl State {
                 c.primary_source.is_some(),
                 c.primary_device.as_ref().and_then(|d| d.data().selection_offer()).map(|o| o.with_mime_types(<[String]>::to_vec)),
             ),
+            Selection::Drag => return,
         };
         // Ours coming back, or cleared (the session keeps what it has).
         if ours {

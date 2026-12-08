@@ -271,6 +271,38 @@ pub enum Event {
         request: u32,
         data: Option<Vec<u8>>,
     },
+    /// A drag is over the window (draft 33): its types and allowed actions
+    /// (bits: copy 1, move 2, ask 4). Answer with
+    /// [`Connection::drag_feedback`], here and at each [`Event::DragMotion`].
+    DragEntered {
+        window: Window,
+        x: f64,
+        y: f64,
+        types: Vec<String>,
+        actions: u32,
+    },
+    DragMotion {
+        window: Window,
+        x: f64,
+        y: f64,
+    },
+    DragLeft {
+        window: Window,
+    },
+    /// Dropped here with this action: read the types wanted
+    /// ([`Connection::clipboard_read`], selection drag), then
+    /// [`Connection::finish_drop`].
+    Dropped {
+        window: Window,
+        x: f64,
+        y: f64,
+        action: u32,
+    },
+    /// Your drag ended with this action (0: cancelled or not taken). After
+    /// a move, delete what moved.
+    DragEnded {
+        action: u32,
+    },
     /// The answer to [`Connection::request_activation_token`].
     ActivationToken {
         request: u32,
@@ -486,6 +518,36 @@ impl Connection {
     /// ([`Event::ClipboardContents`] answers with `request`).
     pub fn clipboard_read(&mut self, request: u32, selection: Selection, mime: &str) -> Result<(), Error> {
         self.send(&AppMessage::ClipboardRead { request, selection, mime: mime.to_string() })
+    }
+
+    /// Starts dragging from `window` (draft 33), while the user holds a
+    /// pointer button in it: these types, the actions allowed (bits: copy 1,
+    /// move 2, ask 4), and an icon for under the pointer if any. The device
+    /// runs the drag; [`Event::DragEnded`] says how it went, and the drop's
+    /// target reads the types through [`Event::ClipboardRequest`] (selection
+    /// drag).
+    pub fn start_drag(
+        &mut self,
+        window: Window,
+        types: Vec<String>,
+        actions: u32,
+        icon: Option<pw_proto::common::CursorImage>,
+    ) -> Result<(), Error> {
+        self.send(&AppMessage::StartDrag { window, types, actions, icon })
+    }
+
+    /// Answers [`Event::DragEntered`] and [`Event::DragMotion`]: a drop here
+    /// would be taken as `accepted_type` (None: not taken) with `action`.
+    pub fn drag_feedback(&mut self, window: Window, accepted_type: Option<&str>, action: u32) -> Result<(), Error> {
+        let accepted_type = accepted_type.unwrap_or_default().to_string();
+        let action = if accepted_type.is_empty() { 0 } else { action };
+        self.send(&AppMessage::DragFeedback { window, accepted_type, action })
+    }
+
+    /// After [`Event::Dropped`] and reading what it wanted: the action taken
+    /// (0: nothing).
+    pub fn finish_drop(&mut self, window: Window, action: u32) -> Result<(), Error> {
+        self.send(&AppMessage::FinishDrop { window, action })
     }
 
     pub fn request_activation_token(&mut self, request: u32, input_serial: u64) -> Result<(), Error> {
@@ -1032,6 +1094,11 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::CaptureFrame { stream, width, height, pixels } => Event::CaptureFrame { stream, width, height, pixels },
                 ap::HostMessage::CaptureEnded { stream, reason } => Event::CaptureEnded { stream, reason },
                 ap::HostMessage::ShortcutRefused { id, reason } => Event::ShortcutRefused { id, reason },
+                ap::HostMessage::DragEntered { window, x, y, types, actions } => Event::DragEntered { window, x, y, types, actions },
+                ap::HostMessage::DragMotion { window, x, y } => Event::DragMotion { window, x, y },
+                ap::HostMessage::DragLeft { window } => Event::DragLeft { window },
+                ap::HostMessage::Dropped { window, x, y, action } => Event::Dropped { window, x, y, action },
+                ap::HostMessage::DragEnded { action } => Event::DragEnded { action },
             };
             on_event(event);
         }

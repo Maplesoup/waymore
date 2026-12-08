@@ -3015,3 +3015,166 @@ mod shared_pictures {
         assert!(matches!(frames(&out)[0].update, Update::Keyframe { .. }));
     }
 }
+
+mod drag {
+    use super::*;
+    use pw_proto::common::Selection;
+
+    const SOURCE: AppId = AppId(1);
+    const TARGET: AppId = AppId(2);
+
+    fn types() -> Vec<String> {
+        vec!["text/plain".into()]
+    }
+
+    /// Two apps with a window each, and a viewer: the windows' session ids.
+    fn two_apps(s: &mut Session<Uncompressed>) -> (WindowId, WindowId) {
+        app_with_window(s);
+        s.handle(Event::AppConnected(TARGET));
+        s.handle(Event::FromApp(TARGET, AppMessage::Hello { version: VERSION, app_id: "target".into() }));
+        s.handle(Event::FromApp(
+            TARGET,
+            AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "T2".into(), width: 4, height: 4, ..Default::default() }),
+        ));
+        let out = attach(s, VIEWER);
+        let ids: Vec<WindowId> =
+            out.iter().filter_map(|e| if let Effect::ToViewer(_, V::WindowAdded(a)) = e { Some(a.window) } else { None }).collect();
+        (ids[0], ids[1])
+    }
+
+    fn press(s: &mut Session<Uncompressed>, window: WindowId, seq: u64, pressed: bool) -> Vec<Effect> {
+        let event = InputEvent::PointerButton { button: 0, pressed };
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::Input(vp::Input { seq, window, event })))
+    }
+
+    fn start(s: &mut Session<Uncompressed>) -> Vec<Effect> {
+        s.handle(Event::FromApp(SOURCE, AppMessage::StartDrag { window: 1, types: types(), actions: 3, icon: None }))
+    }
+
+    fn to(out: &[Effect], app: AppId) -> Vec<&ap::HostMessage> {
+        out.iter().filter_map(|e| if let Effect::ToApp(a, m) = e { (*a == app).then_some(m) } else { None }).collect()
+    }
+
+    fn to_viewer(out: &[Effect]) -> Vec<&V> {
+        out.iter().filter_map(|e| if let Effect::ToViewer(_, m) = e { Some(m) } else { None }).collect()
+    }
+
+    fn over(s: &mut Session<Uncompressed>, window: WindowId, types: Vec<String>) -> Vec<Effect> {
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::DragOver { window, x: 1.0, y: 2.0, types, actions: 1 }))
+    }
+
+    #[test]
+    fn an_apps_drag_from_a_held_button_is_dropped_on_another_app_and_read_from_the_source() {
+        let mut s = session();
+        let (w1, w2) = two_apps(&mut s);
+        // Not pressed: ended at once, and the device isn't asked.
+        let out = start(&mut s);
+        assert_eq!(to(&out, SOURCE), [&ap::HostMessage::DragEnded { action: 0 }]);
+        assert!(to_viewer(&out).is_empty());
+        press(&mut s, w1, 1, true);
+        let out = start(&mut s);
+        assert_eq!(to_viewer(&out), [&V::DragStarted { window: w1, types: types(), actions: 3, icon: None }]);
+        // Over the other app's window: entered once, then motion; its answer reaches the device.
+        let out = over(&mut s, w2, vec![]);
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::DragEntered { window: 1, x: 1.0, y: 2.0, types: types(), actions: 3 }]);
+        let out = over(&mut s, w2, vec![]);
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::DragMotion { window: 1, x: 1.0, y: 2.0 }]);
+        let out = s.handle(Event::FromApp(TARGET, AppMessage::DragFeedback { window: 1, accepted_type: "text/plain".into(), action: 2 }));
+        assert_eq!(to_viewer(&out), [&V::DragStatus { window: w2, accepted: true, action: 2, finished: false }]);
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Drop { window: w2, x: 3.0, y: 3.0, action: 2 }));
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::Dropped { window: 1, x: 3.0, y: 3.0, action: 2 }]);
+        // The target reads it: fetched from the source.
+        let out = s.handle(Event::FromApp(
+            TARGET,
+            AppMessage::ClipboardRead { request: 4, selection: Selection::Drag, mime: "text/plain".into() },
+        ));
+        let [ap::HostMessage::ClipboardRequest { request, selection: Selection::Drag, .. }] = to(&out, SOURCE)[..] else {
+            panic!("{out:?}")
+        };
+        let request = *request;
+        let out = s.handle(Event::FromApp(SOURCE, AppMessage::ClipboardData { request, data: Some(Bytes::from_static(b"moved")) }));
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::ClipboardContents { request: 4, data: Some(Bytes::from_static(b"moved")) }]);
+        // Done: the source hears the move, and the button the device's drag took is let go.
+        let out = s.handle(Event::FromApp(TARGET, AppMessage::FinishDrop { window: 1, action: 2 }));
+        let to_source = to(&out, SOURCE);
+        assert_eq!(to_source[0], &ap::HostMessage::DragEnded { action: 2 });
+        assert!(matches!(to_source[1], ap::HostMessage::Input { event: InputEvent::PointerButton { pressed: false, .. }, .. }));
+        // Over: the drag's data can't be read any more.
+        let out = s.handle(Event::FromApp(
+            TARGET,
+            AppMessage::ClipboardRead { request: 5, selection: Selection::Drag, mime: "text/plain".into() },
+        ));
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::ClipboardContents { request: 5, data: None }]);
+    }
+
+    #[test]
+    fn a_device_drag_into_the_session_is_read_from_the_device_and_its_outcome_reported() {
+        let mut s = session();
+        let (_, w2) = two_apps(&mut s);
+        assert!(over(&mut s, w2, vec![]).is_empty(), "no drag, no types: nothing");
+        let out = over(&mut s, w2, types());
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::DragEntered { window: 1, x: 1.0, y: 2.0, types: types(), actions: 1 }]);
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::Drop { window: w2, x: 1.0, y: 2.0, action: 1 }));
+        let out = s.handle(Event::FromApp(
+            TARGET,
+            AppMessage::ClipboardRead { request: 1, selection: Selection::Drag, mime: "text/plain".into() },
+        ));
+        let [V::ClipboardRequest { request, selection: Selection::Drag, .. }] = to_viewer(&out)[..] else { panic!("{out:?}") };
+        let request = *request;
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::ClipboardData { request, data: Some(Bytes::from_static(b"file")) }));
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::ClipboardContents { request: 1, data: Some(Bytes::from_static(b"file")) }]);
+        let out = s.handle(Event::FromApp(TARGET, AppMessage::FinishDrop { window: 1, action: 1 }));
+        assert_eq!(to_viewer(&out), [&V::DragStatus { window: w2, accepted: true, action: 1, finished: true }]);
+    }
+
+    #[test]
+    fn a_drag_leaving_the_session_ends_with_what_the_device_did() {
+        let mut s = session();
+        let (w1, w2) = two_apps(&mut s);
+        press(&mut s, w1, 1, true);
+        start(&mut s);
+        over(&mut s, w2, vec![]);
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::DragLeave { window: w2 }));
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::DragLeft { window: 1 }]);
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::DragDone { action: 1 }));
+        assert_eq!(to(&out, SOURCE)[0], &ap::HostMessage::DragEnded { action: 1 });
+    }
+
+    #[test]
+    fn a_drag_is_cancelled_when_its_source_goes_or_it_idles_and_other_viewers_are_ignored() {
+        let mut s = session();
+        let (w1, w2) = two_apps(&mut s);
+        press(&mut s, w1, 1, true);
+        start(&mut s);
+        // Another viewer attaching drives now: the drag was the first device's, so it ends.
+        let other = ViewerId(2);
+        let out = attach(&mut s, other);
+        assert!(to(&out, SOURCE).contains(&&ap::HostMessage::DragEnded { action: 0 }), "{out:?}");
+        // The first drives again (its input); the other, not driving, can't start or steer one.
+        press(&mut s, w1, 2, true);
+        let out = s.handle(Event::FromViewer(other, ViewerMessage::DragOver { window: w2, x: 0.0, y: 0.0, types: types(), actions: 1 }));
+        assert!(to(&out, TARGET).is_empty(), "{out:?}");
+
+        // The source app going cancels it: the target hears it left.
+        let mut s = session();
+        let (w1, w2) = two_apps(&mut s);
+        press(&mut s, w1, 1, true);
+        start(&mut s);
+        over(&mut s, w2, vec![]);
+        let out = s.handle(Event::AppGone(SOURCE));
+        assert_eq!(to(&out, TARGET), [&ap::HostMessage::DragLeft { window: 1 }]);
+
+        // Idle for a minute: cancelled at the next event.
+        let mut s = session();
+        let (w1, w2) = two_apps(&mut s);
+        press(&mut s, w1, 1, true);
+        s.handle_at(Event::FromApp(SOURCE, AppMessage::StartDrag { window: 1, types: types(), actions: 1, icon: None }), 1);
+        let out = s.handle_at(Event::Wake, 2 + drag_idle());
+        assert_eq!(to(&out, SOURCE)[0], &ap::HostMessage::DragEnded { action: 0 });
+        assert!(over(&mut s, w2, vec![]).is_empty());
+    }
+
+    fn drag_idle() -> u64 {
+        crate::drag::IDLE_US
+    }
+}

@@ -553,3 +553,39 @@ fn draft_32_shared_pictures() {
     }
     assert!(HostMessage::decode(Bytes::from(HostMessage::SharedSlot { window: 3, slot: 0, size: 0 }.encode())).is_err(), "empty");
 }
+
+#[test]
+fn draft_33_drag_and_drop() {
+    use crate::common::CursorImage;
+    let icon = CursorImage { width: 2, height: 1, scale: 1.0, hotspot_x: 1, hotspot_y: 0, pixels: vec![7; 8].into() };
+    let types = vec!["text/plain".to_string(), "text/uri-list".to_string()];
+    rt(ap::AppMessage::StartDrag { window: 1, types: types.clone(), actions: 3, icon: Some(icon.clone()) });
+    rt(ap::AppMessage::DragFeedback { window: 1, accepted_type: "text/plain".into(), action: 1 });
+    rt(ap::AppMessage::FinishDrop { window: 1, action: 2 });
+    rt(ap::HostMessage::DragEntered { window: 1, x: 2.5, y: 3.0, types: types.clone(), actions: 7 });
+    rt(ap::HostMessage::DragMotion { window: 1, x: 4.0, y: 5.0 });
+    rt(ap::HostMessage::DragLeft { window: 1 });
+    rt(ap::HostMessage::Dropped { window: 1, x: 4.0, y: 5.0, action: 1 });
+    rt(ap::HostMessage::DragEnded { action: 0 });
+    rt(vp::HostMessage::DragStarted { window: 9, types: types.clone(), actions: 1, icon: Some(icon.clone()) });
+    rt(vp::HostMessage::DragStatus { window: 9, accepted: true, action: 2, finished: true });
+    rt(vp::ViewerMessage::DragOver { window: 9, x: 1.0, y: 2.0, types: types.clone(), actions: 3 });
+    rt(vp::ViewerMessage::DragLeave { window: 9 });
+    rt(vp::ViewerMessage::Drop { window: 9, x: 1.0, y: 2.0, action: 4 });
+    rt(vp::ViewerMessage::DragDone { action: 0 });
+    rt(vp::ViewerMessage::DragDone { action: 2 });
+    // Actions beyond the three, two actions taken at once, a bad icon or too many types: refused.
+    let refused = |m: ap::AppMessage| ap::AppMessage::decode(Bytes::from(m.encode())).is_err();
+    assert!(refused(ap::AppMessage::StartDrag { window: 1, types: types.clone(), actions: 8, icon: None }));
+    assert!(refused(ap::AppMessage::FinishDrop { window: 1, action: 3 }));
+    let bad = CursorImage { pixels: vec![0; 4].into(), ..icon };
+    assert!(refused(ap::AppMessage::StartDrag { window: 1, types: types.clone(), actions: 1, icon: Some(bad) }));
+    let many = vec!["a/b".to_string(); crate::records::MAX_CLIPBOARD_TYPES + 1];
+    assert!(refused(ap::AppMessage::StartDrag { window: 1, types: many, actions: 1, icon: None }));
+    assert!(
+        vp::ViewerMessage::decode(Bytes::from(
+            vp::ViewerMessage::DragOver { window: 9, x: f64::NAN, y: 0.0, types: vec![], actions: 0 }.encode()
+        ))
+        .is_err()
+    );
+}

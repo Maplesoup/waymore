@@ -77,6 +77,9 @@ message AppMessage {
     CloseNotification close_notification = 42;
     SetWindowStatus set_window_status = 43;
     SetTheme set_theme = 44;
+    StartDrag start_drag = 45;
+    DragFeedback drag_feedback = 46;
+    FinishDrop finish_drop = 47;
   }
 }
 
@@ -166,7 +169,36 @@ message ClipboardRead {
   string type = 3;
 }
 
-// --- Focus (decision 28) and capabilities (decision 8) ---
+// --- Drag and drop (draft 33; docs/design/drag-and-drop.md) ---
+
+// The app starts dragging from its window, while the user holds a pointer
+// button in it (otherwise the host ends it at once with DragEnded): these
+// MIME types, read by the drop's target, and the actions it allows (bits:
+// copy 1, move 2, ask 4). The driving viewer's device runs the drag, showing
+// `icon` under the pointer if given (its hotspot is where the pointer holds
+// it). A new drag replaces one still running.
+message StartDrag {
+  uint32 window = 1;
+  repeated string types = 2;
+  uint32 actions = 3;
+  common.v0.CursorImage icon = 4;
+}
+
+// The app's answer to DragEntered or DragMotion over its window: it would
+// take a drop here as this type with this action (empty type: it wouldn't).
+message DragFeedback {
+  uint32 window = 1;
+  string accepted_type = 2;
+  uint32 action = 3;
+}
+
+// After Dropped, once it has read what it wants: the action it took (0:
+// nothing taken). The drag's source hears it.
+message FinishDrop {
+  uint32 window = 1;
+  uint32 action = 2;
+}
+
 
 // Asks for a token for the user input `input_serial` (to hand to an app it
 // launches, or to activate its own window later).
@@ -586,6 +618,11 @@ message HostMessage {
     A11yWatchEnded a11y_watch_ended = 33;
     NotificationClosed notification_closed = 34;
     SeatsChanged seats = 35;
+    DragEntered drag_entered = 36;
+    DragMotion drag_motion = 37;
+    DragLeft drag_left = 38;
+    Dropped dropped = 39;
+    DragEnded drag_ended = 40;
   }
 }
 
@@ -763,6 +800,42 @@ message ClipboardContents {
   uint32 request = 1;
   bytes data = 2;
   bool missing = 3;
+}
+
+// A drag is over the app's window now, at logical coordinates: these types,
+// and the actions its source allows. Answer with DragFeedback.
+message DragEntered {
+  uint32 window = 1;
+  double x = 2;
+  double y = 3;
+  repeated string types = 4;
+  uint32 actions = 5;
+}
+
+// The drag moved over the window; answer with DragFeedback again.
+message DragMotion {
+  uint32 window = 1;
+  double x = 2;
+  double y = 3;
+}
+
+message DragLeft {
+  uint32 window = 1;
+}
+
+// The drag was dropped on the window with this action: read the types wanted
+// (ClipboardRead, selection drag), then send FinishDrop.
+message Dropped {
+  uint32 window = 1;
+  double x = 2;
+  double y = 3;
+  uint32 action = 4;
+}
+
+// To the app whose drag it was: it ended with this action (0: cancelled, or
+// nothing taken). After a move, the source deletes what moved.
+message DragEnded {
+  uint32 action = 1;
 }
 
 // The answer to RequestActivationToken (empty if the input wasn't recent

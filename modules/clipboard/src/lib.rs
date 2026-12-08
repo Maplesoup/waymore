@@ -8,6 +8,12 @@
 //! marked sensitive (a password manager's) is never offered to devices, and
 //! goes when its app does.
 //!
+//! The drag selection (draft 33) is the third: what a drag carries. It's
+//! offered by whoever started the drag ([`Clipboard::offer_drag`]), told to
+//! nobody (the drag protocol carries its types), never fetched eagerly or
+//! kept, read only while the drag lasts, and gone when it ends
+//! ([`Clipboard::end_drag`]).
+//!
 //! Pure: parties are ids, requests are numbered by the broker, and what to
 //! send comes out as [`Effect`]s for the session to deliver.
 
@@ -57,6 +63,7 @@ pub enum Party<A, V> {
 pub enum Selection {
     Clipboard,
     Primary,
+    Drag,
 }
 
 /// What the session must send.
@@ -102,7 +109,7 @@ struct Fetch<A, V> {
 
 pub struct Clipboard<A, V> {
     limits: ClipboardLimits,
-    /// Bound: one per Selection (two).
+    /// Bound: one per Selection (three).
     held: BTreeMap<Selection, Held<A, V>>,
     /// Bound: `limits.fetches`; past it, a paste is answered empty and eager fetches stop.
     fetches: BTreeMap<u32, Fetch<A, V>>,
@@ -152,6 +159,7 @@ impl<A: Copy + Ord, V: Copy + Ord> Clipboard<A, V> {
         let data = data.filter(|d| d.len() <= self.limits.type_bytes);
         if let (Some(d), Some(held)) = (&data, self.held.get_mut(&fetch.selection))
             && held.owner == from
+            && fetch.selection != Selection::Drag
         {
             let kept: usize = held.copies.iter().filter(|(m, _)| **m != fetch.mime).map(|(_, c)| c.len()).sum();
             if kept + d.len() <= self.limits.kept_bytes {
@@ -215,8 +223,28 @@ impl<A: Copy + Ord, V: Copy + Ord> Clipboard<A, V> {
     /// A viewer started driving: its device gets the session's selections
     /// (sensitive ones excepted).
     pub fn new_device(&self, device: V, out: &mut Vec<Effect<A, V>>) {
-        for (&selection, h) in self.held.iter().filter(|(_, h)| !h.sensitive && h.owner != Party::Viewer(device)) {
+        let shown = |(s, h): &(&Selection, &Held<A, V>)| **s != Selection::Drag && !h.sensitive && h.owner != Party::Viewer(device);
+        for (&selection, h) in self.held.iter().filter(shown) {
             out.push(Effect::Offered { to: Party::Viewer(device), selection, types: h.types.clone() });
+        }
+    }
+
+    /// A drag started: `owner` offers these types for the drop to read.
+    /// Nobody is told (the drag protocol carries them) and nothing is
+    /// fetched until the drop reads it.
+    pub fn offer_drag(&mut self, owner: Party<A, V>, types: Vec<String>, out: &mut Vec<Effect<A, V>>) {
+        self.end_drag(out);
+        self.held.insert(Selection::Drag, Held { owner, live: true, types, sensitive: false, copies: BTreeMap::new() });
+    }
+
+    /// The drag ended: its selection goes, and reads still waiting get nothing.
+    pub fn end_drag(&mut self, out: &mut Vec<Effect<A, V>>) {
+        self.held.remove(&Selection::Drag);
+        let ended: Vec<u32> = self.fetches.iter().filter(|(_, f)| f.selection == Selection::Drag).map(|(&r, _)| r).collect();
+        for r in ended {
+            for (to, request) in self.fetches.remove(&r).expect("listed").waiting {
+                out.push(Effect::Contents { to, request, data: None });
+            }
         }
     }
 
@@ -235,6 +263,32 @@ mod tests {
 
     fn types() -> Vec<String> {
         vec![TEXT.into(), "text/html".into()]
+    }
+
+    #[test]
+    fn a_drag_is_read_from_its_owner_while_it_lasts_and_never_kept() {
+        let (mut c, mut out) = (C::default(), Vec::new());
+        c.offer_drag(Party::App(1), types(), &mut out);
+        assert!(out.is_empty(), "nobody told, nothing fetched");
+        c.read(Party::App(2), 5, Selection::Drag, TEXT.into(), &mut out);
+        let [Effect::Fetch { from: Party::App(1), request, selection: Selection::Drag, .. }] = out[..] else { panic!("{out:?}") };
+        out.clear();
+        c.data(Party::App(1), request, Some(Bytes::from_static(b"dragged")), &mut out);
+        assert_eq!(out, [Effect::Contents { to: Party::App(2), request: 5, data: Some(Bytes::from_static(b"dragged")) }]);
+        out.clear();
+        // Not kept: a second read asks the owner again.
+        c.read(Party::App(2), 6, Selection::Drag, TEXT.into(), &mut out);
+        assert!(matches!(out[..], [Effect::Fetch { .. }]));
+        out.clear();
+        // A device starting to drive isn't offered it; ending answers the waiting read.
+        c.new_device(9, &mut out);
+        assert!(out.is_empty());
+        c.end_drag(&mut out);
+        assert_eq!(out, [Effect::Contents { to: Party::App(2), request: 6, data: None }]);
+        assert!(c.types(Selection::Drag).is_empty());
+        out.clear();
+        c.read(Party::App(2), 7, Selection::Drag, TEXT.into(), &mut out);
+        assert_eq!(out, [Effect::Contents { to: Party::App(2), request: 7, data: None }], "nothing after it ends");
     }
 
     #[test]

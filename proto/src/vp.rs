@@ -110,6 +110,28 @@ pub enum ViewerMessage {
         notification: u64,
         activated: bool,
     },
+    /// A drag on the device is over a session window (draft 33); a drag
+    /// from elsewhere on the device brings its types and actions.
+    DragOver {
+        window: WindowId,
+        x: f64,
+        y: f64,
+        types: Vec<String>,
+        actions: u32,
+    },
+    DragLeave {
+        window: WindowId,
+    },
+    Drop {
+        window: WindowId,
+        x: f64,
+        y: f64,
+        action: u32,
+    },
+    /// The session's drag ended outside its windows (0: cancelled).
+    DragDone {
+        action: u32,
+    },
     Control(ControlRequest),
     /// Per-character geometry wanted for these text runs (the geometry tier).
     A11yGeometry {
@@ -271,6 +293,22 @@ pub enum HostMessage {
         window: WindowId,
         slot: u32,
         size: u64,
+    },
+    /// A session app started a drag in this window: run it on the device
+    /// (draft 33).
+    DragStarted {
+        window: WindowId,
+        types: Vec<String>,
+        actions: u32,
+        icon: Option<common::CursorImage>,
+    },
+    /// What the app under the drag said; with `finished`, the outcome of
+    /// the device's drop into the session.
+    DragStatus {
+        window: WindowId,
+        accepted: bool,
+        action: u32,
+        finished: bool,
     },
 }
 
@@ -712,6 +750,18 @@ impl Message for ViewerMessage {
             Msg::DeviceAppearance(a) => ViewerMessage::DeviceAppearance { dark: a.dark },
             Msg::Microphone(m) => ViewerMessage::Microphone(MicrophonePacket { seq: m.seq, data: m.data }),
             Msg::NotificationAnswered(a) => ViewerMessage::NotificationAnswered { notification: a.notification, activated: a.activated },
+            Msg::DragOver(d) => ViewerMessage::DragOver {
+                window: d.window,
+                x: finite(d.x)?,
+                y: finite(d.y)?,
+                types: records::clipboard_types(d.types)?,
+                actions: records::drag_actions(d.actions)?,
+            },
+            Msg::DragLeave(d) => ViewerMessage::DragLeave { window: d.window },
+            Msg::Drop(d) => {
+                ViewerMessage::Drop { window: d.window, x: finite(d.x)?, y: finite(d.y)?, action: records::drag_action(d.action)? }
+            }
+            Msg::DragDone(d) => ViewerMessage::DragDone { action: records::drag_action(d.action)? },
             Msg::Control(c) => {
                 records::control(&c)?;
                 ViewerMessage::Control(c)
@@ -797,6 +847,12 @@ impl ViewerMessage {
             ViewerMessage::WindowShown { window, shown } => Msg::WindowShown(w::WindowShown { window: *window, shown: *shown }),
             ViewerMessage::DeviceAppearance { dark } => Msg::DeviceAppearance(w::DeviceAppearance { dark: *dark }),
             ViewerMessage::Microphone(m) => Msg::Microphone(w::MicrophonePacket { seq: m.seq, data: m.data.clone() }),
+            ViewerMessage::DragOver { window, x, y, types, actions } => {
+                Msg::DragOver(w::DragOver { window: *window, x: *x, y: *y, types: types.clone(), actions: *actions })
+            }
+            ViewerMessage::DragLeave { window } => Msg::DragLeave(w::DragLeave { window: *window }),
+            ViewerMessage::Drop { window, x, y, action } => Msg::Drop(w::Drop { window: *window, x: *x, y: *y, action: *action }),
+            ViewerMessage::DragDone { action } => Msg::DragDone(w::DragDone { action: *action }),
             ViewerMessage::NotificationAnswered { notification, activated } => {
                 Msg::NotificationAnswered(w::NotificationAnswered { notification: *notification, activated: *activated })
             }
@@ -961,6 +1017,18 @@ impl Message for HostMessage {
                 }
                 HostMessage::SharedSlot { window: s.window, slot: s.slot, size: s.size }
             }
+            Msg::DragStarted(d) => HostMessage::DragStarted {
+                window: d.window,
+                types: records::clipboard_types(d.types)?,
+                actions: records::drag_actions(d.actions)?,
+                icon: records::drag_icon(d.icon)?,
+            },
+            Msg::DragStatus(d) => HostMessage::DragStatus {
+                window: d.window,
+                accepted: d.accepted,
+                action: records::drag_action(d.action)?,
+                finished: d.finished,
+            },
         })
     }
 
@@ -1083,6 +1151,12 @@ impl HostMessage {
                 Msg::WindowStatus(w::WindowStatusChanged { window: *window, record: Some(record.clone()) })
             }
             HostMessage::SharedSlot { window, slot, size } => Msg::SharedSlot(w::SharedSlot { window: *window, slot: *slot, size: *size }),
+            HostMessage::DragStarted { window, types, actions, icon } => {
+                Msg::DragStarted(w::DragStarted { window: *window, types: types.clone(), actions: *actions, icon: icon.clone() })
+            }
+            HostMessage::DragStatus { window, accepted, action, finished } => {
+                Msg::DragStatus(w::DragStatus { window: *window, accepted: *accepted, action: *action, finished: *finished })
+            }
         };
         w::HostMessage { msg: Some(msg) }
     }

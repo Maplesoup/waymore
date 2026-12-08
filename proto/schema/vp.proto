@@ -51,6 +51,10 @@ message ViewerMessage {
     // Sent as a datagram (draft 17); on the stream it's accepted the same.
     MicrophonePacket microphone = 24;
     NotificationAnswered notification_answered = 25;
+    DragOver drag_over = 26;
+    DragLeave drag_leave = 27;
+    Drop drop = 28;
+    DragDone drag_done = 29;
   }
 }
 
@@ -495,7 +499,64 @@ message HostMessage {
     WindowStatusChanged window_status = 33;
     AppsInControl apps_in_control = 34;
     SharedSlot shared_slot = 35;
+    DragStarted drag_started = 36;
+    DragStatus drag_status = 37;
   }
+}
+
+// --- Drag and drop (draft 33; docs/design/drag-and-drop.md) ---
+// The driving viewer's device runs every drag: its own cursor, icon and
+// drop targets. Others' drag messages are ignored.
+
+// A session app started a drag in this window: run it on the device as the
+// window's own, offering these types (read with ClipboardRead, selection
+// drag) and actions, showing the icon if given. End it with DragDone if it's
+// dropped outside the session's windows or cancelled.
+message DragStarted {
+  uint64 window = 1;
+  repeated string types = 2;
+  uint32 actions = 3;
+  common.v0.CursorImage icon = 4;
+}
+
+// What the app under the drag said: whether it would take a drop and with
+// which action; with `finished`, the outcome of a drop the device's own drag
+// made into the session (the action taken, 0: none).
+message DragStatus {
+  uint64 window = 1;
+  bool accepted = 2;
+  uint32 action = 3;
+  bool finished = 4;
+}
+
+// A drag on the device is over this session window, at logical coordinates.
+// For a drag from elsewhere on the device, the first DragOver brings its
+// types and actions (the device then owns the drag selection); for the
+// session's own drag they're empty. Repeated as the pointer moves.
+message DragOver {
+  uint64 window = 1;
+  double x = 2;
+  double y = 3;
+  repeated string types = 4;
+  uint32 actions = 5;
+}
+
+message DragLeave {
+  uint64 window = 1;
+}
+
+// The drag was dropped on this window with this action.
+message Drop {
+  uint64 window = 1;
+  double x = 2;
+  double y = 3;
+  uint32 action = 4;
+}
+
+// The session's drag ended on the device outside the session's windows: a
+// program there took it with this action, or it was cancelled (0).
+message DragDone {
+  uint32 action = 1;
 }
 
 // Shared pictures (draft 32), for viewers on the host's machine whose Hello

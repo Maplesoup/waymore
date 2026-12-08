@@ -1552,8 +1552,21 @@ impl Bridge {
             | ApEvent::HostControlReply(_)
             | ApEvent::A11yTreeOf { .. }
             | ApEvent::A11yWatchEnded { .. }
+            // Drags aren't mapped to wl_data_device yet (draft 33): none start here.
+            | ApEvent::DragEntered { .. }
+            | ApEvent::DragMotion { .. }
+            | ApEvent::DragLeft { .. }
+            | ApEvent::DragEnded { .. }
             // The bridge's own connection hears of seats for all.
             | ApEvent::Seats(_) => {}
+            // A drop on a bridged window: not taken yet, said at once so the drag ends.
+            ApEvent::Dropped { window, .. } => {
+                if let Some(app) = self.apps.get_mut(&client)
+                    && let Err(e) = app.conn.finish_drop(window, 0)
+                {
+                    debug!(?client, error = %e, "declining a drop");
+                }
+            }
             ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
             // A window shared through the portal: its pictures feed its source.
             ApEvent::CaptureStarted { stream, title } => debug!(?client, stream, %title, "cast: the user picked a window to share"),
@@ -1601,6 +1614,8 @@ impl Bridge {
                     (pw_libap::Selection::Clipboard, true) => clear_data_device_selection(&self.display_handle, &seat),
                     (pw_libap::Selection::Primary, false) => set_primary_selection(&self.display_handle, &seat, types, ()),
                     (pw_libap::Selection::Primary, true) => clear_primary_selection(&self.display_handle, &seat),
+                    // The session never offers a drag as a selection.
+                    (pw_libap::Selection::Drag, _) => {}
                 }
             }
             ApEvent::ClipboardContents { request, data } => match self.pastes.remove(&request) {
@@ -2555,6 +2570,8 @@ impl Bridge {
             match selection {
                 pw_libap::Selection::Clipboard => request_data_device_client_selection(&self.seat, mime.clone(), fd).is_ok(),
                 pw_libap::Selection::Primary => request_primary_client_selection(&self.seat, mime.clone(), fd).is_ok(),
+                // No drag starts in the bridge yet.
+                pw_libap::Selection::Drag => false,
             }
         });
         let Ok((reader, writer)) = pipe else { return self.answer_clipboard(request, None) };

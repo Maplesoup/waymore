@@ -350,6 +350,22 @@ pub enum Effect {
         request: u32,
         data: Option<bytes::Bytes>,
     },
+    /// A session app started a drag in this window (draft 33): run it on
+    /// the device ([`Presenter::drag_started`]).
+    DragStarted {
+        window: WindowId,
+        types: Vec<String>,
+        actions: u32,
+        icon: Option<pw_proto::common::CursorImage>,
+    },
+    /// What the app under the drag said, or (`finished`) how the device's
+    /// drop into the session went.
+    DragStatus {
+        window: WindowId,
+        accepted: bool,
+        action: u32,
+        finished: bool,
+    },
     ControlReply(vp::ControlReply),
     /// Say this through the platform's screen reader (`system`: from a
     /// host-made window, so say so).
@@ -489,6 +505,50 @@ pub enum UiEvent {
         selection: Selection,
         mime: String,
     },
+    /// A drag on the device is over a session window (draft 33), at logical
+    /// coordinates; a drag from another program brings its types and
+    /// actions, the session's own none.
+    DragOver {
+        window: WindowId,
+        x: f64,
+        y: f64,
+        types: Vec<String>,
+        actions: u32,
+    },
+    DragLeave {
+        window: WindowId,
+    },
+    Drop {
+        window: WindowId,
+        x: f64,
+        y: f64,
+        action: u32,
+    },
+    /// The session's drag ended outside its windows (0: cancelled).
+    DragDone {
+        action: u32,
+    },
+}
+
+/// Types the protocol can carry, in the device's order: none empty or longer
+/// than 256 bytes, no repeats, at most 64 (programs list their best first).
+fn carried_types(types: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::with_capacity(types.len().min(pw_proto::records::MAX_CLIPBOARD_TYPES));
+    for t in types {
+        if kept.len() < pw_proto::records::MAX_CLIPBOARD_TYPES
+            && !t.is_empty()
+            && t.len() <= pw_proto::records::MAX_NAME
+            && !kept.contains(&t)
+        {
+            kept.push(t);
+        }
+    }
+    kept
+}
+
+/// One drag action, or none.
+fn one_action(action: u32) -> u32 {
+    if matches!(action, 1 | 2 | 4) { action } else { 0 }
 }
 
 /// The key that takes control back from apps in control (draft 25): its
@@ -578,6 +638,23 @@ pub trait Presenter {
     }
     /// The answer to the presenter's [`UiEvent::ClipboardRead`].
     fn clipboard_contents(&mut self, _request: u32, _data: Option<&[u8]>) {}
+    /// A session app started a drag in this window (draft 33): run it as
+    /// the window's own drag on the device, its types read through
+    /// [`UiEvent::ClipboardRead`] (selection drag), ending in
+    /// [`UiEvent::DragDone`] when dropped outside the session or cancelled.
+    /// False (no drag and drop here): the shell ends it at once.
+    fn drag_started(
+        &mut self,
+        _window: &RemoteWindow,
+        _types: &[String],
+        _actions: u32,
+        _icon: Option<&pw_proto::common::CursorImage>,
+    ) -> bool {
+        false
+    }
+    /// What the app under the drag said (show the right cursor), or with
+    /// `finished` the outcome of the device's drop into the session.
+    fn drag_status(&mut self, _window: WindowId, _accepted: bool, _action: u32, _finished: bool) {}
 }
 
 /// Plays audio (implemented by a platform adapter). Packets come only while
@@ -1169,6 +1246,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::ClipboardOffered { selection, types } => out.push(Effect::ClipboardOffered { selection, types }),
             HostMessage::ClipboardRequest { request, selection, mime } => out.push(Effect::ClipboardRequest { request, selection, mime }),
             HostMessage::ClipboardContents { request, data } => out.push(Effect::ClipboardContents { request, data }),
+            HostMessage::DragStarted { window, types, actions, icon } => {
+                if self.windows.contains_key(&window) {
+                    out.push(Effect::DragStarted { window, types, actions, icon });
+                } else {
+                    // Gone already: the drag can't start from it.
+                    out.push(Effect::Send(ViewerMessage::DragDone { action: 0 }));
+                }
+            }
+            HostMessage::DragStatus { window, accepted, action, finished } => {
+                out.push(Effect::DragStatus { window, accepted, action, finished })
+            }
             HostMessage::ControlReply(reply) => out.push(Effect::ControlReply(reply)),
             HostMessage::Frame(frame) => {
                 if self.windows.contains_key(&frame.window) {
@@ -1280,17 +1368,31 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// left out (empty or longer than 256 bytes, repeats, past the first 64:
     /// programs list their best first).
     pub fn clipboard_offer(&self, selection: Selection, types: Vec<String>) -> ViewerMessage {
-        let mut kept: Vec<String> = Vec::with_capacity(types.len().min(pw_proto::records::MAX_CLIPBOARD_TYPES));
-        for t in types {
-            if kept.len() < pw_proto::records::MAX_CLIPBOARD_TYPES
-                && !t.is_empty()
-                && t.len() <= pw_proto::records::MAX_NAME
-                && !kept.contains(&t)
-            {
-                kept.push(t);
-            }
-        }
-        ViewerMessage::ClipboardOffer { selection, types: kept }
+        ViewerMessage::ClipboardOffer { selection, types: carried_types(types) }
+    }
+
+    /// A drag on the device is over a session window (draft 33). Types as
+    /// for [`Self::clipboard_offer`]; actions beyond copy, move and ask
+    /// are left out.
+    pub fn drag_over(&self, window: WindowId, x: f64, y: f64, types: Vec<String>, actions: u32) -> ViewerMessage {
+        let (x, y) = if x.is_finite() && y.is_finite() { (x, y) } else { (0.0, 0.0) };
+        ViewerMessage::DragOver { window, x, y, types: carried_types(types), actions: actions & pw_proto::records::DRAG_ACTIONS }
+    }
+
+    pub fn drag_leave(&self, window: WindowId) -> ViewerMessage {
+        ViewerMessage::DragLeave { window }
+    }
+
+    /// Dropped on a session window with this action (one of copy, move or
+    /// ask; anything else is none).
+    pub fn drop(&self, window: WindowId, x: f64, y: f64, action: u32) -> ViewerMessage {
+        let (x, y) = if x.is_finite() && y.is_finite() { (x, y) } else { (0.0, 0.0) };
+        ViewerMessage::Drop { window, x, y, action: one_action(action) }
+    }
+
+    /// The session's drag ended outside the session's windows.
+    pub fn drag_done(&self, action: u32) -> ViewerMessage {
+        ViewerMessage::DragDone { action: one_action(action) }
     }
 
     /// Answers [`Effect::ClipboardRequest`].
@@ -1773,6 +1875,26 @@ mod tests {
         fn forget(&mut self, window: WindowId) {
             self.0.lock().unwrap().1.push(window);
         }
+    }
+
+    #[test]
+    fn drags_start_from_known_windows_and_what_the_device_says_is_kept_in_bounds() {
+        let mut v = welcomed();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
+        let types = vec!["text/plain".to_string()];
+        let out = v.handle(HostMessage::DragStarted { window: 7, types: types.clone(), actions: 3, icon: None }).unwrap();
+        assert_eq!(out, [Effect::DragStarted { window: 7, types: types.clone(), actions: 3, icon: None }]);
+        // From a window already gone: ended at once.
+        let out = v.handle(HostMessage::DragStarted { window: 8, types: types.clone(), actions: 3, icon: None }).unwrap();
+        assert_eq!(out, [Effect::Send(ViewerMessage::DragDone { action: 0 })]);
+        // What the device reports, made something the protocol carries.
+        let many = vec!["".to_string(), "text/plain".into(), "text/plain".into(), "x".repeat(300)];
+        assert_eq!(
+            v.drag_over(7, f64::NAN, 1.0, many, 0xff),
+            ViewerMessage::DragOver { window: 7, x: 0.0, y: 0.0, types: types.clone(), actions: 7 }
+        );
+        assert_eq!(v.drop(7, 1.0, 2.0, 3), ViewerMessage::Drop { window: 7, x: 1.0, y: 2.0, action: 0 }, "two actions at once is none");
+        assert_eq!(v.drag_done(2), ViewerMessage::DragDone { action: 2 });
     }
 
     #[test]

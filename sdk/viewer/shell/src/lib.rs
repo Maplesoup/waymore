@@ -167,6 +167,14 @@ where
                             }
                         }
                         Effect::ClipboardContents { request, data } => presenter.clipboard_contents(request, data.as_deref()),
+                        // A presenter without drag and drop ends the session's drag at once.
+                        Effect::DragStarted { window, types, actions, icon } => {
+                            let started = viewer.window(window).is_some_and(|w| presenter.drag_started(w, &types, actions, icon.as_ref()));
+                            if !started {
+                                send(viewer.drag_done(0))?
+                            }
+                        }
+                        Effect::DragStatus { window, accepted, action, finished } => presenter.drag_status(window, accepted, action, finished),
                         Effect::ControlReply(reply) => tracing::info!(?reply, "control reply"),
                         Effect::AppIdChanged(id) => if let Some(w) = viewer.window(id) { presenter.app_id_changed(w) },
                         Effect::Cursor { window, cursor } => if let Some(w) = viewer.window(window) { presenter.cursor(w, &cursor) },
@@ -227,6 +235,10 @@ where
                     UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
                     UiEvent::ClipboardData { request, data } => viewer.clipboard_data(request, data),
                     UiEvent::ClipboardRead { request, selection, mime } => viewer.clipboard_read(request, selection, mime),
+                    UiEvent::DragOver { window, x, y, types, actions } => viewer.drag_over(window, x, y, types, actions),
+                    UiEvent::DragLeave { window } => viewer.drag_leave(window),
+                    UiEvent::Drop { window, x, y, action } => viewer.drop(window, x, y, action),
+                    UiEvent::DragDone { action } => viewer.drag_done(action),
                 })?;
             }
         }

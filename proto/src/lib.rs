@@ -59,8 +59,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// told apart from the others'); draft 30 the layout's screen (mirrors scale
 /// the authority's) and a fullscreen window per workspace; draft 31
 /// activation tokens minted on the control channel (for launches); draft 32
-/// shared pictures for viewers on the host's machine (local VP).
-pub const VERSION: u32 = 32;
+/// shared pictures for viewers on the host's machine (local VP); draft 33
+/// drag and drop, run by the driving viewer's device.
+pub const VERSION: u32 = 33;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

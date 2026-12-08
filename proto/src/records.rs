@@ -47,6 +47,28 @@ pub fn cursor(c: &crate::common::Cursor) -> Result<(), DecodeError> {
     }
 }
 
+/// Drag actions' bits (draft 33): copy, move, ask.
+pub const DRAG_ACTIONS: u32 = 7;
+
+/// A set of drag actions (draft 33).
+pub fn drag_actions(a: u32) -> Result<u32, DecodeError> {
+    if a & !DRAG_ACTIONS != 0 { Err(DecodeError::Invalid("drag actions")) } else { Ok(a) }
+}
+
+/// One drag action, or none (draft 33).
+pub fn drag_action(a: u32) -> Result<u32, DecodeError> {
+    if matches!(a, 0 | 1 | 2 | 4) { Ok(a) } else { Err(DecodeError::Invalid("drag action")) }
+}
+
+/// A drag's icon: a picture as a cursor's (draft 33).
+pub fn drag_icon(icon: Option<crate::common::CursorImage>) -> Result<Option<crate::common::CursorImage>, DecodeError> {
+    let Some(icon) = icon else { return Ok(None) };
+    let c = crate::common::Cursor { cursor: Some(crate::common::CursorKind::Image(icon)) };
+    cursor(&c)?;
+    let Some(crate::common::CursorKind::Image(icon)) = c.cursor else { unreachable!("made above") };
+    Ok(Some(icon))
+}
+
 /// OSC 7501's limits on a status record (revision 0.4): an id's bytes,
 /// segments and depth, an app's bytes, a title's and a message's decoded
 /// bytes, and the records a window keeps.

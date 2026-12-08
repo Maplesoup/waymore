@@ -390,6 +390,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "scroll areas and pointer: areas, constraints, warps, shortcut inhibit", run: scroll_and_pointer },
         Case { name: "records: keyboard layout, theme, accessibility settings", run: records },
         Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
+        Case { name: "drag and drop: from a held button, run by the driving viewer, read from the source, both ways", run: drag_and_drop },
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
         Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
@@ -1034,6 +1035,51 @@ fn records(h: &mut Harness) -> Verdict {
     let out = h.viewer_msg(v, vp::ViewerMessage::SetAccessibilitySettings(settings));
     check!(to_app(&out, app).contains(&&ap::HostMessage::AccessibilitySettings(settings)), "settings to apps");
     check!(to_viewer(&out, v).contains(&&vp::HostMessage::AccessibilitySettings(settings)), "and viewers");
+    Ok(())
+}
+
+fn drag_and_drop(h: &mut Harness) -> Verdict {
+    let (a1, a2) = (h.app(1)?, h.app(2)?);
+    let v = h.viewer(1)?;
+    let (w1, w2) = (h.window(a1, 1, v)?, h.window(a2, 1, v)?);
+    let text = || vec!["text/plain".to_string()];
+    let start = ap::AppMessage::StartDrag { window: 1, types: text(), actions: 3, icon: None };
+    let out = h.app_msg(a1, start.clone());
+    check!(to_app(&out, a1) == [&ap::HostMessage::DragEnded { action: 0 }], "no drag without a held button: {out:?}");
+    h.viewer_msg(v, input(1, w1, InputEvent::PointerButton { button: 0, pressed: true }));
+    let out = h.app_msg(a1, start);
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::DragStarted { window, .. } if *window == w1)),
+        "the device runs it: {out:?}"
+    );
+    let over = |x| vp::ViewerMessage::DragOver { window: w2, x, y: 1.0, types: Vec::new(), actions: 0 };
+    let out = h.viewer_msg(v, over(1.0));
+    check!(
+        to_app(&out, a2).iter().any(|m| matches!(m, ap::HostMessage::DragEntered { types, .. } if *types == text())),
+        "entered: {out:?}"
+    );
+    let out = h.viewer_msg(v, over(2.0));
+    check!(to_app(&out, a2).iter().any(|m| matches!(m, ap::HostMessage::DragMotion { .. })), "moved: {out:?}");
+    let out = h.app_msg(a2, ap::AppMessage::DragFeedback { window: 1, accepted_type: "text/plain".into(), action: 1 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::DragStatus { accepted: true, .. })), "status: {out:?}");
+    let out = h.viewer_msg(v, vp::ViewerMessage::DragLeave { window: w2 });
+    check!(to_app(&out, a2).iter().any(|m| matches!(m, ap::HostMessage::DragLeft { .. })), "left: {out:?}");
+    h.viewer_msg(v, over(3.0));
+    let out = h.viewer_msg(v, vp::ViewerMessage::Drop { window: w2, x: 3.0, y: 1.0, action: 1 });
+    check!(to_app(&out, a2).iter().any(|m| matches!(m, ap::HostMessage::Dropped { action: 1, .. })), "dropped: {out:?}");
+    let out = h.app_msg(a2, ap::AppMessage::ClipboardRead { request: 9, selection: Selection::Drag, mime: "text/plain".into() });
+    let fetch =
+        to_app(&out, a1).iter().find_map(|m| if let ap::HostMessage::ClipboardRequest { request, .. } = m { Some(*request) } else { None });
+    let fetch = fetch.ok_or_else(|| format!("read from the source: {out:?}"))?;
+    let out = h.app_msg(a1, ap::AppMessage::ClipboardData { request: fetch, data: Some(Bytes::from_static(b"dragged")) });
+    check!(to_app(&out, a2) == [&ap::HostMessage::ClipboardContents { request: 9, data: Some(Bytes::from_static(b"dragged")) }], "{out:?}");
+    let out = h.app_msg(a2, ap::AppMessage::FinishDrop { window: 1, action: 1 });
+    check!(to_app(&out, a1).first() == Some(&&ap::HostMessage::DragEnded { action: 1 }), "the source hears: {out:?}");
+    // A drag leaving the session ends with what the device did.
+    h.viewer_msg(v, input(2, w1, InputEvent::PointerButton { button: 0, pressed: true }));
+    h.app_msg(a1, ap::AppMessage::StartDrag { window: 1, types: text(), actions: 1, icon: None });
+    let out = h.viewer_msg(v, vp::ViewerMessage::DragDone { action: 1 });
+    check!(to_app(&out, a1).first() == Some(&&ap::HostMessage::DragEnded { action: 1 }), "done outside: {out:?}");
     Ok(())
 }
 

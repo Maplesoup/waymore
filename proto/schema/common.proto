@@ -498,7 +498,14 @@ message GrantScope {
 enum Selection {
   SELECTION_CLIPBOARD = 0;
   SELECTION_PRIMARY = 1;
+  // What a drag carries (draft 33): owned by whoever started the drag, read
+  // by the drop's target with ClipboardRead, gone when the drag ends. Never
+  // offered with ClipboardOffer.
+  SELECTION_DRAG = 2;
 }
+
+// Drag actions (draft 33), as bits: copy 1, move 2, ask 4 (the target asks
+// the user). A drag offers some; the target picks one; 0 is none.
 
 // --- Window status (draft 24) ---
 

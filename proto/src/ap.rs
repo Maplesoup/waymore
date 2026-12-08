@@ -90,6 +90,24 @@ pub enum AppMessage {
     },
     /// Sets the session's theme, whole (draft 27; needs the theme capability).
     SetTheme(Box<Theme>),
+    /// Starts a drag from the window (draft 33): types, allowed actions, icon.
+    StartDrag {
+        window: LocalWindow,
+        types: Vec<String>,
+        actions: u32,
+        icon: Option<common::CursorImage>,
+    },
+    /// Would take a drop here as this type with this action (empty: no).
+    DragFeedback {
+        window: LocalWindow,
+        accepted_type: String,
+        action: u32,
+    },
+    /// The drop is handled: the action taken (0: nothing).
+    FinishDrop {
+        window: LocalWindow,
+        action: u32,
+    },
     /// A program status record for the window, or a clear (draft 24; OSC 7501's).
     SetWindowStatus {
         window: u32,
@@ -477,6 +495,33 @@ pub enum HostMessage {
     },
     /// The seats besides seat 0 (draft 29), at most [`MAX_SEATS`].
     SeatsChanged(Vec<Seat>),
+    /// A drag is over the window (draft 33): its types and allowed actions.
+    DragEntered {
+        window: LocalWindow,
+        x: f64,
+        y: f64,
+        types: Vec<String>,
+        actions: u32,
+    },
+    DragMotion {
+        window: LocalWindow,
+        x: f64,
+        y: f64,
+    },
+    DragLeft {
+        window: LocalWindow,
+    },
+    /// Dropped here: read the drag selection, then FinishDrop.
+    Dropped {
+        window: LocalWindow,
+        x: f64,
+        y: f64,
+        action: u32,
+    },
+    /// The app's drag ended with this action (0: cancelled or not taken).
+    DragEnded {
+        action: u32,
+    },
 }
 
 /// A seat of its own, for a viewer that's another person (draft 29).
@@ -651,6 +696,22 @@ impl Message for AppMessage {
             }
             Msg::CloseNotification(c) => AppMessage::CloseNotification { id: c.id },
             Msg::SetTheme(t) => AppMessage::SetTheme(Box::new(records::theme(t.theme.unwrap_or_default())?)),
+            Msg::StartDrag(d) => AppMessage::StartDrag {
+                window: d.window,
+                types: records::clipboard_types(d.types)?,
+                actions: records::drag_actions(d.actions)?,
+                icon: records::drag_icon(d.icon)?,
+            },
+            Msg::DragFeedback(f) => AppMessage::DragFeedback {
+                window: f.window,
+                accepted_type: if f.accepted_type.len() > records::MAX_NAME {
+                    return Err(DecodeError::Invalid("drag type"));
+                } else {
+                    f.accepted_type
+                },
+                action: records::drag_action(f.action)?,
+            },
+            Msg::FinishDrop(f) => AppMessage::FinishDrop { window: f.window, action: records::drag_action(f.action)? },
             Msg::SetWindowStatus(s) => {
                 let record = s.record.unwrap_or_default();
                 records::status_record(&record)?;
@@ -825,6 +886,13 @@ impl AppMessage {
             }
             AppMessage::CloseNotification { id } => Msg::CloseNotification(w::CloseNotification { id: *id }),
             AppMessage::SetTheme(t) => Msg::SetTheme(w::SetTheme { theme: Some((**t).clone()) }),
+            AppMessage::StartDrag { window, types, actions, icon } => {
+                Msg::StartDrag(w::StartDrag { window: *window, types: types.clone(), actions: *actions, icon: icon.clone() })
+            }
+            AppMessage::DragFeedback { window, accepted_type, action } => {
+                Msg::DragFeedback(w::DragFeedback { window: *window, accepted_type: accepted_type.clone(), action: *action })
+            }
+            AppMessage::FinishDrop { window, action } => Msg::FinishDrop(w::FinishDrop { window: *window, action: *action }),
             AppMessage::SetWindowStatus { window, record } => {
                 Msg::SetWindowStatus(w::SetWindowStatus { window: *window, record: Some(record.clone()) })
             }
@@ -928,6 +996,19 @@ impl Message for HostMessage {
                 }
                 HostMessage::SeatsChanged(seats)
             }
+            Msg::DragEntered(d) => HostMessage::DragEntered {
+                window: d.window,
+                x: finite(d.x)?,
+                y: finite(d.y)?,
+                types: records::clipboard_types(d.types)?,
+                actions: records::drag_actions(d.actions)?,
+            },
+            Msg::DragMotion(d) => HostMessage::DragMotion { window: d.window, x: finite(d.x)?, y: finite(d.y)? },
+            Msg::DragLeft(d) => HostMessage::DragLeft { window: d.window },
+            Msg::Dropped(d) => {
+                HostMessage::Dropped { window: d.window, x: finite(d.x)?, y: finite(d.y)?, action: records::drag_action(d.action)? }
+            }
+            Msg::DragEnded(d) => HostMessage::DragEnded { action: records::drag_action(d.action)? },
             Msg::CloseRequested(c) => HostMessage::CloseRequested { window: c.window },
             Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
             Msg::A11yAction(a) => HostMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
@@ -1063,6 +1144,13 @@ impl HostMessage {
             HostMessage::Input { window, serial, event, seat } => {
                 Msg::Input(w::Input { window: *window, serial: *serial, event: Some(event.to_wire()), seat: *seat })
             }
+            HostMessage::DragEntered { window, x, y, types, actions } => {
+                Msg::DragEntered(w::DragEntered { window: *window, x: *x, y: *y, types: types.clone(), actions: *actions })
+            }
+            HostMessage::DragMotion { window, x, y } => Msg::DragMotion(w::DragMotion { window: *window, x: *x, y: *y }),
+            HostMessage::DragLeft { window } => Msg::DragLeft(w::DragLeft { window: *window }),
+            HostMessage::Dropped { window, x, y, action } => Msg::Dropped(w::Dropped { window: *window, x: *x, y: *y, action: *action }),
+            HostMessage::DragEnded { action } => Msg::DragEnded(w::DragEnded { action: *action }),
             HostMessage::SeatsChanged(seats) => {
                 Msg::Seats(w::SeatsChanged { seats: seats.iter().map(|s| w::Seat { id: s.id, name: s.name.clone() }).collect() })
             }

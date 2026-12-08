@@ -19,6 +19,7 @@ fn to_clip(s: Selection) -> pw_clipboard::Selection {
     match s {
         Selection::Clipboard => pw_clipboard::Selection::Clipboard,
         Selection::Primary => pw_clipboard::Selection::Primary,
+        Selection::Drag => pw_clipboard::Selection::Drag,
     }
 }
 
@@ -26,6 +27,7 @@ fn from_clip(s: pw_clipboard::Selection) -> Selection {
     match s {
         pw_clipboard::Selection::Clipboard => Selection::Clipboard,
         pw_clipboard::Selection::Primary => Selection::Primary,
+        pw_clipboard::Selection::Drag => Selection::Drag,
     }
 }
 
@@ -455,6 +457,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = id_of(self, window)?;
                 self.set_status(id, record, out);
             }
+            // A drag's selection is offered by starting the drag.
+            ap::AppMessage::ClipboardOffer { selection: Selection::Drag, .. } => {}
             ap::AppMessage::ClipboardOffer { selection, types, sensitive } => {
                 let (apps, device, mut clip) = (self.greeted_apps(), self.driver(), Vec::new());
                 self.clipboard.offer(
@@ -520,6 +524,18 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = id_of(self, window)?;
                 self.set_cursor(id, cursor, out);
             }
+            ap::AppMessage::StartDrag { window, types, actions, icon } => {
+                let id = id_of(self, window)?;
+                self.start_drag(app, id, types, actions, icon, out);
+            }
+            ap::AppMessage::DragFeedback { window, accepted_type, action } => {
+                let id = id_of(self, window)?;
+                self.drag_feedback(app, id, &accepted_type, action, out);
+            }
+            ap::AppMessage::FinishDrop { window, action } => {
+                let id = id_of(self, window)?;
+                self.finish_drop(app, id, action, out);
+            }
             ap::AppMessage::SetPositioner { window, positioner } => {
                 let id = id_of(self, window)?;
                 if self.windows.get(id).is_some_and(|w| w.positioner.is_none()) {
@@ -568,6 +584,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     self.to_greeted_apps(out, ap::HostMessage::KeyboardLayout(layout));
                 }
             }
+            vp::ViewerMessage::ClipboardOffer { selection: Selection::Drag, .. } => {}
+            vp::ViewerMessage::DragOver { window, x, y, types, actions } => self.drag_over(viewer, window, (x, y), types, actions, out),
+            vp::ViewerMessage::DragLeave { window } => self.drag_leave(viewer, window, out),
+            vp::ViewerMessage::Drop { window, x, y, action } => self.drop_on(viewer, window, x, y, action, out),
+            vp::ViewerMessage::DragDone { action } => self.drag_done(viewer, action, out),
             vp::ViewerMessage::ClipboardOffer { selection, types } if driving => {
                 let (apps, mut clip) = (self.greeted_apps(), Vec::new());
                 self.clipboard.offer(

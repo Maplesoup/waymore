@@ -113,6 +113,11 @@ fn main() -> Result<(), pw_libap::Error> {
             | Event::CaptureStarted { .. }
             | Event::CaptureFrame { .. }
             | Event::CaptureEnded { .. }
+            | Event::DragEntered { .. }
+            | Event::DragMotion { .. }
+            | Event::DragLeft { .. }
+            | Event::Dropped { .. }
+            | Event::DragEnded { .. }
             | Event::HostControlReply(_)
             | Event::A11yTreeOf { .. }
             | Event::A11yWatchEnded { .. }

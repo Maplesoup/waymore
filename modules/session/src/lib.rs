@@ -21,6 +21,7 @@
 //! construction. The ports adapters implement are in [`ports`].
 
 mod capture;
+mod drag;
 mod in_control;
 mod microphone;
 mod notify;
@@ -510,6 +511,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     watchers: Vec<AppId>,
     /// Apps' notifications (draft 23).
     notices: notify::Notices,
+    /// The drag running, if any (draft 33): one at a time.
+    drag: Option<drag::Drag>,
 }
 
 impl<C: Compressor> Session<C> {
@@ -573,6 +576,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             captures: Default::default(),
             watchers: Vec::new(),
             notices: Default::default(),
+            drag: None,
         }
     }
 }
@@ -633,6 +637,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             captures: Default::default(),
             watchers: Vec::new(),
             notices: Default::default(),
+            drag: None,
         }
     }
 }
@@ -691,6 +696,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             captures: Default::default(),
             watchers: Vec::new(),
             notices: Default::default(),
+            drag: None,
         }
     }
 }
@@ -767,10 +773,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     pub fn handle_into(&mut self, event: Event, now: u64, out: &mut Vec<Effect>) {
         self.now = self.now.max(now);
         self.expire_grants(out);
+        self.drag_idle(out);
         self.on_event(event, out);
         let driver = self.driver();
         if driver != self.last_driver {
             self.last_driver = driver;
+            // A drag belongs to the device that was driving.
+            self.drag_party_changed(out);
             if let Some(v) = driver {
                 self.driver_changed(v, out);
             }
@@ -1715,6 +1724,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let mut clip = Vec::new();
         self.clipboard.gone(pw_clipboard::Party::App(app), &mut clip);
         self.deliver_clipboard(clip, out);
+        self.drag_party_changed(out);
     }
 
     fn close_app(&mut self, app: AppId, reason: String, out: &mut Vec<Effect>) {
@@ -1736,6 +1746,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             self.seats_changed(out);
         }
         self.viewer_left(viewer, out);
+        self.drag_party_changed(out);
         self.route_audio(out);
         if was_driving && let Some(next) = self.driver() {
             self.apply_sizes(next, out);
