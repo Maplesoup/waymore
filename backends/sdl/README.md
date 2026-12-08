@@ -31,6 +31,15 @@ Click to the viewer's picture showing it, median of 10, a 160×128 window:
 | Native (this driver) | 1.30–1.37 ms |
 | Through the Wayland bridge (system SDL) | 1.63–1.93 ms |
 
+What the same 50 clicks cost (the test prints these each run; one run on the developer machine, not a bare-metal runner):
+
+| Path | App side CPU | App side resident | Host and viewer CPU |
+| --- | --- | --- | --- |
+| Native | 4.8 ms (the app) | 7 MB | 106 ms |
+| Through the Wayland bridge | 38.9 ms (the bridge, its PipeWire and the app) | 136 MB | 108 ms |
+
+CPU is time on CPU for every thread of the process tree, read from `schedstat`. The host and viewer column is the test process, which holds both, so it's the same either way. The test fails if native costs more app-side CPU than bridged, with a quarter's margin for noise.
+
 The pictures are pixel-identical. Through the bridge, SDL ignores the first click, the one that focuses its window, unless `SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH` is set. That's SDL's desktop behaviour, not the bridge's. Natively the window has keyboard focus from the start.
 
 ## Not yet

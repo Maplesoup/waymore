@@ -331,12 +331,14 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
         expect_line(&rx, "wheel 1");
         let latency = click_latency(&mut rig, 6);
         println!("sdl: native: click to picture, median of 10: {latency:?}");
+        let costs = measured(&mut rig, child.id(), "sdl: native");
         // The viewer closes it.
         let close = rig.viewer.close(rig.window.unwrap());
         rig.host.outgoing.send(close).unwrap();
         expect_line(&rx, "quit");
-        first
+        (first, costs)
     };
+    let (native, native_costs) = native;
 
     // Through the bridge: the same app on the system's SDL, as a Wayland client.
     let system = sdl.join("checkers-system");
@@ -359,7 +361,7 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
         .env_remove("POST_WAYLAND_SOCKET")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _bridge = Running::spawn(cmd).unwrap();
+    let bridge_process = Running::spawn(cmd).unwrap();
     let bridged = rig.until(Some(Duration::from_millis(1000)), |_| false).expect("a bridged picture");
     assert_eq!((bridged.0, bridged.1), (native.0, native.1), "the same size");
     let differ = bridged.2.as_chunks::<4>().0.iter().zip(native.2.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
@@ -372,7 +374,83 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
     rig.until(Some(Duration::from_millis(300)), |_| false);
     let latency = click_latency(&mut rig, 6);
     println!("sdl: bridged: click to picture, median of 10: {latency:?}");
+    let bridged_costs = measured(&mut rig, bridge_process.id(), "sdl: bridged");
+    // Native must do no worse on the app side's CPU and bytes (Stage 3), with
+    // room for noise in CPU on a shared machine.
+    let (n, b) = (native_costs.1, bridged_costs.1);
+    assert!(n.cpu_ns <= b.cpu_ns + b.cpu_ns / 4, "native app side CPU {n:?} against bridged {b:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a process tree has used: CPU (ns on CPU, every thread, from
+/// schedstat), resident memory now (KiB) and bytes written by syscalls.
+#[derive(Clone, Copy, Debug, Default)]
+struct Usage {
+    cpu_ns: u64,
+    rss_kib: u64,
+    written: u64,
+}
+
+impl std::ops::Sub for Usage {
+    type Output = Usage;
+    fn sub(self, before: Usage) -> Usage {
+        Usage {
+            cpu_ns: self.cpu_ns.saturating_sub(before.cpu_ns),
+            rss_kib: self.rss_kib,
+            written: self.written.saturating_sub(before.written),
+        }
+    }
+}
+
+/// `pid` and its descendants' usage (`pid` "self": this process alone).
+fn usage(pid: &str) -> Usage {
+    let proc = Path::new("/proc").join(pid);
+    let mut u = Usage::default();
+    let tasks = std::fs::read_dir(proc.join("task")).into_iter().flatten().flatten();
+    let mut children = Vec::new();
+    for task in tasks {
+        let stat = std::fs::read_to_string(task.path().join("schedstat")).unwrap_or_default();
+        u.cpu_ns += stat.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let kids = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        children.extend(kids.split_whitespace().map(str::to_string));
+    }
+    let field = |file: &str, name: &str| {
+        std::fs::read_to_string(proc.join(file))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()))
+            .unwrap_or(0)
+    };
+    u.rss_kib = field("status", "VmRSS:");
+    u.written = field("io", "wchar:");
+    if pid != "self" {
+        for child in children {
+            let c = usage(&child);
+            (u.cpu_ns, u.rss_kib, u.written) = (u.cpu_ns + c.cpu_ns, u.rss_kib + c.rss_kib, u.written + c.written);
+        }
+    }
+    u
+}
+
+/// The click workload's cost: the app side (`pid`'s tree: the app, or the
+/// bridge and the app) and this process (the host and the viewer core).
+fn measured(rig: &mut Rig, pid: u32, label: &str) -> (Duration, Usage, Usage) {
+    let (app0, host0) = (usage(&pid.to_string()), usage("self"));
+    let mut times = Vec::new();
+    for row in 1..6 {
+        times.push(click_latency(rig, row));
+    }
+    let (app, host) = (usage(&pid.to_string()) - app0, usage("self") - host0);
+    times.sort();
+    let median = times[times.len() / 2];
+    println!(
+        "{label}: 50 clicks: median of medians {median:?}; app side {:.1} ms CPU, {} KiB resident, {} KiB written; host and viewer {:.1} ms CPU",
+        app.cpu_ns as f64 / 1e6,
+        app.rss_kib,
+        app.written / 1024,
+        host.cpu_ns as f64 / 1e6
+    );
+    (median, app, host)
 }
 
 trait TapMkdir {
