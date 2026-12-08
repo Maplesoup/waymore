@@ -25,6 +25,12 @@
    time, stamped on libap's clock a little ahead of now; the device thread
    paces itself to keep that lead.
 
+   The recording device is the session's microphone: what the driving
+   viewer's microphone hears, 10 ms of 48 kHz mono float at a time. Opening
+   it asks the host for the microphone capability (the user may be asked);
+   the stream opens once it's granted, and a refusal or revocation loses the
+   device.
+
    Chosen as the video driver is: SDL_AUDIO_DRIVER names "waymore", or
    POST_WAYLAND_SOCKET is set and the host answers. */
 
@@ -38,6 +44,10 @@
 // libap's rate and the 10 ms the host cuts streams into.
 #define WAYMORE_RATE   48000
 #define WAYMORE_FRAMES 480
+// The schema's Capability for the microphone.
+#define WAYMORE_MICROPHONE 8
+// How long a wait for the microphone sleeps before looking at shutdown.
+#define WAYMORE_POLL_MS 20
 
 struct SDL_PrivateAudioData
 {
@@ -46,6 +56,11 @@ struct SDL_PrivateAudioData
     float *mixbuf;
     // When the next samples are heard, on libap's clock (microseconds).
     Uint64 next_pts;
+    // Recording: the microphone stream (0 until granted), and the 10 ms
+    // that came, if not yet taken.
+    Uint32 mic;
+    bool have;
+    PwApEvent event;
 };
 
 static bool WAYMORE_WaitDevice(SDL_AudioDevice *device)
@@ -76,6 +91,70 @@ static bool WAYMORE_PlayDevice(SDL_AudioDevice *device, const Uint8 *buffer, int
     return true;
 }
 
+// Waits for the next 10 ms of the microphone (opening it once granted).
+// False when the device is lost: refused, revoked or the host gone.
+static bool WAYMORE_WaitRecordingDevice(SDL_AudioDevice *device)
+{
+    struct SDL_PrivateAudioData *h = device->hidden;
+    while (!h->have && !SDL_GetAtomicInt(&device->shutdown)) {
+        const int got = pw_ap_next_event(h->conn, &h->event, WAYMORE_POLL_MS);
+        if (got < 0) {
+            return SDL_SetError("waymore: the host went away");
+        }
+        if (got == 0) {
+            continue;
+        }
+        switch (h->event.kind) {
+        case PwApEventCapability:
+            if (h->event.capability != WAYMORE_MICROPHONE) {
+                break;
+            }
+            if (!h->event.granted) {
+                return SDL_SetError("waymore: the microphone wasn't granted");
+            }
+            if (h->mic == 0) {
+                h->mic = pw_ap_open_microphone(h->conn);
+                if (h->mic == 0) {
+                    return SDL_SetError("waymore: opening the microphone: %s", pw_ap_last_error());
+                }
+            }
+            break;
+        case PwApEventMicrophone:
+            if (h->event.stream == h->mic) {
+                h->have = true;
+            }
+            break;
+        case PwApEventMicrophoneEnded:
+            if (h->event.stream == h->mic) {
+                return SDL_SetError("waymore: the microphone ended: %s", h->event.text);
+            }
+            break;
+        case PwApEventDisconnected:
+            return SDL_SetError("waymore: the host went away");
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
+static int WAYMORE_RecordDevice(SDL_AudioDevice *device, void *buffer, int buflen)
+{
+    struct SDL_PrivateAudioData *h = device->hidden;
+    if (!h->have) {
+        return 0;
+    }
+    h->have = false;
+    const int bytes = SDL_min(buflen, (int)sizeof(h->event.samples));
+    SDL_memcpy(buffer, h->event.samples, (size_t)bytes);
+    return bytes;
+}
+
+static void WAYMORE_FlushRecording(SDL_AudioDevice *device)
+{
+    device->hidden->have = false;
+}
+
 static Uint8 *WAYMORE_GetDeviceBuf(SDL_AudioDevice *device, int *buffer_size)
 {
     return (Uint8 *)device->hidden->mixbuf;
@@ -88,6 +167,9 @@ static void WAYMORE_CloseDevice(SDL_AudioDevice *device)
         if (h->conn) {
             if (h->stream) {
                 pw_ap_close_audio(h->conn, h->stream);
+            }
+            if (h->mic) {
+                pw_ap_close_microphone(h->conn, h->mic);
             }
             pw_ap_disconnect(h->conn);
         }
@@ -109,9 +191,12 @@ static const char *WAYMORE_AppId(void)
 static bool WAYMORE_OpenDevice(SDL_AudioDevice *device)
 {
     // What libap takes: float, 48 kHz, mono or stereo; SDL converts to it.
+    // The microphone gives mono.
     device->spec.format = SDL_AUDIO_F32;
     device->spec.freq = WAYMORE_RATE;
-    if (device->spec.channels > 2) {
+    if (device->recording) {
+        device->spec.channels = 1;
+    } else if (device->spec.channels > 2) {
         device->spec.channels = 2;
     }
     device->sample_frames = WAYMORE_FRAMES;
@@ -130,6 +215,13 @@ static bool WAYMORE_OpenDevice(SDL_AudioDevice *device)
     if (!h->conn) {
         return SDL_SetError("waymore: no host: %s", pw_ap_last_error());
     }
+    if (device->recording) {
+        // Granted before: the answer comes at once; else when the user decides.
+        if (pw_ap_request_capability(h->conn, WAYMORE_MICROPHONE, "Records from the microphone") != 0) {
+            return SDL_SetError("waymore: asking for the microphone: %s", pw_ap_last_error());
+        }
+        return true;
+    }
     const char *name = SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING);
     h->stream = pw_ap_open_audio(h->conn, 0, WAYMORE_RATE, (Uint32)device->spec.channels, name ? name : "SDL");
     if (h->stream == 0) {
@@ -141,6 +233,7 @@ static bool WAYMORE_OpenDevice(SDL_AudioDevice *device)
 static void WAYMORE_DetectDevices(SDL_AudioDevice **default_playback, SDL_AudioDevice **default_recording)
 {
     *default_playback = SDL_AddAudioDevice(false, DEFAULT_PLAYBACK_DEVNAME, NULL, (void *)0x1);
+    *default_recording = SDL_AddAudioDevice(true, DEFAULT_RECORDING_DEVNAME, NULL, (void *)0x2);
 }
 
 static bool WAYMORE_Init(SDL_AudioDriverImpl *impl)
@@ -160,7 +253,12 @@ static bool WAYMORE_Init(SDL_AudioDriverImpl *impl)
     impl->GetDeviceBuf = WAYMORE_GetDeviceBuf;
     impl->CloseDevice = WAYMORE_CloseDevice;
     impl->DetectDevices = WAYMORE_DetectDevices;
+    impl->WaitRecordingDevice = WAYMORE_WaitRecordingDevice;
+    impl->RecordDevice = WAYMORE_RecordDevice;
+    impl->FlushRecording = WAYMORE_FlushRecording;
     impl->OnlyHasDefaultPlaybackDevice = true;
+    impl->OnlyHasDefaultRecordingDevice = true;
+    impl->HasRecordingSupport = true;
     return true;
 }
 

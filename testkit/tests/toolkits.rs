@@ -51,6 +51,12 @@ struct Rig {
 
 impl Rig {
     fn start(dir: &Path) -> Rig {
+        Rig::granted(dir, &[])
+    }
+
+    /// As [`Rig::start`], with these apps granted these capabilities.
+    fn granted(dir: &Path, grants: &[(&str, pw_proto::common::Capability)]) -> Rig {
+        let grants: Vec<_> = grants.iter().map(|(app, c)| (app.to_string(), *c)).collect();
         let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let (host, viewer) = runtime.block_on(async {
@@ -61,7 +67,8 @@ impl Rig {
             tokio::spawn(accept_apps);
             tokio::spawn(viewers.accept);
             let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
-                .with_audio(pw_codec_opus::Opus);
+                .with_audio(pw_codec_opus::Opus)
+                .with_permissions(pw_session::Permissions::new(grants));
             tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
             let host = pw_quic::client::connect(viewers.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)
                 .await
@@ -655,5 +662,78 @@ fn a_winit_apps_clipboard_and_drags_cross_the_session() {
     let close = rig.viewer.close(window);
     rig.send(close);
     expect_line(&rx, "quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SDL's recording device through the waymore audio driver
+/// (`backends/sdl/tests/record.c`): the app, granted the microphone, hears
+/// the driving viewer's 440 Hz.
+#[test]
+fn an_sdl_app_records_the_driving_viewers_microphone() {
+    use pw_audio::{AudioCodec, AudioEncoder};
+    let app = root().join("target/sdl/record");
+    if !app.exists() {
+        return println!("sdl recording: SDL with the waymore drivers isn't built (backends/sdl/build.sh): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwsdlr{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::granted(&dir, &[("org.waymore.SdlRecord", pw_proto::common::Capability::Microphone)]);
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_AUDIO_DRIVER", "waymore")
+        .env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "recording waymore");
+
+    // Once asked, the viewer sends 440 Hz, a packet each 10 ms, until the
+    // host stops asking or the app has said what it heard.
+    let mut encoder = pw_codec_opus::Opus.encoder(48_000, 1).unwrap();
+    let (mut asked, mut sent, mut said) = (None, 0u32, None);
+    let Rig { runtime, host, viewer, .. } = &mut rig;
+    runtime.block_on(async {
+        let started = tokio::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while said.is_none() && started.elapsed() < GIVE_UP {
+            tokio::select! {
+                msg = host.incoming.recv() => {
+                    for effect in viewer.handle(msg.expect("connected")).unwrap() {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                            Effect::Microphone { on, apps } => asked = on.then_some(apps),
+                            _ => {}
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if let Some(line) = rx.try_iter().find(|l| l.starts_with("heard ")) {
+                        said = Some(line);
+                    } else if asked.is_some() {
+                        let pcm: Vec<f32> =
+                            (0..480).map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (sent * 480 + i) as f32 / 48_000.0).sin()).collect();
+                        let mut packet = Vec::new();
+                        encoder.encode(&pcm, &mut packet).unwrap();
+                        if let Some(msg) = viewer.microphone(bytes::Bytes::from(packet)) {
+                            host.outgoing.send(msg).unwrap();
+                            sent += 1;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let said = said.expect("the app said what it heard");
+    let [samples, pitch, level] = said["heard ".len()..].split(' ').map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>()[..] else {
+        panic!("{said}")
+    };
+    println!("sdl recording: {samples} samples at {pitch} Hz, level {level} ({sent} packets sent)");
+    assert!(samples >= 28_800.0, "0.6 s heard: {said}");
+    assert!((pitch - 440.0).abs() < 15.0, "the viewer's pitch: {said}");
+    assert!((level - 0.354).abs() < 0.08, "the viewer's level (0.5 peak): {said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
