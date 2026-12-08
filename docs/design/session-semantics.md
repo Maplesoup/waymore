@@ -58,7 +58,7 @@ Checked:
 - **Session tests:** sizes follow the driver, are applied on handoff and on the driver leaving, and are ignored from a viewer that isn't driving. Held input is released on handoff and on leaving, in order, with serials. Two viewers typing in turns reach the app once each, in arrival order. The held-input limit holds.
 - **Simulation property** (200 seeds, `testkit/tests/sim.rs`): two viewers press and release keys and buttons in any interleaving, over links that reorder and duplicate input, one of them leaving midway. Nothing is left held at the app.
 
-Still to do: desktop mode's mirrored layout with scaling (the layout record and its single authority exist; the reference viewer's desktop mode doesn't).
+Desktop mode's mirrored layout with scaling is in (VP draft 30, under Desktop mode below).
 
 ## Seats: two people at once (AP/VP draft 29, 2026-12-08)
 
@@ -321,7 +321,12 @@ Window management (2026-12-04), while this viewer is the layout's authority. The
 - **Super+Shift+1 to 9** sends the focused window to that workspace's tiles.
 - **Super+drag** floats a toplevel and moves it.
 - **Super+right-drag** resizes it, to no less than 50 pixels.
-- **Each change** is laid out at once and sent to the host as the new layout record.
+- **Super+W** asks the focused window's app to close it (draft 30).
+- **Super+F** makes the focused toplevel its workspace's fullscreen window, sized to the screen and above the rest with its dialogs over it; again, back to its tile (draft 30: the workspace's `fullscreen`).
+- **Super+arrows** move the focus to the nearest toplevel that way, from centre to centre.
+- **Each change** is laid out at once and sent to the host as the new layout record, with the authority's screen size (draft 30).
+
+Mirroring (VP draft 30, 2026-12-08): a desktop-mode viewer that isn't the authority lays the layout out at the authority's screen, which the record carries, and scales the whole to fit its own canvas, letterboxed and centred. Tiles keep the sizes the authority gave their windows, so pictures are scaled uniformly rather than squeezed into tiles of another shape. The pointer is mapped back to the windows' own points. A mirror asks nothing of windows: it sends no sizes or popup places. Without a screen in the record (an older authority), it lays out at its own size as before. Checked by canvas tests: the authority's 1280×800 halved onto 1000×400, its tiles placed and letterboxed, a point mapped back; the authority writing its screen and again on a resize; and the keys (focus moved right and stopping at the edge, fullscreen on and off with the resize, close).
 
 Checked by a translator test covering each of these, and that without Super a click reaches the window.
 
@@ -330,7 +335,8 @@ Damage-limited composing (2026-12-04): a window's new picture recomposes only it
 The keyboard grab (2026-12-04): on a Wayland desktop, the full-screen canvas asks for keyboard-shortcuts-inhibit, so while it has the keyboard the desktop's own shortcuts (Super and the rest) go to the session. The desktop may keep a way out, and says when the grab is on. The bridge grants such requests from its own clients, since it has no shortcuts of its own. Checked in the desktop-mode test: the viewer asks the stand-in desktop and is granted.
 
 Not yet:
-- **More window management**: closing, fullscreen and focus moves by key, and tiles resized by dragging their edges. What there is is above.
+- **More window management**: tiles resized by dragging their edges. What there is is above.
+- **Two desktop viewers end to end:** mirroring is checked on the canvas, not yet with two real viewers.
 - **The keyboard grab under winit** (X11, other systems): winit has none, so there the desktop's shortcuts stay the desktop's.
 - **Accessibility, checked by a screen reader.** The canvas's tree is checked through AccessKit's own consumer, not yet with Orca over AT-SPI.
 - **Speed, the rest.** Composing and painting scale on the CPU (nearest neighbour). The winit backend (softbuffer) still paints whole pictures.

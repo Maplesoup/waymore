@@ -127,6 +127,12 @@ message LayoutRecord {
   repeated Workspace workspaces = 1;
   uint32 active_workspace = 2;
   uint64 focus = 3;
+  // The authority's screen in logical pixels (draft 30): a viewer mirroring
+  // the layout lays it out at this size and scales the whole to fit its own
+  // (letterboxed), so tiles keep the sizes the authority gave their windows.
+  // 0: not given (each viewer lays it out at its own size). At most 16384.
+  double screen_width = 4;
+  double screen_height = 5;
 }
 
 message Workspace {
@@ -134,6 +140,10 @@ message Workspace {
   string name = 2;
   LayoutNode tiles = 3;
   repeated FloatingWindow floating = 4;
+  // The window shown over the whole screen on this workspace (draft 30; 0:
+  // none), above its tiles and floating windows; its dialogs and popups
+  // are above it.
+  uint64 fullscreen = 5;
 }
 
 // A tile: a window, or a split of tiles.

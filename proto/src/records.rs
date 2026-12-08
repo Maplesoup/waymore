@@ -280,6 +280,11 @@ pub const MAX_LAYOUT_DEPTH: usize = 32;
 /// workspace ids unique, floating rectangles valid, the tree not too deep.
 pub fn layout(r: &crate::vp::LayoutRecord) -> Result<(), DecodeError> {
     use crate::vp::layout_node::Node;
+    for side in [r.screen_width, r.screen_height] {
+        if !(side.is_finite() && (0.0..=f64::from(crate::MAX_DIMENSION)).contains(&side)) {
+            return Err(DecodeError::Invalid("the layout's screen"));
+        }
+    }
     let mut ids = std::collections::BTreeSet::new();
     for ws in &r.workspaces {
         if !ids.insert(ws.id) {

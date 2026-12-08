@@ -56,8 +56,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// scheme by freedesktop's names, and the desktop's own settings carried in it;
 /// draft 28 the theme on the control channel (read, and set whole); draft 29
 /// seats (a viewer that's another person has a seat of its own, its input
-/// told apart from the others').
-pub const VERSION: u32 = 29;
+/// told apart from the others'); draft 30 the layout's screen (mirrors scale
+/// the authority's) and a fullscreen window per workspace.
+pub const VERSION: u32 = 30;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

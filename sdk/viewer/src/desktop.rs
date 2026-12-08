@@ -75,10 +75,19 @@ pub fn scene(record: &LayoutRecord, windows: &[Shown], screen: (f64, f64)) -> Ve
             let rect = f.rect.unwrap_or(Rect { x: 0.0, y: 0.0, width: size.0, height: size.1 });
             out.push(Placed { id: f.window, rect: keep_on(rect, screen), tiled: false });
         }
+        // The fullscreen window over the whole screen, above the rest (draft 30).
+        if ws.fullscreen != 0 && exists(ws.fullscreen) {
+            out.retain(|p| p.id != ws.fullscreen);
+            out.push(Placed { id: ws.fullscreen, rect: full, tiled: true });
+        }
     }
     // Toplevels the layout doesn't mention anywhere: cascading, at their size.
-    let in_layout =
-        |id: WindowId| record.workspaces.iter().any(|ws| ws.floating.iter().any(|f| f.window == id) || names(ws.tiles.as_ref(), id, 0));
+    let in_layout = |id: WindowId| {
+        record
+            .workspaces
+            .iter()
+            .any(|ws| ws.fullscreen == id || ws.floating.iter().any(|f| f.window == id) || names(ws.tiles.as_ref(), id, 0))
+    };
     let mut cascade = 0.0;
     for w in windows.iter().filter(|w| w.parent == 0 && !in_layout(w.id)) {
         let rect = Rect { x: cascade, y: cascade, width: f64::from(w.width), height: f64::from(w.height) };
@@ -199,9 +208,10 @@ mod tests {
 
     fn record(tiles: LayoutNode, floating: Vec<FloatingWindow>) -> LayoutRecord {
         LayoutRecord {
-            workspaces: vec![Workspace { id: 1, name: "one".into(), tiles: Some(tiles), floating }],
+            workspaces: vec![Workspace { id: 1, name: "one".into(), tiles: Some(tiles), floating, fullscreen: 0 }],
             active_workspace: 1,
             focus: 0,
+            ..Default::default()
         }
     }
 
@@ -259,7 +269,7 @@ mod tests {
     #[test]
     fn other_workspaces_arent_shown() {
         let mut r = record(leaf(1), vec![]);
-        r.workspaces.push(Workspace { id: 2, name: "two".into(), tiles: Some(leaf(2)), floating: vec![] });
+        r.workspaces.push(Workspace { id: 2, name: "two".into(), tiles: Some(leaf(2)), floating: vec![], fullscreen: 0 });
         let windows = [window(1, 10, 10), window(2, 10, 10)];
         assert_eq!(scene(&r, &windows, (100.0, 100.0)).iter().map(|p| p.id).collect::<Vec<_>>(), [1]);
         r.active_workspace = 2;
@@ -284,5 +294,22 @@ mod tests {
             let containing = s.iter().filter(|p| x >= p.rect.x && y >= p.rect.y && x < p.rect.x + p.rect.width && y < p.rect.y + p.rect.height).count();
             proptest::prop_assert_eq!(containing, 1);
         }
+    }
+
+    #[test]
+    fn a_fullscreen_window_covers_the_screen_above_the_rest_and_its_dialogs_above_it() {
+        let tiles =
+            LayoutNode { node: Some(Node::Split(Split { vertical: false, sizes: vec![1.0, 1.0], children: vec![leaf(1), leaf(2)] })) };
+        let mut r = record(tiles, vec![FloatingWindow { window: 3, rect: Some(Rect { x: 10.0, y: 10.0, width: 50.0, height: 50.0 }) }]);
+        r.workspaces[0].fullscreen = 1;
+        let dialog = Shown { parent: 1, ..window(4, 100, 100) };
+        let shown = [window(1, 400, 300), window(2, 400, 300), window(3, 50, 50), dialog];
+        let placed = scene(&r, &shown, (800.0, 600.0));
+        let order: Vec<WindowId> = placed.iter().map(|p| p.id).collect();
+        assert_eq!(order, [2, 3, 1, 4], "the fullscreen window above the tiles and floating ones, its dialog above it");
+        let full = placed.iter().find(|p| p.id == 1).unwrap();
+        assert_eq!((full.rect, full.tiled), (Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }, true), "sized to the screen");
+        r.workspaces[0].fullscreen = 9;
+        assert_eq!(scene(&r, &shown[..3], (800.0, 600.0)).len(), 3, "a fullscreen window that's gone changes nothing");
     }
 }

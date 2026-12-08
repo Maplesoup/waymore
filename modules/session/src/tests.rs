@@ -533,6 +533,7 @@ mod v0 {
             }],
             active_workspace: 1,
             focus: 1,
+            ..Default::default()
         };
         assert!(s.handle(Event::FromViewer(V2, ViewerMessage::SetLayout(record.clone()))).is_empty());
         let out = s.handle(Event::FromViewer(V1, ViewerMessage::SetLayout(record.clone())));

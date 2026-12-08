@@ -139,9 +139,12 @@ fn every_viewer_protocol_addition_round_trips() {
                 })),
             }),
             floating: vec![vp::FloatingWindow { window: 3, rect: Some(rect()) }],
+            fullscreen: 2,
         }],
         active_workspace: 1,
         focus: 2,
+        screen_width: 1920.0,
+        screen_height: 1080.0,
     };
     let control = vp::ControlRequest {
         id: 1,
@@ -230,6 +233,11 @@ fn malformed_records_are_refused() {
         ..Default::default()
     };
     assert!(crate::records::layout(&bad).is_err());
+    // A screen that isn't one (draft 30).
+    for (w, h) in [(f64::NAN, 1.0), (-1.0, 1.0), (1.0, 16385.0)] {
+        let bad = vp::LayoutRecord { screen_width: w, screen_height: h, ..Default::default() };
+        assert!(crate::records::layout(&bad).is_err(), "{w}x{h}");
+    }
     // A capability that isn't one.
     assert!(
         app(w::app_message::Msg::RequestCapability(w::RequestCapability { capability: 0, reason: String::new(), scope: None })).is_err()

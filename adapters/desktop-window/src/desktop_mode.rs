@@ -15,7 +15,14 @@
 //!   side (a first window manager policy); popups are placed by their rules
 //!   and told to the host. Super+1 to 9 switches workspace, Super+Shift+1 to
 //!   9 moves the focused window to one, Super+drag floats a window and moves
-//!   it, Super+right-drag resizes it; those keys and clicks go no further.
+//!   it, Super+right-drag resizes it, Super+W closes the focused window,
+//!   Super+F makes it fullscreen (or not), Super+arrows move the focus to
+//!   the nearest window that way; those keys and clicks go no further. The
+//!   record carries the canvas's size.
+//! - While another viewer is the authority, this one mirrors it: the layout
+//!   is laid out at the authority's screen and scaled to fit the canvas
+//!   (letterboxed), so tiles keep the sizes the authority gave windows, and
+//!   input is mapped back (draft 30).
 //!
 //! For screen readers, each placed window's tree is grafted under the
 //! canvas's window where the window is drawn (`a11y::Grafts`); actions
@@ -145,9 +152,38 @@ impl Canvas {
         self.shell.clone()
     }
 
+    /// Whether it mirrors another viewer's layout at that viewer's screen.
+    fn mirroring(&self) -> bool {
+        !self.authority && self.layout.screen_width > 0.0 && self.layout.screen_height > 0.0
+    }
+
+    /// The screen the layout is laid out at (logical pixels), and how that
+    /// maps onto the canvas: scale, then offset. The canvas's own when it
+    /// doesn't mirror; else the authority's, scaled to fit and centred.
+    fn view(&self) -> ((f64, f64), f64, (f64, f64)) {
+        let own = (f64::from(self.size.0), f64::from(self.size.1));
+        if !self.mirroring() {
+            return (own, 1.0, (0.0, 0.0));
+        }
+        let screen = (self.layout.screen_width, self.layout.screen_height);
+        let f = (own.0 / screen.0).min(own.1 / screen.1);
+        (screen, f, ((own.0 - screen.0 * f) / 2.0, (own.1 - screen.1 * f) / 2.0))
+    }
+
+    /// A point on the canvas as a point of the layout.
+    fn to_layout(&self, x: f64, y: f64) -> (f64, f64) {
+        let (_, f, (ox, oy)) = self.view();
+        ((x - ox) / f, (y - oy) / f)
+    }
+
     fn rescene(&mut self) {
         let shown: Vec<desktop::Shown> = self.windows.values().map(|k| k.info.clone()).collect();
-        self.scene = desktop::scene(&self.layout, &shown, (f64::from(self.size.0), f64::from(self.size.1)));
+        let (screen, _, _) = self.view();
+        self.scene = desktop::scene(&self.layout, &shown, screen);
+        // A mirror asks nothing of windows: the authority sizes and places them.
+        if self.mirroring() {
+            return;
+        }
         // Tiled windows take their tile's size; popups tell the host where they went.
         for p in &self.scene {
             let Some(k) = self.windows.get(&p.id) else { continue };
@@ -173,9 +209,16 @@ impl Canvas {
 
     /// Where a placed window lands, in buffer pixels: x, y, width, height.
     fn place(&self, p: &Placed) -> (i64, i64, i64, i64) {
+        let r = self.on_canvas(p.rect);
         let s = self.scale;
-        let (x, y) = ((p.rect.x * s).round() as i64, (p.rect.y * s).round() as i64);
-        (x, y, (p.rect.width * s).round().max(1.0) as i64, (p.rect.height * s).round().max(1.0) as i64)
+        let (x, y) = ((r.x * s).round() as i64, (r.y * s).round() as i64);
+        (x, y, (r.width * s).round().max(1.0) as i64, (r.height * s).round().max(1.0) as i64)
+    }
+
+    /// A rectangle of the layout on the canvas, in logical pixels.
+    fn on_canvas(&self, r: Rect) -> Rect {
+        let (_, f, (ox, oy)) = self.view();
+        Rect { x: ox + r.x * f, y: oy + r.y * f, width: r.width * f, height: r.height * f }
     }
 
     /// The whole canvas: every placed window's picture in its place, bottom
@@ -289,7 +332,7 @@ impl Canvas {
         }
         let mut record = self.layout.clone();
         if record.workspaces.is_empty() {
-            record.workspaces.push(vp::Workspace { id: 1, name: "1".into(), tiles: None, floating: Vec::new() });
+            record.workspaces.push(vp::Workspace { id: 1, name: "1".into(), tiles: None, floating: Vec::new(), fullscreen: 0 });
             record.active_workspace = 1;
         }
         let held = |r: &LayoutRecord, id: WindowId| {
@@ -302,14 +345,14 @@ impl Canvas {
             .map(|k| k.info.id)
             .filter(|&id| !held(&record, id))
             .collect();
-        if new.is_empty() && !self.layout.workspaces.is_empty() {
-            return;
-        }
         let active = record.active_workspace;
-        let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == active).or(None) else { return };
-        for id in new {
-            add_tile(ws, id);
+        if let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == active) {
+            for id in new {
+                add_tile(ws, id);
+            }
         }
+        // The layout says what screen it's laid out at, for mirrors.
+        (record.screen_width, record.screen_height) = (f64::from(self.size.0), f64::from(self.size.1));
         if record != self.layout {
             self.layout = record.clone();
             let _ = self.shell.send(UiEvent::SetLayout(record));
@@ -330,14 +373,30 @@ impl Canvas {
                     }
                     return false;
                 }
+                if !(self.super_held && self.authority) {
+                    return false;
+                }
                 let digit = k.code.strip_prefix("Digit").and_then(|d| d.parse::<u32>().ok()).filter(|d| (1..=9).contains(d));
-                let (Some(n), true, true) = (digit, self.super_held, self.authority) else { return false };
-                if k.modifiers.contains(Modifiers::SHIFT) {
-                    if let Some(w) = self.focus {
-                        self.send_to_workspace(w, n);
+                let focus = self.focus.filter(|f| self.windows.contains_key(f));
+                match (digit, k.code.as_str()) {
+                    (Some(n), _) if k.modifiers.contains(Modifiers::SHIFT) => {
+                        if let Some(w) = focus {
+                            self.send_to_workspace(w, n);
+                        }
                     }
-                } else {
-                    self.switch_workspace(n);
+                    (Some(n), _) => self.switch_workspace(n),
+                    (None, "KeyW") => {
+                        if let Some(window) = focus {
+                            let _ = self.shell.send(UiEvent::Close { window });
+                        }
+                    }
+                    (None, "KeyF") => {
+                        if let Some(window) = focus.filter(|w| self.windows.get(w).is_some_and(|k| k.info.parent == 0)) {
+                            self.toggle_fullscreen(window);
+                        }
+                    }
+                    (None, arrow @ ("ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown")) => self.move_focus(arrow),
+                    _ => return false,
                 }
                 if self.swallowed.len() == SWALLOWED {
                     self.swallowed.remove(0);
@@ -377,11 +436,57 @@ impl Canvas {
         }
     }
 
+    /// Makes `window` its workspace's fullscreen window, or no longer.
+    fn toggle_fullscreen(&mut self, window: WindowId) {
+        let mut record = self.layout.clone();
+        let active = record.active_workspace;
+        if let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == active) {
+            ws.fullscreen = if ws.fullscreen == window { 0 } else { window };
+        }
+        record.focus = window;
+        self.publish(record);
+    }
+
+    /// The focus to the nearest toplevel shown in the arrow's direction
+    /// (from the focused window's centre to theirs), if there's one.
+    fn move_focus(&mut self, arrow: &str) {
+        let centre = |r: &Rect| (r.x + r.width / 2.0, r.y + r.height / 2.0);
+        let toplevel = |id: &WindowId| self.windows.get(id).is_some_and(|k| k.info.parent == 0);
+        let Some(from) = self.focus.and_then(|f| self.scene.iter().find(|p| p.id == f)).map(|p| centre(&p.rect)) else {
+            if let Some(p) = self.scene.iter().rev().find(|p| toplevel(&p.id)) {
+                self.focus = Some(p.id);
+            }
+            return;
+        };
+        let best = self
+            .scene
+            .iter()
+            .filter(|p| Some(p.id) != self.focus && toplevel(&p.id))
+            .filter_map(|p| {
+                let (x, y) = centre(&p.rect);
+                let (dx, dy) = (x - from.0, y - from.1);
+                let (along, across) = match arrow {
+                    "ArrowLeft" => (-dx, dy),
+                    "ArrowRight" => (dx, dy),
+                    "ArrowUp" => (-dy, dx),
+                    _ => (dy, dx),
+                };
+                (along > 0.0).then_some((along + across.abs() * 2.0, p.id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, window)) = best {
+            self.focus = Some(window);
+            let mut record = self.layout.clone();
+            record.focus = window;
+            self.publish(record);
+        }
+    }
+
     /// Shows workspace `n` (made if it's new), and tells the host.
     fn switch_workspace(&mut self, n: u32) {
         let mut record = self.layout.clone();
         if !record.workspaces.iter().any(|w| w.id == n) {
-            record.workspaces.push(vp::Workspace { id: n, name: n.to_string(), tiles: None, floating: Vec::new() });
+            record.workspaces.push(vp::Workspace { id: n, name: n.to_string(), tiles: None, floating: Vec::new(), fullscreen: 0 });
         }
         record.active_workspace = n;
         self.publish(record);
@@ -392,7 +497,7 @@ impl Canvas {
         let mut record = self.layout.clone();
         unplace(&mut record, window);
         if !record.workspaces.iter().any(|w| w.id == n) {
-            record.workspaces.push(vp::Workspace { id: n, name: n.to_string(), tiles: None, floating: Vec::new() });
+            record.workspaces.push(vp::Workspace { id: n, name: n.to_string(), tiles: None, floating: Vec::new(), fullscreen: 0 });
         }
         if let Some(ws) = record.workspaces.iter_mut().find(|w| w.id == n) {
             add_tile(ws, window);
@@ -413,7 +518,8 @@ impl Canvas {
     }
 
     /// A new layout: laid out here at once, and sent to the host.
-    fn publish(&mut self, record: LayoutRecord) {
+    fn publish(&mut self, mut record: LayoutRecord) {
+        (record.screen_width, record.screen_height) = (f64::from(self.size.0), f64::from(self.size.1));
         if record != self.layout {
             self.layout = record.clone();
             self.rescene();
@@ -424,6 +530,14 @@ impl Canvas {
     /// The native window's events, as the session's windows' (see the module docs).
     pub fn translate(&mut self, event: UiEvent) -> Vec<UiEvent> {
         use pw_proto::common::InputEvent as E;
+        // The pointer on the canvas, as a point of the layout (a mirror's is scaled).
+        let event = match event {
+            UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y } } => {
+                let (x, y) = self.to_layout(x, y);
+                UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y } }
+            }
+            other => other,
+        };
         if let UiEvent::Input { window: CANVAS, event } = &event
             && self.manage_input(event)
         {
@@ -463,6 +577,8 @@ impl Canvas {
             },
             UiEvent::Resize { window: CANVAS, width, height } => {
                 self.size = (width.max(1), height.max(1));
+                // As the authority, the layout says its new screen.
+                self.manage();
                 self.rescene();
                 Vec::new()
             }
@@ -475,6 +591,11 @@ impl Canvas {
 
 /// `window` out of every workspace's tiles and floating windows.
 fn unplace(record: &mut LayoutRecord, window: WindowId) {
+    for ws in &mut record.workspaces {
+        if ws.fullscreen == window {
+            ws.fullscreen = 0;
+        }
+    }
     fn prune(node: Option<vp::LayoutNode>, window: WindowId) -> Option<vp::LayoutNode> {
         match node?.node? {
             Node::Window(w) if w == window => None,
@@ -579,9 +700,10 @@ impl DesktopMode {
                 .iter()
                 .filter_map(|p| {
                     let k = c.windows.get(&p.id)?;
+                    let r = c.on_canvas(p.rect);
                     Some(crate::a11y::Place {
                         window: p.id,
-                        rect: [p.rect.x, p.rect.y, p.rect.width, p.rect.height],
+                        rect: [r.x, r.y, r.width, r.height],
                         size: (f64::from(k.info.width), f64::from(k.info.height)),
                     })
                 })
@@ -881,5 +1003,95 @@ mod tests {
         );
         assert_eq!(c.translate(UiEvent::WindowShown { window: CANVAS, shown: false }), [UiEvent::WindowShown { window: 0, shown: false }]);
         assert_eq!(c.translate(UiEvent::ScreenReader { active: true }), [UiEvent::ScreenReader { active: true }], "the rest passes");
+    }
+
+    #[test]
+    fn a_mirror_lays_the_layout_out_at_the_authoritys_screen_scaled_to_fit() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        // The authority's 1280x800 halved onto 1000x400: 640x400, centred (180 to each side).
+        c.size = (1000, 400);
+        c.windows.insert(1, known(1, 640, 800));
+        c.windows.insert(2, known(2, 640, 800));
+        let tiles = vp::LayoutNode {
+            node: Some(Node::Split(vp::Split {
+                vertical: false,
+                sizes: vec![1.0, 1.0],
+                children: vec![vp::LayoutNode { node: Some(Node::Window(1)) }, vp::LayoutNode { node: Some(Node::Window(2)) }],
+            })),
+        };
+        c.layout = LayoutRecord {
+            workspaces: vec![vp::Workspace { id: 1, tiles: Some(tiles), ..Default::default() }],
+            active_workspace: 1,
+            screen_width: 1280.0,
+            screen_height: 800.0,
+            ..Default::default()
+        };
+        c.manage();
+        c.rescene();
+        assert!(rx.try_recv().is_err(), "a mirror sizes, places and writes nothing");
+        let places: Vec<_> = c.scene.iter().map(|p| (p.id, c.place(p))).collect();
+        assert_eq!(places, [(1, (180, 0, 320, 400)), (2, (500, 0, 320, 400))]);
+        let shown = c.compose();
+        let px = |x: usize, y: usize| shown.pixels[(y * 1000 + x) * 4];
+        assert_eq!((px(100, 10), px(200, 10), px(600, 10), px(900, 10)), (0x20, 1, 2, 0x20), "letterboxed");
+        // The pointer maps back to the window's own points (its size the authority's tile).
+        let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 600.0, y: 100.0 } });
+        assert_eq!(out, [UiEvent::Input { window: 2, event: E::PointerMotion { x: 200.0, y: 200.0 } }]);
+        assert!(c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 50.0, y: 100.0 } }).len() == 1, "left 2");
+        // Without the authority's screen, it lays out at its own (as before draft 30).
+        c.layout.screen_width = 0.0;
+        c.rescene();
+        assert_eq!(c.scene[0].rect.width, 500.0);
+    }
+
+    #[test]
+    fn the_authority_writes_its_screen_and_keys_close_fullscreen_and_move_the_focus() {
+        use pw_proto::common::{Key, Modifiers};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        c.size = (200, 100);
+        c.authority = true;
+        for id in 1..=3 {
+            c.windows.insert(id, known(id, 10, 10));
+        }
+        c.manage();
+        c.rescene();
+        let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let last_layout =
+            |events: &[UiEvent]| events.iter().rev().find_map(|e| if let UiEvent::SetLayout(r) = e { Some(r.clone()) } else { None });
+        let record = last_layout(&sent(&mut rx)).expect("written");
+        assert_eq!((record.screen_width, record.screen_height), (200.0, 100.0), "its screen, for mirrors");
+        c.translate(UiEvent::Resize { window: CANVAS, width: 300, height: 120 });
+        let record = last_layout(&sent(&mut rx)).expect("written again");
+        assert_eq!((record.screen_width, record.screen_height), (300.0, 120.0), "and when it changes");
+        let key = |code: &str| UiEvent::Input {
+            window: CANVAS,
+            event: E::Key(Key { code: code.into(), pressed: true, modifiers: Modifiers(Modifiers::META), ..Default::default() }),
+        };
+        // Three tiles side by side: 1, 2, 3. The focus on 1, then right twice.
+        c.focus = Some(1);
+        assert!(c.translate(key("ArrowRight")).is_empty(), "taken");
+        assert_eq!(c.focus, Some(2));
+        c.translate(key("ArrowRight"));
+        assert_eq!(c.focus, Some(3));
+        c.translate(key("ArrowRight"));
+        assert_eq!(c.focus, Some(3), "nothing further right");
+        assert_eq!(last_layout(&sent(&mut rx)).map(|r| r.focus), Some(3), "the focus is the layout's");
+        // Super+F: 3 covers the screen, sized to it; again, back to its tile.
+        c.translate(key("KeyF"));
+        assert_eq!(c.layout.workspaces[0].fullscreen, 3);
+        assert_eq!(c.scene.last().map(|p| (p.id, p.rect.width, p.rect.height)), Some((3, 300.0, 120.0)));
+        assert!(sent(&mut rx).contains(&UiEvent::Resize { window: 3, width: 300, height: 120 }));
+        c.translate(key("KeyF"));
+        assert_eq!(c.layout.workspaces[0].fullscreen, 0);
+        // Super+W asks the focused window's app to close it.
+        assert!(c.translate(key("KeyW")).is_empty());
+        assert!(sent(&mut rx).contains(&UiEvent::Close { window: 3 }));
+        // Not the authority: Super+W is the session's.
+        c.authority = false;
+        assert_eq!(c.translate(key("KeyW")).len(), 1);
     }
 }

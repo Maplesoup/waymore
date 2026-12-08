@@ -1094,6 +1094,8 @@ fn layout_and_control(h: &mut Harness) -> Verdict {
         }],
         active_workspace: 1,
         focus: w,
+        screen_width: 1280.0,
+        screen_height: 800.0,
     };
     check!(h.viewer_msg(v2, vp::ViewerMessage::SetLayout(record.clone())).is_empty(), "only the authority writes it");
     let out = h.viewer_msg(v1, vp::ViewerMessage::SetLayout(record.clone()));
