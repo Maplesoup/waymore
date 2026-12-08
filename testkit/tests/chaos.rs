@@ -1,5 +1,6 @@
 //! Chaos (Stage 2, "prove it works"): the network drops, the viewer's
-//! address changes, a viewer dies mid-frame. Through the real adapters: a
+//! address changes, a viewer dies mid-frame (or its process is killed:
+//! needs `cargo build -p pw-probe`, skipped otherwise). Through the real adapters: a
 //! libap app on the Unix socket, the session on its shell, and viewers over
 //! QUIC on localhost through a UDP proxy that can drop everything or move the
 //! viewer to a new address. The app must survive every case and the viewer
@@ -9,6 +10,9 @@
 //! ridden out on the same connection; a longer one ends it, and the viewer
 //! attaches again. `a_minute_long_outage` runs the 60 s case by hand
 //! (`--ignored`); in CI a 12 s outage stands in for it (the same path).
+//!
+//! With `volume`, the app also streams a second window of noise at about 60
+//! frames a second, so moves and deaths happen with frames in flight.
 
 use std::{
     net::SocketAddr,
@@ -27,6 +31,22 @@ use tokio::{net::UdpSocket, sync::watch};
 
 const W: u32 = 64;
 const H: u32 = 48;
+/// The volume window: noise, every frame new (nothing to compress or cache).
+const VW: u32 = 320;
+const VH: u32 = 240;
+
+fn noise(frame: u64) -> Vec<u8> {
+    let mut x = frame.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..VW * VH)
+        .flat_map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let b = x.to_le_bytes();
+            [b[0], b[1], b[2], 0]
+        })
+        .collect()
+}
 const WAIT: Duration = Duration::from_secs(30);
 
 fn picture(shade: u8) -> Vec<u8> {
@@ -91,17 +111,20 @@ impl Proxy {
     }
 }
 
-/// A host wired as in host/src/main.rs, its socket and certificate in `dir`.
+/// A host wired as in host/src/main.rs, its socket and certificate in
+/// `dir`, local viewers on `dir/viewer.sock`.
 fn host(runtime: &tokio::runtime::Runtime, dir: &Path) -> SocketAddr {
     runtime.block_on(async {
         let (sink, events) = pw_session_shell::channel();
         let (apps, accept_apps) = pw_ap_socket::bind(&dir.join("host.sock"), sink.clone()).unwrap();
         let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let (local, accept_local) = pw_vp_local::listen(&dir.join("viewer.sock"), sink.clone()).unwrap();
         let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &dir.join("cert.der"), sink, options).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
+        tokio::spawn(accept_local);
         let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
-        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        tokio::spawn(pw_session_shell::run(session, events, apps, pw_session::ports::Joined(viewers.server, local)));
         viewers.local_addr
     })
 }
@@ -122,6 +145,11 @@ struct App {
 
 impl App {
     fn start(socket: PathBuf) -> App {
+        Self::start_with(socket, false)
+    }
+
+    /// With `volume`, streaming the noise window too.
+    fn start_with(socket: PathBuf, volume: bool) -> App {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = thread::spawn(move || {
@@ -129,8 +157,18 @@ impl App {
             let window = conn.create_window("Chaos", W, H).map_err(|e| e.to_string())?;
             let mut shade = 1u8;
             conn.commit(window, W, H, 1.0, &picture(shade), &[], 0).map_err(|e| e.to_string())?;
+            let streaming = if volume { Some(conn.create_window("Volume", VW, VH).map_err(|e| e.to_string())?) } else { None };
+            let (mut frame, mut next) = (0u64, Instant::now());
             while !stopping.load(Ordering::Relaxed) {
-                match conn.wait_event(Duration::from_millis(50)) {
+                if let Some(v) = streaming
+                    && Instant::now() >= next
+                {
+                    frame += 1;
+                    next += Duration::from_millis(16);
+                    conn.commit(v, VW, VH, 1.0, &noise(frame), &[], 0).map_err(|e| e.to_string())?;
+                }
+                let wait = if streaming.is_some() { next.saturating_duration_since(Instant::now()) } else { Duration::from_millis(50) };
+                match conn.wait_event(wait) {
                     Some(AppEvent::Input { serial, event: InputEvent::PointerButton { pressed: true, .. }, .. }) => {
                         shade += 1;
                         conn.commit(window, W, H, 1.0, &picture(shade), &[], serial).map_err(|e| e.to_string())?;
@@ -156,6 +194,8 @@ struct Watcher {
     host: pw_quic::client::HostConnection,
     viewer: Viewer<pw_codec_zstd::Zstd>,
     window: Option<pw_proto::vp::WindowId>,
+    /// Pictures shown of the other windows (the volume window's).
+    others: usize,
 }
 
 impl Watcher {
@@ -163,7 +203,7 @@ impl Watcher {
         let host = pw_quic::client::connect(addr, &std::fs::read(cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.unwrap();
         let viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
         host.outgoing.send(viewer.hello("chaos")).unwrap();
-        Watcher { host, viewer, window: None }
+        Watcher { host, viewer, window: None, others: 0 }
     }
 
     /// Handles messages until the window shows a whole picture of the app's
@@ -181,7 +221,8 @@ impl Watcher {
                     Effect::Send(m) => {
                         let _ = self.host.outgoing.send(m);
                     }
-                    Effect::WindowAdded(id) => self.window = Some(id),
+                    Effect::WindowAdded(id) if self.viewer.window(id).is_some_and(|w| w.title == "Chaos") => self.window = Some(id),
+                    Effect::Present(id) if Some(id) != self.window => self.others += 1,
                     Effect::Present(id) => {
                         let p = self.viewer.window(id).and_then(|w| w.picture.as_ref()).ok_or("a picture")?;
                         let shade = p.pixels.get(2).copied().unwrap_or(0);
@@ -323,6 +364,111 @@ fn a_viewer_dying_mid_frame_leaves_the_app_and_the_next_viewer_its_window() {
         second.click();
         assert!(second.until_shade(shade + 1, Duration::from_secs(5)).await.unwrap(), "input from the new viewer, promptly");
     });
+    app.finish().expect("the app survived");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An IP change at volume: the viewer moves three times while the noise
+/// window streams at ~60 fps. Each time the same connection carries on:
+/// noise frames keep arriving and a click is answered.
+#[test]
+fn the_viewers_address_changing_while_frames_stream_keeps_them_coming() {
+    let dir = temp_dir("move-volume");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir);
+    let app = App::start_with(dir.join("host.sock"), true);
+    let cert = dir.join("cert.der");
+    runtime.block_on(async {
+        let proxy = Proxy::start(addr).await;
+        let mut watcher = Watcher::attach(proxy.addr, &cert).await;
+        assert!(watcher.until_shade(1, WAIT).await.unwrap(), "the first picture");
+        for shade in 2..=4 {
+            // Frames streaming before the move...
+            let before = watcher.others;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while watcher.others < before + 5 {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                    let _ = watcher.next_shade(deadline).await;
+                }
+            })
+            .await
+            .expect("noise frames streaming");
+            proxy.move_viewer();
+            watcher.click();
+            assert!(watcher.until_shade(shade, Duration::from_secs(5)).await.unwrap(), "shade {shade} on the same connection after moving");
+        }
+        // ...and after the last.
+        let before = watcher.others;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while watcher.others < before + 5 {
+                let _ = watcher.next_shade(tokio::time::Instant::now() + Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("noise frames streaming after the moves");
+        println!("chaos: {} noise frames shown across three moves", watcher.others);
+    });
+    app.finish().expect("the app survived");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn probe_binary() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.to_path_buf();
+    ["debug", "release"].iter().map(|p| root.join("target").join(p).join("pw-probe")).find(|p| p.exists())
+}
+
+/// The viewer's own process killed (SIGKILL) while it types and noise
+/// frames stream to it, over QUIC and over the local socket: nothing says
+/// goodbye. The app lives, and the next viewer gets the window and drives it.
+#[test]
+fn a_viewer_process_killed_mid_frame_leaves_the_app_and_the_next_viewer_its_window() {
+    let Some(probe) = probe_binary() else { return println!("chaos: pw-probe isn't built (cargo build -p pw-probe): skipped") };
+    let dir = temp_dir("kill");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir);
+    let app = App::start_with(dir.join("host.sock"), true);
+    let cert = dir.join("cert.der");
+    let mut shade = 1;
+    for (round, local) in [false, true].into_iter().enumerate() {
+        let home = dir.join(format!("home{round}"));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cmd = std::process::Command::new(&probe);
+        if local {
+            cmd.arg("--local").arg("--local-socket").arg(dir.join("viewer.sock"));
+        } else {
+            cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(&cert);
+        }
+        let log = dir.join(format!("probe{round}.log"));
+        let mut child = cmd
+            .args(["--count", "100000", "--interval-ms", "5", "--warmup-secs", "0"])
+            .envs([("HOME", &home), ("XDG_RUNTIME_DIR", &home), ("XDG_CONFIG_HOME", &home)])
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Typing, with frames streaming to it.
+        let started = Instant::now();
+        while !std::fs::read_to_string(&log).unwrap_or_default().contains("typing") {
+            assert!(child.try_wait().unwrap().is_none(), "the probe stopped: {}", std::fs::read_to_string(&log).unwrap_or_default());
+            assert!(started.elapsed() < WAIT, "the probe never saw the window: {}", std::fs::read_to_string(&log).unwrap_or_default());
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(500));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        runtime.block_on(async {
+            let mut next = Watcher::attach(addr, &cert).await;
+            let seen = next.next_shade(tokio::time::Instant::now() + WAIT).await.unwrap().expect("the window");
+            assert_eq!(seen, shade, "the latest picture (local: {local})");
+            next.click();
+            shade += 1;
+            assert!(
+                next.until_shade(shade, Duration::from_secs(5)).await.unwrap(),
+                "input from the next viewer, promptly (local: {local})"
+            );
+            next.host.close();
+        });
+    }
     app.finish().expect("the app survived");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.."
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # The binaries the end-to-end tests drive, first (golden images,
-# coexisting, hostctl, devices, remote) (a stale one speaks an older protocol draft).
-cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp
+# coexisting, hostctl, devices, remote, chaos) (a stale one speaks an older protocol draft).
+cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-probe
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs against the last released ones: additions pass, breaks only

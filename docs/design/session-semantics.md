@@ -43,9 +43,11 @@ Stage 2's chaos tests, through the real adapters: a libap app on the Unix socket
 | The network drops for 12 s (CI) or 60 s (by hand, `--ignored`) | The connection times out on both sides. The viewer attaches again, gets the window and its latest picture, and input works. The app never notices. | passes; 1 hour is the same path |
 | The viewer's address changes three times (a NAT rebinding, or Wi-Fi to mobile, as the host sees it) | QUIC migrates the connection. Input and pictures carry on with no reconnect. | passes |
 | A viewer dies mid-frame (it clicks, then the network to it goes silent; no close reaches the host) | Another viewer attaches straight away, while the host still holds the dead one's connection. It gets the latest picture, and its input is answered within 5 s. The dead viewer holds nothing up. | passes |
+| The viewer's address changes three times while a second window streams noise at ~60 fps (320×240, nothing to compress or cache) | Each time, noise frames keep arriving and a click is answered, on the same connection. | passes (2026-12-08) |
+| The viewer's own process is killed (SIGKILL) while it types and noise frames stream to it, once over QUIC and once over the local socket (`pw-probe` as the viewer process) | Nothing says goodbye. The next viewer attaches at once, gets the latest picture and drives the app within 5 s. The app never notices. | passes (2026-12-08) |
 | A bridge is killed (SIGKILL) beside a native app (`coexisting.rs`) | The host removes the bridge's windows, and the native app keeps its window and keeps committing. Wayland apps die with their compositor; a restarted bridge can't adopt them. | passes |
 
-Repeated three times in a row without a failure. Still to do from the chaos list: the viewer's own process killed mid-frame (the proxy stands in for it), an IP change while frames are in flight at volume, and a 72-hour soak.
+Repeated three times in a row without a failure. Still to do from the chaos list: a 72-hour soak.
 
 ## Several viewers: who sizes windows, and conflicting input (2026-12-03)
 
