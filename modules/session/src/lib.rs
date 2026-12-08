@@ -433,6 +433,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     settings: pw_proto::common::AccessibilitySettings,
     layout: vp::LayoutRecord,
     layout_authority: Option<ViewerId>,
+    /// Who sees system clients' windows (the permission prompt): see [`Session::answerer`].
+    answered_by: Option<ViewerId>,
     /// Bound: Limits::menus_per_window per window; another ShowMenu gets MenuClosed at once.
     /// Menus shown and not yet answered: (window, the app's menu number) -> the viewer showing it.
     menus: BTreeMap<(WindowId, u32), ViewerId>,
@@ -516,6 +518,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             settings: Default::default(),
             layout: Default::default(),
             layout_authority: None,
+            answered_by: None,
             menus: BTreeMap::new(),
             clipboard: Default::default(),
             token_seed: 0,
@@ -575,6 +578,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             settings: self.settings,
             layout: self.layout,
             layout_authority: None,
+            answered_by: None,
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
             token_seed: self.token_seed,
@@ -632,6 +636,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             settings: self.settings,
             layout: self.layout,
             layout_authority: None,
+            answered_by: None,
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
             token_seed: self.token_seed,
@@ -869,7 +874,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::SetTitle { window, title } => self
                 .windows
                 .set_title(app, window, title.clone())
-                .map(|id| self.to_greeted_viewers(out, |_| vp::HostMessage::WindowTitle { window: id, title: title.clone() }))
+                .map(|id| self.to_viewers_of(id, out, |_| vp::HostMessage::WindowTitle { window: id, title: title.clone() }))
                 .map_err(|e| e.to_string()),
             ap::AppMessage::Commit(commit) => match self.windows.commit(app, &mut self.shared, &commit) {
                 Ok(_) => {
@@ -1028,9 +1033,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         index
                     });
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
+                    // Every window, but system clients' only for whoever answers them.
                     for w in self.windows.iter() {
-                        state.windows.insert(w.id, ViewerWindow::default());
-                        out.push(Effect::ToViewer(viewer, window_added(w, self.apps.get(&w.app).is_some_and(|a| a.system))));
+                        let system = self.apps.get(&w.app).is_some_and(|a| a.system);
+                        if !system || self.answered_by == Some(viewer) {
+                            state.windows.insert(w.id, ViewerWindow::default());
+                            out.push(Effect::ToViewer(viewer, window_added(w, system)));
+                        }
                     }
                     for s in self.streams.values() {
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::AudioStart(s.start.clone())));
@@ -1065,6 +1074,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     // Answered with an error (control_request).
                     | vp::ViewerMessage::Control(_)
             )
+        {
+            return;
+        }
+        // Nothing acts on a window it wasn't shown (system clients' windows
+        // are shown only to whoever answers them).
+        if let Some(window) = names_window(&msg)
+            && self.windows.get(window).is_some()
+            && !state.windows.contains_key(&window)
         {
             return;
         }
@@ -1155,7 +1172,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             vp::ViewerMessage::ScreenReader { active } => {
                 // Trees flow only while the viewer's own screen reader runs; it starts from whole trees.
                 if active && !state.screen_reader {
-                    for (&id, tree) in self.trees.iter().filter(|(_, t)| !t.is_empty()) {
+                    for (&id, tree) in self.trees.iter().filter(|(id, t)| !t.is_empty() && state.windows.contains_key(id)) {
                         let seq = self.tree_seq.get(&id).copied().unwrap_or(0);
                         out.push(Effect::ToViewer(
                             viewer,
@@ -1171,6 +1188,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             vp::ViewerMessage::A11yAction { window, action } => {
                 // Only nodes the tree has: the app needn't trust viewers' ids.
+                // (A window it wasn't shown was dropped above.)
                 let known = self.trees.get(&window).is_some_and(|t| t.get(action.node()).is_some());
                 if let (true, Some(w)) = (known, self.windows.get(window)) {
                     out.push(Effect::ToApp(w.app, ap::HostMessage::A11yAction { window: w.local, action }));
@@ -1401,10 +1419,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     fn announce(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         let Some(window) = self.windows.get(id) else { return };
-        let added = window_added(window, self.apps.get(&window.app).is_some_and(|a| a.system));
+        let system = self.apps.get(&window.app).is_some_and(|a| a.system);
+        let added = window_added(window, system);
+        let answerer = self.answered_by;
         for (&viewer, state) in self.viewers.iter_mut().filter(|(_, v)| v.greeted) {
-            state.windows.insert(id, ViewerWindow::default());
-            out.push(Effect::ToViewer(viewer, added.clone()));
+            if !system || answerer == Some(viewer) {
+                state.windows.insert(id, ViewerWindow::default());
+                out.push(Effect::ToViewer(viewer, added.clone()));
+            }
         }
     }
 
@@ -1470,7 +1492,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         // Apps watching trees get it too.
         self.a11y_watched(id, &update, out);
         // Each reader gets a copy, the last the update itself.
-        let mut readers = self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader).peekable();
+        let mut readers = self.viewers.iter().filter(|(_, v)| v.greeted && v.screen_reader && v.windows.contains_key(&id)).peekable();
         let mut update = Some(update);
         while let Some((&viewer, state)) = readers.next() {
             let input_seq = state.log.seq_at(input_serial);
@@ -1500,13 +1522,79 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if v0::remove_from_layout(&mut self.layout, id) {
             self.broadcast_layout(out);
         }
+        self.to_viewers_of(id, out, |_| vp::HostMessage::WindowRemoved { window: id });
         for state in self.viewers.values_mut() {
             state.windows.remove(&id);
             state.sizes.remove(&id);
             state.hidden.remove(&id);
             state.held.retain(|(w, _)| *w != id);
         }
-        self.to_greeted_viewers(out, |_| vp::HostMessage::WindowRemoved { window: id });
+    }
+
+    /// Sends to the greeted viewers that have window `id`.
+    pub(crate) fn to_viewers_of(&self, id: WindowId, out: &mut Vec<Effect>, msg: impl Fn(ViewerId) -> vp::HostMessage) {
+        for (&viewer, _) in self.viewers.iter().filter(|(_, v)| v.greeted && v.windows.contains_key(&id)) {
+            out.push(Effect::ToViewer(viewer, msg(viewer)));
+        }
+    }
+
+    /// Who answers system clients' windows (the permission prompt), so the
+    /// only viewer shown them: the one the user drives among those that may
+    /// act. A view-only device never; a guest with a seat of its own only
+    /// while no viewer shares seat 0.
+    fn answerer(&self) -> Option<ViewerId> {
+        let able = || self.viewers.iter().filter(|(_, v)| v.greeted && !v.view_only);
+        able()
+            .filter(|(_, v)| v.seat == 0)
+            .max_by_key(|(_, v)| v.active)
+            .or_else(|| able().max_by_key(|(_, v)| v.active))
+            .map(|(&id, _)| id)
+    }
+
+    /// If the answerer changed, system clients' windows move to the new one.
+    fn answerer_changed(&mut self, out: &mut Vec<Effect>) {
+        let now = self.answerer();
+        if now == self.answered_by {
+            return;
+        }
+        let before = std::mem::replace(&mut self.answered_by, now);
+        let system: Vec<WindowId> = self.windows.iter().filter(|w| self.apps.get(&w.app).is_some_and(|a| a.system)).map(|w| w.id).collect();
+        for id in system {
+            if let Some(before) = before {
+                self.hide_window(before, id, out);
+            }
+            if let Some(now) = now {
+                self.show_window(now, id, out);
+            }
+        }
+    }
+
+    /// Shows window `id` to `viewer` after it attached: the window, all it
+    /// has (menus, cursor, statuses, its tree for a screen reader), and its
+    /// picture from the next pump.
+    fn show_window(&mut self, viewer: ViewerId, id: WindowId, out: &mut Vec<Effect>) {
+        let Some(w) = self.windows.get(id) else { return };
+        let added = window_added(w, self.apps.get(&w.app).is_some_and(|a| a.system));
+        let Some(state) = self.viewers.get_mut(&viewer).filter(|v| v.greeted && !v.windows.contains_key(&id)) else { return };
+        state.windows.insert(id, ViewerWindow::default());
+        out.push(Effect::ToViewer(viewer, added));
+        self.window_state_to(viewer, id, out);
+        if self.viewers.get(&viewer).is_some_and(|v| v.screen_reader)
+            && let Some(tree) = self.trees.get(&id).filter(|t| !t.is_empty())
+        {
+            let seq = self.tree_seq.get(&id).copied().unwrap_or(0);
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: tree.snapshot(), input_seq: 0, seq }));
+        }
+        self.pump(out);
+    }
+
+    /// Takes window `id` away from `viewer` (the window lives on).
+    fn hide_window(&mut self, viewer: ViewerId, id: WindowId, out: &mut Vec<Effect>) {
+        let Some(state) = self.viewers.get_mut(&viewer) else { return };
+        if state.windows.remove(&id).is_some() {
+            state.hidden.remove(&id);
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowRemoved { window: id }));
+        }
     }
 
     fn to_greeted_viewers(&self, out: &mut Vec<Effect>, msg: impl Fn(ViewerId) -> vp::HostMessage) {
@@ -1560,6 +1648,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if was_driving && let Some(next) = self.driver() {
             self.apply_sizes(next, out);
         }
+        self.answerer_changed(out);
     }
 
     /// `viewer` becomes the one the user drives (it attached or was used):
@@ -1572,6 +1661,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             state.active = self.activity;
         }
         self.route_audio(out);
+        self.answerer_changed(out);
         // One with a seat of its own drives only while no viewer shares seat 0.
         let Some(viewer) = self.driver() else { return };
         if before != Some(viewer) {
@@ -1664,6 +1754,22 @@ fn track_held(held: &mut Vec<(WindowId, Held)>, window: WindowId, event: &pw_pro
             held.remove(i);
         }
         _ => {}
+    }
+}
+
+/// The window a viewer's message acts on, if it names one.
+fn names_window(msg: &vp::ViewerMessage) -> Option<WindowId> {
+    use vp::ViewerMessage as M;
+    match msg {
+        M::Input(input) => Some(input.window),
+        M::ResizeWindow { window, .. }
+        | M::CloseWindow { window }
+        | M::A11yAction { window, .. }
+        | M::MenuChoice { window, .. }
+        | M::PopupPlaced { window, .. }
+        | M::ConstraintChanged { window, .. } => Some(*window),
+        M::WindowShown { window, .. } if *window != 0 => Some(*window),
+        _ => None,
     }
 }
 

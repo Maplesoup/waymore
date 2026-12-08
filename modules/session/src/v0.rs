@@ -187,33 +187,53 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         out.push(Effect::ToViewer(viewer, vp::HostMessage::AccessibilitySettings(self.settings)));
         let authority = self.layout_authority == Some(viewer);
         out.push(Effect::ToViewer(viewer, vp::HostMessage::Layout { record: self.layout.clone(), authority }));
-        for w in self.windows.iter() {
-            if !w.menu_bar.items.is_empty() {
-                out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowMenuBar { window: w.id, menu: w.menu_bar.clone() }));
-            }
-            if !w.scroll_areas.is_empty() {
-                out.push(Effect::ToViewer(viewer, vp::HostMessage::ScrollAreas { window: w.id, areas: w.scroll_areas.clone() }));
-            }
-            if w.constraint.0 != ConstraintKind::None {
-                out.push(Effect::ToViewer(
-                    viewer,
-                    vp::HostMessage::PointerConstraint { window: w.id, kind: w.constraint.0, region: w.constraint.1 },
-                ));
-            }
-            if w.inhibit_shortcuts {
-                out.push(Effect::ToViewer(viewer, vp::HostMessage::ShortcutsInhibited { window: w.id, inhibit: true }));
-            }
+        let Some(shown) = self.viewers.get(&viewer).map(|v| &v.windows) else { return };
+        for w in self.windows.iter().filter(|w| shown.contains_key(&w.id)) {
+            self.window_extras_to(viewer, w, out);
         }
-        for (&window, cursor) in &self.cursors {
+        for (&window, cursor) in self.cursors.iter().filter(|(w, _)| shown.contains_key(w)) {
             out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowCursor { window, cursor: cursor.clone() }));
         }
         if !self.in_control.is_empty() {
             self.tell_in_control(Some(viewer), out);
         }
-        for (&window, records) in &self.statuses {
+        for (&window, records) in self.statuses.iter().filter(|(w, _)| shown.contains_key(w)) {
             for record in records.iter() {
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window, record: record.clone() }));
             }
+        }
+    }
+
+    /// A window's menus, scroll areas, constraint and shortcut inhibition, to one viewer.
+    fn window_extras_to(&self, viewer: ViewerId, w: &crate::Window, out: &mut Vec<Effect>) {
+        if !w.menu_bar.items.is_empty() {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowMenuBar { window: w.id, menu: w.menu_bar.clone() }));
+        }
+        if !w.scroll_areas.is_empty() {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::ScrollAreas { window: w.id, areas: w.scroll_areas.clone() }));
+        }
+        if w.constraint.0 != ConstraintKind::None {
+            out.push(Effect::ToViewer(
+                viewer,
+                vp::HostMessage::PointerConstraint { window: w.id, kind: w.constraint.0, region: w.constraint.1 },
+            ));
+        }
+        if w.inhibit_shortcuts {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::ShortcutsInhibited { window: w.id, inhibit: true }));
+        }
+    }
+
+    /// Everything about window `id` beyond its being added, to one viewer
+    /// shown it after attaching.
+    pub(crate) fn window_state_to(&self, viewer: ViewerId, id: WindowId, out: &mut Vec<Effect>) {
+        if let Some(w) = self.windows.get(id) {
+            self.window_extras_to(viewer, w, out);
+        }
+        if let Some(cursor) = self.cursors.get(&id) {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowCursor { window: id, cursor: cursor.clone() }));
+        }
+        for record in self.statuses.get(&id).into_iter().flat_map(|r| r.iter()) {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window: id, record: record.clone() }));
         }
     }
 
@@ -236,9 +256,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         for gone in evicted {
             let clear = StatusRecord { id: gone, ..Default::default() };
-            self.to_greeted_viewers(out, |_| vp::HostMessage::WindowStatus { window: id, record: clear.clone() });
+            self.to_viewers_of(id, out, |_| vp::HostMessage::WindowStatus { window: id, record: clear.clone() });
         }
-        self.to_greeted_viewers(out, |_| vp::HostMessage::WindowStatus { window: id, record: record.clone() });
+        self.to_viewers_of(id, out, |_| vp::HostMessage::WindowStatus { window: id, record: record.clone() });
     }
 
     pub(crate) fn forget_statuses(&mut self, id: WindowId) {
@@ -264,7 +284,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             self.cursor_bytes += bytes;
             self.cursors.insert(id, cursor.clone());
         }
-        self.to_greeted_viewers(out, |_| vp::HostMessage::WindowCursor { window: id, cursor: cursor.clone() });
+        self.to_viewers_of(id, out, |_| vp::HostMessage::WindowCursor { window: id, cursor: cursor.clone() });
     }
 
     pub(crate) fn forget_cursor(&mut self, id: WindowId) {
@@ -380,7 +400,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         match msg {
             ap::AppMessage::SetMenuBar { window, menu } => {
                 let id = self.windows.update(app, window, |w| w.menu_bar = menu.clone()).map_err(|e| e.to_string())?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::WindowMenuBar { window: id, menu: menu.clone() });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::WindowMenuBar { window: id, menu: menu.clone() });
             }
             ap::AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => {
                 let id = id_of(self, window)?;
@@ -409,11 +429,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             ap::AppMessage::SetScrollAreas { window, areas } => {
                 let id = self.windows.update(app, window, |w| w.scroll_areas = areas.clone()).map_err(|e| e.to_string())?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::ScrollAreas { window: id, areas: areas.clone() });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::ScrollAreas { window: id, areas: areas.clone() });
             }
             ap::AppMessage::PointerConstraint { window, kind, region } => {
                 let id = self.windows.update(app, window, |w| w.constraint = (kind, region)).map_err(|e| e.to_string())?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::PointerConstraint { window: id, kind, region });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::PointerConstraint { window: id, kind, region });
             }
             ap::AppMessage::WarpPointer { window, x, y } => {
                 let id = id_of(self, window)?;
@@ -423,7 +443,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             ap::AppMessage::InhibitShortcuts { window, inhibit } => {
                 let id = self.windows.update(app, window, |w| w.inhibit_shortcuts = inhibit).map_err(|e| e.to_string())?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::ShortcutsInhibited { window: id, inhibit });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::ShortcutsInhibited { window: id, inhibit });
             }
             ap::AppMessage::SetWindowStatus { window, record } => {
                 let id = id_of(self, window)?;
@@ -458,12 +478,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = id_of(self, window)?;
                 match self.spend_token(&token) {
                     Some(viewer) => out.push(Effect::ToViewer(viewer, vp::HostMessage::FocusWindow { window: id })),
-                    None => self.to_greeted_viewers(out, |_| vp::HostMessage::DemandsAttention { window: id }),
+                    None => self.to_viewers_of(id, out, |_| vp::HostMessage::DemandsAttention { window: id }),
                 }
             }
             ap::AppMessage::RequestAttention { window } => {
                 let id = id_of(self, window)?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::DemandsAttention { window: id });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::DemandsAttention { window: id });
             }
             // The broker: a remembered grant is answered at once; anything
             // else waits for a controlling device to decide (SetPermission).
@@ -488,7 +508,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     false => app_id,
                 };
                 let id = self.windows.update(app, window, |w| w.app_id = app_id.clone()).map_err(|e| e.to_string())?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::WindowAppId { window: id, app_id: app_id.clone() });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::WindowAppId { window: id, app_id: app_id.clone() });
             }
             ap::AppMessage::SetCursor { window, cursor } => {
                 let id = id_of(self, window)?;
@@ -500,7 +520,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     return Err(format!("window {window} isn't a popup: it has no positioner to change"));
                 }
                 self.windows.update(app, window, |w| w.positioner = Some(positioner)).map_err(|e| e.to_string())?;
-                self.to_greeted_viewers(out, |_| vp::HostMessage::WindowPositioner { window: id, positioner });
+                self.to_viewers_of(id, out, |_| vp::HostMessage::WindowPositioner { window: id, positioner });
             }
             other => unreachable!("handled in on_app: {other:?}"),
         }

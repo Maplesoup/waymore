@@ -1593,6 +1593,87 @@ mod devices {
             Some(vp::control_reply::Result::Error(e)) if e.contains("doesn't pair")
         ));
     }
+
+    /// The permission prompt goes only to whoever answers it: the viewer
+    /// the user drives among those that may act. It moves when another
+    /// takes over or the answerer leaves; a view-only device and a guest
+    /// with its own seat never get it; nobody else acts on it.
+    #[test]
+    fn system_windows_go_only_to_the_viewer_that_answers_them() {
+        use pw_proto::common::{A11yNodeChange, A11yProperty, A11yUpdate};
+        const PROMPT: AppId = AppId(9);
+        let watcher = Device { key: [5; 32], name: "phone".into(), role: Role::View, paired_at: 0 };
+        let mut s = session().with_identity(Identity::new(vec![watcher], [1; 32], PROOF));
+        app_with_window(&mut s);
+        hello(&mut s, LAPTOP, Some([2; 32]), &PROOF, "", false);
+        // The prompt opens, with a tree; the laptop alone is shown it.
+        s.handle(Event::SystemAppConnected(PROMPT));
+        s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.permissions".into() }));
+        let new = ap::NewWindow { window: 1, title: "Allow?".into(), width: 4, height: 4, ..Default::default() };
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CreateWindow(new)));
+        let added = |out: &[Effect], viewer: ViewerId| {
+            out.iter().find_map(|e| match e {
+                Effect::ToViewer(v, V::WindowAdded(w)) if *v == viewer && w.system => Some(w.window),
+                _ => None,
+            })
+        };
+        let removed = |out: &[Effect], viewer: ViewerId, window: u64| {
+            out.iter().any(|e| matches!(e, Effect::ToViewer(v, V::WindowRemoved { window: w }) if *v == viewer && *w == window))
+        };
+        let prompt = added(&out, LAPTOP).expect("the laptop is shown the prompt");
+        let node = A11yNodeChange { id: 1, set: vec![A11yProperty::Role("AlertDialog".into())], cleared: vec![] };
+        let tree = A11yUpdate { nodes: vec![node], root: 1, focus: 1, reset: true, ..Default::default() };
+        s.handle(Event::FromApp(PROMPT, AppMessage::A11yUpdate { window: 1, update: tree, input_serial: 0 }));
+        // A view-only phone attaches: it sees the app's window, not the prompt.
+        let out = hello(&mut s, PHONE, Some([5; 32]), &[], "", false);
+        assert!(out.iter().any(|e| matches!(e, Effect::ToViewer(PHONE, V::Welcome { .. }))), "{out:?}");
+        assert_eq!(added(&out, PHONE), None, "a view-only device can't answer, so isn't shown it");
+        assert!(!removed(&out, LAPTOP, prompt), "the laptop keeps it: the phone can't act");
+        // Another controlling device attaches (it drives now): the prompt moves
+        // to it, and its tree reaches its screen reader.
+        const DESK: ViewerId = ViewerId(4);
+        s.handle(Event::ViewerConnected(DESK));
+        s.handle(Event::ViewerDevice { viewer: DESK, key: Some([3; 32]) });
+        let hello_msg = ViewerMessage::Hello {
+            version: VERSION,
+            name: "desk".into(),
+            tiles: None,
+            control: false,
+            proof: PROOF.to_vec(),
+            code: String::new(),
+            own_seat: false,
+        };
+        let out = s.handle(Event::FromViewer(DESK, hello_msg));
+        assert_eq!(added(&out, DESK), Some(prompt), "the new driver is shown it");
+        assert!(removed(&out, LAPTOP, prompt), "and the laptop's goes");
+        let out = s.handle(Event::FromViewer(DESK, ViewerMessage::ScreenReader { active: true }));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToViewer(DESK, V::A11yUpdate { window, .. }) if *window == prompt)), "its tree");
+        // The laptop can't act on it now; the desk can.
+        let click = |viewer| {
+            Event::FromViewer(
+                viewer,
+                ViewerMessage::Input(vp::Input { seq: 1, window: prompt, event: InputEvent::PointerButton { button: 0, pressed: true } }),
+            )
+        };
+        let out = s.handle(click(LAPTOP));
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(PROMPT, _))), "input from a viewer not shown it is dropped: {out:?}");
+        assert_eq!(added(&out, LAPTOP), None, "nor does it take the prompt over by clicking it");
+        let out = s.handle(click(DESK));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(PROMPT, ap::HostMessage::Input { .. }))), "{out:?}");
+        // The laptop is used again: the prompt comes back to it, whole.
+        let out = s.handle(Event::FromViewer(
+            LAPTOP,
+            ViewerMessage::Input(vp::Input { seq: 2, window: 1, event: InputEvent::PointerMotion { x: 1.0, y: 1.0 } }),
+        ));
+        assert_eq!(added(&out, LAPTOP), Some(prompt));
+        assert!(removed(&out, DESK, prompt));
+        // The laptop leaves: the desk answers again; the phone never.
+        let out = s.handle(Event::ViewerGone(LAPTOP));
+        assert_eq!(added(&out, DESK), Some(prompt));
+        assert_eq!(added(&out, PHONE), None);
+        // And the tree came with it, for the desk's screen reader.
+        assert!(out.iter().any(|e| matches!(e, Effect::ToViewer(DESK, V::A11yUpdate { window, .. }) if *window == prompt)), "{out:?}");
+    }
 }
 
 mod records {

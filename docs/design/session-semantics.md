@@ -216,8 +216,11 @@ Checked:
 - **Conformance case** (system clients), covering both new messages.
 - **End to end** (`testkit/tests/prompt.rs`, with the real `pw-prompt` as the host's system client): an app asks for the microphone. A viewer with a screen reader sees the prompt as a system window, its picture drawn, its dialog naming the app and capability. Pressing Allow through the tree grants it, and the app hears so. A second request, refused with Escape, reaches the app as refused, and with nothing waiting the window goes.
 
+**Only on the viewer that answers** (2026-12-08). System clients' windows, the prompt's, go only to the viewer the user drives among those that may act. That viewer is the one sharing seat 0 used last, or with none, the guest with a seat of its own used last; never a view-only device. When another viewer takes over, by attaching or by input, or the answerer leaves, the prompt moves: the old answerer is told it's removed, and the new one is shown it with everything it has (its picture from the next frame, cursor, statuses, menus, and its tree if a screen reader runs). Another person typing on a seat of their own doesn't see what the person driving is asked. A viewer acts only on windows it was shown, so input, clicks through the tree, sizes and closes for the prompt from anyone else are dropped, without taking the session over.
+
+The session tracks which windows each viewer has, and every per-window message (title, cursor, status, menus, scroll areas, constraints, app id, placement, trees) goes only to viewers that have the window. The prompt is the first window not every viewer has. Checked in the session's tests: the prompt moves from laptop to desk on attach and back on input, a view-only phone never gets it, the laptop's click on it is dropped, and the desk gets its tree after the laptop leaves. The prompt's end-to-end tests pass unchanged.
+
 Not yet:
-- **Only on the driving viewer.** The prompt is a window like any other, so every attached viewer shows it, and any device that controls the session may answer. View-only devices can't, since their input is dropped.
 - **From the login screen** (decision 19), as there is none yet. At setup it's in: `pw-host --grant APP_ID=CAPABILITY` (repeatable) grants and stores it before anything connects, so `--grant org.gnome.Orca=assistive-technology` needs no visual prompt. That's checked end to end: `hostctl permissions` lists the grant, and again after a restart without the flag.
 
 ## One-command remote: `hostrun --ssh` (2026-12-03)
