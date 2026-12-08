@@ -7,7 +7,10 @@
 //!   of the drag selection are written by the source into a pipe, as for
 //!   the clipboard; `DragEnded` becomes the source's `dnd_drop_performed`,
 //!   `action` and `dnd_finished` (or nothing: Smithay's own grab cancels
-//!   the source when the session lets go of the button).
+//!   the source when the session lets go of the button). Its icon surface's
+//!   picture goes with it: clients usually draw the icon just after
+//!   starting, so the start waits for the icon's first picture, up to
+//!   [`ICON_WAIT`], and goes without one past that.
 //! - **The session's drag over a bridged window** becomes a server-side
 //!   drag (Smithay's `start_dnd`) into the bridge's seat with the drag's
 //!   types. The client's `accept` and `set_actions` go back as
@@ -53,11 +56,23 @@ use super::{AppKey, Bridge, clipboard};
 const MAX_READS: usize = clipboard::MAX_PASTES;
 /// The button a server-side drag says it started from (BTN_LEFT).
 const BTN_LEFT: u32 = 0x110;
+/// How long a client's drag waits for its icon's first picture.
+pub(super) const ICON_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A client's drag, sent to the host as its app's.
 struct Outgoing {
     client: AppKey,
     source: WlDataSource,
+    /// Not yet sent: waiting for its icon's picture.
+    waiting: Option<Waiting>,
+}
+
+/// A drag's start, held for its icon.
+struct Waiting {
+    window: ApWindow,
+    types: Vec<String>,
+    actions: u32,
+    icon: Option<WlSurface>,
 }
 
 /// How a drag over one of the bridge's windows reaches its client.
@@ -93,6 +108,8 @@ pub(super) struct Drags {
     /// client's pipe.
     reads: BTreeMap<u32, OwnedFd>,
     last_read: u32,
+    /// The outgoing drag's icon surface's offset so far (surface-local).
+    pub(super) icon_offset: (i32, i32),
 }
 
 /// Wayland's actions are the protocol's bits (copy 1, move 2, ask 4).
@@ -254,6 +271,42 @@ impl Bridge {
     }
 
     /// A client went: drags it was part of end.
+    /// A surface's picture came: if it's the icon a drag waits for, it starts.
+    pub(super) fn drag_icon_pictured(&mut self, surface: &WlSurface) {
+        if self.drag.outgoing.as_ref().and_then(|o| o.waiting.as_ref()).is_some_and(|w| w.icon.as_ref() == Some(surface)) {
+            self.send_drag_start();
+        }
+    }
+
+    /// Sends the waiting drag's start, with its icon's picture if it has one.
+    fn send_drag_start(&mut self) {
+        let Some(o) = self.drag.outgoing.as_mut() else { return };
+        let Some(w) = o.waiting.take() else { return };
+        let client = o.client.clone();
+        let icon = w.icon.as_ref().and_then(|i| self.icon_image(i));
+        if let Some(app) = self.apps.get_mut(&client)
+            && let Err(e) = app.conn.start_drag(w.window, w.types, w.actions, icon)
+        {
+            debug!(?client, error = %e, "starting a drag");
+        }
+    }
+
+    /// A drag icon's picture, its hotspot where the pointer is: the
+    /// surface's offset (from `attach` or `offset`) the other way.
+    fn icon_image(&self, icon: &WlSurface) -> Option<pw_proto::common::CursorImage> {
+        let picture = self.cursor_pictures.iter().rev().find(|(id, _)| *id == icon.id()).map(|(_, p)| p)?;
+        let (dx, dy) = self.drag.icon_offset;
+        let to_buffer = |v: i32, side: u32| ((f64::from((-v).max(0)) * picture.scale).round() as u32).min(side - 1);
+        Some(pw_proto::common::CursorImage {
+            width: picture.width,
+            height: picture.height,
+            scale: picture.scale,
+            hotspot_x: to_buffer(dx, picture.width),
+            hotspot_y: to_buffer(dy, picture.height),
+            pixels: bytes::Bytes::from(picture.pixels.clone()),
+        })
+    }
+
     pub(super) fn drag_client_gone(&mut self, client: &smithay::reexports::wayland_server::backend::ClientId) {
         self.drag.outgoing.take_if(|o| o.client.0 == *client);
         if self.drag.incoming.as_ref().is_some_and(|i| i.client.0 == *client) {
@@ -289,7 +342,7 @@ impl DataDeviceHandler for Bridge {
 
 impl ClientDndGrabHandler for Bridge {
     /// A client's drag from its window: its app's, at the host.
-    fn started(&mut self, source: Option<WlDataSource>, _icon: Option<WlSurface>, seat: Seat<Self>) {
+    fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, seat: Seat<Self>) {
         // A drag with no source stays inside its client, which handles it.
         let Some(source) = source.filter(|_| seat == self.seat) else { return };
         let pointer = seat.get_pointer().expect("the seat has a pointer");
@@ -299,12 +352,21 @@ impl ClientDndGrabHandler for Bridge {
         if types.is_empty() {
             return;
         }
-        debug!(?client, ?types, actions, "a client started a drag");
-        self.drag.outgoing = Some(Outgoing { client: client.clone(), source });
-        if let Some(app) = self.apps.get_mut(&client)
-            && let Err(e) = app.conn.start_drag(window, types, actions, None)
-        {
-            debug!(?client, error = %e, "starting a drag");
+        debug!(?client, ?types, actions, icon = icon.is_some(), "a client started a drag");
+        let waiting = Waiting { window, types, actions, icon: icon.clone() };
+        self.drag.outgoing = Some(Outgoing { client, source, waiting: Some(waiting) });
+        self.drag.icon_offset = (0, 0);
+        let pictured = icon.as_ref().is_some_and(|i| self.cursor_pictures.iter().any(|(id, _)| *id == i.id()));
+        if icon.is_none() || pictured {
+            return self.send_drag_start();
+        }
+        let timer = self.handle.insert_source(smithay::reexports::calloop::timer::Timer::from_duration(ICON_WAIT), |_, _, bridge| {
+            bridge.send_drag_start();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        });
+        if let Err(e) = timer {
+            debug!(error = %e, "drag icon timer");
+            self.send_drag_start();
         }
     }
 

@@ -109,8 +109,8 @@ enum Command {
     ClipboardRequest(u32, Selection, String),
     /// The answer to the device's paste.
     ClipboardContents(u32, Option<Vec<u8>>),
-    /// A session app's drag from this window: run it (types, actions).
-    DragStarted(WindowId, Vec<String>, u32),
+    /// A session app's drag from this window: run it (types, actions, icon).
+    DragStarted(WindowId, Vec<String>, u32, Option<pw_proto::common::CursorImage>),
     /// The target app's answer, or (`finished`) its end of a desktop drag.
     DragStatus(WindowId, bool, u32, bool),
     Remove(WindowId),
@@ -351,10 +351,10 @@ impl Presenter for DesktopPresenter {
     }
 
     /// The Wayland backend runs drags on the desktop; winit has none.
-    fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, _icon: Option<&pw_proto::common::CursorImage>) -> bool {
+    fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, icon: Option<&pw_proto::common::CursorImage>) -> bool {
         let wayland = matches!(self.sink, Sink::Wayland(_));
         if wayland {
-            self.sink.send(Command::DragStarted(w.id, types.to_vec(), actions));
+            self.sink.send(Command::DragStarted(w.id, types.to_vec(), actions, icon.cloned()));
         }
         wayland
     }

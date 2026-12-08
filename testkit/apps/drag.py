@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Two GTK 4 windows for testkit/tests/coexisting.rs's drags: "Source"
-drags the text "dragged from the session" (copy or move), and prints
+drags the text "dragged from the session" (copy or move) with a 24x16
+red icon whose hotspot is (4, 6), and prints
 "drag-end delete=<bool>" (true when moved) or "drag-cancel <reason>";
 "Target" takes dropped text and prints "dropped: <text>"."""
 
@@ -28,6 +29,9 @@ def activate(app):
     source = Gtk.Label(label="Source")
     drag = Gtk.DragSource(actions=Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
     drag.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(TEXT))
+    # Premultiplied BGRA: opaque red.
+    red = Gdk.MemoryTexture.new(24, 16, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, GLib.Bytes.new(b"\x00\x00\xff\xff" * 24 * 16), 24 * 4)
+    drag.set_icon(red, 4, 6)
     drag.connect("drag-begin", lambda *_: print("drag-begin", flush=True))
     drag.connect("drag-end", lambda _s, _d, delete: print(f"drag-end delete={delete}", flush=True))
     drag.connect("drag-cancel", lambda _s, _d, reason: print(f"drag-cancel {reason.value_nick}", flush=True) or False)

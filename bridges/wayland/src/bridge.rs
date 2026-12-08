@@ -2226,25 +2226,34 @@ impl CompositorHandler for Bridge {
         }
 
         // The new buffer, the damage since the last one, and the window geometry.
-        let (buffer, geometry, damage, dst, buffer_scale) = with_states(surface, |states| {
+        let (buffer, geometry, damage, dst, buffer_scale, delta) = with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let attrs = attrs.current();
             let buffer = attrs.buffer.take();
+            let delta = attrs.buffer_delta.take();
             let damage =
                 if matches!(buffer, Some(BufferAssignment::NewBuffer(_))) { std::mem::take(&mut attrs.damage) } else { Vec::new() };
             let dst = states.cached_state.get::<ViewportCachedState>().current().dst;
             let geometry = states.cached_state.get::<SurfaceCachedState>().current().geometry;
-            (buffer, geometry, damage, dst, attrs.buffer_scale)
+            (buffer, geometry, damage, dst, attrs.buffer_scale, delta)
         });
+        let role = get_role(surface);
+        if role == Some(smithay::wayland::selection::data_device::DND_ICON_ROLE)
+            && let Some(d) = delta
+        {
+            self.drag.icon_offset.0 += d.x;
+            self.drag.icon_offset.1 += d.y;
+        }
         let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
             // Nothing to send; don't hold the app back for long.
             self.idle_frame(surface);
             return;
         };
         let Some(i) = self.window_index(surface) else {
-            // A cursor's picture (or a small surface's that may become one) is copied.
-            let role = get_role(surface);
-            if (role.is_none() || role == Some(smithay::wayland::seat::CURSOR_IMAGE_ROLE))
+            // A cursor's or drag icon's picture (or a small surface's that
+            // may become one) is copied.
+            let pictured = [smithay::wayland::seat::CURSOR_IMAGE_ROLE, smithay::wayland::selection::data_device::DND_ICON_ROLE];
+            if (role.is_none() || role.is_some_and(|r| pictured.contains(&r)))
                 && let Some(picture) = cursor::read(&buffer, f64::from(buffer_scale.max(1)))
             {
                 self.cursor_pictures.retain(|(id, _)| *id != surface.id());
@@ -2255,6 +2264,7 @@ impl CompositorHandler for Bridge {
                 if self.cursor_surface.as_ref() == Some(surface) {
                     self.send_cursor_picture(&surface.clone());
                 }
+                self.drag_icon_pictured(surface);
             }
             // Subsurfaces and the like aren't shown yet: hand the buffer straight back.
             buffer.release();

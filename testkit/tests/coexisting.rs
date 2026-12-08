@@ -186,6 +186,8 @@ struct Seen {
     /// Session drags the watcher was asked to run (their windows), and
     /// what drop targets said (window, accepted, action, finished).
     drags: Vec<WindowId>,
+    /// Each drag's icon, if it came with one.
+    drag_icons: Vec<Option<pw_proto::common::CursorImage>>,
     drag_status: Vec<(WindowId, bool, u32, bool)>,
 }
 
@@ -223,7 +225,10 @@ async fn watch(
                     Effect::WindowRemoved(id) if seen.popup.is_some_and(|p| p.0 == id) => seen.popup_closed = true,
                     Effect::ClipboardOffered { selection: Selection::Clipboard, types } => seen.offered = types,
                     Effect::DemandsAttention(id) => seen.attention.push(id),
-                    Effect::DragStarted { window, .. } => seen.drags.push(window),
+                    Effect::DragStarted { window, icon, .. } => {
+                        seen.drags.push(window);
+                        seen.drag_icons.push(icon);
+                    }
                     Effect::DragStatus { window, accepted, action, finished } => {
                         seen.drag_status.push((window, accepted, action, finished))
                     }
@@ -535,6 +540,18 @@ fn drag_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &P
     }
     if said.iter().any(|l| l.starts_with("drag-cancel")) {
         return Err(format!("Source heard a drag cancelled: {said:?}"));
+    }
+    // Source's icon: 24x16 opaque red (premultiplied BGRA), the hotspot at (4, 6).
+    let icon = seen.drag_icons.first().cloned().flatten().ok_or("Source's drag came without its icon")?;
+    let (w, h) = ((24.0 * icon.scale).round() as u32, (16.0 * icon.scale).round() as u32);
+    let hotspot = ((4.0 * icon.scale).round() as u32, (6.0 * icon.scale).round() as u32);
+    let (pixels, rest) = icon.pixels.as_chunks::<4>();
+    let red = rest.is_empty() && pixels.iter().all(|p| *p == [0, 0, 0xff, 0xff]);
+    if (icon.width, icon.height, (icon.hotspot_x, icon.hotspot_y), red) != (w, h, hotspot, true) {
+        return Err(format!(
+            "Source's icon: {}x{} at scale {}, hotspot ({}, {}), all red {red}",
+            icon.width, icon.height, icon.scale, icon.hotspot_x, icon.hotspot_y
+        ));
     }
     Ok(())
 }

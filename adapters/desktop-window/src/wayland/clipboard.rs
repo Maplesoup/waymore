@@ -47,12 +47,19 @@ use smithay_client_toolkit::{
         client::{
             Connection, QueueHandle,
             globals::GlobalList,
-            protocol::{wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_seat::WlSeat},
+            protocol::{
+                wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_seat::WlSeat, wl_shm,
+                wl_surface::WlSurface,
+            },
         },
-        protocols::wp::primary_selection::zv1::client::{
-            zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        protocols::wp::{
+            primary_selection::zv1::client::{
+                zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+            },
+            viewporter::client::wp_viewport::WpViewport,
         },
     },
+    shm::slot::Buffer,
 };
 
 /// Desktop pastes waiting on the host at once; more get nothing.
@@ -80,6 +87,8 @@ pub struct Clipboard {
     /// last chose for it.
     drag_source: Option<DragSource>,
     drag_action: u32,
+    /// The session drag's icon: its surface and picture, kept while it runs.
+    drag_icon: Option<(WlSurface, Option<WpViewport>, Buffer)>,
     /// A drag over one of the viewer's windows (the window, the offer), and
     /// one dropped into the session waiting for the app to finish with it.
     drag_target: Option<(pw_proto::vp::WindowId, DragOffer)>,
@@ -236,17 +245,64 @@ impl State {
 
 impl State {
     /// A session app started a drag in `window`: the viewer's own, from it.
-    pub(super) fn start_session_drag(&mut self, window: pw_proto::vp::WindowId, types: Vec<String>, actions: u32) {
+    pub(super) fn start_session_drag(
+        &mut self,
+        window: pw_proto::vp::WindowId,
+        types: Vec<String>,
+        actions: u32,
+        icon: Option<pw_proto::common::CursorImage>,
+    ) {
         let surface = self.natives.get(&window).map(|n| n.surface().clone());
+        let icon = icon.and_then(|i| self.drag_icon(&i));
         let c = &mut self.clipboard;
         let (Some(manager), Some(device), Some(surface)) = (c.manager.as_ref(), c.device.as_ref(), surface) else {
             let _ = self.ui.send(UiEvent::DragDone { action: 0 });
             return;
         };
         let source = manager.create_drag_and_drop_source(&self.qh, types, DndAction::from_bits_truncate(actions));
-        source.start_drag(device, &surface, None, self.input_serial);
+        source.start_drag(device, &surface, icon.as_ref().map(|(s, _, _)| s), self.input_serial);
+        // The icon's picture, committed now it has its role.
+        if let Some((s, _, _)) = &icon {
+            s.commit();
+        }
         c.drag_source = Some(source);
         c.drag_action = 0;
+        c.drag_icon = icon;
+    }
+
+    /// The session's drag ended on the desktop: its icon goes.
+    fn end_drag_icon(&mut self) {
+        if let Some((surface, viewport, _)) = self.clipboard.drag_icon.take() {
+            if let Some(v) = viewport {
+                v.destroy();
+            }
+            surface.destroy();
+        }
+    }
+
+    /// A surface showing a drag icon (premultiplied BGRA, wl_shm's ARGB8888
+    /// as is), placed so the pointer is at its hotspot; not yet committed.
+    fn drag_icon(&mut self, image: &pw_proto::common::CursorImage) -> Option<(WlSurface, Option<WpViewport>, Buffer)> {
+        let (w, h) = (i32::try_from(image.width).ok()?, i32::try_from(image.height).ok()?);
+        if image.pixels.len() != (image.width as usize) * (image.height as usize) * 4 {
+            return None;
+        }
+        let surface = self.compositor.create_surface(&self.qh);
+        let viewport = self.viewporter.as_ref().map(|(v, _)| v.get_viewport(&surface, &self.qh, ()));
+        let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).ok()?;
+        canvas.copy_from_slice(&image.pixels);
+        let logical = |v: u32| ((f64::from(v) / image.scale).round() as i32).max(1);
+        // Without a viewport the icon is shown a buffer pixel a pixel.
+        let at = |v: u32| if viewport.is_some() { (f64::from(v) / image.scale).round() as i32 } else { v as i32 };
+        if let Some(v) = &viewport {
+            v.set_destination(logical(image.width), logical(image.height));
+        }
+        if smithay_client_toolkit::reexports::client::Proxy::version(&surface) >= 5 {
+            surface.offset(-at(image.hotspot_x), -at(image.hotspot_y));
+        }
+        surface.damage_buffer(0, 0, w, h);
+        buffer.attach_to(&surface).ok()?;
+        Some((surface, viewport, buffer))
     }
 
     /// The app under a drag answered, or (`finished`) the app a desktop drag
@@ -347,6 +403,7 @@ impl DataSourceHandler for State {
         }
         if self.clipboard.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
             self.clipboard.drag_source = None;
+            self.end_drag_icon();
             let _ = self.ui.send(UiEvent::DragDone { action: 0 });
         }
     }
@@ -357,6 +414,7 @@ impl DataSourceHandler for State {
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
         if self.clipboard.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
             self.clipboard.drag_source = None;
+            self.end_drag_icon();
             let _ = self.ui.send(UiEvent::DragDone { action: self.clipboard.drag_action });
         }
     }
