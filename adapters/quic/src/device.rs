@@ -50,12 +50,18 @@ impl DeviceCert {
         if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
             return Ok(DeviceCert { cert: CertificateDer::from(cert), key: PrivatePkcs8KeyDer::from(key) });
         }
+        let made = Self::ephemeral()?;
+        private_dir(dir)?;
+        write_private(&key_path, made.key.secret_pkcs8_der())?;
+        write_private(&cert_path, &made.cert)?;
+        Ok(made)
+    }
+
+    /// A certificate for this run only (in-process tests and fuzzing).
+    pub fn ephemeral() -> Result<DeviceCert, QuicError> {
         let made = rcgen::generate_simple_self_signed(vec!["device.post-wayland.invalid".to_string()])
             .map_err(|e| QuicError::Certificate(e.to_string()))?;
         let (cert, key) = (made.cert.der().to_vec(), made.signing_key.serialize_der());
-        private_dir(dir)?;
-        write_private(&key_path, &key)?;
-        write_private(&cert_path, &cert)?;
         Ok(DeviceCert { cert: CertificateDer::from(cert), key: PrivatePkcs8KeyDer::from(key) })
     }
 }
@@ -167,7 +173,15 @@ impl ClientCertVerifier for AnyDevice {
 
 /// The key of the certificate a connection's client presented, if any.
 pub(crate) fn peer_key(conn: &quinn::Connection) -> Option<[u8; 32]> {
-    let identity = conn.peer_identity()?;
+    key_in(conn.peer_identity()?)
+}
+
+/// The same, from a handshake's TLS session (in-process handshakes).
+pub(crate) fn peer_key_of(session: &dyn quinn_proto::crypto::Session) -> Option<[u8; 32]> {
+    key_in(session.peer_identity()?)
+}
+
+fn key_in(identity: Box<dyn std::any::Any>) -> Option<[u8; 32]> {
     let chain = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     chain.first().map(|leaf| key_of(leaf))
 }

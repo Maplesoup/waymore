@@ -1,6 +1,7 @@
 # cargo-fuzz targets for every parser of what a peer sends (Stage 1 gate).
 # Needs nightly: cargo +nightly fuzz run messages. The bodies are in
-# pw_testkit::fuzz, which testkit/tests/fuzz_smoke.rs also runs on stable.
+# pw_testkit::fuzz, which testkit/tests/fuzz_smoke.rs also runs on stable, and
+# pw_quic::fuzz (the TLS handshake), which adapters/quic/tests/handshake_fuzz.rs runs.
 [package]
 name = "pw-fuzz"
 version = "0.0.0"
@@ -13,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 pw-testkit = { path = "../testkit" }
+pw-quic = { path = "../adapters/quic" }
 
 # Not part of the main workspace (cargo-fuzz builds it on its own).
 [workspace]
@@ -52,3 +54,16 @@ path = "fuzz_targets/handshake.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tls_handshake"
+path = "fuzz_targets/tls_handshake.rs"
+test = false
+doc = false
+bench = false
+
+# The main workspace's forks (see its Cargo.toml and docs/upstream.md), so
+# the fuzzed handshake is the one that ships.
+[patch.crates-io]
+quinn = { git = "https://github.com/Maplesoup/quinn", rev = "9902924b9b09018d3ef520605660d03787c8cac2" }
+quinn-proto = { git = "https://github.com/Maplesoup/quinn", rev = "9902924b9b09018d3ef520605660d03787c8cac2" }

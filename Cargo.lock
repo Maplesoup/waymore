@@ -3285,6 +3285,7 @@ dependencies = [
  "pw-session",
  "pw-transport",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustix 1.1.6",
  "sha2",

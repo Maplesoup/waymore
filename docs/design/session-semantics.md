@@ -148,6 +148,11 @@ Before this, anyone who could reach the host's port and had its certificate (whi
   - A view-only phone paired with a code sees the window, but its click never reaches the app.
   - Revoking the phone ends its connection, and the spent code can't bring it back.
 - **The auth handshake is a fuzz target** (`handshake`): a session with an identity, a device key or none, and any bytes as the first message. Nothing may panic or be admitted without the proof or the code. It runs in CI's smoke test and under cargo-fuzz.
+- **So is the TLS handshake under it** (`tls_handshake`, `pw_quic::fuzz`, 2026-12-08). A real device and the host run their handshake in process on quinn-proto's endpoints, built from the same configurations the binaries use (`client::config`, `server::config`). Every datagram between them is passed, dropped, corrupted, cut, repeated, forged from the fuzzer's bytes or sent the wrong way, as the bytes say. The device presents its certificate, none, or another device's.
+  - **What must hold:** nothing panics, and a host that ends up connected reads exactly the key the device presented, or none, since the session admits by that key.
+  - **On stable** (`adapters/quic/tests/handshake_fuzz.rs`): untampered handshakes connect with each choice of certificate, and 300 seeded scripts run in about a second. They tamper with about 1,700 datagrams; QUIC recovers from almost all of it, and one run fails to connect.
+  - **Under cargo-fuzz:** CI's fuzzing step now runs `handshake` and `tls_handshake` too; `handshake` hadn't been on its list. The fuzz crate carries the workspace's quinn fork, so the fuzzed handshake is the one that ships.
+  - **Not covered:** the external review of the crypto design, which needs a person.
 - **Device store:** a contract test for the fake and the file adapter.
 
 ### Connection attempts are limited per address (2026-12-04)

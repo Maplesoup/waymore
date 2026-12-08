@@ -13,6 +13,7 @@ pw-session.workspace = true
 bytes.workspace = true
 pw-transport.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 rustix.workspace = true
 rcgen.workspace = true
 sha2 = "0.10"

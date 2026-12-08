@@ -56,32 +56,7 @@ impl<E: ErasureCoder + Send + 'static> Client<E> {
     /// Trusts the host `trust` names (its certificate, or its fingerprint),
     /// presenting `device`'s certificate if given.
     pub fn trusting(trust: &Trust, device: Option<&crate::device::DeviceCert>, new_coder: fn() -> E) -> Result<Self, QuicError> {
-        let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
-        let versions = quinn::rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&quinn::rustls::version::TLS13])?;
-        let builder = match trust {
-            Trust::Cert(cert_der) => {
-                let mut roots = RootCertStore::empty();
-                roots.add(CertificateDer::from(cert_der.clone()))?;
-                versions.with_root_certificates(roots)
-            }
-            Trust::Fingerprint(fingerprint) => {
-                versions.dangerous().with_custom_certificate_verifier(crate::trust::Pinned::new(*fingerprint, &provider))
-            }
-        };
-        let mut tls = match device {
-            Some(device) => {
-                let (chain, key) = device.chain_and_key();
-                builder.with_client_auth_cert(chain, key)?
-            }
-            None => builder.with_no_client_auth(),
-        };
-        // 0-RTT reattach (quinn's default does the same).
-        tls.enable_early_data = true;
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
-        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-        config.transport_config(crate::transport());
-        Ok(Self { config, new_coder })
+        Ok(Self { config: config(trust, device)?, new_coder })
     }
 
     pub async fn connect(&self, addr: SocketAddr) -> Result<HostConnection, QuicError> {
@@ -94,6 +69,38 @@ impl<E: ErasureCoder + Send + 'static> Client<E> {
         };
         start(endpoint, conn, early, (self.new_coder)()).await
     }
+}
+
+/// The device's side of the handshake: trusting the host `trust` names,
+/// presenting `device`'s certificate if given. Public for in-process
+/// handshakes (the fuzzer's).
+pub fn config(trust: &Trust, device: Option<&crate::device::DeviceCert>) -> Result<quinn::ClientConfig, QuicError> {
+    let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
+    let versions =
+        quinn::rustls::ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(&[&quinn::rustls::version::TLS13])?;
+    let builder = match trust {
+        Trust::Cert(cert_der) => {
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(cert_der.clone()))?;
+            versions.with_root_certificates(roots)
+        }
+        Trust::Fingerprint(fingerprint) => {
+            versions.dangerous().with_custom_certificate_verifier(crate::trust::Pinned::new(*fingerprint, &provider))
+        }
+    };
+    let mut tls = match device {
+        Some(device) => {
+            let (chain, key) = device.chain_and_key();
+            builder.with_client_auth_cert(chain, key)?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    // 0-RTT reattach (quinn's default does the same).
+    tls.enable_early_data = true;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(crate::transport());
+    Ok(config)
 }
 
 /// Connects once (see [`Client`] to reconnect with 0-RTT).

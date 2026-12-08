@@ -138,6 +138,24 @@ where
     listen_with(addr, &crate::trust::HostKey::ephemeral()?, cert_path, sink, options)
 }
 
+/// The host's side of the handshake, as `host`: TLS 1.3 with early data (as
+/// quinn's own default), asking every client for its device certificate
+/// (optional: the session refuses the unknown). Public for in-process
+/// handshakes (the fuzzer's).
+pub fn config(host: &crate::trust::HostKey) -> Result<quinn::ServerConfig, QuicError> {
+    let (cert, key) = (host.cert.clone(), host.key.clone_key());
+    let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
+    let mut tls = quinn::rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
+        .with_client_cert_verifier(crate::device::AnyDevice::new(&provider))
+        .with_single_cert(vec![cert], key.into())?;
+    tls.max_early_data_size = u32::MAX;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(crate::transport());
+    Ok(config)
+}
+
 /// Listens on `addr` as `host` (its kept key), its certificate written
 /// (DER) to `cert_path` for this machine's viewers to pin.
 pub fn listen_with<S, E>(
@@ -151,22 +169,12 @@ where
     S: EventSink + Clone + 'static,
     E: ErasureCoder + Send + 'static,
 {
-    let (cert, key) = (host.cert.clone(), host.key.clone_key());
+    let cert = host.cert.clone();
     if let Some(dir) = cert_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(cert_path, &cert)?;
-    // TLS 1.3 with early data (as quinn's own default), asking every client
-    // for its device certificate (optional: the session refuses the unknown).
-    let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
-    let mut tls = quinn::rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
-        .with_client_cert_verifier(crate::device::AnyDevice::new(&provider))
-        .with_single_cert(vec![cert], key.into())?;
-    tls.max_early_data_size = u32::MAX;
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(crate::transport());
+    let config = config(host)?;
     let endpoint = crate::endpoint(addr, Some(config.clone()))?;
     let local_addr = endpoint.local_addr()?;
     let connections = Connections::default();

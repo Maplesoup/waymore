@@ -32,7 +32,7 @@ fi
 # Fuzzing (needs nightly and cargo-fuzz): each target for a while. The
 # same bodies run on stable in testkit/tests/fuzz_smoke.rs above.
 if cargo +nightly fuzz --version >/dev/null 2>&1; then
-    for target in messages deframer a11y frames; do
+    for target in messages deframer a11y frames handshake tls_handshake; do
         (cd fuzz && ../scripts/capped.sh "${PW_FUZZ_MEMORY:-4G}" \
             cargo +nightly fuzz run "$target" -- -max_total_time="${PW_FUZZ_SECONDS:-30}" -rss_limit_mb=2048)
     done
