@@ -334,6 +334,42 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
         }
     };
     let name = name.unwrap_or("c-viewer").to_string();
+    start(name, proof, code, Target::Quic { addr, cert, device })
+}
+
+/// Attaches to the host on this machine over its local socket, `socket_path`
+/// (NULL: `$XDG_RUNTIME_DIR/post-wayland/viewer.sock`), as `name`: no QUIC,
+/// TLS or erasure coding. Admitted by the host's local proof, which this
+/// user can read. Otherwise as `pw_viewer_connect`.
+///
+/// # Safety
+/// The strings are NUL-terminated (`socket_path` may be NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_connect_local(socket_path: *const c_char, name: *const c_char) -> *mut PwViewer {
+    // SAFETY: as documented.
+    let (path, name) = unsafe { (text(socket_path), text(name)) };
+    let Some(path) = path.map(std::path::PathBuf::from).or_else(pw_vp_local::default_path) else {
+        fail("no socket path, and no XDG_RUNTIME_DIR for the default");
+        return std::ptr::null_mut();
+    };
+    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
+    start(name.unwrap_or("c-viewer").to_string(), proof, String::new(), Target::Local(path))
+}
+
+/// Where a viewer attaches.
+enum Target {
+    Quic { addr: SocketAddr, cert: Vec<u8>, device: pw_quic::device::DeviceCert },
+    Local(std::path::PathBuf),
+}
+
+/// A connected route, made in the viewer's runtime.
+enum Route {
+    Quic(Arc<pw_quic::client::Client<pw_fec_rs::ReedSolomon>>, SocketAddr),
+    Local(std::path::PathBuf),
+}
+
+/// Starts the viewer's thread, attaching (and reattaching) to `target`.
+fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwViewer {
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("pw-viewer".into()).spawn(move || {
@@ -341,19 +377,37 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
         let result = (|| -> Result<(), String> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
             runtime.block_on(async {
-                let client = Arc::new(
-                    pw_quic::client::Client::with_device(&cert, Some(&device), pw_fec_rs::ReedSolomon::default)
-                        .map_err(|e| e.to_string())?,
-                );
+                let route = Arc::new(match target {
+                    Target::Quic { addr, cert, device } => Route::Quic(
+                        Arc::new(
+                            pw_quic::client::Client::with_device(&cert, Some(&device), pw_fec_rs::ReedSolomon::default)
+                                .map_err(|e| e.to_string())?,
+                        ),
+                        addr,
+                    ),
+                    Target::Local(path) => Route::Local(path),
+                });
                 let connect = move || {
-                    let client = client.clone();
+                    let route = route.clone();
                     async move {
-                        let host = client.connect(addr).await?;
-                        Ok::<_, pw_quic::QuicError>(pw_viewer_shell::HostChannels {
-                            incoming: host.incoming,
-                            datagrams: host.datagrams,
-                            outgoing: host.outgoing,
-                        })
+                        match &*route {
+                            Route::Quic(client, addr) => {
+                                let host = client.connect(*addr).await.map_err(|e| e.to_string())?;
+                                Ok::<_, String>(pw_viewer_shell::HostChannels {
+                                    incoming: host.incoming,
+                                    datagrams: host.datagrams,
+                                    outgoing: host.outgoing,
+                                })
+                            }
+                            Route::Local(path) => {
+                                let host = pw_vp_local::connect(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+                                Ok(pw_viewer_shell::HostChannels {
+                                    incoming: host.incoming,
+                                    datagrams: host.datagrams,
+                                    outgoing: host.outgoing,
+                                })
+                            }
+                        }
                     }
                 };
                 let zstd = pw_codec_zstd::Zstd::new(1).map_err(|e| e.to_string())?;

@@ -124,6 +124,15 @@ struct PwViewer *pw_viewer_connect_with_code(const char *address,
                                              const char *name,
                                              const char *code);
 
+// Attaches to the host on this machine over its local socket, `socket_path`
+// (NULL: `$XDG_RUNTIME_DIR/post-wayland/viewer.sock`), as `name`: no QUIC,
+// TLS or erasure coding. Admitted by the host's local proof, which this
+// user can read. Otherwise as `pw_viewer_connect`.
+//
+// # Safety
+// The strings are NUL-terminated (`socket_path` may be NULL).
+struct PwViewer *pw_viewer_connect_local(const char *socket_path, const char *name);
+
 // Detaches and frees the viewer (its pictures with it).
 //
 // # Safety

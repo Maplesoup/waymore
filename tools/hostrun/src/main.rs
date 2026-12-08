@@ -129,7 +129,10 @@ fn main() -> Result<()> {
         wait_for(&wayland, "the Wayland bridge")?;
     }
     if !args.no_viewer && !args.serve_ssh && !viewer_running(&state.join("viewer.lock")) {
-        start("pw-viewer", &[], &state)?;
+        // Over the host's local socket when it serves one (no QUIC, TLS or
+        // erasure coding on this machine); else over QUIC on loopback.
+        let local: Vec<OsString> = if answers(&state.join("viewer.sock")) { vec!["--local".into()] } else { Vec::new() };
+        start("pw-viewer", &local, &state)?;
     }
 
     let (program, rest) = args.command.split_first().context("no command")?;
@@ -345,7 +348,6 @@ fn start_with(name: &str, args: &[OsString], state: &Path, env: &[(&str, &str)])
     Ok(())
 }
 
-/// Beside this program (a build directory, an install prefix), else `PATH`.
 /// `hostctl token`'s token, if it gives one within two seconds.
 fn activation_token() -> Option<String> {
     let mut child =
@@ -368,6 +370,7 @@ fn activation_token() -> Option<String> {
     (!token.is_empty() && token.len() <= 256 && token.bytes().all(|b| b.is_ascii_graphic())).then(|| token.to_string())
 }
 
+/// Beside this program (a build directory, an install prefix), else `PATH`.
 fn find(name: &str) -> PathBuf {
     std::env::current_exe()
         .ok()
