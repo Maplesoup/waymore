@@ -176,6 +176,30 @@ impl Rig {
         })
     }
 
+    /// Runs the viewer until `done` says so of the first window's
+    /// accessibility tree, or time's up.
+    fn until_tree(&mut self, mut done: impl FnMut(&pw_viewer_sdk::A11yTree) -> bool) -> bool {
+        let Rig { runtime, host, viewer, window, .. } = self;
+        runtime.block_on(async {
+            let started = Instant::now();
+            while started.elapsed() < GIVE_UP {
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).unwrap() {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                            Effect::Present(id) if window.is_none() => *window = Some(id),
+                            _ => {}
+                        }
+                    }
+                }
+                if window.and_then(|w| viewer.window(w)).is_some_and(|w| done(&w.a11y)) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     /// Serves (as [`Rig::serve`]) until the app says `want`.
     fn serve_until_line(&mut self, rx: &mpsc::Receiver<String>, answer: &[u8], want: &str) {
         let mut said = Vec::new();
@@ -791,6 +815,61 @@ fn an_sdl_apps_opengl_reaches_the_viewer_through_gpu_buffers() {
     assert_eq!(differ, 0, "every pixel blue (BGRX)");
     expect_line(&rx, "click");
     let close = rig.viewer.close(rig.window.unwrap());
+    rig.send(close);
+    expect_line(&rx, "quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AccessKit through pw-winit (`backends/winit/examples/a11y.rs`): a viewer
+/// whose screen reader runs gets the window's tree (ids shifted, bounds
+/// logical), its text run's per-character geometry on request, and its
+/// Click goes back to the app's ActionHandler, whose new label arrives.
+#[test]
+fn a_winit_apps_accesskit_tree_reaches_a_screen_reader() {
+    use pw_proto::common::{A11yAction, A11yNode};
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/a11y")).find(|p| p.exists()) else {
+        return println!("winit a11y: the example isn't built (cargo build -p pw-winit --example a11y): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwwinita{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    let on = rig.viewer.screen_reader(true);
+    rig.send(on);
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "ready");
+    let label = |t: &pw_viewer_sdk::A11yTree| t.get(3).map(|n| n.value.clone()).unwrap_or_default();
+    assert!(
+        rig.until_tree(|t| t.get(2).is_some_and(|b| b.label == "Press me") && !t.get(3).is_some_and(|n| n.character_widths.is_empty())),
+        "the tree, with the run's geometry"
+    );
+    let window = rig.window.unwrap();
+    {
+        let tree = &rig.viewer.window(window).unwrap().a11y;
+        assert_eq!((tree.root(), tree.focus()), (1, 2));
+        let (w, b, run) = (tree.get(1).unwrap(), tree.get(2).unwrap(), tree.get(3).unwrap());
+        assert_eq!((w.role.as_str(), w.label.as_str(), &w.children[..]), ("Window", "winit a11y", &[2, 3][..]));
+        assert_eq!((b.role.as_str(), b.bounds), ("Button", [10.0, 10.0, 80.0, 30.0]));
+        assert_eq!(b.actions, A11yNode::CAN_CLICK | A11yNode::CAN_FOCUS);
+        assert_eq!((run.role.as_str(), run.value.as_str()), ("TextRun", "Pressed 0 times"));
+        assert_eq!(run.character_widths, vec![64; 15], "8 px each, in eighths");
+    }
+    for n in 1..=2 {
+        let click = rig.viewer.a11y_action(window, A11yAction::Click { node: 2 });
+        rig.send(click);
+        expect_line(&rx, &format!("clicked {n}"));
+        let want = format!("Pressed {n} times");
+        assert!(rig.until_tree(|t| label(t) == want), "the label said {want:?}");
+    }
+    let close = rig.viewer.close(window);
     rig.send(close);
     expect_line(&rx, "quit");
     let _ = std::fs::remove_dir_all(&dir);

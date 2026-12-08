@@ -48,6 +48,8 @@ mod transfer;
 
 pub use transfer::Mime;
 
+pub mod a11y;
+
 use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
 use pw_libap::{Connection, Event as ApEvent, InputEvent, Rect, Selection};
 use raw_window_handle as rwh;
@@ -94,6 +96,8 @@ struct Shared {
     input_serial: AtomicU64,
     /// The clipboard and drags (locked before `conn`).
     transfers: Mutex<transfer::Transfers>,
+    /// Windows' AccessKit adapters. Bound: one per window.
+    a11y: Mutex<std::collections::BTreeMap<u32, Arc<a11y::A11yWindow>>>,
 }
 
 impl fmt::Debug for Shared {
@@ -121,7 +125,13 @@ impl EventLoop {
         })
         .map_err(|e| os(&e))?;
         Ok(EventLoop {
-            shared: Arc::new(Shared { conn: Mutex::new(conn), wake, input_serial: AtomicU64::new(0), transfers: Mutex::default() }),
+            shared: Arc::new(Shared {
+                conn: Mutex::new(conn),
+                wake,
+                input_serial: AtomicU64::new(0),
+                transfers: Mutex::default(),
+                a11y: Mutex::default(),
+            }),
             events,
         })
     }
@@ -211,6 +221,24 @@ impl EventLoop {
                 w.input(event, |e| app.window_event(active, w.id, e));
             }
             ApEvent::Disconnected => active.exit(),
+            ApEvent::A11yAction { window, action } => {
+                let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
+                if let Some(a11y) = a11y {
+                    a11y.act(&action);
+                }
+            }
+            ApEvent::A11yResync { window } => {
+                let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
+                if let Some(a11y) = a11y {
+                    a11y.resync(&self.shared, window);
+                }
+            }
+            ApEvent::A11yGeometryRequest { window, nodes } => {
+                let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
+                if let Some(a11y) = a11y {
+                    a11y.want_geometry(&self.shared, window, &nodes);
+                }
+            }
             ApEvent::ClipboardOffered { selection, types } => self.shared.transfers.lock().unwrap().offered(selection, types),
             ApEvent::ClipboardRequest { request, selection, mime } => {
                 let transfers = self.shared.transfers.lock().unwrap();
