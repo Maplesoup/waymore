@@ -7,6 +7,7 @@
 //! - **Clipboard.** `set_clipboard` offers the app's types; the host's reads
 //!   are answered from its [`DataTransferSend`]. `clipboard` is the
 //!   session's latest copy (or the app's own), fetched through the session.
+//!   The primary selection (winit's `PrimarySelectionExt`) likewise.
 //! - **Incoming drags.** `DragEntered`, `DragPosition`, `DragLeft` and
 //!   `DragDropped` from the host's; `set_valid_dnd_actions` is the app's
 //!   feedback (taken as the offer's first type); a drop is finished when
@@ -198,16 +199,32 @@ struct Fetch {
     window: WindowId,
 }
 
-/// The loop's transfers. Bound: one clipboard, one drag each way (the
-/// session runs one drag at a time); fetches by request, Bound: MAX_FETCHES.
+/// The clipboard or the primary selection.
+#[derive(Default)]
+struct Board {
+    /// The session's latest (its id and types).
+    offer: Option<(DataTransferId, Vec<Mime>)>,
+    /// The app's own data while it owns the selection.
+    own: Option<Box<dyn DataTransferSend>>,
+}
+
+/// The board for a selection: the clipboard 0, the primary selection 1.
+fn board(selection: Selection) -> Option<usize> {
+    match selection {
+        Selection::Clipboard => Some(0),
+        Selection::Primary => Some(1),
+        _ => None,
+    }
+}
+
+/// The loop's transfers. Bound: the clipboard and the primary selection,
+/// one drag each way (the session runs one drag at a time); fetches by
+/// request, Bound: MAX_FETCHES.
 #[derive(Default)]
 pub struct Transfers {
     last_id: i64,
     last_request: u32,
-    /// The session's copy (its id and types), and the app's own while it
-    /// owns the clipboard.
-    clipboard: Option<(DataTransferId, Vec<Mime>)>,
-    own: Option<Box<dyn DataTransferSend>>,
+    boards: [Board; 2],
     incoming: Option<Incoming>,
     outgoing: Option<(DataTransferId, WindowId, Box<dyn DataTransferSend>)>,
     fetches: BTreeMap<u32, Fetch>,
@@ -229,24 +246,33 @@ impl Transfers {
         DataTransferId::from_raw(self.last_id)
     }
 
-    pub fn clipboard(&self) -> Option<DataTransferId> {
-        self.clipboard.as_ref().map(|(id, _)| *id)
+    /// The clipboard's or primary selection's latest offer.
+    pub fn selection(&self, selection: Selection) -> Option<DataTransferId> {
+        self.boards[board(selection)?].offer.as_ref().map(|(id, _)| *id)
     }
 
-    pub fn set_clipboard(&mut self, conn: &mut Connection, data: Box<dyn DataTransferSend>) -> Result<(), TransferError> {
+    /// The app copies (or selects) `data`.
+    pub fn set_selection(
+        &mut self,
+        conn: &mut Connection,
+        selection: Selection,
+        data: Box<dyn DataTransferSend>,
+    ) -> Result<(), TransferError> {
+        let b = board(selection).ok_or(TransferError::Failed)?;
         let types = offered(&*data);
-        conn.clipboard_offer(Selection::Clipboard, types.clone(), false).map_err(failed)?;
+        conn.clipboard_offer(selection, types.clone(), false).map_err(failed)?;
         let id = self.next_id();
-        self.clipboard = Some((id, types.into_iter().map(Mime).collect()));
-        self.own = Some(data);
+        self.boards[b] = Board { offer: Some((id, types.into_iter().map(Mime).collect())), own: Some(data) };
         Ok(())
     }
 
     fn types_of(&self, id: DataTransferId) -> Option<(&[Mime], Selection)> {
-        if let Some((c, types)) = &self.clipboard
-            && *c == id
-        {
-            return Some((types, Selection::Clipboard));
+        for (board, selection) in self.boards.iter().zip([Selection::Clipboard, Selection::Primary]) {
+            if let Some((c, types)) = &board.offer
+                && *c == id
+            {
+                return Some((types, selection));
+            }
         }
         self.incoming.as_ref().filter(|i| i.id == id).map(|i| (&i.types[..], Selection::Drag))
     }
@@ -303,19 +329,17 @@ impl Transfers {
 
     /// The session's selection changed.
     pub fn offered(&mut self, selection: Selection, types: Vec<String>) {
-        if selection == Selection::Clipboard {
-            self.own = None;
-            let id = self.next_id();
-            self.clipboard = (!types.is_empty()).then(|| (id, types.into_iter().map(Mime).collect()));
-        }
+        let Some(b) = board(selection) else { return };
+        let id = self.next_id();
+        self.boards[b] = Board { offer: (!types.is_empty()).then(|| (id, types.into_iter().map(Mime).collect())), own: None };
     }
 
     /// The host reads the app's copy or drag.
     pub fn answer(&self, conn: &mut Connection, request: u32, selection: Selection, mime: &str) {
-        let data = match selection {
-            Selection::Clipboard => self.own.as_deref(),
-            Selection::Drag => self.outgoing.as_ref().map(|(_, _, d)| &**d),
-            _ => None,
+        let data = match board(selection) {
+            Some(b) => self.boards[b].own.as_deref(),
+            None if selection == Selection::Drag => self.outgoing.as_ref().map(|(_, _, d)| &**d),
+            None => None,
         };
         let _ = conn.clipboard_data(request, data.and_then(|d| bytes_of(d, mime)));
     }

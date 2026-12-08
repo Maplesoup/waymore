@@ -28,8 +28,9 @@
 //! winit's data transfer is the session's (see `transfer`): the clipboard,
 //! drops onto the app's windows and its own drags, by MIME type ([`Mime`];
 //! winit's type hints map to the usual MIME types).
-//! Not yet: popups and child windows, cursors, pointer grabs, the primary
-//! selection, drag icons, monitors (there are none: viewers have the screens),
+//! The primary selection too, through winit's `PrimarySelectionExt`.
+//! Not yet: popups and child windows, cursors, pointer grabs, drag icons,
+//! monitors (there are none: viewers have the screens),
 //! the theme, accessibility (AccessKit through libap), GPU surfaces.
 
 use std::{
@@ -48,7 +49,7 @@ mod transfer;
 pub use transfer::Mime;
 
 use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
-use pw_libap::{Connection, Event as ApEvent, InputEvent, Rect};
+use pw_libap::{Connection, Event as ApEvent, InputEvent, Rect, Selection};
 use raw_window_handle as rwh;
 use smol_str::SmolStr;
 use winit_core::{
@@ -62,7 +63,7 @@ use winit_core::{
     },
     event_loop::{
         ActiveEventLoop, AsyncRequestSerial, ControlFlow, DeviceEvents, DndAction, DragIcon, EventLoopProxy, EventLoopProxyProvider,
-        OwnedDisplayHandle,
+        OwnedDisplayHandle, primary_selection::PrimarySelectionExt,
     },
     icon::Icon,
     keyboard::{Key, KeyCode, KeyLocation, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode, PhysicalKey},
@@ -424,16 +425,31 @@ impl ActiveEventLoop for Active {
     }
 
     fn clipboard(&self) -> Result<Option<DataTransferId>, TransferError> {
-        Ok(self.shared.transfers.lock().unwrap().clipboard())
+        Ok(self.shared.transfers.lock().unwrap().selection(Selection::Clipboard))
     }
 
     fn set_clipboard(&self, send_data: Box<dyn DataTransferSend>) -> Result<(), TransferError> {
         let mut transfers = self.shared.transfers.lock().unwrap();
-        transfers.set_clipboard(&mut self.shared.conn.lock().unwrap(), send_data)
+        transfers.set_selection(&mut self.shared.conn.lock().unwrap(), Selection::Clipboard, send_data)
+    }
+
+    fn primary_selection_ext(&self) -> Option<&dyn PrimarySelectionExt> {
+        Some(self)
     }
 
     fn rwh_06_handle(&self) -> &dyn rwh::HasDisplayHandle {
         &NoDisplay
+    }
+}
+
+impl PrimarySelectionExt for Active {
+    fn primary_selection(&self) -> Result<Option<DataTransferId>, TransferError> {
+        Ok(self.shared.transfers.lock().unwrap().selection(Selection::Primary))
+    }
+
+    fn set_primary_selection(&self, send_data: Box<dyn DataTransferSend>) -> Result<(), TransferError> {
+        let mut transfers = self.shared.transfers.lock().unwrap();
+        transfers.set_selection(&mut self.shared.conn.lock().unwrap(), Selection::Primary, send_data)
     }
 }
 

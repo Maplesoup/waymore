@@ -1,5 +1,6 @@
 //! winit's data transfer through pw-winit, for tests (as
-//! `backends/sdl/tests/clipboard.c`): copies "copied in winit" at start;
+//! `backends/sdl/tests/clipboard.c`): copies "copied in winit" and selects
+//! "selected in winit" at start;
 //! a key pastes the session's clipboard; drops of files or text are taken;
 //! a secondary-button press drags "dragged from winit". Prints:
 //!   copied | pasted: T | dropped file: URI | dropped text: T |
@@ -47,7 +48,9 @@ impl ApplicationHandler for App {
             }
         }
         let copy = DataTransferSendBuilder::new(()).with_type(TypeHint::Plaintext, |_, _| Some("copied in winit".to_string())).build();
-        match event_loop.set_clipboard(copy) {
+        let select = DataTransferSendBuilder::new(()).with_type(TypeHint::Plaintext, |_, _| Some("selected in winit".to_string())).build();
+        let primary = event_loop.primary_selection_ext().expect("the primary selection");
+        match event_loop.set_clipboard(copy).and_then(|()| primary.set_primary_selection(select)) {
             Ok(()) => println!("copied"),
             Err(e) => eprintln!("set_clipboard: {e}"),
         }

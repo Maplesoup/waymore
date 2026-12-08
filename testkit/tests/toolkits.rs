@@ -555,8 +555,8 @@ fn an_sdl_apps_clipboard_and_drops_cross_the_session() {
 }
 
 /// winit's data transfer through pw-winit (`backends/winit/examples/transfer.rs`),
-/// the viewer core standing for the device: the app's copy read on the
-/// device and the device's pasted in it; the device's files and text
+/// the viewer core standing for the device: the app's copy and primary
+/// selection read on the device and the device's copy pasted in it; the device's files and text
 /// dropped on its window; its own drag read and moved by the device.
 #[test]
 fn a_winit_apps_clipboard_and_drags_cross_the_session() {
@@ -583,8 +583,9 @@ fn a_winit_apps_clipboard_and_drags_cross_the_session() {
     rig.until(None, |_| true).expect("the window's picture");
     let window = rig.window.unwrap();
 
-    // The app's copy, read on the device.
+    // The app's copy and primary selection, read on the device.
     assert_eq!(rig.read(1, Selection::Clipboard, TEXT).as_deref(), Some(b"copied in winit".as_slice()));
+    assert_eq!(rig.read(3, Selection::Primary, TEXT).as_deref(), Some(b"selected in winit".as_slice()));
 
     // The device's copy, pasted in the app at a key.
     // (Served, not pumped: the host fetches a copy as it's offered.)
