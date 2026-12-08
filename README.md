@@ -24,6 +24,7 @@ cargo build --release && target/release/hostrun foot   # logs in $XDG_RUNTIME_DI
 target/release/hostrun --x11-desktop -- startxfce4     # a whole X11 desktop as one window
 target/release/hostrun --ssh me@box -- foot            # foot on box's host, a viewer here
 target/release/pw-viewer --desktop                     # the whole session as one full-screen desktop
+target/release/pw-viewer --local                       # the host on this machine, over its Unix socket (no QUIC)
 ```
 
 `hostctl` controls the session's windows from a terminal (`hostctl list`, `focus`, `close`, `kill`, `move`, `resize`, `workspace`, `screenshot`, `pick`; see `docs/design/session-semantics.md`). Only paired devices attach: your own on the host's machine pair themselves; for another machine, run `hostctl pair` (add `--view-only` for a device that only watches) and start that machine's viewer with `--pair CODE`. `hostctl devices` lists them and `hostctl revoke ID` unpairs one. Apps asking for a capability wait for `hostctl grant APP CAPABILITY` (`hostctl permissions` shows what's waiting); grants are remembered. `hostctl theme` prints the session's theme and `hostctl theme set color-scheme=dark accent=#7aa2f7 ...` changes it for every app and viewer (bridged apps read it through the settings portal), so a desktop's theme switcher can call it.

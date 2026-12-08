@@ -123,7 +123,7 @@ Checked:
 Not yet:
 - **The render node is chosen by convention.** Host and bridge both take `$PW_RENDER_NODE`, else the first `/dev/dri/renderD*`. On machines with several GPUs, the host should pass its device beside the Welcome.
 - **No zero-copy video encoding.** Lossy frames still encode from the host's CPU copy; the spike's zero-copy VA-API import (0.27 ms a 4K frame) needs a GPU frame path through the window model and the encoder.
-- **The local VP path**, passing the buffers on to a local viewer (decision 9), is Stage 3.
+- **The local VP path**, passing the buffers on to a local viewer (decision 9), is Stage 3. The local socket itself is built (`docs/design/local-vp.md`); passing the buffers through it isn't yet.
 - **No explicit sync** (linux-drm-syncobj): reads rely on the dmabufs' implicit fences.
 - **Untested here:** games.
 

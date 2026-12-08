@@ -7,6 +7,7 @@
 //!     pw-viewer --connect 192.0.2.5:4433 --fingerprint 3f2a-… --pair CODE   # once, from another machine
 //!     pw-viewer --connect 192.0.2.5:4433                                     # from then on
 //!     pw-viewer --desktop
+//!     pw-viewer --local                            # the host on this machine, over its Unix socket
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -18,6 +19,14 @@ struct Args {
     /// The host's VP address.
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
     connect: SocketAddr,
+    /// Attach to the host on this machine over its local socket (no QUIC or
+    /// TLS; the kernel vouches for the user), by default
+    /// $XDG_RUNTIME_DIR/post-wayland/viewer.sock.
+    #[arg(long, conflicts_with_all = ["cert", "fingerprint", "pair"])]
+    local: bool,
+    /// The local socket, with --local.
+    #[arg(long, value_name = "SOCKET", requires = "local")]
+    local_socket: Option<PathBuf>,
     /// The host's certificate (DER) [default: the fingerprint given or
     /// remembered for this address, else $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
     #[arg(long)]
@@ -61,6 +70,13 @@ struct Args {
     own_seat: bool,
 }
 
+/// How this viewer reaches the host.
+#[derive(Clone)]
+enum Route {
+    Quic(std::sync::Arc<pw_quic::client::Client<pw_fec_rs::ReedSolomon>>, SocketAddr),
+    Local(PathBuf),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Audio {
     Driving,
@@ -87,10 +103,23 @@ fn main() -> anyhow::Result<()> {
     let _running = viewer_lock();
     // This device's own certificate (made on first use), the host it trusts,
     // and the host's local proof if it runs here as this user.
-    let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
-    let known_hosts = pw_quic::trust::known_hosts_path(&device_dir);
-    let trust = pw_quic::trust::resolve(args.connect, args.cert.as_deref(), args.fingerprint.as_deref(), Some(&known_hosts))?;
-    let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
+    let local = match (args.local, args.local_socket.clone()) {
+        (false, _) => None,
+        (true, Some(path)) => Some(path),
+        (true, None) => Some(pw_vp_local::default_path().context("no XDG_RUNTIME_DIR for the local socket")?),
+    };
+    let route = match local {
+        Some(path) => Route::Local(path),
+        None => {
+            let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set HOME")?;
+            let known_hosts = pw_quic::trust::known_hosts_path(&device_dir);
+            let trust = pw_quic::trust::resolve(args.connect, args.cert.as_deref(), args.fingerprint.as_deref(), Some(&known_hosts))?;
+            let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
+            // One client for every connection: reconnects resume with 0-RTT.
+            let client = pw_quic::client::Client::trusting(&trust, Some(&device), pw_fec_rs::ReedSolomon::default)?;
+            Route::Quic(std::sync::Arc::new(client), args.connect)
+        }
+    };
     let proof = args
         .proof_file
         .clone()
@@ -137,18 +166,27 @@ fn main() -> anyhow::Result<()> {
                 runtime.spawn(notifications);
             }
             let result: anyhow::Result<()> = runtime.block_on(async {
-                // One client for every connection: reconnects resume with 0-RTT.
-                let client =
-                    std::sync::Arc::new(pw_quic::client::Client::trusting(&trust, Some(&device), pw_fec_rs::ReedSolomon::default)?);
-                let addr = args.connect;
                 let connect = move || {
-                    let client = client.clone();
+                    let route = route.clone();
                     async move {
-                        let host = client.connect(addr).await?;
-                        Ok::<_, pw_quic::QuicError>(pw_viewer_shell::HostChannels {
-                            incoming: host.incoming,
-                            datagrams: host.datagrams,
-                            outgoing: host.outgoing,
+                        Ok::<_, anyhow::Error>(match route {
+                            Route::Quic(client, addr) => {
+                                let host = client.connect(addr).await?;
+                                pw_viewer_shell::HostChannels {
+                                    incoming: host.incoming,
+                                    datagrams: host.datagrams,
+                                    outgoing: host.outgoing,
+                                }
+                            }
+                            Route::Local(path) => {
+                                let host =
+                                    pw_vp_local::connect(&path).await.with_context(|| format!("connecting to {}", path.display()))?;
+                                pw_viewer_shell::HostChannels {
+                                    incoming: host.incoming,
+                                    datagrams: host.datagrams,
+                                    outgoing: host.outgoing,
+                                }
+                            }
                         })
                     }
                 };

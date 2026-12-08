@@ -326,3 +326,87 @@ fn grants_given_at_setup_are_kept_like_any_other() {
     assert!(granted.contains("org.gnome.Orca") && granted.contains("assistive-technology"), "{granted}");
     assert!(kept.contains("org.gnome.Orca"), "not kept: {kept}");
 }
+
+/// Local VP (Stage 3): the real host also listens on a Unix socket for
+/// viewers on its machine. One of the host's user, with the local proof,
+/// attaches without QUIC or TLS, sees the window and drives it; without the
+/// proof it's refused like any unpaired device.
+#[test]
+fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
+    let Some(host) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-host")).find(|p| p.exists()) else {
+        return println!("devices: pw-host isn't built: skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwl{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (child, _) = real_host(&host, &dir);
+    let run = dir.join("run/post-wayland");
+    let (inputs, got_input) = std::sync::mpsc::channel();
+    let app_socket = run.join("host.sock");
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.LocalTest").unwrap();
+        let window = conn.create_window("Local", 4, 4).unwrap();
+        conn.commit(window, 4, 4, 1.0, &[9; 64], &[], 0).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event, .. }) => {
+                    let _ = inputs.send(event);
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let proof = pw_quic::device::read_local_proof(&run.join("local-proof"));
+    assert_eq!(proof.len(), 32, "the host wrote its local proof");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let outcome: Result<(), String> = runtime.block_on(async {
+        // Handles messages until a picture shows (true) or the host closes (false).
+        async fn shown(host: &mut pw_vp_local::LocalConnection, viewer: &mut Viewer<pw_codec_zstd::Zstd>) -> Result<bool, String> {
+            loop {
+                let msg = match tokio::time::timeout(WAIT, host.incoming.recv()).await {
+                    Err(_) => return Err("nothing in time".into()),
+                    Ok(None) => return Ok(false),
+                    Ok(Some(m)) => m,
+                };
+                for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                    match effect {
+                        Effect::Send(m) => {
+                            let _ = host.outgoing.send(m);
+                        }
+                        Effect::Present(_) => return Ok(true),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let socket = run.join("viewer.sock");
+        // Without the proof: the user's own, but not shown the session.
+        let mut host = pw_vp_local::connect(&socket).await.map_err(|e| e.to_string())?;
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("no proof")).unwrap();
+        if shown(&mut host, &mut viewer).await? {
+            return Err("a local viewer without the proof saw the session".into());
+        }
+        // With it: shown, and its click reaches the app.
+        let mut host = pw_vp_local::connect(&socket).await.map_err(|e| e.to_string())?;
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        viewer.set_credentials(proof, String::new());
+        host.outgoing.send(viewer.hello("local")).unwrap();
+        if !shown(&mut host, &mut viewer).await? {
+            return Err("the local viewer with the proof was refused".into());
+        }
+        let window = viewer.windows().next().map(|w| w.id).ok_or("no window")?;
+        host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        match got_input.try_recv() {
+            Ok(InputEvent::PointerButton { pressed: true, .. }) => Ok(()),
+            other => Err(format!("the click didn't reach the app: {other:?}")),
+        }
+    });
+    drop(child);
+    if let Err(e) = outcome {
+        panic!("{e}\n{}", std::fs::read_to_string(dir.join("host.log")).unwrap_or_default());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -33,6 +33,13 @@ use tokio::time::Instant;
 struct Args {
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
     connect: SocketAddr,
+    /// Attach over the host's local socket instead of QUIC (local VP), by
+    /// default $XDG_RUNTIME_DIR/post-wayland/viewer.sock.
+    #[arg(long)]
+    local: bool,
+    /// The local socket, with --local.
+    #[arg(long, value_name = "SOCKET", requires = "local")]
+    local_socket: Option<PathBuf>,
     /// The host's certificate [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
     #[arg(long)]
     cert: Option<PathBuf>,
@@ -207,6 +214,13 @@ fn key_for(c: char) -> Option<(String, String)> {
     }
 }
 
+/// The connection, by either transport.
+struct Host {
+    incoming: tokio::sync::mpsc::UnboundedReceiver<vp::HostMessage>,
+    datagrams: tokio::sync::mpsc::UnboundedReceiver<vp::HostDatagram>,
+    outgoing: tokio::sync::mpsc::UnboundedSender<vp::ViewerMessage>,
+}
+
 /// How long to wait after the last keypress for late pictures.
 const DRAIN: Duration = Duration::from_secs(3);
 
@@ -216,13 +230,27 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    let cert_path = args.cert.clone().or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
-    let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
-    if let Some(n) = args.reattach {
-        return reattach(&args, &cert, n).await;
-    }
     let (device, proof) = device()?;
-    let mut host = pw_quic::client::connect_as(args.connect, &cert, &device, pw_fec_rs::ReedSolomon::default).await?;
+    let local = match (args.local, args.local_socket.clone()) {
+        (false, _) => None,
+        (true, Some(path)) => Some(path),
+        (true, None) => Some(pw_vp_local::default_path().context("no XDG_RUNTIME_DIR")?),
+    };
+    let mut host = match local {
+        Some(path) => {
+            let local = pw_vp_local::connect(&path).await.with_context(|| format!("connecting to {}", path.display()))?;
+            Host { incoming: local.incoming, datagrams: local.datagrams, outgoing: local.outgoing }
+        }
+        None => {
+            let cert_path = args.cert.clone().or_else(pw_quic::default_cert_path).context("no certificate: pass --cert")?;
+            let cert = std::fs::read(&cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
+            if let Some(n) = args.reattach {
+                return reattach(&args, &cert, n).await;
+            }
+            let quic = pw_quic::client::connect_as(args.connect, &cert, &device, pw_fec_rs::ReedSolomon::default).await?;
+            Host { incoming: quic.incoming, datagrams: quic.datagrams, outgoing: quic.outgoing }
+        }
+    };
     let mut viewer = Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
     viewer.set_tile_slots(args.tile_slots);
     viewer.set_credentials(proof, String::new());

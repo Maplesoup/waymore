@@ -1,0 +1,19 @@
+[package]
+name = "pw-vp-local"
+description = "Adapter: VP on a Unix socket for viewers on the host's machine (pw_session::ports::ViewerPort), and its client."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+pw-proto.workspace = true
+pw-session.workspace = true
+rustix.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

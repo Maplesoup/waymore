@@ -3155,6 +3155,7 @@ dependencies = [
  "pw-session",
  "pw-session-shell",
  "pw-transport",
+ "pw-vp-local",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3248,6 +3249,7 @@ dependencies = [
  "pw-quic",
  "pw-testkit",
  "pw-viewer-sdk",
+ "pw-vp-local",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3372,6 +3374,7 @@ dependencies = [
  "pw-session-shell",
  "pw-transport",
  "pw-viewer-sdk",
+ "pw-vp-local",
  "pw-windows",
  "rustix 1.1.6",
  "serde_json",
@@ -3425,6 +3428,7 @@ dependencies = [
  "pw-quic",
  "pw-viewer-sdk",
  "pw-viewer-shell",
+ "pw-vp-local",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3452,6 +3456,19 @@ dependencies = [
  "pw-proto",
  "pw-viewer-sdk",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pw-vp-local"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "pw-proto",
+ "pw-session",
+ "rustix 1.1.6",
+ "sha2",
  "tokio",
  "tracing",
 ]

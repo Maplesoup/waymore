@@ -1,5 +1,6 @@
 //! The session host. Apps connect on a Unix socket (AP); viewers connect over
-//! QUIC (VP). Composition root only: configuration and wiring.
+//! QUIC (VP), or on this machine over a Unix socket of their own (local VP).
+//! Composition root only: configuration and wiring.
 //!
 //!     pw-host                       # viewers on this machine only
 //!     pw-host --listen 0.0.0.0:4433 # viewers on the network (no device auth until Stage 2)
@@ -14,6 +15,10 @@ struct Args {
     /// Where viewers connect (QUIC).
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
     listen: SocketAddr,
+    /// Where viewers on this machine connect without QUIC [default:
+    /// $XDG_RUNTIME_DIR/post-wayland/viewer.sock]; `off` for none.
+    #[arg(long)]
+    local_viewers: Option<PathBuf>,
     /// Where apps connect [default: $POST_WAYLAND_SOCKET or $XDG_RUNTIME_DIR/post-wayland/host.sock].
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -122,6 +127,19 @@ async fn main() -> anyhow::Result<()> {
     // The host's own key, kept across restarts: devices that trust it keep trusting it.
     let key = pw_quic::trust::HostKey::load_or_create(&state).context("the host's key")?;
     let fingerprint = pw_quic::trust::fingerprint_text(&key.fingerprint());
+    let local = match args.local_viewers {
+        Some(p) if p.as_os_str() == "off" => None,
+        Some(p) => Some(p),
+        None => pw_vp_local::default_path(),
+    };
+    let (local_viewers, accept_local) = match &local {
+        Some(path) => {
+            let (port, accept) =
+                pw_vp_local::listen(path, sink.clone()).with_context(|| format!("listening for local viewers on {}", path.display()))?;
+            (Some(port), Some(accept))
+        }
+        None => (None, None),
+    };
     let viewers = pw_quic::server::listen_with(args.listen, &key, &cert, sink, options).context("listening for viewers")?;
     tracing::info!(viewers = %viewers.local_addr, apps = %socket.display(), cert = %cert.display(), %fingerprint, "host ready");
     // Where viewers reach it, beside the certificate, for launchers (hostrun --ssh).
@@ -135,6 +153,10 @@ async fn main() -> anyhow::Result<()> {
         pw_ap_socket::run_system_client(prompt, socket.clone(), apps.system_clients());
     }
     tokio::spawn(viewers.accept);
+    if let Some(accept) = accept_local {
+        tracing::info!(local = %local.as_deref().unwrap_or(std::path::Path::new("")).display(), "local viewers");
+        tokio::spawn(accept);
+    }
     let mode = match args.codec.as_str() {
         "zstd" => pw_session::CodecMode::Lossless,
         "h264" => pw_session::CodecMode::Lossy,
@@ -155,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
         Some(identity) => session.with_identity(identity),
         None => session,
     };
-    pw_session_shell::run_with_store(session, events, apps, viewers.server, store).await;
+    let viewers = pw_session::ports::Joined(viewers.server, local_viewers.unwrap_or_default());
+    pw_session_shell::run_with_store(session, events, apps, viewers, store).await;
     Ok(())
 }

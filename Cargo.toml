@@ -30,6 +30,7 @@ members = [
     "adapters/audio-cpal",
     "adapters/desktop-window",
     "adapters/device-file",
+    "adapters/vp-local",
     "lib/ap",
     "sdk/viewer",
     "sdk/viewer/shell",
@@ -108,6 +109,7 @@ pw-identity = { path = "modules/identity" }
 pw-permissions = { path = "modules/permissions" }
 pw-device-file = { path = "adapters/device-file" }
 pw-quic = { path = "adapters/quic" }
+pw-vp-local = { path = "adapters/vp-local" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
 pw-codec-opus = { path = "adapters/codec-opus" }
 pw-fec-rs = { path = "adapters/fec-rs" }

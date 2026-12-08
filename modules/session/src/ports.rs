@@ -53,3 +53,25 @@ pub trait ViewerPort {
     /// Closes the connection; the adapter then reports `ViewerGone`.
     fn close(&mut self, viewer: ViewerId, reason: &str);
 }
+
+/// Set in the numbers of viewers a second transport carries (the local
+/// socket's), so [`Joined`] can tell whose they are.
+pub const SECOND_PORT: u64 = 1 << 62;
+
+/// Two viewer transports as one port: viewers whose numbers have
+/// [`SECOND_PORT`] set are the second's, the rest the first's.
+pub struct Joined<A, B>(pub A, pub B);
+
+impl<A: ViewerPort, B: ViewerPort> ViewerPort for Joined<A, B> {
+    fn send(&mut self, viewer: ViewerId, msg: vp::HostMessage) {
+        if viewer.0 & SECOND_PORT != 0 { self.1.send(viewer, msg) } else { self.0.send(viewer, msg) }
+    }
+
+    fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram) {
+        if viewer.0 & SECOND_PORT != 0 { self.1.send_datagram(viewer, datagram) } else { self.0.send_datagram(viewer, datagram) }
+    }
+
+    fn close(&mut self, viewer: ViewerId, reason: &str) {
+        if viewer.0 & SECOND_PORT != 0 { self.1.close(viewer, reason) } else { self.0.close(viewer, reason) }
+    }
+}

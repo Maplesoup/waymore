@@ -30,6 +30,7 @@ pw-codec-zstd.workspace = true
 pw-codec-opus.workspace = true
 pw-libap.workspace = true
 pw-quic.workspace = true
+pw-vp-local.workspace = true
 pw-fec-rs.workspace = true
 pw-codec-ffmpeg.workspace = true
 pw-transport.workspace = true

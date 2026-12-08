@@ -19,6 +19,7 @@ pw-audio.workspace = true
 pw-libap.workspace = true
 pw-proto.workspace = true
 pw-quic.workspace = true
+pw-vp-local.workspace = true
 pw-fec-rs.workspace = true
 pw-codec-ffmpeg.workspace = true
 pw-testkit.workspace = true
