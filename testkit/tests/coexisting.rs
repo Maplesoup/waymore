@@ -183,6 +183,10 @@ struct Seen {
     contents: Vec<(u32, Option<Vec<u8>>)>,
     /// Windows that asked for attention.
     attention: Vec<WindowId>,
+    /// Session drags the watcher was asked to run (their windows), and
+    /// what drop targets said (window, accepted, action, finished).
+    drags: Vec<WindowId>,
+    drag_status: Vec<(WindowId, bool, u32, bool)>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -219,6 +223,10 @@ async fn watch(
                     Effect::WindowRemoved(id) if seen.popup.is_some_and(|p| p.0 == id) => seen.popup_closed = true,
                     Effect::ClipboardOffered { selection: Selection::Clipboard, types } => seen.offered = types,
                     Effect::DemandsAttention(id) => seen.attention.push(id),
+                    Effect::DragStarted { window, .. } => seen.drags.push(window),
+                    Effect::DragStatus { window, accepted, action, finished } => {
+                        seen.drag_status.push((window, accepted, action, finished))
+                    }
                     Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
                     Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
@@ -417,6 +425,152 @@ fn the_clipboard_crosses_the_viewer_onto_the_desktop_both_ways() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "clipboard");
     let outcome = clipboard_round_trip(&runtime, desk_addr, &dir.join("desk.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
+/// Drags through the bridge (draft 33), the watcher standing for the
+/// device that runs them (`testkit/apps/drag.py`: windows "Source" and
+/// "Target"):
+/// 1. the device's drag of text dropped on Target, which reads it from the
+///    device and says it took it;
+/// 2. Source's drag run by the device and dropped on a desktop program
+///    there, which reads it and moves it: Source hears it moved;
+/// 3. Source's drag over Target (the same app's two windows, separate on
+///    the device): dropped there, Target takes it from Source.
+fn drag_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &Path, log: &Path) -> Result<(), String> {
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let (mut step_no, mut answered, mut status_from) = (0, 0, 0);
+    let logged = |what: &str| std::fs::read_to_string(log).is_ok_and(|l| l.contains(what));
+    let press_and_drag = |viewer: &mut Viewer, out: &mut Vec<ViewerMessage>, window| {
+        // In the window's body: a press in its header bar would move it.
+        out.push(viewer.input(window, InputEvent::PointerMotion { x: 60.0, y: 120.0 }));
+        out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true }));
+    };
+    // The motion after the press, a step at a time (as a hand moves: GTK
+    // takes motion that comes all at once as one), until the drag starts:
+    // then the device moves the drag, not the pointer. With the drags
+    // started so far.
+    let mut moving: Option<(u32, usize)> = None;
+    let seen = runtime.block_on(watch(addr, cert, |viewer, seen, out| {
+        let shown = |title: &str| viewer.windows().find(|w| w.title == title && w.picture.is_some()).map(|w| w.id);
+        let (Some(source), Some(target)) = (shown("Source"), shown("Target")) else { return false };
+        for &request in &seen.requests[answered..] {
+            out.push(viewer.clipboard_data(request, Some(bytes::Bytes::from_static(b"dragged from the device"))));
+        }
+        answered = seen.requests.len();
+        let status = &seen.drag_status[status_from..];
+        let accepted = status.iter().any(|&(w, a, _, f)| w == target && a && !f);
+        if let Some((n, _)) = moving.as_mut().filter(|(n, before)| *n < 6 && seen.drags.len() == *before) {
+            *n += 1;
+            let d = f64::from(*n);
+            out.push(viewer.input(source, InputEvent::PointerMotion { x: 60.0 + 10.0 * d, y: 120.0 + 5.0 * d }));
+        }
+        match step_no {
+            // 1. The device's drag into Target.
+            0 => {
+                out.push(viewer.input(target, InputEvent::PointerMotion { x: 100.0, y: 120.0 }));
+                out.push(viewer.drag_over(target, 100.0, 120.0, vec![TEXT.into()], 3));
+                out.push(viewer.drag_over(target, 110.0, 125.0, vec![], 0));
+                step_no = 1;
+            }
+            1 if accepted => {
+                out.push(viewer.drop(target, 110.0, 125.0, 1));
+                step_no = 2;
+            }
+            2 if status.iter().any(|&(w, a, _, f)| w == target && a && f) && logged("dropped: dragged from the device") => {
+                println!("drags: the device's drag was dropped on Target and taken");
+                status_from = seen.drag_status.len();
+                press_and_drag(viewer, out, source);
+                moving = Some((0, seen.drags.len()));
+                step_no = 3;
+            }
+            // 2. Source's drag, out to the device: read there, and moved.
+            3 if seen.drags.len() == 1 => {
+                out.push(viewer.clipboard_read(9, Selection::Drag, TEXT.into()));
+                step_no = 4;
+            }
+            4 if seen.contents.iter().any(|(r, _)| *r == 9) => {
+                out.push(viewer.drag_done(2));
+                step_no = 5;
+            }
+            5 if logged("drag-end delete=True") => {
+                println!("drags: Source's drag was read on the device and moved");
+                status_from = seen.drag_status.len();
+                press_and_drag(viewer, out, source);
+                moving = Some((0, seen.drags.len()));
+                step_no = 6;
+            }
+            // 3. Source's drag over Target, through the device.
+            6 if seen.drags.len() == 2 => {
+                out.push(viewer.drag_over(target, 100.0, 120.0, vec![], 0));
+                out.push(viewer.drag_over(target, 110.0, 125.0, vec![], 0));
+                step_no = 7;
+            }
+            7 if accepted => {
+                out.push(viewer.drop(target, 110.0, 125.0, 1));
+                step_no = 8;
+            }
+            8 => return logged("dropped: dragged from the session"),
+            _ => {}
+        }
+        false
+    }))?;
+    let read = seen.contents.iter().find(|(r, _)| *r == 9).and_then(|(_, d)| d.clone());
+    let said = std::fs::read_to_string(log).unwrap_or_default();
+    let said: Vec<&str> = said.lines().filter(|l| l.starts_with("drag-") || l.starts_with("dropped")).collect();
+    println!("drags: the app said {said:?}");
+    match step_no {
+        8 if logged("dropped: dragged from the session") => {}
+        0 | 1 => return Err(format!("Target didn't take the device's drag: status {:?}", seen.drag_status)),
+        2 => return Err(format!("the device's drop wasn't read or finished: status {:?}", seen.drag_status)),
+        3 => return Err("Source's drag didn't reach the device".into()),
+        4 => return Err("the device couldn't read Source's drag".into()),
+        5 => return Err(format!("Source didn't hear its drag moved (read {read:?})")),
+        6 => return Err("Source's second drag didn't reach the device".into()),
+        7 => return Err(format!("Target didn't take Source's drag over it: status {:?}", seen.drag_status)),
+        _ => return Err("Target never got Source's drop".into()),
+    }
+    if read.as_deref() != Some(b"dragged from the session".as_slice()) {
+        return Err(format!("the device read {read:?} from Source's drag"));
+    }
+    if said.iter().any(|l| l.starts_with("drag-cancel")) {
+        return Err(format!("Source heard a drag cancelled: {said:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn drags_cross_the_bridge_every_way() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwd");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let _bridge = bridged_app(&bridge, &dir, "app", "drag");
+    let outcome = drag_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// The same drags through the reference viewer onto the stand-in desktop,
+/// whose device the watcher then stands for: the viewer runs the session's
+/// drags as the desktop's own, and the desktop's drags over its windows
+/// reach the session.
+#[test]
+fn drags_cross_the_viewer_onto_the_desktop_every_way() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwe");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "drag");
+    let outcome = drag_round_trip(&runtime, desk_addr, &dir.join("desk.der"), &dir.join("bridge-app.log"));
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 

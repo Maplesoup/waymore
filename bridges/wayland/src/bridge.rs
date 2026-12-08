@@ -25,6 +25,8 @@
 //! selection stay on the bridge's own connection: the seat has one selection
 //! for all its clients.
 
+mod drag;
+
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
@@ -91,8 +93,8 @@ use smithay::{
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
-                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, clear_data_device_selection,
-                request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
+                DataDeviceState, clear_data_device_selection, request_data_device_client_selection, set_data_device_focus,
+                set_data_device_selection,
             },
             primary_selection::{
                 PrimarySelectionHandler, PrimarySelectionState, clear_primary_selection, request_primary_client_selection,
@@ -382,8 +384,11 @@ pub struct Bridge {
     /// request (Bound: clipboard::MAX_PASTES; past it, a paste gets nothing).
     pastes: BTreeMap<u32, std::os::fd::OwnedFd>,
     last_paste: u32,
-    /// Reads of a client's selection for the host finish here.
-    clipboard_reads: smithay::reexports::calloop::channel::Sender<(u32, Option<Vec<u8>>)>,
+    /// Reads of a client's selection or drag for the host finish here (with
+    /// the app whose connection answers; None: the bridge's own).
+    clipboard_reads: smithay::reexports::calloop::channel::Sender<(Option<AppKey>, u32, Option<Vec<u8>>)>,
+    /// Drags between clients and the session (draft 33).
+    drag: drag::Drags,
     /// Disconnecting clients say so here.
     clients_gone: smithay::reexports::calloop::channel::Sender<ClientId>,
     seat: Seat<Bridge>,
@@ -518,6 +523,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             if let ChannelEvent::Msg(client) = event {
                 let before = bridge.apps.len();
                 bridge.apps.retain(|key, _| key.0 != client);
+                bridge.drag_client_gone(&client);
                 if bridge.apps.len() < before {
                     info!(?client, "a client left: its apps' connections closed");
                     bridge.sharing_orphaned();
@@ -542,13 +548,11 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         .map_err(|e| e.error)?;
 
     // Reads of clients' selections for the host, done on threads.
-    let (clipboard_reads, read_done) = smithay::reexports::calloop::channel::channel::<(u32, Option<Vec<u8>>)>();
+    let (clipboard_reads, read_done) = smithay::reexports::calloop::channel::channel::<(Option<AppKey>, u32, Option<Vec<u8>>)>();
     handle
         .insert_source(read_done, |event, _, bridge| {
-            if let ChannelEvent::Msg((request, data)) = event
-                && let Err(e) = bridge.main.clipboard_data(request, data)
-            {
-                bridge.host_failed(e);
+            if let ChannelEvent::Msg((to, request, data)) = event {
+                bridge.answer_read(to, request, data);
             }
         })
         .map_err(|e| e.error)?;
@@ -570,6 +574,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         pastes: BTreeMap::new(),
         last_paste: 0,
         clipboard_reads,
+        drag: Default::default(),
         display_handle: dh,
         handle: handle.clone(),
         signal: event_loop.get_signal(),
@@ -1534,12 +1539,21 @@ impl Bridge {
                     self.app_failed(&client, "the host closed the connection");
                 }
             }
+            // Drags (draft 33; bridge/drag.rs).
+            ApEvent::DragEntered { window, x, y, types, actions } => self.drag_entered(&client, window, x, y, types, actions),
+            ApEvent::DragMotion { window, x, y } => self.drag_motion(&client, window, x, y),
+            ApEvent::DragLeft { window } => self.drag_left(&client, window),
+            ApEvent::Dropped { window, x, y, .. } => self.drag_dropped(&client, window, x, y),
+            ApEvent::DragEnded { action } => self.drag_ended(&client, action),
+            ApEvent::ClipboardRequest { request, selection: pw_libap::Selection::Drag, mime } => {
+                self.read_drag_source(&client, request, mime)
+            }
+            ApEvent::ClipboardContents { request, data } => self.drag_contents(request, data),
             // The seat's selections and the theme (the settings portal) are
-            // the bridge connection's; the rest isn't mapped to Wayland yet
-            // (xdg-activation).
+            // the bridge connection's (an app's connection reads only drags);
+            // the rest isn't mapped to Wayland yet (xdg-activation).
             ApEvent::ClipboardRequest { .. }
             | ApEvent::ClipboardOffered { .. }
-            | ApEvent::ClipboardContents { .. }
             | ApEvent::Theme(_)
             | ApEvent::AccessibilitySettings(_)
             | ApEvent::KeyboardLayout(_)
@@ -1552,21 +1566,8 @@ impl Bridge {
             | ApEvent::HostControlReply(_)
             | ApEvent::A11yTreeOf { .. }
             | ApEvent::A11yWatchEnded { .. }
-            // Drags aren't mapped to wl_data_device yet (draft 33): none start here.
-            | ApEvent::DragEntered { .. }
-            | ApEvent::DragMotion { .. }
-            | ApEvent::DragLeft { .. }
-            | ApEvent::DragEnded { .. }
             // The bridge's own connection hears of seats for all.
             | ApEvent::Seats(_) => {}
-            // A drop on a bridged window: not taken yet, said at once so the drag ends.
-            ApEvent::Dropped { window, .. } => {
-                if let Some(app) = self.apps.get_mut(&client)
-                    && let Err(e) = app.conn.finish_drop(window, 0)
-                {
-                    debug!(?client, error = %e, "declining a drop");
-                }
-            }
             ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
             // A window shared through the portal: its pictures feed its source.
             ApEvent::CaptureStarted { stream, title } => debug!(?client, stream, %title, "cast: the user picked a window to share"),
@@ -2564,47 +2565,56 @@ impl Bridge {
     /// The host wants a type a client offered: read it through a pipe on a
     /// thread, and answer when the client closes it.
     fn read_client_selection(&mut self, request: u32, selection: pw_libap::Selection, mime: String) {
-        let pipe = std::io::pipe();
-        let sent = pipe.as_ref().ok().and_then(|(_, writer)| writer.try_clone().ok()).map(|writer| {
-            let fd = std::os::fd::OwnedFd::from(writer);
-            match selection {
-                pw_libap::Selection::Clipboard => request_data_device_client_selection(&self.seat, mime.clone(), fd).is_ok(),
-                pw_libap::Selection::Primary => request_primary_client_selection(&self.seat, mime.clone(), fd).is_ok(),
-                // No drag starts in the bridge yet.
-                pw_libap::Selection::Drag => false,
-            }
+        let seat = self.seat.clone();
+        self.read_for_host(None, request, &mime, |fd| match selection {
+            pw_libap::Selection::Clipboard => request_data_device_client_selection(&seat, mime.clone(), fd).is_ok(),
+            pw_libap::Selection::Primary => request_primary_client_selection(&seat, mime.clone(), fd).is_ok(),
+            // Drags are read from their app's connection (bridge/drag.rs).
+            pw_libap::Selection::Drag => false,
         });
-        let Ok((reader, writer)) = pipe else { return self.answer_clipboard(request, None) };
+    }
+
+    /// Reads what a client writes into a pipe (`ask` gives it the write
+    /// end; false: nothing to read) on a thread, and answers the host's
+    /// request on `to`'s connection (None: the bridge's own).
+    pub(crate) fn read_for_host(&mut self, to: Option<AppKey>, request: u32, mime: &str, ask: impl FnOnce(std::os::fd::OwnedFd) -> bool) {
+        let pipe = std::io::pipe();
+        let sent = pipe.as_ref().ok().and_then(|(_, writer)| writer.try_clone().ok()).map(|writer| ask(std::os::fd::OwnedFd::from(writer)));
+        let Ok((reader, writer)) = pipe else { return self.answer_read(to, request, None) };
         // Only the client keeps the write end: its closing it ends the read.
         drop(writer);
         if sent != Some(true) {
-            debug!(request, %mime, "no client selection of that type to read");
-            return self.answer_clipboard(request, None);
+            debug!(request, %mime, "nothing of that type to read");
+            return self.answer_read(to, request, None);
         }
         let done = self.clipboard_reads.clone();
+        let reply_to = to.clone();
         let spawned = std::thread::Builder::new().name("copy".into()).spawn(move || {
-            let _ = done.send((request, clipboard::read_all(reader)));
+            let _ = done.send((reply_to, request, clipboard::read_all(reader)));
         });
         if spawned.is_err() {
-            self.answer_clipboard(request, None);
+            self.answer_read(to, request, None);
         }
     }
 
-    fn answer_clipboard(&mut self, request: u32, data: Option<Vec<u8>>) {
-        if let Err(e) = self.main.clipboard_data(request, data) {
-            self.host_failed(e);
+    fn answer_read(&mut self, to: Option<AppKey>, request: u32, data: Option<Vec<u8>>) {
+        match to {
+            None => {
+                if let Err(e) = self.main.clipboard_data(request, data) {
+                    self.host_failed(e);
+                }
+            }
+            Some(client) => {
+                if let Some(app) = self.apps.get_mut(&client)
+                    && let Err(e) = app.conn.clipboard_data(request, data)
+                {
+                    debug!(?client, error = %e, "answering a read");
+                }
+            }
         }
     }
 }
 
-impl DataDeviceHandler for Bridge {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
-    }
-}
-
-impl ClientDndGrabHandler for Bridge {}
-impl ServerDndGrabHandler for Bridge {}
 impl OutputHandler for Bridge {}
 
 impl FractionalScaleHandler for Bridge {

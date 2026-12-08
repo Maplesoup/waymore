@@ -440,7 +440,9 @@ impl ApplicationHandler<Command> for App {
             | Command::Accessibility(..)
             | Command::ClipboardOffered(..)
             | Command::ClipboardRequest(..)
-            | Command::ClipboardContents(..) => {}
+            | Command::ClipboardContents(..)
+            | Command::DragStarted(..)
+            | Command::DragStatus(..) => {}
             Command::Present(id, shown) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.shown = Some(shown);

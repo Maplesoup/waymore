@@ -1,16 +1,19 @@
 # Drag and drop (AP/VP draft 33)
 
-**Status (2026-12-08).** Built so far:
+**Status (2026-12-08).** Built:
 - the protocol;
 - the broker's drag selection (`pw_clipboard`: offered by the drag's source, never fetched eagerly or kept, gone when the drag ends);
 - the session core (`modules/session/src/drag.rs`);
 - libap's calls and events (`start_drag`, `drag_feedback`, `finish_drop`; `Event::DragEntered` and the rest);
-- the viewer SDK's plumbing (`Presenter::drag_started` and `drag_status`; `UiEvent::DragOver`, `DragLeave`, `Drop` and `DragDone`).
+- the viewer SDK's plumbing (`Presenter::drag_started` and `drag_status`; `UiEvent::DragOver`, `DragLeave`, `Drop` and `DragDone`);
+- the bridge's `wl_data_device` side (`bridges/wayland/src/bridge/drag.rs`);
+- the reference viewer's Wayland drags (`adapters/desktop-window/src/wayland/clipboard.rs`).
 
-They're checked by session tests, a conformance case and SDK tests. Not yet built:
-- the bridge's `wl_data_device` side: it declines drops at once for now, so a drag never waits on it;
-- the reference viewer's Wayland drags: a presenter without drags ends the session's drag at once;
-- libap's C ABI for drags.
+They're checked by session tests, a conformance case, SDK tests, and two coexisting tests with a real GTK 4 app (`testkit/tests/coexisting.rs`, `drags_cross_*`). Each test runs three drags: the device's text dropped on a session window, a session window's text dropped on a desktop program (moved), and one session window's text dropped on another window of the same app. One test goes through the bridge alone; the other goes through the bridge, the reference viewer and a stand-in desktop. Not yet built:
+- libap's C ABI for drags;
+- drag icons (the viewer shows the desktop's default drag cursor; the bridge doesn't send the client's icon surface);
+- winit's file drops as device drags;
+- drags on seats of their own (draft 29).
 
 Drag and drop across the session's boundary is a Stage 2 exit item (the plan's "Clipboard and drag-and-drop across the boundary"). Three kinds of drag need to work:
 - **between apps in the session**, even when they're different windows on the viewer's desktop;
@@ -63,10 +66,11 @@ The drag is part of the session module's state, beside the broker: at most one d
 
 ## The bridge and the viewer
 
-**Bridge (Wayland, `wl_data_device`):**
-- **A client starts a drag:** its source becomes `StartDrag` with the source's types (and the icon surface's picture if it has one). Reads go to the client through a pipe, as for the clipboard.
-- **The host's `DragEntered`, `DragMotion` and `Dropped`** become a server-side drag into the bridge's own seat. Smithay's `start_dnd` with a server-owned source carries the types. The client's `wl_data_offer.accept` and `set_actions` come back as `DragFeedback`. Its `receive` reads the drag selection with `ClipboardRead`, and its `finish` becomes `FinishDrop`.
-- **Between two windows of the same bridged app, or of two bridged apps:** it goes out and back through the viewer. That's correct when the windows are separate on the device, and it's the only path that is.
+**Bridge (Wayland, `wl_data_device`; `bridges/wayland/src/bridge/drag.rs`):**
+- **A client starts a drag:** its source becomes its app's `StartDrag` with the source's types. The host's reads of the drag selection come on the app's connection and go to the source through a pipe, as for the clipboard. `DragEnded` with an action becomes the source's `action`, `dnd_drop_performed` and `dnd_finished`.
+- **The host's `DragEntered`, `DragMotion` and `Dropped`** become a server-side drag into the bridge's own seat. Smithay's `start_dnd` with a server-owned source carries the types. The client's `wl_data_offer.accept`, and its `set_actions` (seen in `DataDeviceHandler::action_choice`), come back as `DragFeedback`. Its `receive` reads the drag selection with `ClipboardRead` on its app's connection, and its `finish` becomes `FinishDrop`. `DragLeft` ends the server drag without a drop: the bridge moves the pointer out of the window first, so the grab's end finds no offer.
+- **Between two windows of the same bridged app, or of two bridged apps:** it goes out and back through the viewer. That's correct when the windows are separate on the device, and it's the only path that is. But the seat's pointer can hold only one grab, and the source client's Smithay grab is already there. So the session's motion and drop for a bridged window are fed into that grab: the target reads straight from the source, and the target's chosen action is its feedback (with the drag's first type).
+- **Smithay's client grab ends only in its own drop.** It cancels its source whenever it ends without a validated drop of its own. That includes when the session lets go of the source app's button after a drag the device ran. So a source whose drag went elsewhere hears `dnd_finished` from the bridge and then `cancelled` from the grab. GTK 4 has destroyed the source by then, so nothing reaches the app, and the coexisting test checks that GTK reports no cancel. A grab that can be ended with a result would remove the stray event (logged in `docs/upstream.md`).
 
 **Reference viewer (Wayland desktop, smithay-client-toolkit):**
 - **`DragStarted`:** the viewer starts a drag from the window's surface with a `wl_data_source` offering the types, the icon as a drag icon surface, and the pointer's last press serial. A desktop program reading a type gets it by `ClipboardRead` (drag) through the session. `cancelled` or `dnd_finished` becomes `DragDone`.
@@ -96,5 +100,5 @@ A drag needs a pointer, so every drag needs a non-pointer equivalent. That's the
   - cancelling when the source goes, the driver changes, or the timeout runs out;
   - other viewers' drag messages ignored.
 - **Conformance:** a case covering every new message.
-- **The bridge:** a GTK app dragging text to another GTK app in a separate window, through the stand-in desktop, as the clipboard's coexisting test does. And a file dragged from the stand-in desktop's GTK app onto a session app.
+- **The bridge and the viewer:** a GTK app's two windows, `testkit/apps/drag.py`, through the bridge alone, and through the bridge, the reference viewer and the stand-in desktop, as the clipboard's coexisting tests do. Its three drags: in from the device, out to the device (moved), and between the windows through the device.
 - **Not on the real desktop:** dragging on it would move the user's own pointer.

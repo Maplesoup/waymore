@@ -414,6 +414,8 @@ impl State {
             Command::ClipboardOffered(selection, types) => self.session_selection(selection, types),
             Command::ClipboardRequest(request, selection, mime) => self.read_desktop_selection(request, selection, mime),
             Command::ClipboardContents(request, data) => self.paste_contents(request, data),
+            Command::DragStarted(id, types, actions) => self.start_session_drag(id, types, actions),
+            Command::DragStatus(id, accepted, action, finished) => self.drag_status(id, accepted, action, finished),
             Command::Remove(id) => self.remove(id),
             Command::Fullscreen(id) => {
                 if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {

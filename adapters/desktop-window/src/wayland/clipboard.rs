@@ -13,6 +13,15 @@
 //!   when it has the keyboard) is offered to the host; types the host asks
 //!   for are read from the desktop on a thread. The viewer's own selection
 //!   coming back as an offer is ignored, so nothing echoes.
+//! - **Drags (draft 33).** A session app's drag becomes the viewer's own
+//!   drag from that window (a `wl_data_source` with its types; a desktop
+//!   program reading one asks the host, selection drag). Its end outside the
+//!   session becomes `DragDone`. A drag over one of the viewer's windows,
+//!   from anywhere, becomes `DragOver`, `DragLeave` and `Drop`; the types
+//!   come only with a desktop program's drag (the session's own is the
+//!   session's already). The target app's answer sets the offer's accepted
+//!   type and action; a desktop drag dropped into the session is read from
+//!   the offer when the host asks, and finished when the app has.
 
 use std::{
     collections::BTreeMap,
@@ -27,7 +36,7 @@ use smithay_client_toolkit::{
         DataDeviceManagerState, ReadPipe, WritePipe,
         data_device::{DataDevice, DataDeviceHandler},
         data_offer::{DataOfferHandler, DragOffer},
-        data_source::{CopyPasteSource, DataSourceHandler},
+        data_source::{CopyPasteSource, DataSourceHandler, DragSource},
     },
     primary_selection::{
         PrimarySelectionManagerState,
@@ -67,6 +76,19 @@ pub struct Clipboard {
     /// Desktop pastes waiting on the host, by request (Bound: MAX_PASTES).
     pastes: BTreeMap<u32, WritePipe>,
     last_paste: u32,
+    /// The session's drag as this viewer's own, and the action the desktop
+    /// last chose for it.
+    drag_source: Option<DragSource>,
+    drag_action: u32,
+    /// A drag over one of the viewer's windows (the window, the offer), and
+    /// one dropped into the session waiting for the app to finish with it.
+    drag_target: Option<(pw_proto::vp::WindowId, DragOffer)>,
+    dropped: Option<DragOffer>,
+}
+
+/// Wayland's drag actions are the protocol's bits: copy 1, move 2, ask 4.
+fn bits(a: DndAction) -> u32 {
+    a.bits() & pw_proto::records::DRAG_ACTIONS
 }
 
 /// The clipboard's or primary selection's slot; None for a drag's (draft
@@ -147,8 +169,8 @@ impl State {
         let pipe: Option<ReadPipe> = match selection {
             Selection::Clipboard => c.device.as_ref().and_then(|d| d.data().selection_offer()).and_then(|o| o.receive(mime).ok()),
             Selection::Primary => c.primary_device.as_ref().and_then(|d| d.data().selection_offer()).and_then(|o| o.receive(mime).ok()),
-            // Drags from the desktop aren't carried yet: nothing to read.
-            Selection::Drag => None,
+            // A desktop drag dropped into the session.
+            Selection::Drag => c.dropped.as_ref().and_then(|o| o.receive(mime).ok()),
         };
         let Some(pipe) = pipe else {
             let _ = self.ui.send(UiEvent::ClipboardData { request, data: None });
@@ -212,27 +234,98 @@ impl State {
     }
 }
 
+impl State {
+    /// A session app started a drag in `window`: the viewer's own, from it.
+    pub(super) fn start_session_drag(&mut self, window: pw_proto::vp::WindowId, types: Vec<String>, actions: u32) {
+        let surface = self.natives.get(&window).map(|n| n.surface().clone());
+        let c = &mut self.clipboard;
+        let (Some(manager), Some(device), Some(surface)) = (c.manager.as_ref(), c.device.as_ref(), surface) else {
+            let _ = self.ui.send(UiEvent::DragDone { action: 0 });
+            return;
+        };
+        let source = manager.create_drag_and_drop_source(&self.qh, types, DndAction::from_bits_truncate(actions));
+        source.start_drag(device, &surface, None, self.input_serial);
+        c.drag_source = Some(source);
+        c.drag_action = 0;
+    }
+
+    /// The app under a drag answered, or (`finished`) the app a desktop drag
+    /// was dropped on is done with it.
+    pub(super) fn drag_status(&mut self, window: pw_proto::vp::WindowId, accepted: bool, action: u32, finished: bool) {
+        let c = &mut self.clipboard;
+        if finished {
+            if let Some(offer) = c.dropped.take()
+                && accepted
+            {
+                offer.finish();
+            }
+            return;
+        }
+        let Some((_, offer)) = c.drag_target.as_ref().filter(|(w, _)| *w == window) else { return };
+        // Any type the offer has: the app reads what it wants through the session.
+        let accept = accepted.then(|| offer.with_mime_types(|t| t.first().cloned())).flatten();
+        offer.accept_mime_type(offer.serial, accept);
+        let a = DndAction::from_bits_truncate(if accepted { action } else { 0 });
+        offer.set_actions(a, a);
+    }
+
+    fn drag_offer(&self) -> Option<DragOffer> {
+        self.clipboard.device.as_ref().and_then(|d| d.data().drag_offer())
+    }
+}
+
 impl DataDeviceHandler for State {
     fn enter(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &WlDataDevice,
-        _: f64,
-        _: f64,
-        _: &smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+        surface: &smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface,
     ) {
+        let (Some(window), Some(offer)) = (self.by_surface(surface), self.drag_offer()) else { return };
+        // The session's own drag is the session's already: no types.
+        let types = if self.clipboard.drag_source.is_some() { Vec::new() } else { offer.with_mime_types(<[String]>::to_vec) };
+        let actions = bits(offer.source_actions);
+        self.clipboard.drag_target = Some((window, offer));
+        let _ = self.ui.send(UiEvent::DragOver { window, x, y, types, actions });
     }
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        if let Some((window, _)) = self.clipboard.drag_target.take() {
+            let _ = self.ui.send(UiEvent::DragLeave { window });
+        }
+    }
+
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
+        if let Some((window, _)) = self.clipboard.drag_target {
+            let _ = self.ui.send(UiEvent::DragOver { window, x, y, types: Vec::new(), actions: 0 });
+        }
+    }
+
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        let Some((window, _)) = self.clipboard.drag_target.take() else { return };
+        let Some(offer) = self.drag_offer() else { return };
+        let (x, y, action) = (offer.x, offer.y, bits(offer.selected_action));
+        let _ = self.ui.send(UiEvent::Drop { window, x, y, action });
+        if self.clipboard.drag_source.is_some() {
+            // The session's own drag: its data goes through the session, so
+            // the desktop's offer is done with now.
+            if action != 0 {
+                offer.finish();
+            }
+        } else {
+            self.clipboard.dropped = Some(offer);
+        }
+    }
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
         self.desktop_selection(Selection::Clipboard);
     }
 }
 
-/// Drag and drop isn't carried yet.
+/// The offer's actions are read when they matter (enter, drop).
 impl DataOfferHandler for State {
     fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
     fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
@@ -241,20 +334,38 @@ impl DataOfferHandler for State {
 impl DataSourceHandler for State {
     fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
 
-    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, mime: String, pipe: WritePipe) {
-        self.desktop_paste(Selection::Clipboard, mime, pipe);
+    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource, mime: String, pipe: WritePipe) {
+        let drag = self.clipboard.drag_source.as_ref().is_some_and(|s| s.inner() == source);
+        self.desktop_paste(if drag { Selection::Drag } else { Selection::Clipboard }, mime, pipe);
     }
 
-    /// Another program copied: the selection isn't ours any more.
+    /// Another program copied: the selection isn't ours any more. Or the
+    /// session's drag was cancelled, or dropped where nothing took it.
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
         if self.clipboard.source.as_ref().is_some_and(|s| s.inner() == source) {
             self.clipboard.source = None;
         }
+        if self.clipboard.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
+            self.clipboard.drag_source = None;
+            let _ = self.ui.send(UiEvent::DragDone { action: 0 });
+        }
     }
 
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
-    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
-    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+
+    /// A desktop program took the session's drag.
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self.clipboard.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
+            self.clipboard.drag_source = None;
+            let _ = self.ui.send(UiEvent::DragDone { action: self.clipboard.drag_action });
+        }
+    }
+
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource, action: DndAction) {
+        if self.clipboard.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
+            self.clipboard.drag_action = bits(action);
+        }
+    }
 }
 
 impl PrimarySelectionDeviceHandler for State {
