@@ -411,3 +411,135 @@ fn an_sdl_apps_audio_reaches_the_driving_viewer() {
     expect_line(&rx, "done");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What a test waits for in the viewer's effects (None: between them).
+type Step<'a> = Box<dyn FnMut(Option<&Effect>) -> bool + 'a>;
+
+/// SDL's clipboard, primary selection and drops through the waymore video
+/// driver (`backends/sdl/tests/clipboard.c`), the viewer core standing for
+/// the device: the app's copy and selection pasted on the device, the
+/// device's copy pasted in the app, and the device's files and text
+/// dropped on its window as SDL drop events.
+#[test]
+fn an_sdl_apps_clipboard_and_drops_cross_the_session() {
+    use pw_proto::common::Selection;
+    const TEXT: &str = "text/plain;charset=utf-8";
+    let app = root().join("target/sdl/clipboard");
+    if !app.exists() {
+        return println!("sdl clipboard: SDL with the waymore drivers isn't built (backends/sdl/build.sh): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwsdlc{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_VIDEO_DRIVER", "waymore")
+        .env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "copied");
+    rig.until(None, |_| true).expect("the window's picture");
+    let window = rig.window.unwrap();
+
+    // Runs the viewer until `step` is done with an effect, or with none
+    // (between them), or time's up; answers the broker's reads of the
+    // device with `answer`.
+    let run = |rig: &mut Rig, answer: &[u8], mut step: Step<'_>| -> bool {
+        let Rig { runtime, host, viewer, .. } = rig;
+        runtime.block_on(async {
+            let started = Instant::now();
+            while started.elapsed() < GIVE_UP {
+                let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else {
+                    if step(None) {
+                        return true;
+                    }
+                    continue;
+                };
+                for effect in viewer.handle(msg).unwrap() {
+                    match &effect {
+                        Effect::Send(m) => host.outgoing.send(m.clone()).unwrap(),
+                        Effect::ClipboardRequest { request, .. } => {
+                            let data = Some(bytes::Bytes::copy_from_slice(answer));
+                            host.outgoing.send(viewer.clipboard_data(*request, data)).unwrap();
+                        }
+                        _ => {}
+                    }
+                    if step(Some(&effect)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+    };
+
+    // The app's copy and primary selection, read on the device.
+    for (selection, want) in [(Selection::Clipboard, "copied in SDL"), (Selection::Primary, "selected in SDL")] {
+        let msg = rig.viewer.clipboard_read(selection as u32 + 1, selection, TEXT.into());
+        rig.host.outgoing.send(msg).unwrap();
+        let mut got = None;
+        let request = selection as u32 + 1;
+        assert!(
+            run(
+                &mut rig,
+                b"",
+                Box::new(
+                    |e| matches!(e, Some(Effect::ClipboardContents { request: r, data }) if *r == request && { got = data.clone(); true })
+                )
+            ),
+            "the {selection:?} read answered"
+        );
+        assert_eq!(got.as_deref(), Some(want.as_bytes()), "the app's {selection:?}");
+    }
+
+    // The device's copy, pasted in the app.
+    let msg = rig.viewer.clipboard_offer(Selection::Clipboard, vec![TEXT.into()]);
+    rig.host.outgoing.send(msg).unwrap();
+    let mut said = Vec::new();
+    let pasted = run(
+        &mut rig,
+        b"from the device",
+        Box::new(|_| {
+            said.extend(rx.try_iter());
+            said.iter().any(|l| l == "pasted: from the device")
+        }),
+    );
+    assert!(pasted, "the app pasted the device's copy; it said {said:?}");
+
+    // Files dropped from the device: SDL drop events with their paths.
+    let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec!["text/uri-list".into(), TEXT.into()], 1);
+    rig.host.outgoing.send(msg).unwrap();
+    assert!(
+        run(&mut rig, b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, action: 1, finished: false, .. })))),
+        "the app would take the files"
+    );
+    let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
+    rig.host.outgoing.send(msg).unwrap();
+    let list = b"file:///tmp/a%20b.txt\r\n# a comment\r\nfile://localhost/tmp/c.txt\r\n";
+    assert!(
+        run(&mut rig, list, Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: true, .. })))),
+        "the app took the drop"
+    );
+    expect_line(&rx, "dropped file: /tmp/a b.txt");
+    expect_line(&rx, "dropped file: /tmp/c.txt");
+    expect_line(&rx, "drop complete");
+
+    // Text dropped.
+    let msg = rig.viewer.drag_over(window, 20.0, 30.0, vec![TEXT.into()], 3);
+    rig.host.outgoing.send(msg).unwrap();
+    assert!(run(&mut rig, b"", Box::new(|e| matches!(e, Some(Effect::DragStatus { accepted: true, finished: false, .. })))), "text taken");
+    let msg = rig.viewer.drop(window, 20.0, 30.0, 1);
+    rig.host.outgoing.send(msg).unwrap();
+    assert!(run(&mut rig, b"some words", Box::new(|e| matches!(e, Some(Effect::DragStatus { finished: true, .. })))), "dropped");
+    expect_line(&rx, "dropped text: some words");
+
+    let close = rig.viewer.close(window);
+    rig.host.outgoing.send(close).unwrap();
+    rig.pump(Duration::from_millis(200));
+    let _ = std::fs::remove_dir_all(&dir);
+}

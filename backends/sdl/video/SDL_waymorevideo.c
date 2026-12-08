@@ -26,7 +26,10 @@
    is set (an app the host started) and the host answers. */
 
 #include "../SDL_sysvideo.h"
+#include "../SDL_clipboard_c.h"
 #include "../../SDL_properties_c.h"
+#include "../../events/SDL_clipboardevents_c.h"
+#include "../../events/SDL_dropevents_c.h"
 #include "../../events/SDL_events_c.h"
 #include "../../events/SDL_keyboard_c.h"
 #include "../../events/SDL_mouse_c.h"
@@ -40,6 +43,14 @@
 #define WAYMORE_SURFACE     "SDL.internal.window.surface"
 // The bridge's and browsers' wheel notch, in logical pixels.
 #define WAYMORE_NOTCH_PIXELS 40.0f
+// How long a paste waits for the session's answer.
+#define WAYMORE_PASTE_MS 2000
+// The protocol's selections and drag actions.
+#define WAYMORE_CLIPBOARD 0
+#define WAYMORE_PRIMARY   1
+#define WAYMORE_DRAG      2
+#define WAYMORE_COPY      1
+#define WAYMORE_TEXT      "text/plain;charset=utf-8"
 
 struct SDL_VideoData
 {
@@ -50,6 +61,17 @@ struct SDL_VideoData
     Uint64 input_serial;
     // Whether a window has taken focus with the launch's activation token.
     bool activated;
+    // The last clipboard request number used.
+    Uint32 last_request;
+    // The app's primary selection (SDL_SetPrimarySelectionText), while it
+    // owns it, and the session's primary selection's types, one per line.
+    char *primary;
+    char primary_types[256];
+    // A drag over a window: the type the app would take (empty: none) and
+    // the window; a drop's read waiting (its request, 0: none).
+    char drag_type[64];
+    Uint32 drag_window;
+    Uint32 drop_request;
 };
 
 struct SDL_WindowData
@@ -155,6 +177,273 @@ static void WAYMORE_HandleInput(SDL_VideoDevice *_this, SDL_Window *window, cons
     }
 }
 
+static Uint32 WAYMORE_NextRequest(SDL_VideoDevice *_this)
+{
+    if (++_this->internal->last_request == 0) {
+        ++_this->internal->last_request;
+    }
+    return _this->internal->last_request;
+}
+
+// Whether `types` (one per line) has `mime`.
+static bool WAYMORE_HasType(const char *types, const char *mime)
+{
+    const size_t n = SDL_strlen(mime);
+    for (const char *line = types; *line;) {
+        const char *end = SDL_strchr(line, '\n');
+        const size_t len = end ? (size_t)(end - line) : SDL_strlen(line);
+        if (len == n && SDL_strncmp(line, mime, n) == 0) {
+            return true;
+        }
+        if (!end) {
+            break;
+        }
+        line = end + 1;
+    }
+    return false;
+}
+
+static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev);
+
+// Reads type `mime` of `selection` from the session: waits for the answer
+// (other events are handled meanwhile). NUL-terminated; NULL if none.
+static void *WAYMORE_Read(SDL_VideoDevice *_this, Uint32 selection, const char *mime, size_t *size)
+{
+    PwApConnection *conn = _this->internal->conn;
+    const Uint32 request = WAYMORE_NextRequest(_this);
+    if (pw_ap_clipboard_read(conn, request, selection, mime) != 0) {
+        return NULL;
+    }
+    const Uint64 deadline = SDL_GetTicks() + WAYMORE_PASTE_MS;
+    while (SDL_GetTicks() < deadline) {
+        PwApEvent e;
+        const int got = pw_ap_next_event(conn, &e, 50);
+        if (got < 0) {
+            SDL_SendQuit();
+            return NULL;
+        }
+        if (got == 0) {
+            continue;
+        }
+        if (e.kind == PwApEventClipboardContents && e.serial == request) {
+            if (!e.granted) {
+                return NULL;
+            }
+            // Zeros after the data: text comes out terminated.
+            char *data = (char *)SDL_calloc(1, (size_t)e.width + sizeof(Uint32));
+            if (!data) {
+                return NULL;
+            }
+            const intptr_t n = pw_ap_clipboard_contents(conn, request, (uint8_t *)data, e.width);
+            if (n < 0) {
+                SDL_free(data);
+                return NULL;
+            }
+            if (size) {
+                *size = (size_t)SDL_min((size_t)n, (size_t)e.width);
+            }
+            return data;
+        }
+        WAYMORE_Dispatch(_this, &e);
+    }
+    return NULL;
+}
+
+// The app copied (SDL_SetClipboardData): its types offered to the session.
+static bool WAYMORE_SetClipboardData(SDL_VideoDevice *_this)
+{
+    char types[4096] = "";
+    for (size_t i = 0; i < _this->num_clipboard_mime_types; ++i) {
+        if (i) {
+            SDL_strlcat(types, "\n", sizeof(types));
+        }
+        SDL_strlcat(types, _this->clipboard_mime_types[i], sizeof(types));
+    }
+    if (_this->num_clipboard_mime_types == 0) {
+        return true;
+    }
+    if (pw_ap_clipboard_offer(_this->internal->conn, WAYMORE_CLIPBOARD, types, false) != 0) {
+        return SDL_SetError("waymore: couldn't copy: %s", pw_ap_last_error());
+    }
+    return true;
+}
+
+static void *WAYMORE_GetClipboardData(SDL_VideoDevice *_this, const char *mime_type, size_t *size)
+{
+    // The app's own copy; else the session's, if it has the type.
+    if (_this->clipboard_callback) {
+        return SDL_GetInternalClipboardData(_this, mime_type, size);
+    }
+    if (!SDL_HasInternalClipboardData(_this, mime_type)) {
+        return NULL;
+    }
+    return WAYMORE_Read(_this, WAYMORE_CLIPBOARD, mime_type, size);
+}
+
+// The app's or session's types (SDL keeps the session's after an update).
+static bool WAYMORE_HasClipboardData(SDL_VideoDevice *_this, const char *mime_type)
+{
+    return SDL_HasInternalClipboardData(_this, mime_type);
+}
+
+static bool WAYMORE_SetPrimarySelectionText(SDL_VideoDevice *_this, const char *text)
+{
+    SDL_free(_this->internal->primary);
+    _this->internal->primary = SDL_strdup(text);
+    if (pw_ap_clipboard_offer(_this->internal->conn, WAYMORE_PRIMARY, WAYMORE_TEXT "\ntext/plain", false) != 0) {
+        return SDL_SetError("waymore: couldn't set the primary selection: %s", pw_ap_last_error());
+    }
+    return true;
+}
+
+static char *WAYMORE_GetPrimarySelectionText(SDL_VideoDevice *_this)
+{
+    if (_this->internal->primary) {
+        return SDL_strdup(_this->internal->primary);
+    }
+    if (WAYMORE_HasType(_this->internal->primary_types, WAYMORE_TEXT)) {
+        char *text = (char *)WAYMORE_Read(_this, WAYMORE_PRIMARY, WAYMORE_TEXT, NULL);
+        if (text) {
+            return text;
+        }
+    }
+    return SDL_strdup("");
+}
+
+static bool WAYMORE_HasPrimarySelectionText(SDL_VideoDevice *_this)
+{
+    if (_this->internal->primary) {
+        return _this->internal->primary[0] != '\0';
+    }
+    return WAYMORE_HasType(_this->internal->primary_types, WAYMORE_TEXT);
+}
+
+// The session's selection changed: SDL hears of its types.
+static void WAYMORE_Offered(SDL_VideoDevice *_this, Uint32 selection, const char *types)
+{
+    if (selection == WAYMORE_PRIMARY) {
+        SDL_free(_this->internal->primary);
+        _this->internal->primary = NULL;
+        SDL_strlcpy(_this->internal->primary_types, types, sizeof(_this->internal->primary_types));
+        return;
+    }
+    if (selection != WAYMORE_CLIPBOARD) {
+        return;
+    }
+    // One allocation: the pointers, then the strings (as SDL's Wayland driver does).
+    size_t n = 0;
+    for (const char *c = types; *c; ++c) {
+        n += (*c == '\n');
+    }
+    n += *types ? 1 : 0;
+    const size_t length = SDL_strlen(types);
+    char **mime_types = (char **)SDL_AllocateTemporaryMemory((n + 1) * sizeof(char *) + length + 1);
+    if (!mime_types) {
+        return;
+    }
+    char *strings = (char *)(mime_types + n + 1);
+    SDL_memcpy(strings, types, length + 1);
+    size_t i = 0;
+    for (char *line = strings; i < n; ++i) {
+        mime_types[i] = line;
+        char *end = SDL_strchr(line, '\n');
+        if (end) {
+            *end = '\0';
+            line = end + 1;
+        }
+    }
+    mime_types[n] = NULL;
+    SDL_SendClipboardUpdate(false, mime_types, n);
+}
+
+// The host wants a type of the app's copy (or primary selection).
+static void WAYMORE_Answer(SDL_VideoDevice *_this, Uint32 request, Uint32 selection, const char *mime)
+{
+    PwApConnection *conn = _this->internal->conn;
+    if (selection == WAYMORE_PRIMARY) {
+        const char *text = _this->internal->primary;
+        pw_ap_clipboard_data(conn, request, (const uint8_t *)text, text ? SDL_strlen(text) : 0);
+        return;
+    }
+    size_t size = 0;
+    void *data = selection == WAYMORE_CLIPBOARD ? SDL_GetInternalClipboardData(_this, mime, &size) : NULL;
+    pw_ap_clipboard_data(conn, request, (const uint8_t *)data, size);
+    SDL_free(data);
+}
+
+// A drag over a window: SDL takes files (text/uri-list) and text.
+static void WAYMORE_DragOver(SDL_VideoDevice *_this, SDL_Window *window, const PwApEvent *e, bool entered)
+{
+    SDL_VideoData *d = _this->internal;
+    if (entered) {
+        static const char *const wanted[] = { "text/uri-list", WAYMORE_TEXT, "text/plain" };
+        d->drag_type[0] = '\0';
+        d->drag_window = e->window;
+        for (size_t i = 0; i < SDL_arraysize(wanted) && !d->drag_type[0]; ++i) {
+            if (WAYMORE_HasType(e->text, wanted[i])) {
+                SDL_strlcpy(d->drag_type, wanted[i], sizeof(d->drag_type));
+            }
+        }
+    }
+    if (d->drag_window != e->window) {
+        return;
+    }
+    const bool taken = d->drag_type[0] != '\0';
+    pw_ap_drag_feedback(d->conn, e->window, taken ? d->drag_type : NULL, WAYMORE_COPY);
+    if (taken && window) {
+        SDL_SendDropPosition(window, (float)e->x, (float)e->y);
+    }
+}
+
+// A text/uri-list's files as SDL drops: file:// URIs, percent-decoded.
+static void WAYMORE_DropFiles(SDL_Window *window, char *list)
+{
+    char *rest = NULL;
+    for (char *line = SDL_strtok_r(list, "\r\n", &rest); line; line = SDL_strtok_r(NULL, "\r\n", &rest)) {
+        if (*line == '#' || SDL_strncmp(line, "file://", 7) != 0) {
+            continue;
+        }
+        char *path = SDL_strchr(line + 7, '/'); // past any host
+        if (!path) {
+            continue;
+        }
+        char *out = path;
+        for (const char *in = path; *in; ++in) {
+            if (in[0] == '%' && SDL_isxdigit(in[1]) && SDL_isxdigit(in[2])) {
+                const char hex[3] = { in[1], in[2], '\0' };
+                *out++ = (char)SDL_strtol(hex, NULL, 16);
+                in += 2;
+            } else {
+                *out++ = *in;
+            }
+        }
+        *out = '\0';
+        SDL_SendDropFile(window, NULL, path);
+    }
+}
+
+// The drop's data came: SDL's drop events, and the drop is done.
+static void WAYMORE_Dropped(SDL_VideoDevice *_this, const PwApEvent *e)
+{
+    SDL_VideoData *d = _this->internal;
+    const Uint32 window_id = d->drag_window;
+    d->drop_request = 0;
+    SDL_Window *window = WAYMORE_FindWindow(_this, window_id);
+    char *data = e->granted ? (char *)SDL_calloc(1, (size_t)e->width + 1) : NULL;
+    const bool read = data && pw_ap_clipboard_contents(d->conn, (Uint32)e->serial, (uint8_t *)data, e->width) >= 0;
+    if (read && window) {
+        if (SDL_strcmp(d->drag_type, "text/uri-list") == 0) {
+            WAYMORE_DropFiles(window, data);
+        } else {
+            SDL_SendDropText(window, data);
+        }
+        SDL_SendDropComplete(window);
+    }
+    SDL_free(data);
+    pw_ap_finish_drop(d->conn, window_id, read && window ? WAYMORE_COPY : 0);
+    d->drag_type[0] = '\0';
+}
+
 static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
 {
     const PwApEvent e = *ev;
@@ -180,6 +469,42 @@ static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
         case PwApEventDisconnected:
             SDL_SendQuit();
             break;
+        case PwApEventClipboardOffered:
+            WAYMORE_Offered(_this, e.button, e.text);
+            break;
+        case PwApEventClipboardRequest:
+            WAYMORE_Answer(_this, (Uint32)e.serial, e.button, e.text);
+            break;
+        case PwApEventClipboardContents:
+            if (e.serial == _this->internal->drop_request && e.serial != 0) {
+                WAYMORE_Dropped(_this, ev);
+            }
+            break;
+        case PwApEventDragEntered:
+            WAYMORE_DragOver(_this, window, ev, true);
+            break;
+        case PwApEventDragMotion:
+            WAYMORE_DragOver(_this, window, ev, false);
+            break;
+        case PwApEventDragLeft:
+            if (window && e.window == _this->internal->drag_window && _this->internal->drag_type[0]) {
+                SDL_SendDropComplete(window);
+            }
+            _this->internal->drag_type[0] = '\0';
+            break;
+        case PwApEventDropped: {
+            SDL_VideoData *d = _this->internal;
+            if (e.window == d->drag_window && d->drag_type[0]) {
+                d->drop_request = WAYMORE_NextRequest(_this);
+                if (pw_ap_clipboard_read(d->conn, d->drop_request, WAYMORE_DRAG, d->drag_type) != 0) {
+                    d->drop_request = 0;
+                    pw_ap_finish_drop(d->conn, e.window, 0);
+                }
+            } else {
+                pw_ap_finish_drop(d->conn, e.window, 0);
+            }
+            break;
+        }
         default:
             break;
         }
@@ -352,6 +677,7 @@ static void WAYMORE_VideoQuit(SDL_VideoDevice *_this)
 static void WAYMORE_DeleteDevice(SDL_VideoDevice *device)
 {
     if (device->internal) {
+        SDL_free(device->internal->primary);
         pw_ap_waker_free(device->internal->waker);
         pw_ap_disconnect(device->internal->conn);
         SDL_free(device->internal);
@@ -410,6 +736,12 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     device->CreateWindowFramebuffer = WAYMORE_CreateWindowFramebuffer;
     device->UpdateWindowFramebuffer = WAYMORE_UpdateWindowFramebuffer;
     device->DestroyWindowFramebuffer = WAYMORE_DestroyWindowFramebuffer;
+    device->SetClipboardData = WAYMORE_SetClipboardData;
+    device->GetClipboardData = WAYMORE_GetClipboardData;
+    device->HasClipboardData = WAYMORE_HasClipboardData;
+    device->SetPrimarySelectionText = WAYMORE_SetPrimarySelectionText;
+    device->GetPrimarySelectionText = WAYMORE_GetPrimarySelectionText;
+    device->HasPrimarySelectionText = WAYMORE_HasPrimarySelectionText;
     device->free = WAYMORE_DeleteDevice;
     return device;
 }

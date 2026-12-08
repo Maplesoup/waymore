@@ -5,7 +5,7 @@ SDL 3 video and audio drivers that make SDL windows windows of a waymore host, a
 - `video/` holds the video driver: `SDL_waymorevideo.c`, and `SDL_waymorekeys.h` (W3C key codes to SDL scancodes). `audio/` holds the audio driver, `SDL_waymoreaudio.c`.
 - `sdl-3.4.22.patch` wires it into SDL's build: the `SDL_WAYMORE` CMake option, the build config define, and the bootstrap entry, which comes ahead of Wayland and X11.
 - `build.sh` downloads SDL's release tarball (SHA-256 pinned), copies the driver in, applies the patch, and builds into `target/sdl` against this tree's libap. Nothing is installed. Wayland and X11 are left out, because this SDL needs neither. It also builds `tests/checkers.c` twice: once against this SDL, and once against the system's (`checkers-system`).
-- `testkit/tests/toolkits.rs` runs the checkers app on a host and checks its picture, clicks, keys, text, the wheel and a close. It then runs the same app on the system's SDL through the Wayland bridge, and the two pictures must be identical. CI builds and runs it, and skips it only if the download fails.
+- `testkit/tests/toolkits.rs` runs the checkers app on a host and checks its picture, clicks, keys, text, the wheel and a close. It then runs the same app on the system's SDL through the Wayland bridge, and the two pictures must be identical. CI builds and runs it, and skips it only if the download fails. The same file runs `tests/clipboard.c` for the clipboard, the primary selection and drops, and `tests/tone.c` for audio.
 
 ## What it does
 
@@ -14,6 +14,8 @@ SDL 3 video and audio drivers that make SDL windows windows of a waymore host, a
 - **Pictures:** software framebuffers (`SDL_GetWindowSurface`, the software renderer) in BGRX, committed with SDL's damage rectangles. Each commit carries the last input serial it reflects.
 - **Input:** W3C key codes become SDL scancodes, and text comes from the viewer's input method. Pointer motion, buttons (W3C numbering) and relative motion are passed on. The wheel is in notches of 40 logical pixels, as the bridge counts them. A viewer's close becomes `SDL_EVENT_WINDOW_CLOSE_REQUESTED`, and the host going away becomes `SDL_EVENT_QUIT`.
 - **Audio:** the default playback device is an AP audio stream: 48 kHz float, mono or stereo (SDL converts to it), 10 ms per buffer. Samples are stamped 20 ms ahead on libap's clock (`pw_ap_now_us`), and the device thread paces itself to keep that lead; after a stall it starts afresh. Each device opens its own libap connection, so the audio thread never shares one with the video driver. The audio driver is chosen as the video driver is, by `SDL_AUDIO_DRIVER=waymore` or `POST_WAYLAND_SOCKET`. libap's C ABI gained `pw_ap_open_audio`, `pw_ap_write_audio`, `pw_ap_close_audio` and `pw_ap_now_us` for it. `tests/tone.c` plays a second of 440 Hz, and the test checks that the driving viewer gets the stream announced and 10 ms Opus packets, continuous and in order, that decode to the tone's power.
+- **Clipboard:** SDL's clipboard is the session's, through libap's C ABI clipboard. A copy offers SDL's MIME types, and the host's reads are answered from SDL's data callback. A paste reads from the session, waiting up to 2 s while other events are handled. A copy elsewhere becomes `SDL_EVENT_CLIPBOARD_UPDATE` with its types. The primary selection works the same way, as text.
+- **Drops:** a drag from the device over a window is taken as files (`text/uri-list`) or text. It becomes SDL's drop events: positions as it moves, then `SDL_EVENT_DROP_FILE` per `file://` path (percent-decoded) or `SDL_EVENT_DROP_TEXT`, then `SDL_EVENT_DROP_COMPLETE`. SDL has no drag source, so SDL apps don't start drags.
 - **Waiting:** SDL blocks on libap (`pw_ap_next_event` with a timeout), and other threads wake it with `pw_ap_wake`, so it doesn't poll. Without this, SDL's fallback polls every millisecond, which made native clicks slower than bridged ones.
 
 ## Measured (2026-12-08, loopback, debug libap)
@@ -30,7 +32,7 @@ The pictures are pixel-identical. Through the bridge, SDL ignores the first clic
 ## Not yet
 
 - GPU rendering (OpenGL ES/EGL or Vulkan surfaces through libap's GPU buffers); only software framebuffers for now.
-- Cursors, relative mouse mode (pointer constraints), clipboard, text-input areas (`SDL_SetTextInputArea` to `pw_ap_set_caret`), the window's own size requests, fullscreen, and HiDPI (the commit's scale is already sent).
+- Cursors, relative mouse mode (pointer constraints), text-input areas (`SDL_SetTextInputArea` to `pw_ap_set_caret`), the window's own size requests, fullscreen, and HiDPI (the commit's scale is already sent).
 - Recording: the microphone through libap's microphone streams, which need the capability granted.
 - Accessibility: SDL has none of its own. Apps publish trees through AccessKit and libap.
 
