@@ -11,6 +11,9 @@
 //!   pw-winit, which must draw what SDL's does, pixel for pixel. Needs
 //!   `cargo build -p pw-winit --example checkers`.
 //!
+//! - **SDL audio**: SDL's tone app on the waymore audio driver; the viewer
+//!   that drives gets the stream and its packets decode to the tone.
+//!
 //! Each skips what isn't built.
 
 use std::{
@@ -57,7 +60,8 @@ impl Rig {
             let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
             tokio::spawn(accept_apps);
             tokio::spawn(viewers.accept);
-            let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+            let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+                .with_audio(pw_codec_opus::Opus);
             tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
             let host = pw_quic::client::connect(viewers.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)
                 .await
@@ -97,6 +101,21 @@ impl Rig {
             }
             None
         })
+    }
+
+    /// Runs the viewer for `time`, whatever comes.
+    fn pump(&mut self, time: Duration) {
+        let Rig { runtime, host, viewer, .. } = self;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + time;
+            while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, host.incoming.recv()).await {
+                for effect in viewer.handle(msg).unwrap() {
+                    if let Effect::Send(m) = effect {
+                        let _ = host.outgoing.send(m);
+                    }
+                }
+            }
+        });
     }
 
     fn input(&mut self, event: InputEvent) {
@@ -321,5 +340,74 @@ fn a_winit_app_runs_natively_on_the_host() {
     let close = rig.viewer.close(rig.window.unwrap());
     rig.host.outgoing.send(close).unwrap();
     expect_line(&rx, "quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_sdl_apps_audio_reaches_the_driving_viewer() {
+    use pw_audio::{AudioCodec, AudioDecoder, FRAME_SAMPLES};
+    let app = root().join("target/sdl/tone");
+    if !app.exists() {
+        return println!("sdl audio: SDL with the waymore drivers isn't built (backends/sdl/build.sh): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwsdla{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    // The viewer's Hello lands before the app starts, so it drives.
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_AUDIO_DRIVER", "waymore")
+        .env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "playing waymore");
+    let Rig { runtime, host, viewer, .. } = &mut rig;
+    let (mut stream, mut packets) = (None, Vec::new());
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + GIVE_UP;
+        while packets.len() < 60 {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                Some(msg) = host.incoming.recv() => {
+                    for effect in viewer.handle(msg).unwrap() {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                            Effect::AudioStarted(s) => stream = Some(s),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(d) = host.datagrams.recv() => {
+                    if let Some(Effect::AudioPacket(p)) = viewer.datagram(d) {
+                        packets.push(p);
+                    }
+                }
+            }
+        }
+    });
+    let stream = stream.expect("the stream was announced");
+    assert_eq!((stream.rate, stream.channels, stream.codec), (48_000, 2, pw_proto::vp::AudioCodec::Opus));
+    assert!(packets.len() >= 60, "{} packets in time", packets.len());
+    // 10 ms apart on the app's clock, in order.
+    for w in packets.windows(2) {
+        assert_eq!((w[1].seq, w[1].pts_us), (w[0].seq + 1, w[0].pts_us + 10_000), "continuous");
+    }
+    let mut decoder = pw_codec_opus::Opus.decoder(48_000, 2).unwrap();
+    let mut out = [0.0; FRAME_SAMPLES];
+    let mut energy = 0.0;
+    for (k, p) in packets.iter().enumerate() {
+        decoder.decode(Some(&p.data), &mut out).unwrap();
+        if (10..50).contains(&k) {
+            energy += out.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32;
+        }
+    }
+    let mean = energy / 40.0;
+    assert!((0.09..0.16).contains(&mean), "a 0.5 sine has mean power 0.125, got {mean}");
+    expect_line(&rx, "done");
     let _ = std::fs::remove_dir_all(&dir);
 }

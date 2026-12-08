@@ -490,6 +490,71 @@ pub unsafe extern "C" fn pw_ap_request_capability(conn: *mut PwApConnection, cap
     c.request_capability(capability, reason).map_or_else(fail, |()| 0)
 }
 
+/// Microseconds on libap's clock (monotonic), which audio stamps and
+/// `present_at` use.
+#[unsafe(no_mangle)]
+pub extern "C" fn pw_ap_now_us() -> u64 {
+    crate::now_us()
+}
+
+/// Opens an audio stream of interleaved float samples at `rate` (8000,
+/// 12000, 16000, 24000 or 48000) with 1 or 2 `channels`, tied to `window`
+/// (0: the app's), named `name` for mixers. The host sends it to the
+/// viewer that drives the session. The stream's number, or 0 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `name` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_open_audio(conn: *mut PwApConnection, window: u32, rate: u32, channels: u32, name: *const c_char) -> u32 {
+    // SAFETY: as documented.
+    let (Ok(c), Some(name)) = (unsafe { connection(conn) }, unsafe { text(name) }) else {
+        fail("no connection, or a name that isn't UTF-8");
+        return 0;
+    };
+    c.open_audio((window != 0).then_some(window), rate, channels, name).unwrap_or_else(|e| {
+        fail(e);
+        0
+    })
+}
+
+/// Sends a stream's next `n_samples` samples (whole frames, interleaved),
+/// the first heard at `pts_us` on `pw_ap_now_us`'s clock. Continuous stamps
+/// play gaplessly; a jump starts afresh from there. 0, or -1 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `samples` points to `n_samples` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_write_audio(
+    conn: *mut PwApConnection,
+    stream: u32,
+    pts_us: u64,
+    samples: *const f32,
+    n_samples: usize,
+) -> c_int {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return -1 };
+    let samples = if n_samples == 0 {
+        &[][..]
+    } else if samples.is_null() {
+        return fail("no samples");
+    } else {
+        // SAFETY: as documented.
+        unsafe { std::slice::from_raw_parts(samples, n_samples) }
+    };
+    c.write_audio(stream, pts_us, samples).map_or_else(fail, |()| 0)
+}
+
+/// Closes an audio stream.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_close_audio(conn: *mut PwApConnection, stream: u32) -> c_int {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return -1 };
+    c.close_audio(stream).map_or_else(fail, |()| 0)
+}
+
 /// Opens a microphone stream (granted the microphone first): its audio
 /// comes as `PwApEventMicrophone`. The stream's number, or 0 on failure.
 ///

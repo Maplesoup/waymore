@@ -245,6 +245,41 @@ int pw_ap_set_caret(struct PwApConnection *conn,
 // `conn` is from `pw_ap_connect`; `reason` is NUL-terminated.
 int pw_ap_request_capability(struct PwApConnection *conn, uint32_t capability, const char *reason);
 
+// Microseconds on libap's clock (monotonic), which audio stamps and
+// `present_at` use.
+uint64_t pw_ap_now_us(void);
+
+// Opens an audio stream of interleaved float samples at `rate` (8000,
+// 12000, 16000, 24000 or 48000) with 1 or 2 `channels`, tied to `window`
+// (0: the app's), named `name` for mixers. The host sends it to the
+// viewer that drives the session. The stream's number, or 0 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `name` a NUL-terminated string.
+uint32_t pw_ap_open_audio(struct PwApConnection *conn,
+                          uint32_t window,
+                          uint32_t rate,
+                          uint32_t channels,
+                          const char *name);
+
+// Sends a stream's next `n_samples` samples (whole frames, interleaved),
+// the first heard at `pts_us` on `pw_ap_now_us`'s clock. Continuous stamps
+// play gaplessly; a jump starts afresh from there. 0, or -1 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `samples` points to `n_samples` floats.
+int pw_ap_write_audio(struct PwApConnection *conn,
+                      uint32_t stream,
+                      uint64_t pts_us,
+                      const float *samples,
+                      uintptr_t n_samples);
+
+// Closes an audio stream.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_close_audio(struct PwApConnection *conn, uint32_t stream);
+
 // Opens a microphone stream (granted the microphone first): its audio
 // comes as `PwApEventMicrophone`. The stream's number, or 0 on failure.
 //

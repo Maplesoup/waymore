@@ -5,8 +5,8 @@
 #   backends/sdl/build.sh [debug|release]   (libap's profile; default debug)
 #
 # SDL comes from its release tarball, checked against a pinned SHA-256. The
-# driver (waymore/) is copied in and sdl-<version>.patch wires it into
-# SDL's build. Wayland and X11 are left out: this SDL needs neither.
+# drivers (video/ and audio/) are copied in and sdl-<version>.patch wires
+# them into SDL's build. Wayland and X11 are left out: this SDL needs neither.
 set -euo pipefail
 
 VERSION=3.4.22
@@ -35,10 +35,11 @@ if [ ! -f "$tarball" ] || ! echo "$SHA256  $tarball" | sha256sum -c --quiet - 2>
 fi
 # A fresh tree each time the driver or patch is newer than the last build.
 stamp=$out/.patched
-if [ ! -f "$stamp" ] || [ -n "$(find "$here/waymore" "$here/sdl-$VERSION.patch" -newer "$stamp" -print -quit)" ]; then
+if [ ! -f "$stamp" ] || [ -n "$(find "$here/video" "$here/audio" "$here/sdl-$VERSION.patch" -newer "$stamp" -print -quit)" ]; then
 	rm -rf "$src"
 	tar -xzf "$tarball" -C "$out"
-	cp -r "$here/waymore" "$src/src/video/waymore"
+	cp -r "$here/video" "$src/src/video/waymore"
+	cp -r "$here/audio" "$src/src/audio/waymore"
 	patch -s -d "$src" -p1 < "$here/sdl-$VERSION.patch"
 	touch "$stamp"
 fi

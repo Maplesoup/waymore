@@ -4,11 +4,29 @@
  dep_option(SDL_DISKAUDIO           "Support the disk writer audio driver" ON "SDL_AUDIO" OFF)
  dep_option(SDL_DUMMYAUDIO          "Support the dummy audio driver" ON "SDL_AUDIO" OFF)
  dep_option(SDL_DUMMYVIDEO          "Use dummy video driver" ON "SDL_VIDEO" OFF)
-+set_option(SDL_WAYMORE             "Use the waymore video driver (needs libap: SDL_WAYMORE_INCLUDE_DIR, SDL_WAYMORE_LIBRARY)" OFF)
++set_option(SDL_WAYMORE             "Use the waymore video and audio drivers (need libap: SDL_WAYMORE_INCLUDE_DIR, SDL_WAYMORE_LIBRARY)" OFF)
  dep_option(SDL_IBUS                "Enable IBus support" ON "${UNIX_SYS}" OFF)
  dep_option(SDL_OPENGL              "Include OpenGL support" ON "SDL_VIDEO;NOT IOS;NOT VISIONOS;NOT TVOS;NOT WATCHOS" OFF)
  dep_option(SDL_OPENGLES            "Include OpenGL ES support" ON "SDL_VIDEO;NOT VISIONOS;NOT TVOS;NOT WATCHOS" OFF)
-@@ -1405,6 +1406,18 @@
+@@ -1344,6 +1345,17 @@
+     set(HAVE_DISKAUDIO TRUE)
+     set(HAVE_SDL_AUDIO TRUE)
+   endif()
++  if(SDL_WAYMORE)
++    find_path(SDL_WAYMORE_INCLUDE_DIR pw_ap.h REQUIRED)
++    find_library(SDL_WAYMORE_LIBRARY pw_libap REQUIRED)
++    set(SDL_AUDIO_DRIVER_WAYMORE 1)
++    sdl_glob_sources(
++      "${SDL3_SOURCE_DIR}/src/audio/waymore/*.c"
++      "${SDL3_SOURCE_DIR}/src/audio/waymore/*.h"
++    )
++    sdl_link_dependency(waymore-audio INCLUDES "${SDL_WAYMORE_INCLUDE_DIR}" LIBS "${SDL_WAYMORE_LIBRARY}")
++    set(HAVE_SDL_AUDIO TRUE)
++  endif()
+ endif()
+ 
+ if(SDL_CAMERA)
+@@ -1405,6 +1417,18 @@
      set(HAVE_DUMMYVIDEO TRUE)
      set(HAVE_SDL_VIDEO TRUE)
    endif()
@@ -29,7 +47,15 @@
  # Platform-specific options and settings
 --- a/include/build_config/SDL_build_config.h.cmake
 +++ b/include/build_config/SDL_build_config.h.cmake
-@@ -401,6 +401,7 @@
+@@ -273,6 +273,7 @@
+ #cmakedefine SDL_AUDIO_DRIVER_AAUDIO 1
+ #cmakedefine SDL_AUDIO_DRIVER_COREAUDIO 1
+ #cmakedefine SDL_AUDIO_DRIVER_DISK 1
++#cmakedefine SDL_AUDIO_DRIVER_WAYMORE 1
+ #cmakedefine SDL_AUDIO_DRIVER_DSOUND 1
+ #cmakedefine SDL_AUDIO_DRIVER_DUMMY 1
+ #cmakedefine SDL_AUDIO_DRIVER_EMSCRIPTEN 1
+@@ -401,6 +402,7 @@
  #cmakedefine SDL_VIDEO_DRIVER_ANDROID 1
  #cmakedefine SDL_VIDEO_DRIVER_COCOA 1
  #cmakedefine SDL_VIDEO_DRIVER_DUMMY 1
@@ -37,6 +63,28 @@
  #cmakedefine SDL_VIDEO_DRIVER_EMSCRIPTEN 1
  #cmakedefine SDL_VIDEO_DRIVER_HAIKU 1
  #cmakedefine SDL_VIDEO_DRIVER_KMSDRM 1
+--- a/src/audio/SDL_audio.c
++++ b/src/audio/SDL_audio.c
+@@ -29,6 +29,9 @@
+ #ifdef SDL_AUDIO_DRIVER_PRIVATE
+     &PRIVATEAUDIO_bootstrap,
+ #endif
++#ifdef SDL_AUDIO_DRIVER_WAYMORE
++    &WAYMORE_AUDIO_bootstrap, // only when asked for, or started by the host
++#endif
+ #ifdef SDL_AUDIO_DRIVER_PULSEAUDIO
+ #ifdef SDL_AUDIO_DRIVER_PIPEWIRE
+     &PIPEWIRE_PREFERRED_bootstrap,
+--- a/src/audio/SDL_sysaudio.h
++++ b/src/audio/SDL_sysaudio.h
+@@ -383,6 +383,7 @@
+ extern AudioBootStrap HAIKUAUDIO_bootstrap;
+ extern AudioBootStrap COREAUDIO_bootstrap;
+ extern AudioBootStrap DISKAUDIO_bootstrap;
++extern AudioBootStrap WAYMORE_AUDIO_bootstrap;
+ extern AudioBootStrap DUMMYAUDIO_bootstrap;
+ extern AudioBootStrap AAUDIO_bootstrap;
+ extern AudioBootStrap OPENSLES_bootstrap;
 --- a/src/video/SDL_sysvideo.h
 +++ b/src/video/SDL_sysvideo.h
 @@ -548,6 +548,7 @@

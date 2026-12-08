@@ -22,6 +22,7 @@ event_loop.run_app(app)?;
 
 - GPU surfaces: wgpu or GL on libap's GPU buffers, which would need a raw-window-handle variant or a wgpu surface target of our own.
 - Popups and child windows, cursors, pointer grabs and relative motion, the clipboard and drag and drop, the theme (`system_theme`, `ThemeChanged` from the host's theme record), IME areas (`request_ime_update` to `set_caret`), accessibility (AccessKit trees through libap).
+- Audio: winit has none. Rust apps play through cpal, so the counterpart of SDL's audio driver would be a cpal host on libap's audio streams.
 - Monitors: there are none to report, because viewers have the screens.
 - Running the same winit app through the Wayland bridge for a golden comparison. That needs winit 0.31 itself, and the workspace still has winit 0.30.
 
