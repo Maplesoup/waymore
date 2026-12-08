@@ -43,6 +43,7 @@ members = [
     "tools/hostrun",
     "bridges/status-relay",
     "apps/prompt",
+    "backends/winit",
     "apps/mcp",
     "xtask",
 ]

@@ -59,6 +59,8 @@ enum Layer {
     /// Apps of the project's own (the permission prompt): AP clients, on
     /// libap and pure crates only, like any app.
     App,
+    /// Toolkit backends (winit's): libraries apps build on, over libap.
+    Backend,
 }
 
 fn layer(rel: &str) -> Option<Layer> {
@@ -76,6 +78,7 @@ fn layer(rel: &str) -> Option<Layer> {
         ["testkit", ..] => Layer::Testkit,
         ["xtask"] | ["tools", _] => Layer::Tool,
         ["apps", _] => Layer::App,
+        ["backends", _] => Layer::Backend,
         _ => return None,
     })
 }
@@ -93,8 +96,11 @@ fn allowed(from: Layer, to: Layer, dev: bool) -> bool {
         (Shell | Adapter | Library, _) => dev && to == Pure,
         (Bridge, Pure | Library) => true,
         (Bridge, _) => false,
-        (App, Pure | Library) => true,
+        (App, Pure | Library | Backend) => true,
         (App, _) => false,
+        (Backend, Pure | Library) => true,
+        (Backend, _) => false,
+        (_, Backend) => false,
         (Root, _) => true,
         (Tool, _) => false,
     }
@@ -394,6 +400,7 @@ mod tests {
         assert_eq!(layer("testkit/probe"), Some(Layer::Testkit));
         assert_eq!(layer("tools/hostrun"), Some(Layer::Tool));
         assert_eq!(layer("apps/prompt"), Some(Layer::App));
+        assert_eq!(layer("backends/winit"), Some(Layer::Backend));
         assert_eq!(layer("somewhere/else"), None);
     }
 
@@ -408,6 +415,10 @@ mod tests {
         assert!(allowed(Layer::Testkit, Layer::Adapter, true));
         assert!(allowed(Layer::Bridge, Layer::Library, false));
         assert!(!allowed(Layer::Bridge, Layer::Adapter, false));
+        assert!(allowed(Layer::Backend, Layer::Library, false));
+        assert!(!allowed(Layer::Backend, Layer::Adapter, false));
+        assert!(allowed(Layer::App, Layer::Backend, false));
+        assert!(!allowed(Layer::Library, Layer::Backend, false));
         assert!(!allowed(Layer::Root, Layer::Bridge, false));
     }
 }

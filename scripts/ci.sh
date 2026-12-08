@@ -9,7 +9,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # The binaries the end-to-end tests drive, first (golden images,
 # coexisting, hostctl, devices, remote, chaos) (a stale one speaks an older protocol draft).
 cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-probe
-# SDL with the waymore video driver (testkit/tests/sdl.rs runs an SDL app on
+# The winit backend's test app (testkit/tests/toolkits.rs).
+cargo build --locked -p pw-winit --example checkers
+# SDL with the waymore video driver (testkit/tests/toolkits.rs runs an SDL app on
 # it, and through the bridge): built from SDL's pinned release tarball.
 if command -v cmake >/dev/null && command -v cc >/dev/null; then
     cargo build --locked -p pw-libap

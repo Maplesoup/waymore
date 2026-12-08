@@ -5,7 +5,7 @@ An SDL 3 video driver that opens SDL windows as windows of a waymore host, throu
 - `waymore/` holds the driver: `SDL_waymorevideo.c`, and `SDL_waymorekeys.h` (W3C key codes to SDL scancodes).
 - `sdl-3.4.22.patch` wires it into SDL's build: the `SDL_WAYMORE` CMake option, the build config define, and the bootstrap entry, which comes ahead of Wayland and X11.
 - `build.sh` downloads SDL's release tarball (SHA-256 pinned), copies the driver in, applies the patch, and builds into `target/sdl` against this tree's libap. Nothing is installed. Wayland and X11 are left out, because this SDL needs neither. It also builds `tests/checkers.c` twice: once against this SDL, and once against the system's (`checkers-system`).
-- `testkit/tests/sdl.rs` runs the checkers app on a host and checks its picture, clicks, keys, text, the wheel and a close. It then runs the same app on the system's SDL through the Wayland bridge, and the two pictures must be identical. CI builds and runs it, and skips it only if the download fails.
+- `testkit/tests/toolkits.rs` runs the checkers app on a host and checks its picture, clicks, keys, text, the wheel and a close. It then runs the same app on the system's SDL through the Wayland bridge, and the two pictures must be identical. CI builds and runs it, and skips it only if the download fails.
 
 ## What it does
 

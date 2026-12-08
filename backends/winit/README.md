@@ -1,0 +1,28 @@
+# pw-winit: a winit backend on libap
+
+Winit apps' windows go straight to the waymore host, with no Wayland or X11 (Stage 3, "toolkit backends"). winit 0.31 split its API into `winit-core`, a set of traits that out-of-tree backends can implement; OpenHarmony's backend works this way. pw-winit implements those traits on libap, so it needs no winit fork.
+
+An app written against winit 0.31's `ApplicationHandler` changes one line, the one that makes its event loop:
+
+```rust
+let event_loop = pw_winit::EventLoop::new("org.example.App")?;
+event_loop.run_app(app)?;
+```
+
+## What it does
+
+- **Windows:** one AP window per winit window, with titles kept in step. Sizes go to the app in physical pixels, as winit gives them, from the viewer's logical size and scale; a change of scale comes as `ScaleFactorChanged`. The first window takes focus with the launch's activation token (`XDG_ACTIVATION_TOKEN`).
+- **Pictures:** raw window handles have no way to describe a waymore window, so softbuffer and wgpu can't draw to one yet. Apps draw BGRX and call `Window::present`, reaching it with `window.cast_ref::<pw_winit::Window>()`. Each picture carries the last input serial it reflects.
+- **Input:** winit's `KeyCode` is keyboard-types' W3C code, which is what waymore sends, so keys map one to one. Each key carries its logical key, text, location, repeat and the shortcut layout's key. Modifiers come as `ModifiersChanged`, and the input method's commits and preedits as `Ime`. The pointer gives entered, moved, left and buttons (W3C numbering) in physical pixels, and the wheel gives pixel deltas with winit's sign. A viewer's close comes as `CloseRequested`; the host going away ends the loop.
+- **The loop** follows `ControlFlow` (`Wait`, `WaitUntil`, `Poll`), coalesces redraw requests into one `RedrawRequested` per turn, and wakes for `EventLoopProxy`. Waiting doesn't poll: libap's events arrive on a channel the loop blocks on.
+
+`examples/checkers.rs` is the checkers test app. `testkit/tests/toolkits.rs` runs it on a host and checks its picture, a click, a key, text, the wheel and a close. Its picture must match SDL's checkers (on the waymore SDL driver) pixel for pixel.
+
+## Not yet
+
+- GPU surfaces: wgpu or GL on libap's GPU buffers, which would need a raw-window-handle variant or a wgpu surface target of our own.
+- Popups and child windows, cursors, pointer grabs and relative motion, the clipboard and drag and drop, the theme (`system_theme`, `ThemeChanged` from the host's theme record), IME areas (`request_ime_update` to `set_caret`), accessibility (AccessKit trees through libap).
+- Monitors: there are none to report, because viewers have the screens.
+- Running the same winit app through the Wayland bridge for a golden comparison. That needs winit 0.31 itself, and the workspace still has winit 0.30.
+
+The checkers app's click-to-picture time, 2.2 ms median on loopback, comes from its debug build redrawing every pixel per click, not from the backend. SDL's checkers, built with -O2, takes 1.3 ms.

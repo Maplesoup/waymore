@@ -1,12 +1,17 @@
-//! SDL's waymore video driver (Stage 3), end to end: an SDL app
-//! (`backends/sdl/tests/checkers.c`) on SDL built with the driver, a host,
-//! and a viewer core over QUIC. Its picture arrives, clicks, keys, text and
-//! the wheel reach it, and a viewer's close quits it. Then the same app on the
-//! system's SDL, through the Wayland bridge, must give the identical picture
-//! (the plan's "same test apps natively and bridged" gate).
+//! Toolkit backends (Stage 3), end to end: a test app on each, a host, and
+//! a viewer core over QUIC. Its picture arrives, clicks, keys, text and the
+//! wheel reach it, and a viewer's close quits it.
 //!
-//! Needs `backends/sdl/build.sh` run (and the bridge built for the second
-//! half); skipped otherwise.
+//! - **SDL** (`backends/sdl`): the checkers app on SDL built with the waymore
+//!   driver; then the same app on the system's SDL through the Wayland
+//!   bridge must give the identical picture (the plan's "same test apps
+//!   natively and bridged" gate). Needs `backends/sdl/build.sh` run, and the
+//!   bridge built for the second half.
+//! - **winit** (`backends/winit`): the same checkers on winit's API through
+//!   pw-winit, which must draw what SDL's does, pixel for pixel. Needs
+//!   `cargo build -p pw-winit --example checkers`.
+//!
+//! Each skips what isn't built.
 
 use std::{
     io::{BufRead, BufReader},
@@ -252,4 +257,69 @@ impl TapMkdir for PathBuf {
         std::fs::create_dir_all(&self).unwrap();
         self
     }
+}
+
+#[test]
+fn a_winit_app_runs_natively_on_the_host() {
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/checkers")).find(|p| p.exists())
+    else {
+        return println!("winit: the checkers example isn't built (cargo build -p pw-winit --example checkers): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwwinit{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    let mut cmd = Command::new(&app);
+    cmd.env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "ready winit 160 128");
+    let first = rig.until(None, |p| p.0 == 160 && p.1 == 128 && rgb(p, 0, 0) == LIGHT).expect("the picture");
+    assert_eq!((rgb(&first, 0, 0), rgb(&first, 16, 0), rgb(&first, 16, 16)), (LIGHT, DARK, LIGHT), "checkers");
+    rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+    expect_line(&rx, "click 40 70");
+    let clicked = rig.until(None, |p| rgb(p, 40, 70) == RED).expect("the click drawn");
+    assert_eq!((rgb(&clicked, 32, 64), rgb(&clicked, 47, 79), rgb(&clicked, 48, 64)), (RED, RED, DARK), "one square");
+    let key = |pressed| InputEvent::Key(Key { code: "KeyQ".into(), key: "q".into(), pressed, ..Default::default() });
+    rig.input(key(true));
+    rig.input(key(false));
+    expect_line(&rx, "key KeyQ");
+    rig.input(InputEvent::Text(TextEdit::commit(0, "é")));
+    expect_line(&rx, "text é");
+    rig.input(InputEvent::Scroll { dx: 0.0, dy: -40.0 });
+    expect_line(&rx, "wheel 1");
+    // The same picture SDL's checkers draws with the same click.
+    let sdl = root().join("target/sdl/checkers");
+    if sdl.exists() {
+        let mut sdl_rig = Rig::start(&dir.join("sdl").tap_mkdir());
+        let mut cmd = Command::new(&sdl);
+        cmd.env("SDL_VIDEO_DRIVER", "waymore")
+            .env("POST_WAYLAND_SOCKET", &sdl_rig.socket)
+            .env("XDG_RUNTIME_DIR", dir.join("sdl"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut sdl_child = Running::spawn(cmd).unwrap();
+        let sdl_rx = lines(&mut sdl_child);
+        expect_line(&sdl_rx, "ready waymore 160 128");
+        sdl_rig.until(None, |p| p.0 == 160).expect("SDL's picture");
+        sdl_rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
+        sdl_rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+        sdl_rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+        let theirs = sdl_rig.until(None, |p| rgb(p, 40, 70) == RED).expect("SDL's click drawn");
+        let differ = theirs.2.as_chunks::<4>().0.iter().zip(clicked.2.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
+        assert_eq!(differ, 0, "winit's and SDL's checkers differ");
+    }
+    let latency = click_latency(&mut rig, 6);
+    println!("winit: native: click to picture, median of 10: {latency:?}");
+    let close = rig.viewer.close(rig.window.unwrap());
+    rig.host.outgoing.send(close).unwrap();
+    expect_line(&rx, "quit");
+    let _ = std::fs::remove_dir_all(&dir);
 }
