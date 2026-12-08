@@ -236,9 +236,9 @@ struct Viewer<E> {
     /// another viewer takes over or it leaves.
     held: Vec<(WindowId, Held)>,
     /// Bound: one per window (Limits::windows), removed with the window.
-    /// The size and states it last gave each window: applied while it
-    /// drives (the others scale).
-    sizes: BTreeMap<WindowId, (u32, u32, pw_proto::common::WindowStates)>,
+    /// The size, scale and states it last gave each window: applied while
+    /// it drives (the others scale).
+    sizes: BTreeMap<WindowId, Size>,
     /// Bound: one per window (Limits::windows), removed with the window.
     /// Windows it can't show now (draft 13): no frames for them until shown.
     hidden: std::collections::BTreeSet<WindowId>,
@@ -1181,18 +1181,22 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 vw.acked = vw.acked.max(seq);
                 self.pump(out);
             }
-            vp::ViewerMessage::ResizeWindow { window, width, height, states } => {
+            vp::ViewerMessage::ResizeWindow { window, width, height, states, scale } => {
                 if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
                     return self.close_viewer(viewer, format!("window size {width}x{height} is out of range"), out);
+                }
+                if !SCALES.contains(&scale) {
+                    return self.close_viewer(viewer, format!("scale {scale} is out of range"), out);
                 }
                 // The driving viewer sizes windows; the others scale its pictures
                 // until they drive (their sizes are kept for then).
                 if self.windows.get(window).is_none() {
                     return;
                 }
-                state.sizes.insert(window, (width, height, states));
+                let size = Size { width, height, scale, states };
+                state.sizes.insert(window, size);
                 if self.driver() == Some(viewer) {
-                    self.apply_size(window, width, height, states, out);
+                    self.apply_size(window, size, out);
                 }
             }
             vp::ViewerMessage::Microphone(packet) => self.microphone_packet(viewer, packet, out),
@@ -1825,19 +1829,36 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn apply_sizes(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let Some(state) = self.viewers.get(&viewer) else { return };
         let sizes: Vec<_> = state.sizes.iter().map(|(&w, &s)| (w, s)).collect();
-        for (window, (width, height, states)) in sizes {
-            if self.windows.get(window).is_some_and(|w| (w.width, w.height, w.states) != (width, height, states)) {
-                self.apply_size(window, width, height, states, out);
+        for (window, size) in sizes {
+            if self.windows.get(window).is_some_and(|w| Size { width: w.width, height: w.height, scale: w.scale, states: w.states } != size)
+            {
+                self.apply_size(window, size, out);
             }
         }
     }
 
-    fn apply_size(&mut self, window: WindowId, width: u32, height: u32, states: pw_proto::common::WindowStates, out: &mut Vec<Effect>) {
-        if let Ok(w) = self.windows.configure(window, width, height, states) {
-            out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale: 1.0, states }));
+    fn apply_size(&mut self, window: WindowId, size: Size, out: &mut Vec<Effect>) {
+        let Size { width, height, scale, states } = size;
+        if let Ok(w) = self.windows.configure(window, width, height, scale, states) {
+            out.push(Effect::ToApp(w.app, ap::HostMessage::Configure { window: w.local, width, height, scale, states }));
         }
     }
 }
+
+/// What a viewer gave a window: its logical size, scale and states.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Size {
+    width: u32,
+    height: u32,
+    scale: f64,
+    states: pw_proto::common::WindowStates,
+}
+
+/// The scales a viewer may give windows (draft 35): beyond them its
+/// message is nonsense and the viewer is closed, as for a size out of
+/// range. A quarter to eight buffer pixels per logical pixel covers every
+/// desktop's.
+const SCALES: std::ops::RangeInclusive<f64> = 0.25..=8.0;
 
 /// Keeps `held` in step with an input event: presses added (up to
 /// MAX_HELD), releases removed. Repeats change nothing.

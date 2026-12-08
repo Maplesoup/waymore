@@ -4,7 +4,8 @@
 //! session's theme, shows a pointer cursor, and has a text field the input
 //! method knows about (its caret, purpose and surrounding text). F2 asks
 //! for fullscreen, and again to leave it. Prints:
-//!   ready THEME | clicked N | theme THEME | fullscreen BOOL | quit
+//!   ready THEME | clicked N | theme THEME | fullscreen BOOL |
+//!   scale FACTOR WIDTHxHEIGHT (a new scale factor, with the physical size) | quit
 
 use std::sync::mpsc;
 
@@ -82,6 +83,8 @@ struct App {
     count: u32,
     /// Whether the window was fullscreen when last told its size.
     fullscreen: bool,
+    /// A new scale factor, printed with the size that follows it.
+    scale: Option<f64>,
 }
 
 impl ApplicationHandler for App {
@@ -148,7 +151,11 @@ impl ApplicationHandler for App {
                     w.set_fullscreen((!self.fullscreen).then_some(winit_core::monitor::Fullscreen::Borderless(None)));
                 }
             }
-            WindowEvent::SurfaceResized(_) => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.scale = Some(scale_factor),
+            WindowEvent::SurfaceResized(size) => {
+                if let Some(scale) = self.scale.take() {
+                    println!("scale {scale} {}x{}", size.width, size.height);
+                }
                 let now = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
                 if now != self.fullscreen {
                     self.fullscreen = now;
@@ -172,7 +179,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let app = App { window: None, adapter: None, actions: mpsc::channel(), count: 0, fullscreen: false };
+    let app = App { window: None, adapter: None, actions: mpsc::channel(), count: 0, fullscreen: false, scale: None };
     if let Err(e) = event_loop.run_app(app) {
         eprintln!("{e}");
         std::process::exit(1);

@@ -84,7 +84,8 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, get_role, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, get_role,
+            send_surface_state, with_states,
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
@@ -210,6 +211,9 @@ pub(crate) struct Window {
     /// The fullscreen and maximized states its app asked for (sent to the
     /// host once the window shows, if asked before).
     wanted: WindowStates,
+    /// The scale its client was told to draw at (draft 35: the driving
+    /// viewer's, with the size; until then the bridge's own).
+    scale: f64,
     /// An activation token from elsewhere (the host's, through
     /// `XDG_ACTIVATION_TOKEN`) its app spent before the window showed:
     /// spent at the host once it does. Bound: one; a later one replaces it.
@@ -230,6 +234,7 @@ impl Window {
             shown: None,
             sent: None,
             wanted: WindowStates::default(),
+            scale: ratio,
             token: None,
         }
     }
@@ -1488,8 +1493,16 @@ impl Bridge {
         };
         match event {
             // Popups are sized by their positioner (PopupConfigured), not configured.
-            ApEvent::Configure { window, width, height, states, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
+            ApEvent::Configure { window, width, height, scale, states } => match self.by_ap(&client, window).map(|w| &w.shell) {
                 Some(Shell::Toplevel(t)) => {
+                    // The scale first, so the configure that follows is drawn at it.
+                    let t = t.clone();
+                    if let Some(w) = self.windows.iter_mut().find(|w| w.ap == Some(window) && w.client == client)
+                        && w.scale != scale
+                    {
+                        w.scale = scale;
+                        tell_scale(t.wl_surface(), scale);
+                    }
                     t.with_pending_state(|s| {
                         s.size = Some((width as i32, height as i32).into());
                         for (state, on) in
@@ -2525,7 +2538,12 @@ impl XdgShellHandler for Bridge {
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         surface.with_pending_state(|s| s.geometry = positioner.get_geometry());
         let Some(client) = surface.wl_surface().client().map(|c| (c.id(), 0)) else { return };
-        self.windows.push(Window::new(Shell::Popup(surface), client, self.scale));
+        // Drawn at its parent's scale (draft 35).
+        let scale = surface.get_parent_surface().and_then(|p| self.window_index(&p)).map_or(self.scale, |i| self.windows[i].scale);
+        if scale != self.scale {
+            tell_scale(surface.wl_surface(), scale);
+        }
+        self.windows.push(Window::new(Shell::Popup(surface), client, scale));
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
@@ -2725,9 +2743,20 @@ impl Bridge {
 
 impl OutputHandler for Bridge {}
 
+/// Tells a client the scale to draw a surface at (draft 35): exactly,
+/// through wp_fractional_scale, for clients that use it, and rounded up
+/// through wl_surface.preferred_buffer_scale for those that draw at whole
+/// scales. Smithay sends each only when it changes.
+fn tell_scale(surface: &WlSurface, scale: f64) {
+    with_states(surface, |states| {
+        with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+        send_surface_state(surface, states, scale.ceil() as i32, Transform::Normal);
+    });
+}
+
 impl FractionalScaleHandler for Bridge {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.scale;
+        let scale = self.window_index(&surface).map_or(self.scale, |i| self.windows[i].scale);
         with_states(&surface, |states| with_fractional_scale(states, |fs| fs.set_preferred_scale(scale)));
     }
 }

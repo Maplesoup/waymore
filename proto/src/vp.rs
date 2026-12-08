@@ -46,6 +46,9 @@ pub enum ViewerMessage {
         height: u32,
         /// The states the viewer has the window in (draft 34).
         states: common::WindowStates,
+        /// Its buffer pixels per logical pixel where the window is shown
+        /// (draft 35): finite and positive (0 on the wire reads as 1).
+        scale: f64,
     },
     CloseWindow {
         window: WindowId,
@@ -734,6 +737,7 @@ impl Message for ViewerMessage {
                 width: r.width,
                 height: r.height,
                 states: common::WindowStates { fullscreen: r.fullscreen, maximized: r.maximized },
+                scale: if r.scale == 0.0 { 1.0 } else { common::scale(r.scale)? },
             },
             Msg::CloseWindow(c) => ViewerMessage::CloseWindow { window: c.window },
             Msg::A11yAction(a) => ViewerMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
@@ -825,12 +829,13 @@ impl ViewerMessage {
             }),
             ViewerMessage::Input(i) => Msg::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
             ViewerMessage::FrameAck { window, seq } => Msg::FrameAck(w::FrameAck { window: *window, seq: *seq }),
-            ViewerMessage::ResizeWindow { window, width, height, states } => Msg::ResizeWindow(w::ResizeWindow {
+            ViewerMessage::ResizeWindow { window, width, height, states, scale } => Msg::ResizeWindow(w::ResizeWindow {
                 window: *window,
                 width: *width,
                 height: *height,
                 fullscreen: states.fullscreen,
                 maximized: states.maximized,
+                scale: *scale,
             }),
             ViewerMessage::CloseWindow { window } => Msg::CloseWindow(w::CloseWindow { window: *window }),
             ViewerMessage::A11yAction { window, action } => {
@@ -1497,9 +1502,18 @@ mod tests {
         round_trip(ViewerMessage::Input(Input { seq: 12, window: 3, event: InputEvent::PointerRelative { dx: -1.5, dy: 2.0 } }));
         round_trip(ViewerMessage::Input(Input { seq: 10, window: 3, event: InputEvent::PointerLeave }));
         round_trip(ViewerMessage::FrameAck { window: 3, seq: 9 });
-        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states: Default::default() });
+        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states: Default::default(), scale: 1.0 });
         let states = common::WindowStates { fullscreen: true, maximized: true };
-        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states });
+        round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states, scale: 1.25 });
+        // Draft 35: a scale left out (an older viewer's) reads as 1; a
+        // nonsense one is refused.
+        let unscaled = ViewerMessage::ResizeWindow { window: 3, width: 8, height: 6, states, scale: 0.0 };
+        let read = ViewerMessage::decode(Bytes::from(unscaled.encode())).unwrap();
+        assert!(matches!(read, ViewerMessage::ResizeWindow { scale: 1.0, .. }), "{read:?}");
+        for scale in [-1.0, f64::NAN, f64::INFINITY] {
+            let bad = ViewerMessage::ResizeWindow { window: 3, width: 8, height: 6, states, scale };
+            assert!(ViewerMessage::decode(Bytes::from(bad.encode())).is_err(), "scale {scale}");
+        }
         round_trip(ViewerMessage::CloseWindow { window: 3 });
         round_trip(HostMessage::Welcome { version: crate::VERSION });
         round_trip(HostMessage::WindowAdded(AddedWindow {

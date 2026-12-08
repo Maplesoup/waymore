@@ -961,7 +961,19 @@ pub unsafe extern "C" fn pw_viewer_scroll(viewer: *mut PwViewer, window: u64, dx
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_viewer_resize(viewer: *mut PwViewer, window: u64, width: u32, height: u32) -> c_int {
     // SAFETY: as documented.
-    unsafe { send(viewer, UiEvent::Resize { window, width, height, states: Default::default() }) }
+    unsafe { pw_viewer_resize_scaled(viewer, window, width, height, 1.0) }
+}
+
+/// The user resized the window (logical pixels), or it moved to a screen of
+/// another scale: `scale` buffer pixels per logical pixel, which apps draw
+/// at while this viewer drives (draft 35).
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_resize_scaled(viewer: *mut PwViewer, window: u64, width: u32, height: u32, scale: f64) -> c_int {
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::Resize { window, width, height, scale, states: Default::default() }) }
 }
 
 /// The platform's screen reader started or stopped: the host sends

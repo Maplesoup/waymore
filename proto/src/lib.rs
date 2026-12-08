@@ -62,8 +62,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// shared pictures for viewers on the host's machine (local VP); draft 33
 /// drag and drop, run by the driving viewer's device; draft 34 window
 /// states (fullscreen, maximized, minimized: asked by apps, decided by the
-/// driving viewer, told with the size).
-pub const VERSION: u32 = 34;
+/// driving viewer, told with the size); draft 35 the driving viewer's scale,
+/// told to apps with the size.
+pub const VERSION: u32 = 35;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

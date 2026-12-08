@@ -367,6 +367,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "window: GPU buffers in the layouts offered are read like shared memory; others refused", run: gpu_buffers },
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
         Case { name: "window: states asked by the app, decided by the driving viewer, told with the size", run: window_states },
+        Case { name: "window: the driving viewer's scale, told with the size", run: window_scale },
         Case { name: "window: a new viewer gets every window and a keyframe; windows outlive viewers", run: windows_outlive_viewers },
         Case { name: "window: frames wait while the transport is full", run: flow },
         Case {
@@ -731,7 +732,7 @@ fn resize_and_close(h: &mut Harness) -> Verdict {
     let app = h.app(1)?;
     let v = h.viewer(1)?;
     let w = h.window(app, 1, v)?;
-    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 8, height: 6, states: Default::default() });
+    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 8, height: 6, states: Default::default(), scale: 1.0 });
     check!(
         to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Configure { window: 1, width: 8, height: 6, .. })),
         "configure: {out:?}"
@@ -750,7 +751,7 @@ fn window_states(h: &mut Harness) -> Verdict {
     let out = h.app_msg(app, ap::AppMessage::RequestWindowState { window: 1, state: WindowState::Fullscreen, on: true });
     check!(to_viewer(&out, v) == [&asked(WindowState::Fullscreen, true)], "asked of the driving viewer: {out:?}");
     let fullscreen = WindowStates { fullscreen: true, maximized: false };
-    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 20, height: 10, states: fullscreen });
+    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 20, height: 10, states: fullscreen, scale: 1.0 });
     check!(
         to_app(&out, app)
             .iter()
@@ -761,13 +762,42 @@ fn window_states(h: &mut Harness) -> Verdict {
     let (v2, out) = h.attach(2);
     check!(to_viewer(&out, v2).contains(&&asked(WindowState::Fullscreen, true)), "the new driver asked: {out:?}");
     // The viewer that no longer drives doesn't size windows or set states.
-    let out = h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 30, height: 10, states: WindowStates::default() });
+    let out =
+        h.viewer_msg(v, vp::ViewerMessage::ResizeWindow { window: w, width: 30, height: 10, states: WindowStates::default(), scale: 1.0 });
     check!(to_app(&out, app).is_empty(), "only the driver's states count: {out:?}");
     // Asking to leave reaches only the driver; a window that isn't the app's is refused.
     let out = h.app_msg(app, ap::AppMessage::RequestWindowState { window: 1, state: WindowState::Fullscreen, on: false });
     check!(to_viewer(&out, v2) == [&asked(WindowState::Fullscreen, false)] && to_viewer(&out, v).is_empty(), "left: {out:?}");
     let out = h.app_msg(app, ap::AppMessage::RequestWindowState { window: 9, state: WindowState::Maximized, on: true });
     check!(closed_app(&out, app), "another window's state: {out:?}");
+    Ok(())
+}
+
+fn window_scale(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let resize = |width, scale| vp::ViewerMessage::ResizeWindow { window: w, width, height: 10, states: Default::default(), scale };
+    let told = |out: &[Effect], width: u32, want: f64| {
+        to_app(out, app)
+            .iter()
+            .any(|m| matches!(m, ap::HostMessage::Configure { window: 1, width: w, scale, .. } if *w == width && *scale == want))
+    };
+    let out = h.viewer_msg(v, resize(20, 2.0));
+    check!(told(&out, 20, 2.0), "the driver's scale, with the size: {out:?}");
+    // Another viewer drives, at its own scale; the first one's no longer counts.
+    let (v2, _) = h.attach(2);
+    let out = h.viewer_msg(v2, resize(20, 1.0));
+    check!(told(&out, 20, 1.0), "the new driver's scale: {out:?}");
+    let out = h.viewer_msg(v, resize(20, 1.5));
+    check!(to_app(&out, app).is_empty(), "only the driver's scale counts: {out:?}");
+    // When the first drives again, the scale it gave is applied, though the
+    // size is the same.
+    let out = h.event(Event::ViewerGone(v2));
+    check!(told(&out, 20, 1.5), "the kept scale applied: {out:?}");
+    // A scale beyond any desktop's is nonsense.
+    let out = h.viewer_msg(v, resize(20, 9.0));
+    check!(closed_viewer(&out, v), "scale 9: {out:?}");
     Ok(())
 }
 

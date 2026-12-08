@@ -117,9 +117,11 @@ struct SDL_WindowData
        and its rectangle (empty: the whole window). */
     Uint32 constraint;
     SDL_Rect constraint_rect;
-    /* The states the viewer last gave the window (draft 34). */
+    /* The states the viewer last gave the window (draft 34), and the scale
+       (draft 35: buffer pixels per logical pixel; 0 until told, meaning 1). */
     bool is_fullscreen;
     bool is_maximized;
+    double scale;
 #ifdef SDL_VIDEO_OPENGL_EGL
     // An OpenGL ES window's surface (its size in pixels), and the buffers
     // committed that the host hasn't copied yet, oldest first.
@@ -509,9 +511,17 @@ static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
             if (window && window->internal) {
                 WAYMORE_ConfigureStates(window, (e.button & PW_AP_STATE_FULLSCREEN) != 0, (e.button & PW_AP_STATE_MAXIMIZED) != 0);
             }
+            // The scale first (draft 35), so the new size's pixels follow it.
+            if (window && window->internal && e.scale > 0.0) {
+                window->internal->scale = e.scale;
+            }
             // 0 x 0: the app's choice; keep the size it has.
             if (window && e.width > 0 && e.height > 0) {
                 SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, (int)e.width, (int)e.height);
+            }
+            // A new scale at the same size: SDL hears of the pixels anyway.
+            if (window) {
+                SDL_CheckWindowPixelSizeChanged(window);
             }
             break;
         case PwApEventInput:
@@ -1159,7 +1169,8 @@ static bool WAYMORE_GLES_SwapWindow(SDL_VideoDevice *_this, SDL_Window *window)
         return buffer == 0 ? false : SDL_SetError("waymore: too many buffers in flight");
     }
     const Uint32 width = gbm_bo_get_width(bo), height = gbm_bo_get_height(bo);
-    if (pw_ap_commit_gpu(WAYMORE_Connection(_this), w->id, buffer, width, height, 1.0, NULL, 0, _this->internal->input_serial) != 0) {
+    const double scale = window->w > 0 ? (double)width / (double)window->w : 1.0;
+    if (pw_ap_commit_gpu(WAYMORE_Connection(_this), w->id, buffer, width, height, scale, NULL, 0, _this->internal->input_serial) != 0) {
         gbm_surface_release_buffer(w->gs, bo);
         return SDL_SetError("waymore: committing: %s", pw_ap_last_error());
     }
@@ -1188,6 +1199,26 @@ static bool WAYMORE_GLES_SwapWindow(SDL_VideoDevice *_this, SDL_Window *window)
 }
 
 #endif // SDL_VIDEO_OPENGL_EGL
+
+/* Windows that ask for high pixel density get the driving viewer's scale
+   (draft 35); the rest draw a pixel a logical pixel, and viewers scale them. */
+static double WAYMORE_PixelDensity(SDL_Window *window)
+{
+    const double scale = window->internal ? window->internal->scale : 0.0;
+    return (window->flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) && scale > 0.0 ? scale : 1.0;
+}
+
+static void WAYMORE_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h)
+{
+    const double density = WAYMORE_PixelDensity(window);
+    *w = (int)SDL_ceil(window->w * density);
+    *h = (int)SDL_ceil(window->h * density);
+}
+
+static float WAYMORE_GetWindowContentScale(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    return (float)WAYMORE_PixelDensity(window);
+}
 
 static bool WAYMORE_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props)
 {
@@ -1413,6 +1444,8 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     device->RestoreWindow = WAYMORE_RestoreWindow;
     device->MinimizeWindow = WAYMORE_MinimizeWindow;
     device->SetWindowSize = WAYMORE_SetWindowSize;
+    device->GetWindowSizeInPixels = WAYMORE_GetWindowSizeInPixels;
+    device->GetWindowContentScale = WAYMORE_GetWindowContentScale;
     device->DestroyWindow = WAYMORE_DestroyWindow;
     device->CreateWindowFramebuffer = WAYMORE_CreateWindowFramebuffer;
     device->UpdateWindowFramebuffer = WAYMORE_UpdateWindowFramebuffer;

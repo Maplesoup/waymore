@@ -909,12 +909,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if !(1..=MAX_DIMENSION).contains(&r.width) || !(1..=MAX_DIMENSION).contains(&r.height) {
                     return err("size out of range");
                 }
-                let states = self.windows.get(r.window).map(|w| w.states).unwrap_or_default();
-                match self.windows.configure(r.window, r.width, r.height, states) {
+                let (scale, states) = self.windows.get(r.window).map(|w| (w.scale, w.states)).unwrap_or((1.0, Default::default()));
+                match self.windows.configure(r.window, r.width, r.height, scale, states) {
                     Ok(w) => {
                         out.push(Effect::ToApp(
                             w.app,
-                            ap::HostMessage::Configure { window: w.local, width: r.width, height: r.height, scale: 1.0, states },
+                            ap::HostMessage::Configure { window: w.local, width: r.width, height: r.height, scale, states },
                         ));
                         R::Ok(true)
                     }

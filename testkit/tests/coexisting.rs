@@ -652,6 +652,81 @@ fn window_states_cross_the_bridge_both_ways() {
     finish(outcome, &dir, &["bridge-app.log"]);
 }
 
+/// The driving viewer's scale (draft 35) reaches a bridged app with its
+/// size: a GTK app told to draw at 2 then 1.5 sends pictures at that scale,
+/// with buffers to match (whole scales as buffer scales, fractional ones
+/// through wp_fractional_scale and wp_viewporter, or rounded up where GTK
+/// draws whole scales only).
+#[test]
+fn the_driving_viewers_scale_reaches_bridged_apps() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsc");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let _bridge = bridged_app(&bridge, &dir, "app", "entry");
+    // Each scale asked once the picture is at the last one asked (the first
+    // picture at 1, whatever size GTK starts at; then 300 logical pixels wide).
+    let (steps, mut asked, mut seen_at) = ([(1.0, 0), (2.0, 600), (1.5, 450)], 0, Vec::new());
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, seen, out| {
+        let Some(id) = seen.toplevel else { return false };
+        let Some(at) = viewer.window(id).and_then(|w| w.picture.as_ref()).map(|p| (p.scale, p.width)) else { return false };
+        if seen_at.last() != Some(&at) {
+            println!("scale: a picture {} wide at {}", at.1, at.0);
+            seen_at.push(at);
+        }
+        if at.0 != steps[asked].0 || asked > 0 && at.1 != steps[asked].1 {
+            return false;
+        }
+        asked += 1;
+        match steps.get(asked) {
+            Some(&(scale, _)) => out.push(viewer.resize_scaled(id, 300, 100, scale, Default::default())),
+            None => return true,
+        }
+        false
+    }));
+    let outcome =
+        outcome.and_then(|_| if asked == steps.len() { Ok(()) } else { Err(format!("drawn at {seen_at:?}, not each of {steps:?}")) });
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// The whole way (draft 35): a desktop going to scale 2 tells the
+/// reference viewer, which tells the session, and the GTK app behind it
+/// draws at 2.
+#[test]
+fn a_desktops_scale_reaches_the_app_through_the_viewer() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsd");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, desk_addr) = on_a_desktop(&runtime, &dir, &bridge, &viewer, "entry");
+    let log = dir.join("bridge-app.log");
+    let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let mut asked = false;
+    let outcome = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, seen, out| {
+        let Some(id) = seen.toplevel else { return false };
+        // Only the scale changes: the window keeps its size, so no new
+        // size carries it.
+        if !asked && printed("scale 1.0") {
+            let Some((width, height)) = viewer.window(id).map(|w| (w.width, w.height)) else { return false };
+            asked = true;
+            out.push(viewer.resize_scaled(id, width, height, 2.0, Default::default()));
+        }
+        printed("scale 2.0")
+    }));
+    let outcome =
+        outcome.and_then(|_| if printed("scale 2.0") { Ok(()) } else { Err(format!("the app never drew at 2 (asked: {asked})")) });
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
 /// A Wayland app launched with a token the host minted from the user's
 /// input (hostrun's `XDG_ACTIVATION_TOKEN`, draft 31) takes focus when its
 /// window opens: GTK spends the token through xdg-activation, and the

@@ -319,6 +319,18 @@ int pw_viewer_scroll(struct PwViewer *viewer, uint64_t window, double dx, double
 // `viewer` is from `pw_viewer_connect`.
 int pw_viewer_resize(struct PwViewer *viewer, uint64_t window, uint32_t width, uint32_t height);
 
+// The user resized the window (logical pixels), or it moved to a screen of
+// another scale: `scale` buffer pixels per logical pixel, which apps draw
+// at while this viewer drives (draft 35).
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+int pw_viewer_resize_scaled(struct PwViewer *viewer,
+                            uint64_t window,
+                            uint32_t width,
+                            uint32_t height,
+                            double scale);
+
 // The platform's screen reader started or stopped: the host sends
 // announcements (and accessibility trees, which this ABI doesn't carry
 // yet) only while it runs.

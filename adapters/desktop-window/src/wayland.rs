@@ -257,6 +257,9 @@ struct Native {
     drawn_at: (i32, i32, u64),
     /// The states the desktop configured it in (draft 34).
     states: pw_proto::common::WindowStates,
+    /// The size, states and scale (as bits) last told the host, which
+    /// starts a window at scale 1.
+    told: ((u32, u32), pw_proto::common::WindowStates, u64),
     /// The colour filter the kept buffer was painted through.
     drawn_filter: Option<pw_viewer_sdk::visual::Filter>,
     overlaid: bool,
@@ -626,6 +629,7 @@ impl State {
                 damage: Some(None),
                 drawn_at: (0, 0, 0),
                 states: Default::default(),
+                told: ((new.width.max(1), new.height.max(1)), Default::default(), 1f64.to_bits()),
                 drawn_filter: None,
                 overlaid: false,
                 announcer: Default::default(),
@@ -815,6 +819,20 @@ impl State {
             // Drawn at this scale already: let the SDK have the picture back.
             n.shown = None;
         }
+        self.tell_size(id);
+    }
+
+    /// Tells the host a toplevel's size, states and scale (draft 35: the
+    /// app draws at the desktop's scale while this viewer drives), when
+    /// they've changed since it was last told.
+    fn tell_size(&mut self, id: WindowId) {
+        let Some(n) = self.natives.get_mut(&id) else { return };
+        let now = (n.size, n.states, n.scale.to_bits());
+        if !matches!(n.shell, Shell::Window(_)) || n.told == now {
+            return;
+        }
+        n.told = now;
+        let _ = self.ui.send(UiEvent::Resize { window: id, width: n.size.0, height: n.size.1, scale: n.scale, states: n.states });
     }
 
     /// Locks or confines the pointer to a window (or lets it go), as its app asked.
@@ -1074,10 +1092,9 @@ impl WindowHandler for State {
             fullscreen: configure.state.contains(Xdg::FULLSCREEN),
             maximized: configure.state.contains(Xdg::MAXIMIZED),
         };
-        if (size, states) != (n.size, n.states) {
-            (n.size, n.states) = (size, states);
-            let _ = self.ui.send(UiEvent::Resize { window: id, width: size.0, height: size.1, states });
-        }
+        (n.size, n.states) = (size, states);
+        self.tell_size(id);
+        let n = self.natives.get_mut(&id).expect("found");
         let suspended = configure.state.contains(smithay_client_toolkit::reexports::csd_frame::WindowState::SUSPENDED);
         if suspended != n.suspended {
             n.suspended = suspended;

@@ -254,7 +254,7 @@ where
                     UiEvent::Microphone(_) => unreachable!("handled above"),
                     UiEvent::Input { .. } => unreachable!("handled above"),
                     UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
-                    UiEvent::Resize { window, width, height, states } => viewer.resize_with_states(window, width, height, states),
+                    UiEvent::Resize { window, width, height, scale, states } => viewer.resize_scaled(window, width, height, scale, states),
                     UiEvent::Close { window } => viewer.close(window),
                     UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
                                         UiEvent::ScreenReader { active } => viewer.screen_reader(active),

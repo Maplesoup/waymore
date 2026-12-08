@@ -987,6 +987,10 @@ fn a_winit_apps_accesskit_tree_theme_cursor_and_text_field_reach_the_viewer() {
         rig.send(answer);
         expect_line(&rx, said);
     }
+    // The driving viewer's scale (draft 35) is winit's scale factor.
+    let scaled = rig.viewer.resize_scaled(window, 160, 128, 1.5, Default::default());
+    rig.send(scaled);
+    expect_line(&rx, "scale 1.5 240x192");
     let close = rig.viewer.close(window);
     rig.send(close);
     expect_line(&rx, "quit");
@@ -1141,6 +1145,20 @@ fn an_sdl_apps_cursors_and_text_input_area_reach_the_viewer() {
         let answer = rig.viewer.resize_with_states(window, 160, 128, states);
         rig.send(answer);
         expect_line(&rx, line);
+    }
+    // The driving viewer's scale (draft 35): a window asking for high pixel
+    // density draws at it, its size or not changing, and its pictures say so.
+    for (width, height, scale, line) in [(160, 128, 2.0, "pixels 320 256"), (100, 50, 1.5, "pixels 150 75")] {
+        let resize = rig.viewer.resize_scaled(window, width, height, scale, Default::default());
+        rig.send(resize);
+        expect_line(&rx, line);
+        let want = ((f64::from(width) * scale) as u32, scale);
+        let at = |rig: &Rig| rig.viewer.window(window).and_then(|w| w.picture.as_ref()).map(|p| (p.width, p.scale));
+        let started = Instant::now();
+        while at(&rig) != Some(want) && started.elapsed() < GIVE_UP {
+            rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::WindowChanged(_)) | None)));
+        }
+        assert_eq!(at(&rig), Some(want), "a picture at {scale}");
     }
     let close = rig.viewer.close(window);
     rig.send(close);

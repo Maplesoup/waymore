@@ -72,6 +72,8 @@ pub struct Window {
     pub inhibit_shortcuts: bool,
     /// The states the app was last told it's in (draft 34), with its size.
     pub states: WindowStates,
+    /// The scale the app was last told to draw at (draft 35), with its size.
+    pub scale: f64,
     /// The fullscreen and maximized states the app last asked for.
     pub wanted: WindowStates,
 }
@@ -219,6 +221,7 @@ impl Windows {
                 constraint: (ConstraintKind::None, None),
                 inhibit_shortcuts: false,
                 states: WindowStates::default(),
+                scale: 1.0,
                 wanted: WindowStates::default(),
             },
         );
@@ -365,13 +368,13 @@ impl Windows {
         Ok(id)
     }
 
-    /// Records the logical size and states a viewer gave the window.
-    pub fn configure(&mut self, id: WindowId, width: u32, height: u32, states: WindowStates) -> Result<&Window, WindowError> {
+    /// Records the logical size, scale and states a viewer gave the window.
+    pub fn configure(&mut self, id: WindowId, width: u32, height: u32, scale: f64, states: WindowStates) -> Result<&Window, WindowError> {
         if !valid_size(width, height) {
             return Err(WindowError::BadSize(width, height));
         }
         let window = self.windows.get_mut(&id).ok_or(WindowError::UnknownWindow(0))?;
-        (window.width, window.height, window.states) = (width, height, states);
+        (window.width, window.height, window.scale, window.states) = (width, height, scale, states);
         Ok(window)
     }
 

@@ -55,8 +55,9 @@ const START_SIZE: (u32, u32) = (1280, 800);
 struct Known {
     info: desktop::Shown,
     picture: Option<(u32, u32, Arc<Vec<u8>>)>,
-    /// The states last given the window (draft 34).
+    /// The states last given the window (draft 34), and the scale (draft 35).
     states: pw_proto::common::WindowStates,
+    scale: f64,
 }
 
 /// What the presenter and the input translator share.
@@ -65,9 +66,13 @@ pub struct Canvas {
     windows: BTreeMap<WindowId, Known>,
     layout: LayoutRecord,
     authority: bool,
-    /// Logical size, and buffer pixels per logical pixel.
+    /// Logical size, and buffer pixels per logical pixel (the most any
+    /// window's picture has: what the canvas is composed at).
     size: (u32, u32),
     scale: f64,
+    /// The desktop's buffer pixels per logical pixel where the canvas is
+    /// shown: what windows are told to draw at (draft 35).
+    desk_scale: f64,
     /// Bound: one entry per window shown.
     scene: Vec<Placed>,
     /// The window under the pointer, and the one keys go to.
@@ -135,6 +140,7 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         authority: false,
         size: START_SIZE,
         scale: 1.0,
+        desk_scale: 1.0,
         scene: Vec::new(),
         pointer: None,
         focus: None,
@@ -195,9 +201,10 @@ impl Canvas {
             let (w, h) = (p.rect.width.round().max(1.0) as u32, p.rect.height.round().max(1.0) as u32);
             let states = pw_proto::common::WindowStates { fullscreen: p.id == fullscreen, maximized: false };
             let size = if p.tiled { (w, h) } else { (k.info.width, k.info.height) };
-            if (p.tiled && (k.info.width, k.info.height) != (w, h)) || k.states != states {
-                k.states = states;
-                let _ = self.shell.send(UiEvent::Resize { window: p.id, width: size.0, height: size.1, states });
+            let scale = self.desk_scale;
+            if (p.tiled && (k.info.width, k.info.height) != (w, h)) || k.states != states || k.scale != scale {
+                (k.states, k.scale) = (states, scale);
+                let _ = self.shell.send(UiEvent::Resize { window: p.id, width: size.0, height: size.1, scale, states });
             }
             if matches!(k.info.role, WindowRole::Popup | WindowRole::Tooltip)
                 && let Some(parent) = self.scene.iter().find(|q| q.id == k.info.parent)
@@ -602,8 +609,9 @@ impl Canvas {
                     target.map(|window| UiEvent::Input { window, event }).into_iter().collect()
                 }
             },
-            UiEvent::Resize { window: CANVAS, width, height, .. } => {
+            UiEvent::Resize { window: CANVAS, width, height, scale, .. } => {
                 self.size = (width.max(1), height.max(1));
+                self.desk_scale = scale;
                 // As the authority, the layout says its new screen.
                 self.manage();
                 self.rescene();
@@ -781,8 +789,8 @@ impl Presenter for DesktopMode {
             if let Some(p) = &w.picture {
                 c.scale = c.scale.max(p.scale);
             }
-            let states = c.windows.get(&w.id).map(|k| k.states).unwrap_or_default();
-            c.windows.insert(w.id, Known { info, picture, states });
+            let (states, scale) = c.windows.get(&w.id).map_or((Default::default(), 1.0), |k| (k.states, k.scale));
+            c.windows.insert(w.id, Known { info, picture, states, scale });
         }
         self.redraw(true);
     }
@@ -904,6 +912,7 @@ mod tests {
             info: desktop::Shown { id, width: w, height: h, role: WindowRole::Toplevel, parent: 0, positioner: None },
             picture: Some((w, h, Arc::new(vec![id as u8; (w * h * 4) as usize]))),
             states: Default::default(),
+            scale: 1.0,
         }
     }
 
@@ -977,7 +986,10 @@ mod tests {
         c.windows.insert(2, known(2, 10, 10));
         // A dialog of window 1, centred on it and wide enough to cover both tiles' edge.
         let dialog = desktop::Shown { id: 3, width: 300, height: 50, role: WindowRole::Dialog, parent: 1, positioner: None };
-        c.windows.insert(3, Known { info: dialog, picture: Some((300, 50, Arc::new(vec![3; 300 * 50 * 4]))), states: Default::default() });
+        c.windows.insert(
+            3,
+            Known { info: dialog, picture: Some((300, 50, Arc::new(vec![3; 300 * 50 * 4]))), states: Default::default(), scale: 1.0 },
+        );
         c.manage();
         c.rescene();
         let before = c.compose();
@@ -1034,7 +1046,10 @@ mod tests {
         );
         c.rescene();
         let resizes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert!(resizes.contains(&UiEvent::Resize { window: 1, width: 100, height: 100, states: Default::default() }), "{resizes:?}");
+        assert!(
+            resizes.contains(&UiEvent::Resize { window: 1, width: 100, height: 100, scale: 1.0, states: Default::default() }),
+            "{resizes:?}"
+        );
         // The canvas: the left half is window 1's, the right half 2's.
         let shown = c.compose();
         assert_eq!((shown.pixels[0], shown.pixels[(150 * 4) as usize]), (1, 2));
@@ -1113,7 +1128,7 @@ mod tests {
             |events: &[UiEvent]| events.iter().rev().find_map(|e| if let UiEvent::SetLayout(r) = e { Some(r.clone()) } else { None });
         let record = last_layout(&sent(&mut rx)).expect("written");
         assert_eq!((record.screen_width, record.screen_height), (200.0, 100.0), "its screen, for mirrors");
-        c.translate(UiEvent::Resize { window: CANVAS, width: 300, height: 120, states: Default::default() });
+        c.translate(UiEvent::Resize { window: CANVAS, width: 300, height: 120, scale: 1.0, states: Default::default() });
         let record = last_layout(&sent(&mut rx)).expect("written again");
         assert_eq!((record.screen_width, record.screen_height), (300.0, 120.0), "and when it changes");
         let key = |code: &str| UiEvent::Input {
@@ -1135,7 +1150,7 @@ mod tests {
         assert_eq!(c.scene.last().map(|p| (p.id, p.rect.width, p.rect.height)), Some((3, 300.0, 120.0)));
         let fullscreen = pw_proto::common::WindowStates { fullscreen: true, maximized: false };
         assert!(
-            sent(&mut rx).contains(&UiEvent::Resize { window: 3, width: 300, height: 120, states: fullscreen }),
+            sent(&mut rx).contains(&UiEvent::Resize { window: 3, width: 300, height: 120, scale: 1.0, states: fullscreen }),
             "told it's fullscreen"
         );
         c.translate(key("KeyF"));
@@ -1148,12 +1163,21 @@ mod tests {
         // An app asks (draft 34): the same, and asking again changes nothing.
         c.set_fullscreen(2, true);
         assert_eq!(c.layout.workspaces[0].fullscreen, 2);
-        assert!(sent(&mut rx).contains(&UiEvent::Resize { window: 2, width: 300, height: 120, states: fullscreen }));
+        assert!(sent(&mut rx).contains(&UiEvent::Resize { window: 2, width: 300, height: 120, scale: 1.0, states: fullscreen }));
         c.set_fullscreen(2, true);
         assert!(sent(&mut rx).is_empty(), "already fullscreen");
         c.set_fullscreen(2, false);
         assert_eq!(c.layout.workspaces[0].fullscreen, 0);
         sent(&mut rx);
+        // The desktop's scale changes (draft 35): every window is told.
+        c.translate(UiEvent::Resize { window: CANVAS, width: 300, height: 120, scale: 2.0, states: Default::default() });
+        let scaled = sent(&mut rx);
+        for id in 1..=3 {
+            assert!(
+                scaled.iter().any(|e| matches!(e, UiEvent::Resize { window, scale, .. } if *window == id && *scale == 2.0)),
+                "{scaled:?}"
+            );
+        }
         // Super+W asks the focused window's app to close it.
         assert!(c.translate(key("KeyW")).is_empty());
         assert!(sent(&mut rx).contains(&UiEvent::Close { window: 3 }));

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A GTK 4 window with one text entry, focused, for testkit/tests/parity.rs:
 it prints "text: <contents>" whenever the text changes, and "activated" on
-Enter, so a test can check what scripted typing reached it."""
+Enter, so a test can check what scripted typing reached it; and "scale <n>"
+whenever the scale it draws at changes (testkit/tests/coexisting.rs)."""
 
 import sys
 
@@ -21,6 +22,14 @@ def activate(app):
     entry.connect("changed", lambda e: print(f"text: {e.get_text()}", flush=True))
     entry.connect("activate", lambda e: print("activated", flush=True))
     window.set_child(entry)
+
+    def mapped(w):
+        surface = w.get_surface()
+        said = lambda s: print(f"scale {s.get_scale()}", flush=True)
+        surface.connect("notify::scale", lambda s, _: said(s))
+        said(surface)
+
+    window.connect("map", mapped)
     window.present()
     entry.grab_focus()
 

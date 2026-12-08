@@ -491,7 +491,8 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::CloseRequested => self.send(UiEvent::Close { window: remote }),
             // Minimized or covered (where the platform says): the host sends it no frames.
             WindowEvent::Occluded(occluded) => self.send(UiEvent::WindowShown { window: remote, shown: !occluded }),
-            // A popup's size is its positioner's (placed above).
+            // A popup's size is its positioner's (placed above). A new
+            // scale comes as a resize too, and goes with it (draft 35).
             WindowEvent::Resized(size) if !popup => {
                 let (w, h) = ((f64::from(size.width) / scale).round() as u32, (f64::from(size.height) / scale).round() as u32);
                 if w > 0 && h > 0 {
@@ -499,7 +500,7 @@ impl ApplicationHandler<Command> for App {
                         fullscreen: n.window.fullscreen().is_some(),
                         maximized: n.window.is_maximized(),
                     });
-                    self.send(UiEvent::Resize { window: remote, width: w, height: h, states });
+                    self.send(UiEvent::Resize { window: remote, width: w, height: h, scale, states });
                 }
             }
             WindowEvent::Focused(true) => self.focus.set(Some(remote)),

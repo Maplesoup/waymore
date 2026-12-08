@@ -446,11 +446,13 @@ pub enum UiEvent {
         event: InputEvent,
     },
     /// The platform's window is now this logical size, in these states
-    /// (draft 34; a presenter without states gives the default).
+    /// (draft 34; a presenter without states gives the default), at this
+    /// scale: its buffer pixels per logical pixel (draft 35; 1 if unknown).
     Resize {
         window: WindowId,
         width: u32,
         height: u32,
+        scale: f64,
         states: pw_proto::common::WindowStates,
     },
     Close {
@@ -1577,11 +1579,27 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         height: u32,
         states: pw_proto::common::WindowStates,
     ) -> ViewerMessage {
+        self.resize_scaled(window, width, height, 1.0, states)
+    }
+
+    /// The platform's window is this size, in these states, at this scale
+    /// (draft 35): its buffer pixels per logical pixel, which apps draw at
+    /// while this viewer drives. A scale that isn't finite and positive is
+    /// sent as 1.
+    pub fn resize_scaled(
+        &mut self,
+        window: WindowId,
+        width: u32,
+        height: u32,
+        scale: f64,
+        states: pw_proto::common::WindowStates,
+    ) -> ViewerMessage {
         if let Some(w) = self.windows.get_mut(&window) {
             (w.width, w.height) = (width, height);
             w.geometry_scan = true;
         }
-        ViewerMessage::ResizeWindow { window, width, height, states }
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        ViewerMessage::ResizeWindow { window, width, height, states, scale }
     }
 
     pub fn close(&self, window: WindowId) -> ViewerMessage {

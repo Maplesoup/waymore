@@ -450,13 +450,16 @@ message FrameAck {
 }
 
 // The viewer's window for `window` is now this logical size, in these
-// states (draft 34).
+// states (draft 34), at this scale (draft 35): the viewer's buffer pixels
+// per logical pixel where the window is shown, fractional if its desktop's
+// is. 0 means 1. From the driving viewer, apps are told it with the size.
 message ResizeWindow {
   uint64 window = 1;
   uint32 width = 2;
   uint32 height = 3;
   bool fullscreen = 4;
   bool maximized = 5;
+  double scale = 6;
 }
 
 // The window's app asks for it to enter (`on`) or leave a state (draft 34),

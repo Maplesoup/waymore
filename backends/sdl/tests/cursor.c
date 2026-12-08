@@ -22,7 +22,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_Window *window = SDL_CreateWindow("SDL cursor", 160, 128, SDL_WINDOW_RESIZABLE);
+    SDL_Window *window = SDL_CreateWindow("SDL cursor", 160, 128, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window) {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
@@ -81,6 +81,14 @@ int main(int argc, char **argv)
             printf("fullscreen off\n");
         } else if (e.type == SDL_EVENT_WINDOW_MAXIMIZED) {
             printf("maximized\n");
+        } else if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            // A new scale or size (draft 35): drawn again at its pixels.
+            SDL_Surface *s = SDL_GetWindowSurface(window);
+            if (s) {
+                SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGB(s, 0x40, 0x40, 0x40));
+                SDL_UpdateWindowSurface(window);
+            }
+            printf("pixels %d %d\n", e.window.data1, e.window.data2);
         } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F1) {
             bool on = !SDL_GetWindowKeyboardGrab(window);
             if (!SDL_SetWindowKeyboardGrab(window, on)) {
