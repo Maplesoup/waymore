@@ -1,0 +1,255 @@
+//! SDL's waymore video driver (Stage 3), end to end: an SDL app
+//! (`backends/sdl/tests/checkers.c`) on SDL built with the driver, a host,
+//! and a viewer core over QUIC. Its picture arrives, clicks, keys, text and
+//! the wheel reach it, and a viewer's close quits it. Then the same app on the
+//! system's SDL, through the Wayland bridge, must give the identical picture
+//! (the plan's "same test apps natively and bridged" gate).
+//!
+//! Needs `backends/sdl/build.sh` run (and the bridge built for the second
+//! half); skipped otherwise.
+
+use std::{
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use pw_proto::common::{InputEvent, Key, TextEdit};
+use pw_testkit::process::Running;
+use pw_viewer_sdk::{Effect, Viewer};
+
+const GIVE_UP: Duration = Duration::from_secs(15);
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn bridge() -> Option<PathBuf> {
+    ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-bridge-wayland")).find(|p| p.exists())
+}
+
+type Picture = (u32, u32, Vec<u8>);
+
+/// A host on `dir/host.sock`, a viewer core attached over QUIC.
+struct Rig {
+    runtime: tokio::runtime::Runtime,
+    host: pw_quic::client::HostConnection,
+    viewer: Viewer<pw_codec_zstd::Zstd>,
+    window: Option<pw_proto::vp::WindowId>,
+    socket: PathBuf,
+}
+
+impl Rig {
+    fn start(dir: &Path) -> Rig {
+        let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (host, viewer) = runtime.block_on(async {
+            let (sink, events) = pw_session_shell::channel();
+            let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+            let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+            let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+            tokio::spawn(accept_apps);
+            tokio::spawn(viewers.accept);
+            let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+            tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+            let host = pw_quic::client::connect(viewers.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)
+                .await
+                .unwrap();
+            let viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("sdl")).unwrap();
+            (host, viewer)
+        });
+        Rig { runtime, host, viewer, window: None, socket }
+    }
+
+    /// Runs the viewer until `done` says so of the first window's picture,
+    /// or it settles for `settle` (with `settle` set), or time's up.
+    fn until(&mut self, settle: Option<Duration>, mut done: impl FnMut(&Picture) -> bool) -> Option<Picture> {
+        let Rig { runtime, host, viewer, window, .. } = self;
+        runtime.block_on(async {
+            let (started, mut changed) = (Instant::now(), Instant::now());
+            while started.elapsed() < GIVE_UP {
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).ok()? {
+                        match effect {
+                            Effect::Send(m) => host.outgoing.send(m).ok()?,
+                            Effect::Present(id) if window.is_none_or(|w| w == id) => {
+                                *window = Some(id);
+                                changed = Instant::now();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let picture = window.and_then(|w| viewer.window(w)).and_then(|w| w.picture.clone());
+                if let Some(p) = picture.map(|p| (p.width, p.height, p.pixels.to_vec()))
+                    && (done(&p) || settle.is_some_and(|s| changed.elapsed() > s))
+                {
+                    return Some(p);
+                }
+            }
+            None
+        })
+    }
+
+    fn input(&mut self, event: InputEvent) {
+        let msg = self.viewer.input(self.window.unwrap(), event);
+        self.host.outgoing.send(msg).unwrap();
+    }
+}
+
+/// Clicks the middle of each square in row `row` in turn; the median time
+/// from the click being sent to the viewer's picture showing it red.
+fn click_latency(rig: &mut Rig, row: u32) -> Duration {
+    let mut times = Vec::new();
+    for column in 0..10 {
+        let (x, y) = (column * 16 + 8, row * 16 + 8);
+        let sent = Instant::now();
+        rig.input(InputEvent::PointerMotion { x: f64::from(x), y: f64::from(y) });
+        rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+        rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+        rig.until(None, |p| rgb(p, x, y) == RED).expect("the click drawn");
+        times.push(sent.elapsed());
+    }
+    times.sort();
+    times[times.len() / 2]
+}
+
+/// The pixel at `x`, `y` as RGB.
+fn rgb((w, _, bgrx): &Picture, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * w + x) * 4) as usize;
+    [bgrx[i + 2], bgrx[i + 1], bgrx[i]]
+}
+
+const LIGHT: [u8; 3] = [0xe0, 0xe0, 0xd0];
+const DARK: [u8; 3] = [0x30, 0x40, 0x60];
+const RED: [u8; 3] = [0xff, 0, 0];
+
+/// The app's stdout, line by line.
+fn lines(child: &mut Running) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    let out = child.stdout().expect("piped stdout");
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx
+}
+
+fn expect_line(rx: &mpsc::Receiver<String>, want: &str) {
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    while started.elapsed() < GIVE_UP {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            if line == want {
+                return;
+            }
+            seen.push(line);
+        }
+    }
+    panic!("the app never said {want:?}; it said {seen:?}");
+}
+
+#[test]
+fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() {
+    let sdl = root().join("target/sdl");
+    let app = sdl.join("checkers");
+    if !app.exists() {
+        return println!("sdl: SDL with the waymore driver isn't built (backends/sdl/build.sh): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwsdl{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Natively: SDL straight to the host.
+    let native = {
+        let mut rig = Rig::start(&dir.join("native").tap_mkdir());
+        let mut cmd = Command::new(&app);
+        cmd.env("SDL_VIDEO_DRIVER", "waymore")
+            .env("POST_WAYLAND_SOCKET", &rig.socket)
+            .env("XDG_RUNTIME_DIR", dir.join("native"))
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = Running::spawn(cmd).unwrap();
+        let rx = lines(&mut child);
+        expect_line(&rx, "ready waymore 160 128");
+        let first = rig.until(None, |p| p.0 == 160 && p.1 == 128 && rgb(p, 0, 0) == LIGHT).expect("the picture");
+        assert_eq!((rgb(&first, 0, 0), rgb(&first, 16, 0), rgb(&first, 16, 16)), (LIGHT, DARK, LIGHT), "checkers");
+        // A click paints its square red.
+        rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
+        rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+        rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+        expect_line(&rx, "click 40 70 1");
+        let clicked = rig.until(None, |p| rgb(p, 40, 70) == RED).expect("the click drawn");
+        assert_eq!((rgb(&clicked, 32, 64), rgb(&clicked, 47, 79), rgb(&clicked, 48, 64)), (RED, RED, DARK), "one square");
+        // Keys by W3C code, text from the input method, the wheel.
+        let key = |pressed| InputEvent::Key(Key { code: "KeyQ".into(), key: "q".into(), pressed, ..Default::default() });
+        rig.input(key(true));
+        rig.input(key(false));
+        expect_line(&rx, "key Q");
+        rig.input(InputEvent::Text(TextEdit::commit(0, "é")));
+        expect_line(&rx, "text é");
+        rig.input(InputEvent::Scroll { dx: 0.0, dy: -40.0 });
+        expect_line(&rx, "wheel 1");
+        let latency = click_latency(&mut rig, 6);
+        println!("sdl: native: click to picture, median of 10: {latency:?}");
+        // The viewer closes it.
+        let close = rig.viewer.close(rig.window.unwrap());
+        rig.host.outgoing.send(close).unwrap();
+        expect_line(&rx, "quit");
+        first
+    };
+
+    // Through the bridge: the same app on the system's SDL, as a Wayland client.
+    let system = sdl.join("checkers-system");
+    let Some(bridge) = bridge() else {
+        return println!("sdl: the bridge isn't built (cargo build -p pw-bridge-wayland): the bridged half skipped");
+    };
+    let case = dir.join("bridged").tap_mkdir();
+    let mut rig = Rig::start(&case);
+    let Some(bus) = pw_testkit::bus::PrivateBus::start(&case) else {
+        return println!("sdl: no dbus-daemon: the bridged half skipped");
+    };
+    let mut cmd = Command::new(bridge);
+    bus.apply(&mut cmd);
+    cmd.arg("--socket")
+        .arg(&rig.socket)
+        .args(["--x11", "off", "--"])
+        .arg(&system)
+        .env("SDL_VIDEO_DRIVER", "wayland")
+        .env("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0")
+        .env_remove("POST_WAYLAND_SOCKET")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _bridge = Running::spawn(cmd).unwrap();
+    let bridged = rig.until(Some(Duration::from_millis(1000)), |_| false).expect("a bridged picture");
+    assert_eq!((bridged.0, bridged.1), (native.0, native.1), "the same size");
+    let differ = bridged.2.as_chunks::<4>().0.iter().zip(native.2.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
+    assert_eq!(differ, 0, "pixels differ between native and bridged");
+    // SDL on Wayland ignores the click that gives its window focus (unless
+    // SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH): one first, as a user would.
+    rig.input(InputEvent::PointerMotion { x: 8.0, y: 120.0 });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+    rig.until(Some(Duration::from_millis(300)), |_| false);
+    let latency = click_latency(&mut rig, 6);
+    println!("sdl: bridged: click to picture, median of 10: {latency:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait TapMkdir {
+    fn tap_mkdir(self) -> Self;
+}
+
+impl TapMkdir for PathBuf {
+    fn tap_mkdir(self) -> Self {
+        std::fs::create_dir_all(&self).unwrap();
+        self
+    }
+}

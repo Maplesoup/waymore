@@ -60,6 +60,10 @@ typedef enum PwApInputKind {
 // A connection to the host (opaque).
 typedef struct PwApConnection PwApConnection;
 
+// Wakes a thread waiting for a connection's events (opaque; from
+// `pw_ap_waker`).
+typedef struct PwApWaker PwApWaker;
+
 // A damaged rectangle, in buffer pixels.
 typedef struct PwApRect {
   uint32_t x;
@@ -253,11 +257,30 @@ uint32_t pw_ap_open_microphone(struct PwApConnection *conn);
 int pw_ap_close_microphone(struct PwApConnection *conn, uint32_t stream);
 
 // Waits up to `timeout_ms` (negative: forever) for an event into `out`:
-// 1 if one came, 0 on timeout, -1 if disconnected.
+// 1 if one came, 0 on timeout or when woken (`pw_ap_wake`), -1 if
+// disconnected.
 //
 // # Safety
 // `conn` is from `pw_ap_connect`; `out` points to a `PwApEvent`.
 int pw_ap_next_event(struct PwApConnection *conn, struct PwApEvent *out, int timeout_ms);
+
+// A waker for `conn`'s waits, to use from any thread; free it with
+// `pw_ap_waker_free`. NULL on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+struct PwApWaker *pw_ap_waker(struct PwApConnection *conn);
+
+// Makes the connection's current or next `pw_ap_next_event` return 0 at
+// once. Safe from any thread, even while another waits.
+//
+// # Safety
+// `waker` is from `pw_ap_waker` (or NULL).
+void pw_ap_wake(const struct PwApWaker *waker);
+
+// # Safety
+// `waker` is from `pw_ap_waker` (or NULL) and isn't used again.
+void pw_ap_waker_free(struct PwApWaker *waker);
 
 #ifdef __cplusplus
 }  // extern "C"

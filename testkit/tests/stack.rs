@@ -418,3 +418,34 @@ fn a_global_shortcut_reaches_its_app_from_another_apps_window() {
     editor.join().unwrap();
     assert_eq!(got_key.try_recv().ok(), None, "the window's app got the shortcut's key");
 }
+
+/// libap's waker: another thread ends a wait for the host's events at once
+/// (SDL's driver waits this way instead of polling).
+#[test]
+fn a_waker_ends_a_wait_for_events_from_another_thread() {
+    let dir = temp_dir("waker");
+    let socket = dir.join("host.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink).unwrap();
+        tokio::spawn(accept_apps);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+        tokio::spawn(pw_session_shell::run(session, events, apps, pw_testkit::fakes::RecordingViewerPort::default()));
+    });
+    let conn = Connection::connect_to(&socket, "org.post-wayland.Waker").unwrap();
+    // What the host sends an app on connecting (its theme and so on).
+    while conn.wait_event(Duration::from_millis(200)).is_some() {}
+    let waker = conn.waker().expect("a waker");
+    let started = std::time::Instant::now();
+    let woke = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        waker.wake();
+    });
+    assert_eq!(conn.wait_event(WAIT), None, "woken, as on a timeout");
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(50) && waited < Duration::from_secs(2), "{waited:?}");
+    woke.join().unwrap();
+    // Nothing left over: the next wait times out.
+    assert_eq!(conn.wait_event(Duration::from_millis(20)), None);
+}

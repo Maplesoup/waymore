@@ -9,6 +9,20 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # The binaries the end-to-end tests drive, first (golden images,
 # coexisting, hostctl, devices, remote, chaos) (a stale one speaks an older protocol draft).
 cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-probe
+# SDL with the waymore video driver (testkit/tests/sdl.rs runs an SDL app on
+# it, and through the bridge): built from SDL's pinned release tarball.
+if command -v cmake >/dev/null && command -v cc >/dev/null; then
+    cargo build --locked -p pw-libap
+    status=0
+    backends/sdl/build.sh >/dev/null || status=$?
+    case $status in
+        0) ;;
+        2) echo "ci: SDL couldn't be downloaded, skipping the SDL driver" >&2 ;;
+        *) echo "ci: building SDL with the waymore driver failed (target/sdl/*.log)" >&2; exit 1 ;;
+    esac
+else
+    echo "ci: no cmake or C compiler, skipping the SDL driver" >&2
+fi
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs against the last released ones: additions pass, breaks only

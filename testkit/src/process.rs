@@ -19,7 +19,7 @@ use std::{
 };
 
 /// The desktop's settings a test's process never inherits.
-const DESKTOP: [&str; 5] = ["DISPLAY", "WAYLAND_DISPLAY", "GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER"];
+const DESKTOP: [&str; 6] = ["DISPLAY", "WAYLAND_DISPLAY", "GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER", "SDL_VIDEO_DRIVER"];
 
 /// How long a stopped group's head has to exit before the group is killed.
 const GRACE: Duration = Duration::from_secs(1);
@@ -45,6 +45,11 @@ impl Running {
     /// The head's process id.
     pub fn id(&self) -> u32 {
         self.0.id()
+    }
+
+    /// The head's stdout, if it was piped (once).
+    pub fn stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.0.stdout.take()
     }
 
     /// Kills the head alone, without a word (SIGKILL), and waits for it:

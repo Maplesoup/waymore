@@ -515,7 +515,8 @@ pub unsafe extern "C" fn pw_ap_close_microphone(conn: *mut PwApConnection, strea
 }
 
 /// Waits up to `timeout_ms` (negative: forever) for an event into `out`:
-/// 1 if one came, 0 on timeout, -1 if disconnected.
+/// 1 if one came, 0 on timeout or when woken (`pw_ap_wake`), -1 if
+/// disconnected.
 ///
 /// # Safety
 /// `conn` is from `pw_ap_connect`; `out` points to a `PwApEvent`.
@@ -524,18 +525,59 @@ pub unsafe extern "C" fn pw_ap_next_event(conn: *mut PwApConnection, out: *mut P
     // SAFETY: as documented.
     let (c, Some(out)) = (unsafe { connection(conn) }, unsafe { out.as_mut() }) else { return fail("no event to fill") };
     let Ok(c) = c else { return -1 };
-    let event = match u64::try_from(timeout_ms) {
-        Ok(ms) => match c.wait_event(Duration::from_millis(ms)) {
-            Some(e) => e,
-            None => {
-                *out = PwApEvent::empty();
-                return 0;
-            }
-        },
-        Err(_) => c.next_event(),
+    let Some(event) = c.wait(u64::try_from(timeout_ms).ok().map(Duration::from_millis)) else {
+        *out = PwApEvent::empty();
+        return 0;
     };
     *out = to_c(event);
     if out.kind == PwApEventKind::PwApEventDisconnected { -1 } else { 1 }
+}
+
+/// Wakes a thread waiting for a connection's events (opaque; from
+/// `pw_ap_waker`).
+pub struct PwApWaker(crate::Waker);
+
+/// A waker for `conn`'s waits, to use from any thread; free it with
+/// `pw_ap_waker_free`. NULL on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_waker(conn: *mut PwApConnection) -> *mut PwApWaker {
+    // SAFETY: as documented.
+    match unsafe { connection(conn) } {
+        Ok(c) => c.waker().map_or_else(
+            || {
+                fail("no waker for this connection");
+                std::ptr::null_mut()
+            },
+            |w| Box::into_raw(Box::new(PwApWaker(w))),
+        ),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Makes the connection's current or next `pw_ap_next_event` return 0 at
+/// once. Safe from any thread, even while another waits.
+///
+/// # Safety
+/// `waker` is from `pw_ap_waker` (or NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_wake(waker: *const PwApWaker) {
+    // SAFETY: as documented.
+    if let Some(w) = unsafe { waker.as_ref() } {
+        w.0.wake();
+    }
+}
+
+/// # Safety
+/// `waker` is from `pw_ap_waker` (or NULL) and isn't used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_waker_free(waker: *mut PwApWaker) {
+    if !waker.is_null() {
+        // SAFETY: as documented: from Box::into_raw, used once.
+        drop(unsafe { Box::from_raw(waker) });
+    }
 }
 
 fn to_c(event: Event) -> PwApEvent {

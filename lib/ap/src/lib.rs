@@ -309,11 +309,33 @@ impl Rect {
     }
 }
 
+/// What the event channel carries: events, and wake-ups from a [`Waker`].
+enum Item {
+    Event(Event),
+    Wake,
+}
+
+/// Wakes the thread waiting for this connection's events, from any thread
+/// (an event loop that also waits on other things, as SDL's does).
+#[derive(Clone)]
+pub struct Waker(mpsc::Sender<Item>);
+
+impl Waker {
+    /// The wait returns as on a timeout ([`Connection::wait_event`] gives
+    /// None); a wait that starts later returns at once, once.
+    pub fn wake(&self) {
+        let _ = self.0.send(Item::Wake);
+    }
+}
+
 /// A connection to the host.
 pub struct Connection {
     stream: UnixStream,
     /// None when events go to a callback (`connect_with`).
-    events: Option<mpsc::Receiver<Event>>,
+    /// Bound: the host's events not yet taken, as the socket's own buffer
+    /// would hold them; wake-ups at most one per wake call.
+    events: Option<mpsc::Receiver<Item>>,
+    waker: Option<Waker>,
     last_window: Window,
     last_buffer: BufferId,
     last_stream: AudioStream,
@@ -342,10 +364,12 @@ impl Connection {
     /// [`Connection::next_event`] and friends.
     pub fn connect_to(path: &Path, app_id: &str) -> Result<Self, Error> {
         let (events_tx, events) = mpsc::channel();
+        let waker = Waker(events_tx.clone());
         let mut conn = Self::connect_with(path, app_id, move |e| {
-            let _ = events_tx.send(e);
+            let _ = events_tx.send(Item::Event(e));
         })?;
         conn.events = Some(events);
+        conn.waker = Some(waker);
         Ok(conn)
     }
 
@@ -365,6 +389,7 @@ impl Connection {
             Ok((VERSION, gpu_formats)) => Ok(Self {
                 stream,
                 events: None,
+                waker: None,
                 last_window: 0,
                 last_buffer: 0,
                 last_stream: 0,
@@ -852,28 +877,45 @@ impl Connection {
         self.send(&AppMessage::A11yUpdate { window, update, input_serial })
     }
 
-    /// Waits for the next event.
+    /// Waits for the next event (wake-ups don't end this wait).
     pub fn next_event(&self) -> Event {
-        self.events.as_ref().and_then(|e| e.recv().ok()).unwrap_or(Event::Disconnected)
+        loop {
+            if let Some(e) = self.wait(None) {
+                return e;
+            }
+        }
     }
 
     /// The next event if one is waiting.
     pub fn poll_event(&self) -> Option<Event> {
-        let Some(events) = &self.events else { return Some(Event::Disconnected) };
-        match events.try_recv() {
-            Ok(e) => Some(e),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Event::Disconnected),
-        }
+        self.wait(Some(Duration::ZERO))
     }
 
-    /// Waits up to `timeout` for the next event.
+    /// Waits up to `timeout` for the next event; None on the timeout or
+    /// when woken ([`Connection::waker`]).
     pub fn wait_event(&self, timeout: Duration) -> Option<Event> {
+        self.wait(Some(timeout))
+    }
+
+    /// A [`Waker`] for this connection's waits (None when events go to a
+    /// callback).
+    pub fn waker(&self) -> Option<Waker> {
+        self.waker.clone()
+    }
+
+    /// Waits up to `timeout` (None: until an event or a wake-up).
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Option<Event> {
         let Some(events) = &self.events else { return Some(Event::Disconnected) };
-        match events.recv_timeout(timeout) {
-            Ok(e) => Some(e),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Event::Disconnected),
+        let item = match timeout {
+            None => events.recv().map_err(|_| true),
+            Some(Duration::ZERO) => events.try_recv().map_err(|e| e == mpsc::TryRecvError::Disconnected),
+            Some(t) => events.recv_timeout(t).map_err(|e| e == mpsc::RecvTimeoutError::Disconnected),
+        };
+        match item {
+            Ok(Item::Event(e)) => Some(e),
+            Ok(Item::Wake) | Err(false) => None,
+            // Every sender gone can't happen while the waker's here; kept for safety.
+            Err(true) => Some(Event::Disconnected),
         }
     }
 
