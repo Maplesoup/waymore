@@ -893,3 +893,85 @@ fn a_winit_apps_accesskit_tree_theme_cursor_and_text_field_reach_the_viewer() {
     expect_line(&rx, "quit");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SDL's cursors and text input area through the waymore driver
+/// (`backends/sdl/tests/cursor.c`): a system cursor as its CSS shape, the
+/// text input area as the caret, a colour cursor as the app's own
+/// premultiplied picture, and a hidden cursor.
+#[test]
+fn an_sdl_apps_cursors_and_text_input_area_reach_the_viewer() {
+    use pw_proto::common::{CursorKind, CursorShape};
+    let app = root().join("target/sdl/cursor");
+    if !app.exists() {
+        return println!("sdl cursor: SDL with the waymore drivers isn't built (backends/sdl/build.sh): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwsdlk{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_VIDEO_DRIVER", "waymore")
+        .env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    expect_line(&rx, "ready");
+    let shape = |s: CursorShape| Some(CursorKind::Shape(s as i32));
+    // Waits until the viewer's latest cursor is `want`.
+    let cursor_is = |rig: &mut Rig, want: Option<CursorKind>| {
+        if rig.cursor.as_ref().map(|c| &c.cursor) == Some(&want) {
+            return true;
+        }
+        let mut last = None;
+        let seen = rig.serve(
+            b"",
+            Box::new(|e| match e {
+                Some(Effect::Cursor { cursor, .. }) => {
+                    last = Some(cursor.clone());
+                    cursor.cursor == want
+                }
+                _ => false,
+            }),
+        );
+        rig.cursor = last.or(rig.cursor.take());
+        seen
+    };
+    assert!(rig.until_tree(|_| true), "the window");
+    assert!(cursor_is(&mut rig, shape(CursorShape::Pointer)), "the pointer cursor");
+    let window = rig.window.unwrap();
+    let (field, _) = rig.viewer.window(window).unwrap().text_field.clone().expect("the text input area");
+    let rect = field.caret.and_then(|c| c.rect).unwrap();
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (25.0, 30.0, 1.0, 16.0), "the caret 5 px into the area");
+
+    rig.input(InputEvent::PointerMotion { x: 50.5, y: 50.5 });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 0, pressed: false });
+    let mut image = None;
+    let seen = rig.serve(
+        b"",
+        Box::new(|e| match e {
+            Some(Effect::Cursor { cursor: pw_proto::common::Cursor { cursor: Some(CursorKind::Image(i)) }, .. }) => {
+                image = Some(i.clone());
+                true
+            }
+            _ => false,
+        }),
+    );
+    assert!(seen, "the app's own cursor");
+    let image = image.unwrap();
+    assert_eq!((image.width, image.height, image.hotspot_x, image.hotspot_y), (8, 8, 2, 3));
+    assert_eq!(&image.pixels[..4], &[0, 0, 0x80, 0x80], "half-transparent red, premultiplied BGRA");
+    expect_line(&rx, "custom");
+
+    rig.input(InputEvent::Key(Key { code: "KeyA".into(), key: "a".into(), pressed: true, ..Default::default() }));
+    rig.input(InputEvent::Key(Key { code: "KeyA".into(), key: "a".into(), pressed: false, ..Default::default() }));
+    assert!(cursor_is(&mut rig, shape(CursorShape::None)), "hidden");
+    expect_line(&rx, "hidden");
+    let close = rig.viewer.close(window);
+    rig.send(close);
+    expect_line(&rx, "quit");
+    let _ = std::fs::remove_dir_all(&dir);
+}

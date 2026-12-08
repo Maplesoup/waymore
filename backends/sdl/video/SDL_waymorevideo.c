@@ -92,6 +92,10 @@ struct SDL_VideoData
     char drag_type[64];
     Uint32 drag_window;
     Uint32 drop_request;
+    // The cursor shown (NULL: hidden), once SDL has shown one; new windows
+    // get it too.
+    SDL_Cursor *cursor;
+    bool cursor_known;
 #ifdef SDL_VIDEO_OPENGL_EGL
     // OpenGL ES: the render node and GBM device EGL runs on, and the
     // layouts the host reads XRGB8888 buffers in.
@@ -607,6 +611,154 @@ static void WAYMORE_SendWakeupEvent(SDL_VideoDevice *_this, SDL_Window *window)
     pw_ap_wake(_this->internal->waker);
 }
 
+// A cursor: a CSS shape from the viewer's theme, or the app's own picture
+// (premultiplied BGRA).
+struct SDL_CursorData
+{
+    Uint32 shape;
+    int w, h, hot_x, hot_y;
+    Uint8 *pixels;
+};
+
+// The schema's CursorShape numbers (CSS names).
+#define WAYMORE_CURSOR_DEFAULT 0
+#define WAYMORE_CURSOR_NONE    1
+
+static void WAYMORE_ApplyCursor(SDL_VideoDevice *_this, SDL_Window *window, SDL_Cursor *cursor)
+{
+    if (!window->internal) {
+        return;
+    }
+    PwApConnection *conn = WAYMORE_Connection(_this);
+    const Uint32 id = window->internal->id;
+    const SDL_CursorData *c = cursor ? cursor->internal : NULL;
+    if (!c) {
+        pw_ap_set_cursor_shape(conn, id, WAYMORE_CURSOR_NONE);
+    } else if (c->pixels) {
+        pw_ap_set_cursor_image(conn, id, (Uint32)c->w, (Uint32)c->h, 1.0, (Uint32)c->hot_x, (Uint32)c->hot_y, c->pixels);
+    } else {
+        pw_ap_set_cursor_shape(conn, id, c->shape);
+    }
+}
+
+static SDL_Cursor *WAYMORE_CreateSystemCursor(SDL_SystemCursor id)
+{
+    static const Uint32 shapes[SDL_SYSTEM_CURSOR_COUNT] = {
+        [SDL_SYSTEM_CURSOR_DEFAULT] = 0, [SDL_SYSTEM_CURSOR_TEXT] = 9, [SDL_SYSTEM_CURSOR_WAIT] = 6,
+        [SDL_SYSTEM_CURSOR_CROSSHAIR] = 8, [SDL_SYSTEM_CURSOR_PROGRESS] = 5, [SDL_SYSTEM_CURSOR_NWSE_RESIZE] = 29,
+        [SDL_SYSTEM_CURSOR_NESW_RESIZE] = 28, [SDL_SYSTEM_CURSOR_EW_RESIZE] = 26, [SDL_SYSTEM_CURSOR_NS_RESIZE] = 27,
+        [SDL_SYSTEM_CURSOR_MOVE] = 13, [SDL_SYSTEM_CURSOR_NOT_ALLOWED] = 15, [SDL_SYSTEM_CURSOR_POINTER] = 4,
+        [SDL_SYSTEM_CURSOR_NW_RESIZE] = 21, [SDL_SYSTEM_CURSOR_N_RESIZE] = 19, [SDL_SYSTEM_CURSOR_NE_RESIZE] = 20,
+        [SDL_SYSTEM_CURSOR_E_RESIZE] = 18, [SDL_SYSTEM_CURSOR_SE_RESIZE] = 23, [SDL_SYSTEM_CURSOR_S_RESIZE] = 22,
+        [SDL_SYSTEM_CURSOR_SW_RESIZE] = 24, [SDL_SYSTEM_CURSOR_W_RESIZE] = 25,
+    };
+    SDL_Cursor *cursor = (SDL_Cursor *)SDL_calloc(1, sizeof(*cursor));
+    SDL_CursorData *c = (SDL_CursorData *)SDL_calloc(1, sizeof(*c));
+    if (!cursor || !c) {
+        SDL_free(cursor);
+        SDL_free(c);
+        return NULL;
+    }
+    c->shape = (id >= 0 && id < SDL_SYSTEM_CURSOR_COUNT) ? shapes[id] : WAYMORE_CURSOR_DEFAULT;
+    cursor->internal = c;
+    return cursor;
+}
+
+// The app's picture, premultiplied BGRA rows packed (the protocol takes 1 to
+// 256 pixels a side; libap refuses others, and the default shape shows).
+static SDL_Cursor *WAYMORE_CreateCursor(SDL_Surface *surface, int hot_x, int hot_y)
+{
+    SDL_Surface *bgra = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_ARGB8888);
+    if (!bgra) {
+        return NULL;
+    }
+    SDL_PremultiplySurfaceAlpha(bgra, false);
+    SDL_Cursor *cursor = (SDL_Cursor *)SDL_calloc(1, sizeof(*cursor));
+    SDL_CursorData *c = (SDL_CursorData *)SDL_calloc(1, sizeof(*c));
+    Uint8 *pixels = (Uint8 *)SDL_malloc((size_t)bgra->w * (size_t)bgra->h * 4);
+    if (!cursor || !c || !pixels) {
+        SDL_free(cursor);
+        SDL_free(c);
+        SDL_free(pixels);
+        SDL_DestroySurface(bgra);
+        return NULL;
+    }
+    for (int y = 0; y < bgra->h; ++y) {
+        SDL_memcpy(pixels + (size_t)y * (size_t)bgra->w * 4, (const Uint8 *)bgra->pixels + (size_t)y * (size_t)bgra->pitch, (size_t)bgra->w * 4);
+    }
+    *c = (SDL_CursorData){ WAYMORE_CURSOR_DEFAULT, bgra->w, bgra->h, hot_x, hot_y, pixels };
+    cursor->internal = c;
+    SDL_DestroySurface(bgra);
+    return cursor;
+}
+
+static bool WAYMORE_ShowCursor(SDL_Cursor *cursor)
+{
+    SDL_VideoDevice *_this = SDL_GetVideoDevice();
+    if (!_this || !_this->internal) {
+        return true;
+    }
+    _this->internal->cursor = cursor;
+    _this->internal->cursor_known = true;
+    for (SDL_Window *w = _this->windows; w; w = w->next) {
+        WAYMORE_ApplyCursor(_this, w, cursor);
+    }
+    return true;
+}
+
+static void WAYMORE_FreeCursor(SDL_Cursor *cursor)
+{
+    SDL_VideoDevice *_this = SDL_GetVideoDevice();
+    if (_this && _this->internal && _this->internal->cursor == cursor) {
+        _this->internal->cursor = NULL;
+        _this->internal->cursor_known = false;
+    }
+    if (cursor->internal) {
+        SDL_free(cursor->internal->pixels);
+        SDL_free(cursor->internal);
+    }
+    SDL_free(cursor);
+}
+
+// Where typing goes (the app's text input area, in window coordinates):
+// viewers draw typed characters there at once and magnifiers follow it.
+static void WAYMORE_SendTextInputArea(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    if (!window->internal) {
+        return;
+    }
+    const SDL_Rect *r = &window->text_input_rect;
+    if (r->h <= 0) {
+        return; // no area given yet
+    }
+    const double x = (double)r->x + (double)window->text_input_cursor;
+    pw_ap_set_caret(WAYMORE_Connection(_this), window->internal->id, x, (double)r->y, 1.0, (double)r->h, _this->internal->input_serial);
+}
+
+static bool WAYMORE_UpdateTextInputArea(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    if (window->text_input_active) {
+        WAYMORE_SendTextInputArea(_this, window);
+    }
+    return true;
+}
+
+// (SDL marks the window's text input active after this returns.)
+static bool WAYMORE_StartTextInput(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID props)
+{
+    (void)props;
+    WAYMORE_SendTextInputArea(_this, window);
+    return true;
+}
+
+static bool WAYMORE_StopTextInput(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    if (window->internal) {
+        pw_ap_set_caret(WAYMORE_Connection(_this), window->internal->id, 0, 0, 0, 0, _this->internal->input_serial);
+    }
+    return true;
+}
+
 #ifdef SDL_VIDEO_OPENGL_EGL
 
 // Waits up to `ms` for one of the host's events and handles it. False if
@@ -900,6 +1052,9 @@ static bool WAYMORE_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL
         return false;
     }
 #endif
+    if (_this->internal->cursor_known) {
+        WAYMORE_ApplyCursor(_this, window, _this->internal->cursor);
+    }
     // The first window a launched app opens takes focus with its launch's token.
     if (!_this->internal->activated) {
         _this->internal->activated = true;
@@ -1005,6 +1160,12 @@ static bool WAYMORE_VideoInit(SDL_VideoDevice *_this)
     if (SDL_AddBasicVideoDisplay(&mode) == 0) {
         return false;
     }
+    SDL_Mouse *mouse = SDL_GetMouse();
+    mouse->CreateCursor = WAYMORE_CreateCursor;
+    mouse->CreateSystemCursor = WAYMORE_CreateSystemCursor;
+    mouse->ShowCursor = WAYMORE_ShowCursor;
+    mouse->FreeCursor = WAYMORE_FreeCursor;
+    SDL_SetDefaultCursor(WAYMORE_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT));
     return true;
 }
 
@@ -1059,6 +1220,9 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     }
     data->conn = conn;
     data->waker = pw_ap_waker(conn);
+    device->StartTextInput = WAYMORE_StartTextInput;
+    device->StopTextInput = WAYMORE_StopTextInput;
+    device->UpdateTextInputArea = WAYMORE_UpdateTextInputArea;
 #ifdef SDL_VIDEO_OPENGL_EGL
     data->drm_fd = -1;
     device->GL_LoadLibrary = WAYMORE_GLES_LoadLibrary;

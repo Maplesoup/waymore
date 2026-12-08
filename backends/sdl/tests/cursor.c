@@ -1,0 +1,61 @@
+/* An SDL cursor and text-input test app for waymore: a 160x128 window with
+   the pointer cursor and a text input area at (20, 30, 100x16), caret 5
+   pixels in. A click shows the app's own 8x8 cursor (half-transparent red,
+   hotspot 2,3); a key hides the cursor. Prints
+     ready | custom | hidden | quit */
+#include <SDL3/SDL.h>
+#include <stdio.h>
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    SDL_SetAppMetadata("SDL cursor", "1.0", "org.waymore.SdlCursor");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window *window = SDL_CreateWindow("SDL cursor", 160, 128, 0);
+    if (!window) {
+        fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Surface *screen = SDL_GetWindowSurface(window);
+    SDL_FillSurfaceRect(screen, NULL, SDL_MapSurfaceRGB(screen, 0x40, 0x40, 0x40));
+    SDL_UpdateWindowSurface(window);
+    SDL_Cursor *pointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    SDL_SetCursor(pointer);
+    const SDL_Rect area = { 20, 30, 100, 16 };
+    SDL_SetTextInputArea(window, &area, 5);
+    SDL_StartTextInput(window);
+    printf("ready\n");
+    SDL_Cursor *custom = NULL;
+    bool running = true;
+    while (running) {
+        SDL_Event e;
+        if (!SDL_WaitEvent(&e)) {
+            break;
+        }
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            printf("quit\n");
+            running = false;
+        } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !custom) {
+            SDL_Surface *s = SDL_CreateSurface(8, 8, SDL_PIXELFORMAT_RGBA32);
+            SDL_FillSurfaceRect(s, NULL, SDL_MapSurfaceRGBA(s, 0xff, 0, 0, 0x80));
+            custom = SDL_CreateColorCursor(s, 2, 3);
+            SDL_DestroySurface(s);
+            SDL_SetCursor(custom);
+            printf("custom\n");
+        } else if (e.type == SDL_EVENT_KEY_DOWN) {
+            SDL_HideCursor();
+            printf("hidden\n");
+        }
+    }
+    SDL_StopTextInput(window);
+    SDL_DestroyCursor(custom);
+    SDL_DestroyCursor(pointer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}
