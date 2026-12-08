@@ -96,6 +96,8 @@ struct SDL_VideoData
     // get it too.
     SDL_Cursor *cursor;
     bool cursor_known;
+    /* The window whose pointer is locked for relative mode (0: none). */
+    Uint32 locked;
 #ifdef SDL_VIDEO_OPENGL_EGL
     // OpenGL ES: the render node and GBM device EGL runs on, and the
     // layouts the host reads XRGB8888 buffers in.
@@ -706,6 +708,32 @@ static bool WAYMORE_ShowCursor(SDL_Cursor *cursor)
     return true;
 }
 
+/* Relative mode: the pointer over the focused window locked in place, its
+   unaccelerated motion coming as relative input. */
+static bool WAYMORE_SetRelativeMouseMode(bool enabled)
+{
+    SDL_VideoDevice *_this = SDL_GetVideoDevice();
+    if (!_this || !_this->internal) {
+        return SDL_SetError("waymore: no video device");
+    }
+    SDL_VideoData *data = _this->internal;
+    if (data->locked) {
+        pw_ap_constrain_pointer(data->conn, data->locked, 0, 0, 0, 0, 0);
+        data->locked = 0;
+    }
+    if (enabled) {
+        SDL_Window *window = SDL_GetKeyboardFocus();
+        if (!window || !window->internal) {
+            return SDL_SetError("waymore: relative mode needs a focused window");
+        }
+        if (pw_ap_constrain_pointer(data->conn, window->internal->id, 1, 0, 0, 0, 0) != 0) {
+            return SDL_SetError("waymore: %s", pw_ap_last_error());
+        }
+        data->locked = window->internal->id;
+    }
+    return true;
+}
+
 static void WAYMORE_FreeCursor(SDL_Cursor *cursor)
 {
     SDL_VideoDevice *_this = SDL_GetVideoDevice();
@@ -1082,6 +1110,9 @@ static void WAYMORE_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
 static void WAYMORE_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     if (window->internal) {
+        if (_this->internal->locked == window->internal->id) {
+            _this->internal->locked = 0;
+        }
 #ifdef SDL_VIDEO_OPENGL_EGL
         WAYMORE_GL_DestroySurface(_this, window);
 #endif
@@ -1165,6 +1196,7 @@ static bool WAYMORE_VideoInit(SDL_VideoDevice *_this)
     mouse->CreateSystemCursor = WAYMORE_CreateSystemCursor;
     mouse->ShowCursor = WAYMORE_ShowCursor;
     mouse->FreeCursor = WAYMORE_FreeCursor;
+    mouse->SetRelativeMouseMode = WAYMORE_SetRelativeMouseMode;
     SDL_SetDefaultCursor(WAYMORE_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT));
     return true;
 }

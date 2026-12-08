@@ -89,6 +89,9 @@ pub enum PwApEventKind {
     /// The host copied what the window's oldest commit naming a shared or
     /// GPU buffer named: that buffer may change (or be reused) again.
     PwApEventCommitCopied = 18,
+    /// The pointer constraint asked for over `window` took effect
+    /// (`pressed` true) or ended (false; ask again to have it back).
+    PwApEventPointerConstraint = 19,
 }
 
 /// What an input event is.
@@ -612,6 +615,37 @@ pub unsafe extern "C" fn pw_ap_announce(conn: *mut PwApConnection, window: u32, 
     }
 }
 
+/// Asks for the pointer over `window` to be constrained: `kind` 1 locks
+/// it in place (relative motion then comes as `PwApInputPointerRelative`),
+/// 2 confines it to the window or, if `width` and `height` are above zero,
+/// to that rectangle (logical pixels); 0 lets it go. Viewers apply it while
+/// the pointer is over the window and say so with
+/// `PwApEventPointerConstraint`.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_constrain_pointer(
+    conn: *mut PwApConnection,
+    window: u32,
+    kind: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(kind) = i32::try_from(kind).ok().and_then(|k| crate::ConstraintKind::try_from(k).ok()) else {
+        return fail("unknown constraint kind");
+    };
+    let region = (width > 0.0 && height > 0.0).then_some(LogicalRect { x, y, width, height });
+    c.constrain_pointer(window, kind, region).map_or_else(fail, |()| 0)
+}
+
 /// Where the window's text caret is (logical pixels), as of input
 /// `input_serial`, so viewers can draw typing at once (predictive echo) and
 /// magnifiers follow it; a zero-sized caret: no text input now.
@@ -1020,6 +1054,9 @@ fn to_c(event: Event, contents: &mut Option<(u32, Vec<u8>)>) -> PwApEvent {
         Event::Dropped { window, x, y, action } => (e.kind, e.window, e.x, e.y, e.button) = (K::PwApEventDropped, window, x, y, action),
         Event::DragEnded { action } => (e.kind, e.button) = (K::PwApEventDragEnded, action),
         Event::CommitCopied { window } => (e.kind, e.window) = (K::PwApEventCommitCopied, window),
+        Event::PointerConstraintChanged { window, active } => {
+            (e.kind, e.window, e.pressed) = (K::PwApEventPointerConstraint, window, active)
+        }
         _ => e.kind = K::PwApEventOther,
     }
     e

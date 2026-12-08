@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pw_proto::common::{InputEvent, Key, TextEdit};
+use pw_proto::common::{ConstraintKind, InputEvent, Key, TextEdit};
 use pw_testkit::process::Running;
 use pw_viewer_sdk::{Effect, Viewer};
 
@@ -1048,6 +1048,28 @@ fn an_sdl_apps_cursors_and_text_input_area_reach_the_viewer() {
     rig.input(InputEvent::Key(Key { code: "KeyA".into(), key: "a".into(), pressed: false, ..Default::default() }));
     assert!(cursor_is(&mut rig, shape(CursorShape::None)), "hidden");
     expect_line(&rx, "hidden");
+
+    // Relative mode: the app asks for the pointer locked; locked, unaccelerated
+    // motion reaches it as deltas; asked again, it lets go.
+    let constraint = |rig: &mut Rig, want: ConstraintKind| {
+        let started = Instant::now();
+        while rig.viewer.window(window).is_some_and(|w| w.constraint.0 != want) && started.elapsed() < GIVE_UP {
+            rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::WindowChanged(_)) | None)));
+        }
+        rig.viewer.window(window).is_some_and(|w| w.constraint.0 == want)
+    };
+    rig.input(InputEvent::PointerButton { button: 2, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 2, pressed: false });
+    expect_line(&rx, "relative on");
+    assert!(constraint(&mut rig, ConstraintKind::Lock), "the pointer locked");
+    let engaged = rig.viewer.constraint_changed(window, true);
+    rig.send(engaged);
+    rig.input(InputEvent::PointerRelative { dx: 3.0, dy: -2.0 });
+    expect_line(&rx, "moved 3 -2");
+    rig.input(InputEvent::PointerButton { button: 2, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 2, pressed: false });
+    expect_line(&rx, "relative off");
+    assert!(constraint(&mut rig, ConstraintKind::None), "the pointer let go");
     let close = rig.viewer.close(window);
     rig.send(close);
     expect_line(&rx, "quit");

@@ -64,6 +64,9 @@ typedef enum PwApEventKind {
   // The host copied what the window's oldest commit naming a shared or
   // GPU buffer named: that buffer may change (or be reused) again.
   PwApEventCommitCopied = 18,
+  // The pointer constraint asked for over `window` took effect
+  // (`pressed` true) or ended (false; ask again to have it back).
+  PwApEventPointerConstraint = 19,
 } PwApEventKind;
 
 // What an input event is.
@@ -307,6 +310,23 @@ int pw_ap_remove_buffer(struct PwApConnection *conn, uint32_t buffer);
 // # Safety
 // `conn` is from `pw_ap_connect`; `text` a NUL-terminated string.
 int pw_ap_announce(struct PwApConnection *conn, uint32_t window, const char *text_, bool assertive);
+
+// Asks for the pointer over `window` to be constrained: `kind` 1 locks
+// it in place (relative motion then comes as `PwApInputPointerRelative`),
+// 2 confines it to the window or, if `width` and `height` are above zero,
+// to that rectangle (logical pixels); 0 lets it go. Viewers apply it while
+// the pointer is over the window and say so with
+// `PwApEventPointerConstraint`.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_constrain_pointer(struct PwApConnection *conn,
+                            uint32_t window,
+                            uint32_t kind,
+                            double x,
+                            double y,
+                            double width,
+                            double height);
 
 // Where the window's text caret is (logical pixels), as of input
 // `input_serial`, so viewers can draw typing at once (predictive echo) and
