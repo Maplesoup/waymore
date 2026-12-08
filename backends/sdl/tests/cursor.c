@@ -2,8 +2,11 @@
    the pointer cursor and a text input area at (20, 30, 100x16), caret 5
    pixels in. A click shows the app's own 8x8 cursor (half-transparent red,
    hotspot 2,3); a key hides the cursor. A secondary click turns relative
-   mouse mode on, and again off; relative motion prints its deltas. Prints
-     ready | custom | hidden | relative on|off | moved <dx> <dy> | quit */
+   mouse mode on, and again off; relative motion prints its deltas. A
+   middle click confines the mouse to (10, 10, 50x40), and again lets go.
+   F1 grabs the keyboard, and again lets go. Prints
+     ready | custom | hidden | relative on|off | moved <dx> <dy> |
+     confined on|off | keyboard on|off | quit */
 #include <SDL3/SDL.h>
 #include <stdio.h>
 
@@ -47,6 +50,13 @@ int main(int argc, char **argv)
                 fprintf(stderr, "relative mode: %s\n", SDL_GetError());
             }
             printf("relative %s\n", on ? "on" : "off");
+        } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_MIDDLE) {
+            static const SDL_Rect confine = { 10, 10, 50, 40 };
+            bool on = SDL_GetWindowMouseRect(window) == NULL;
+            if (!SDL_SetWindowMouseRect(window, on ? &confine : NULL)) {
+                fprintf(stderr, "mouse rect: %s\n", SDL_GetError());
+            }
+            printf("confined %s\n", on ? "on" : "off");
         } else if (e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(window)) {
             printf("moved %g %g\n", e.motion.xrel, e.motion.yrel);
         } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !custom) {
@@ -56,6 +66,12 @@ int main(int argc, char **argv)
             SDL_DestroySurface(s);
             SDL_SetCursor(custom);
             printf("custom\n");
+        } else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F1) {
+            bool on = !SDL_GetWindowKeyboardGrab(window);
+            if (!SDL_SetWindowKeyboardGrab(window, on)) {
+                fprintf(stderr, "keyboard grab: %s\n", SDL_GetError());
+            }
+            printf("keyboard %s\n", on ? "on" : "off");
         } else if (e.type == SDL_EVENT_KEY_DOWN) {
             SDL_HideCursor();
             printf("hidden\n");

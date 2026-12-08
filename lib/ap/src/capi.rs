@@ -615,6 +615,22 @@ pub unsafe extern "C" fn pw_ap_announce(conn: *mut PwApConnection, window: u32, 
     }
 }
 
+/// Asks for the device's keyboard shortcuts (the viewer's and the
+/// desktop's, such as Alt+Tab) to go to `window` while it has focus
+/// (`inhibit` true), or no longer. Viewers keep a way out of their own.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_inhibit_shortcuts(conn: *mut PwApConnection, window: u32, inhibit: bool) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    c.inhibit_shortcuts(window, inhibit).map_or_else(fail, |()| 0)
+}
+
 /// Asks for the pointer over `window` to be constrained: `kind` 1 locks
 /// it in place (relative motion then comes as `PwApInputPointerRelative`),
 /// 2 confines it to the window or, if `width` and `height` are above zero,

@@ -96,8 +96,8 @@ struct SDL_VideoData
     // get it too.
     SDL_Cursor *cursor;
     bool cursor_known;
-    /* The window whose pointer is locked for relative mode (0: none). */
-    Uint32 locked;
+    /* Relative mouse mode is on (the focused window's pointer locked). */
+    bool relative;
 #ifdef SDL_VIDEO_OPENGL_EGL
     // OpenGL ES: the render node and GBM device EGL runs on, and the
     // layouts the host reads XRGB8888 buffers in.
@@ -111,6 +111,12 @@ struct SDL_VideoData
 struct SDL_WindowData
 {
     Uint32 id;
+    /* SDL grabs the mouse to the window (confined to it). */
+    bool grabbed;
+    /* The pointer constraint last asked for (0 none, 1 lock, 2 confine)
+       and its rectangle (empty: the whole window). */
+    Uint32 constraint;
+    SDL_Rect constraint_rect;
 #ifdef SDL_VIDEO_OPENGL_EGL
     // An OpenGL ES window's surface (its size in pixels), and the buffers
     // committed that the host hasn't copied yet, oldest first.
@@ -708,6 +714,37 @@ static bool WAYMORE_ShowCursor(SDL_Cursor *cursor)
     return true;
 }
 
+/* A window's one pointer constraint, from everything that asks for one:
+   relative mode locks the focused window's pointer; otherwise a grab, or a
+   mouse rectangle, confines it (to the rectangle if there is one). Sent
+   only when it changes. */
+static bool WAYMORE_UpdateConstraint(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    SDL_WindowData *w = window->internal;
+    if (!w) {
+        return true;
+    }
+    Uint32 kind = 0;
+    SDL_Rect rect = { 0, 0, 0, 0 };
+    if (_this->internal->relative && window == SDL_GetKeyboardFocus()) {
+        kind = 1;
+    } else if (!SDL_RectEmpty(&window->mouse_rect)) {
+        kind = 2;
+        rect = window->mouse_rect;
+    } else if (w->grabbed) {
+        kind = 2;
+    }
+    if (kind == w->constraint && SDL_RectsEqual(&rect, &w->constraint_rect)) {
+        return true;
+    }
+    if (pw_ap_constrain_pointer(WAYMORE_Connection(_this), w->id, kind, rect.x, rect.y, rect.w, rect.h) != 0) {
+        return SDL_SetError("waymore: %s", pw_ap_last_error());
+    }
+    w->constraint = kind;
+    w->constraint_rect = rect;
+    return true;
+}
+
 /* Relative mode: the pointer over the focused window locked in place, its
    unaccelerated motion coming as relative input. */
 static bool WAYMORE_SetRelativeMouseMode(bool enabled)
@@ -716,22 +753,40 @@ static bool WAYMORE_SetRelativeMouseMode(bool enabled)
     if (!_this || !_this->internal) {
         return SDL_SetError("waymore: no video device");
     }
-    SDL_VideoData *data = _this->internal;
-    if (data->locked) {
-        pw_ap_constrain_pointer(data->conn, data->locked, 0, 0, 0, 0, 0);
-        data->locked = 0;
+    if (enabled && !SDL_GetKeyboardFocus()) {
+        return SDL_SetError("waymore: relative mode needs a focused window");
     }
-    if (enabled) {
-        SDL_Window *window = SDL_GetKeyboardFocus();
-        if (!window || !window->internal) {
-            return SDL_SetError("waymore: relative mode needs a focused window");
-        }
-        if (pw_ap_constrain_pointer(data->conn, window->internal->id, 1, 0, 0, 0, 0) != 0) {
-            return SDL_SetError("waymore: %s", pw_ap_last_error());
-        }
-        data->locked = window->internal->id;
+    _this->internal->relative = enabled;
+    bool ok = true;
+    for (SDL_Window *w = _this->windows; w; w = w->next) {
+        ok = WAYMORE_UpdateConstraint(_this, w) && ok;
+    }
+    return ok;
+}
+
+static bool WAYMORE_SetWindowMouseGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed)
+{
+    if (window->internal) {
+        window->internal->grabbed = grabbed;
+    }
+    return WAYMORE_UpdateConstraint(_this, window);
+}
+
+/* A keyboard grab: the device's shortcuts go to the window while focused. */
+static bool WAYMORE_SetWindowKeyboardGrab(SDL_VideoDevice *_this, SDL_Window *window, bool grabbed)
+{
+    if (!window->internal) {
+        return true;
+    }
+    if (pw_ap_inhibit_shortcuts(WAYMORE_Connection(_this), window->internal->id, grabbed) != 0) {
+        return SDL_SetError("waymore: %s", pw_ap_last_error());
     }
     return true;
+}
+
+static bool WAYMORE_SetWindowMouseRect(SDL_VideoDevice *_this, SDL_Window *window)
+{
+    return WAYMORE_UpdateConstraint(_this, window);
 }
 
 static void WAYMORE_FreeCursor(SDL_Cursor *cursor)
@@ -1110,9 +1165,6 @@ static void WAYMORE_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
 static void WAYMORE_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
 {
     if (window->internal) {
-        if (_this->internal->locked == window->internal->id) {
-            _this->internal->locked = 0;
-        }
 #ifdef SDL_VIDEO_OPENGL_EGL
         WAYMORE_GL_DestroySurface(_this, window);
 #endif
@@ -1278,6 +1330,9 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     }
     device->CreateSDLWindow = WAYMORE_CreateWindow;
     device->SetWindowTitle = WAYMORE_SetWindowTitle;
+    device->SetWindowMouseGrab = WAYMORE_SetWindowMouseGrab;
+    device->SetWindowMouseRect = WAYMORE_SetWindowMouseRect;
+    device->SetWindowKeyboardGrab = WAYMORE_SetWindowKeyboardGrab;
     device->SetWindowSize = WAYMORE_SetWindowSize;
     device->DestroyWindow = WAYMORE_DestroyWindow;
     device->CreateWindowFramebuffer = WAYMORE_CreateWindowFramebuffer;

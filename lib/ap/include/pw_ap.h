@@ -311,6 +311,14 @@ int pw_ap_remove_buffer(struct PwApConnection *conn, uint32_t buffer);
 // `conn` is from `pw_ap_connect`; `text` a NUL-terminated string.
 int pw_ap_announce(struct PwApConnection *conn, uint32_t window, const char *text_, bool assertive);
 
+// Asks for the device's keyboard shortcuts (the viewer's and the
+// desktop's, such as Alt+Tab) to go to `window` while it has focus
+// (`inhibit` true), or no longer. Viewers keep a way out of their own.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`.
+int pw_ap_inhibit_shortcuts(struct PwApConnection *conn, uint32_t window, bool inhibit);
+
 // Asks for the pointer over `window` to be constrained: `kind` 1 locks
 // it in place (relative motion then comes as `PwApInputPointerRelative`),
 // 2 confines it to the window or, if `width` and `height` are above zero,

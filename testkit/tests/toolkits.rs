@@ -1070,6 +1070,31 @@ fn an_sdl_apps_cursors_and_text_input_area_reach_the_viewer() {
     rig.input(InputEvent::PointerButton { button: 2, pressed: false });
     expect_line(&rx, "relative off");
     assert!(constraint(&mut rig, ConstraintKind::None), "the pointer let go");
+    // Confined to a rectangle, and let go.
+    rig.input(InputEvent::PointerButton { button: 1, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 1, pressed: false });
+    expect_line(&rx, "confined on");
+    assert!(constraint(&mut rig, ConstraintKind::Confine), "the pointer confined");
+    let region = rig.viewer.window(window).unwrap().constraint.1.expect("a region");
+    assert_eq!((region.x, region.y, region.width, region.height), (10.0, 10.0, 50.0, 40.0));
+    rig.input(InputEvent::PointerButton { button: 1, pressed: true });
+    rig.input(InputEvent::PointerButton { button: 1, pressed: false });
+    expect_line(&rx, "confined off");
+    assert!(constraint(&mut rig, ConstraintKind::None), "the pointer let go again");
+    // A keyboard grab: the device's shortcuts go to the window, and back.
+    let inhibited = |rig: &mut Rig, want: bool| {
+        let started = Instant::now();
+        while rig.viewer.window(window).is_some_and(|w| w.inhibit_shortcuts != want) && started.elapsed() < GIVE_UP {
+            rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::WindowChanged(_)) | None)));
+        }
+        rig.viewer.window(window).is_some_and(|w| w.inhibit_shortcuts == want)
+    };
+    for (want, line) in [(true, "keyboard on"), (false, "keyboard off")] {
+        rig.input(InputEvent::Key(Key { code: "F1".into(), key: "F1".into(), pressed: true, ..Default::default() }));
+        rig.input(InputEvent::Key(Key { code: "F1".into(), key: "F1".into(), pressed: false, ..Default::default() }));
+        expect_line(&rx, line);
+        assert!(inhibited(&mut rig, want), "shortcuts inhibited: {want}");
+    }
     let close = rig.viewer.close(window);
     rig.send(close);
     expect_line(&rx, "quit");
