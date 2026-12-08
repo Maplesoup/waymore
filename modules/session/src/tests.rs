@@ -43,7 +43,15 @@ fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewe
     s.handle(Event::ViewerConnected(viewer));
     s.handle(Event::FromViewer(
         viewer,
-        ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false, proof: Vec::new(), code: String::new() },
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: "v".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+            own_seat: false,
+        },
     ))
 }
 
@@ -135,7 +143,9 @@ fn input_is_applied_once_in_order_and_pictures_say_which_they_reflect() {
     let delivered: Vec<(u64, f64)> = out
         .iter()
         .map(|e| match e {
-            Effect::ToApp(APP, ap::HostMessage::Input { window: 1, serial, event: InputEvent::PointerMotion { x, .. } }) => (*serial, *x),
+            Effect::ToApp(APP, ap::HostMessage::Input { window: 1, serial, event: InputEvent::PointerMotion { x, .. }, .. }) => {
+                (*serial, *x)
+            }
             other => panic!("unexpected {other:?}"),
         })
         .collect();
@@ -820,7 +830,15 @@ fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_au
     s.handle(Event::ViewerConnected(VIEWER));
     s.handle(Event::FromViewer(
         VIEWER,
-        ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false, proof: Vec::new(), code: String::new() },
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: "v".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+            own_seat: false,
+        },
     ));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
     s.handle(Event::ViewerPath { viewer: VIEWER, path: slow });
@@ -1141,6 +1159,7 @@ fn control_clients_get_only_their_replies_and_never_drive() {
             control: true,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         },
     ));
     assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
@@ -1274,6 +1293,99 @@ mod several_viewers {
         let out = send(&mut s, V2, 1, InputEvent::PointerMotion { x: 0.0, y: 0.0 });
         assert_eq!(app_inputs(&out).len(), MAX_HELD + 1, "at most MAX_HELD released, then the motion");
     }
+
+    // --- Seats (draft 29) ---
+
+    fn attach_own_seat(s: &mut Session<Uncompressed>, viewer: ViewerId, name: &str) -> Vec<Effect> {
+        s.handle(Event::ViewerConnected(viewer));
+        s.handle(Event::FromViewer(
+            viewer,
+            ViewerMessage::Hello {
+                version: VERSION,
+                name: name.into(),
+                tiles: None,
+                control: false,
+                proof: Vec::new(),
+                code: String::new(),
+                own_seat: true,
+            },
+        ))
+    }
+
+    fn seats_told(out: &[Effect]) -> Vec<Vec<ap::Seat>> {
+        to_app(out).into_iter().filter_map(|m| if let ap::HostMessage::SeatsChanged(s) = m { Some(s.clone()) } else { None }).collect()
+    }
+
+    fn seated(out: &[Effect]) -> Vec<(u32, InputEvent)> {
+        to_app(out)
+            .iter()
+            .filter_map(|m| if let ap::HostMessage::Input { event, seat, .. } = m { Some((*seat, event.clone())) } else { None })
+            .collect()
+    }
+
+    #[test]
+    fn another_person_types_on_a_seat_of_their_own_and_takes_nothing_over() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        resize(&mut s, V1, 800, 600);
+        let out = attach_own_seat(&mut s, V2, "guest");
+        assert_eq!(seats_told(&out), [vec![ap::Seat { id: 1, name: "guest".into() }]], "apps hear of the seat");
+        assert!(configures(&resize(&mut s, V2, 400, 300)).is_empty(), "attaching with a seat of its own doesn't drive");
+        // V1 holds Shift; the guest types: nothing of V1's is let go.
+        send(&mut s, V1, 1, key("ShiftLeft", true));
+        let out = send(&mut s, V2, 1, key("KeyB", true));
+        assert_eq!(seated(&out), [(1, key("KeyB", true))], "the guest's key, on its seat; V1's Shift stays held");
+        let out = send(&mut s, V1, 2, key("KeyA", true));
+        assert_eq!(seated(&out), [(0, key("KeyA", true))], "V1 still drives, on seat 0, with no release of the guest's B");
+        assert!(configures(&out).is_empty(), "V1's size stood throughout");
+        // The guest leaves holding B: released on its seat, then the seat goes.
+        let out = s.handle(Event::ViewerGone(V2));
+        assert_eq!(seated(&out), [(1, key("KeyB", false))]);
+        assert_eq!(seats_told(&out), [vec![]]);
+        let order: Vec<bool> = to_app(&out)
+            .iter()
+            .filter_map(|m| match m {
+                ap::HostMessage::Input { .. } => Some(true),
+                ap::HostMessage::SeatsChanged(_) => Some(false),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, [true, false], "held keys let go before the seat goes");
+    }
+
+    #[test]
+    fn alone_a_viewer_with_its_own_seat_drives() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach_own_seat(&mut s, V2, "guest");
+        assert_eq!(configures(&resize(&mut s, V2, 400, 300)), [(400, 300)], "no one shares seat 0: it drives");
+        let out = attach(&mut s, V1);
+        assert!(seats_told(&out).is_empty());
+        assert_eq!(configures(&resize(&mut s, V1, 800, 600)), [(800, 600)], "a viewer on seat 0 takes over");
+        send(&mut s, V2, 1, key("KeyB", true));
+        let out = send(&mut s, V1, 1, key("KeyA", true));
+        assert_eq!(seated(&out), [(0, key("KeyA", true))], "the guest's held key is its seat's, not let go on handoff");
+    }
+
+    #[test]
+    fn apps_greeted_later_hear_the_seats_and_seats_are_bounded() {
+        let mut s = session();
+        app_with_window(&mut s);
+        for i in 0..ap::MAX_SEATS as u64 + 2 {
+            attach_own_seat(&mut s, ViewerId(10 + i), &format!("p{i}"));
+        }
+        s.handle(Event::AppConnected(AppId(2)));
+        let out = s.handle(Event::FromApp(AppId(2), AppMessage::Hello { version: VERSION, app_id: "late".into() }));
+        let told = seats_told(&out);
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].len(), ap::MAX_SEATS, "past the limit, viewers share seat 0");
+        assert_eq!(told[0].iter().map(|s| s.id).collect::<Vec<_>>(), (1..=ap::MAX_SEATS as u32).collect::<Vec<_>>());
+        // A seat let go is given to the next.
+        s.handle(Event::ViewerGone(ViewerId(13)));
+        let out = attach_own_seat(&mut s, ViewerId(40), "next");
+        assert!(seats_told(&out)[0].contains(&ap::Seat { id: 4, name: "next".into() }));
+    }
 }
 
 mod attachment_states {
@@ -1369,6 +1481,7 @@ mod devices {
             control,
             proof: proof.to_vec(),
             code: code.into(),
+            own_seat: false,
         };
         s.handle(Event::FromViewer(viewer, hello))
     }

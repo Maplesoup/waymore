@@ -135,7 +135,15 @@ fn session_with_window<A: pw_audio::AudioCodec>(s: &mut Session<pw_codec_zstd::Z
     s.handle(Event::ViewerConnected(VIEWER));
     s.handle(Event::FromViewer(
         VIEWER,
-        ViewerMessage::Hello { version: VERSION, name: "v".into(), tiles: None, control: false, proof: Vec::new(), code: String::new() },
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: "v".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+            own_seat: false,
+        },
     ));
 }
 

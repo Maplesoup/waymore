@@ -58,7 +58,35 @@ Checked:
 - **Session tests:** sizes follow the driver, are applied on handoff and on the driver leaving, and are ignored from a viewer that isn't driving. Held input is released on handoff and on leaving, in order, with serials. Two viewers typing in turns reach the app once each, in arrival order. The held-input limit holds.
 - **Simulation property** (200 seeds, `testkit/tests/sim.rs`): two viewers press and release keys and buttons in any interleaving, over links that reorder and duplicate input, one of them leaving midway. Nothing is left held at the app.
 
-Still to do: per-viewer input seats (two people typing into different windows at once, each with their own focus and keyboard state, which needs seats in the bridge), and desktop mode's mirrored layout with scaling (the layout record and its single authority exist; the reference viewer's desktop mode doesn't).
+Still to do: desktop mode's mirrored layout with scaling (the layout record and its single authority exist; the reference viewer's desktop mode doesn't).
+
+## Seats: two people at once (AP/VP draft 29, 2026-12-08)
+
+The viewers above are one person's devices: whichever is used drives, and handing over lets go of what the last one held. When the other viewer is another person, each needs their own focus and keyboard.
+
+- **Asking for one.** A viewer whose Hello says `own_seat` (the reference viewer's `--own-seat`) gets a seat of its own: the lowest number from 1 to 16 that's free. Past 16, and for view-only devices, it shares seat 0.
+- **Input carries its seat.** AP's Input names it, 0 for the session's own. Apps hear the other seats, numbered and named as their viewers call themselves, in `SeatsChanged`: when one comes or goes, and after Welcome if there are any.
+- **Taking nothing over.** A viewer with a seat of its own never takes the session over from the viewers sharing seat 0, so sizes, audio, the layout and the theme's device stay with them. It drives only when no viewer shares seat 0. Handing over between seat-0 viewers lets go only of seat 0's keys.
+- **Leaving.** What a seat holds is let go on that seat before `SeatsChanged` says it's gone.
+- **The bridge.** Each seat gets a Wayland seat of its own (`post-wayland-N`), made when the host announces it, so clients bind it before its first key. Each has its own keyboard focus, keymap state and pointer. Toplevels show as active while any seat's keyboard is in them. Seats can't be taken out of a Wayland display, so the bridge keeps at most 16 and gives a gone seat's Wayland seat to the next.
+- **Clients that bind one seat.** GTK 4 binds only the first `wl_seat`, and Xwayland is one client. Such a client gets a guest's input on the bridge's own seat: the keys arrive, but modifiers are shared.
+
+Checked:
+- **Session tests:**
+  - A guest types on seat 1 while the first viewer's Shift stays held. Its size never applies, and leaving releases its held key on its seat, before the seat goes.
+  - Alone, a viewer with its own seat drives; a seat-0 viewer attaching takes over without releasing the guest's keys.
+  - Apps greeted later hear the seats. The 17th guest shares seat 0, and a freed number goes to the next guest.
+- **Protocol:** round trips, and refusals past 16 seats, of seat 0, of a seat named twice, and of names too long.
+- **Conformance case** (37 cases; 142 of 143 messages).
+- **End to end** (`testkit/tests/parity.rs`, the real bridge, two viewers over QUIC):
+  - Two foot terminals: I hold Shift in one while the guest, on a seat of their own, types "bb" into the other. The guest's terminal reads "bb" and mine "Aa".
+  - With seats turned off in the bridge, the guest's comes out "BB", so the test catches it.
+  - A guest's keys reach a GTK 4 entry through the fallback.
+
+Not yet:
+- **Text input, pointer constraints, the clipboard and the cursor** are seat 0's. A guest types by keys, so their input method isn't used.
+- **The C viewer SDK** has no way to ask for a seat.
+- **Toolkits that bind every seat:** foot does. Qt does by its design; that's not checked here.
 
 ## Attachment states: live, throttled, detached (VP draft 13, 2026-12-03)
 

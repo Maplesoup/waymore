@@ -674,3 +674,138 @@ fn a_bridged_app_shares_a_window_through_the_screencast_portal() {
     })();
     s.finish(outcome);
 }
+
+/// A viewer driven by the test: its SDK core pumped on the setup's runtime,
+/// input sent to a window by its title.
+struct TestViewer {
+    send: tokio::sync::mpsc::UnboundedSender<(String, pw_proto::common::InputEvent)>,
+    titles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TestViewer {
+    fn attach(s: &Setup, name: &str, own_seat: bool) -> TestViewer {
+        let (send, mut inputs) = tokio::sync::mpsc::unbounded_channel::<(String, pw_proto::common::InputEvent)>();
+        let titles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (addr, cert, name, seen) = (s.addr, std::fs::read(s.dir.join("host.der")).unwrap(), name.to_string(), titles.clone());
+        s._runtime.spawn(async move {
+            let mut host = pw_quic::client::connect(addr, &cert, pw_fec_rs::ReedSolomon::default).await.unwrap();
+            let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            viewer.set_own_seat(own_seat);
+            host.outgoing.send(viewer.hello(&name)).unwrap();
+            let by_title = |viewer: &pw_viewer_sdk::Viewer<_>, title: &str| viewer.windows().find(|w| w.title == title).map(|w| w.id);
+            loop {
+                tokio::select! {
+                    msg = host.incoming.recv() => {
+                        let Some(msg) = msg else { return };
+                        for effect in viewer.handle(msg).unwrap_or_default() {
+                            if let pw_viewer_sdk::Effect::Send(m) = effect {
+                                let _ = host.outgoing.send(m);
+                            }
+                        }
+                        *seen.lock().unwrap() = viewer.windows().map(|w| w.title.clone()).collect();
+                    }
+                    Some((title, event)) = inputs.recv() => {
+                        if let Some(id) = by_title(&viewer, &title) {
+                            let _ = host.outgoing.send(viewer.input(id, event));
+                        }
+                    }
+                }
+            }
+        });
+        TestViewer { send, titles }
+    }
+
+    fn has(&self, title: &str) -> bool {
+        self.titles.lock().unwrap().iter().any(|t| t == title)
+    }
+
+    fn key(&self, title: &str, code: &str, pressed: bool) {
+        let key = pw_proto::common::Key { code: code.into(), pressed, ..Default::default() };
+        self.send.send((title.into(), pw_proto::common::InputEvent::Key(key))).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    fn click(&self, title: &str) {
+        for pressed in [true, false] {
+            let event = pw_proto::common::InputEvent::PointerButton { button: 0, pressed };
+            self.send((title.into(), pw_proto::common::InputEvent::PointerMotion { x: 20.0, y: 20.0 }));
+            self.send((title.into(), event));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    fn send(&self, input: (String, pw_proto::common::InputEvent)) {
+        self.send.send(input).unwrap();
+    }
+}
+
+/// Two people at once (draft 29): one holds Shift in one terminal while the
+/// other, on a seat of their own, types into another. Each gets only its
+/// typist's keys, with its own modifiers (foot binds every seat).
+#[test]
+fn two_people_type_into_two_windows_at_once_on_seats_of_their_own() {
+    let Some(s) = Setup::new("pwpz", "seats") else { return };
+    let outcome = (|| {
+        s.window("org.waymore.SeatsTest")?;
+        let (me, guest) = (TestViewer::attach(&s, "me", false), TestViewer::attach(&s, "guest", true));
+        let started = Instant::now();
+        while !(me.has("Seat A") && guest.has("Seat B")) {
+            if started.elapsed() > GIVE_UP {
+                return Err("the viewers never had both windows".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        me.click("Seat A");
+        guest.click("Seat B");
+        me.key("Seat A", "ShiftLeft", true);
+        // The guest types while my Shift is down: theirs is lower case.
+        for code in ["KeyB", "KeyB"] {
+            guest.key("Seat B", code, true);
+            guest.key("Seat B", code, false);
+        }
+        me.key("Seat A", "KeyA", true);
+        me.key("Seat A", "KeyA", false);
+        me.key("Seat A", "ShiftLeft", false);
+        me.key("Seat A", "KeyA", true);
+        me.key("Seat A", "KeyA", false);
+        guest.key("Seat B", "Enter", true);
+        guest.key("Seat B", "Enter", false);
+        me.key("Seat A", "Enter", true);
+        me.key("Seat A", "Enter", false);
+        if !s.wait_for("Seat B: bb") {
+            return Err("the guest's window didn't get \"bb\": my Shift reached it, or its keys went elsewhere".into());
+        }
+        if !s.wait_for("Seat A: Aa") {
+            return Err("my window didn't get \"Aa\": my Shift was let go, or the guest's keys reached it".into());
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
+/// A client that binds only the first seat (GTK 4) still gets a guest's
+/// keys, on the bridge's own seat.
+#[test]
+fn a_guests_keys_reach_an_app_that_binds_one_seat() {
+    let Some(s) = Setup::new("pwpg", "entry") else { return };
+    let outcome = (|| {
+        s.window("org.waymore.EntryTest")?;
+        let guest = TestViewer::attach(&s, "guest", true);
+        let started = Instant::now();
+        while !guest.has("Entry") {
+            if started.elapsed() > GIVE_UP {
+                return Err("the guest never had the window".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for code in ["KeyH", "KeyI"] {
+            guest.key("Entry", code, true);
+            guest.key("Entry", code, false);
+        }
+        if !s.wait_for("text: hi") {
+            return Err("the guest's keys didn't reach the entry".into());
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}

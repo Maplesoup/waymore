@@ -30,6 +30,8 @@ pub enum ViewerMessage {
         /// pairing code (draft 14; empty: none).
         proof: Vec<u8>,
         code: String,
+        /// Another person: input as a seat of its own (draft 29).
+        own_seat: bool,
     },
     Input(Input),
     FrameAck {
@@ -649,6 +651,7 @@ impl Message for ViewerMessage {
                     control: h.control_only,
                     proof: h.local_proof.to_vec(),
                     code: h.pairing_code,
+                    own_seat: h.own_seat,
                 }
             }
             Msg::Input(i) => {
@@ -722,8 +725,9 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name, tiles, control, proof, code } => Msg::Hello(w::Hello {
+            ViewerMessage::Hello { version, name, tiles, control, proof, code, own_seat } => Msg::Hello(w::Hello {
                 version: *version,
+                own_seat: *own_seat,
                 name: name.clone(),
                 control_only: *control,
                 local_proof: proof.clone().into(),
@@ -1311,6 +1315,7 @@ mod tests {
             control: false,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         });
         round_trip(ViewerMessage::Hello {
             version: crate::VERSION,
@@ -1319,6 +1324,7 @@ mod tests {
             control: true,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {

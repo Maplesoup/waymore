@@ -237,6 +237,10 @@ struct Viewer<E> {
     /// It shows the session as one desktop (it claimed the layout): while
     /// it drives, it's the layout's authority.
     desktop: bool,
+    /// Its seat (draft 29): 0, the session's own, unless it's another person
+    /// with a seat of its own (1 to MAX_SEATS), named as it calls itself.
+    seat: u32,
+    seat_name: String,
 }
 
 /// A key or button a viewer holds down.
@@ -792,6 +796,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         view_only: false,
                         dark: None,
                         desktop: false,
+                        seat: 0,
+                        seat_name: String::new(),
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -981,6 +987,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         if !state.greeted {
             // Device identity: only known devices (or ones pairing now) get in.
+            let mut own_seat = None;
+            if let vp::ViewerMessage::Hello { own_seat: true, name, .. } = &msg {
+                own_seat = Some(name.clone());
+            }
             if let (vp::ViewerMessage::Hello { version: VERSION, name, proof, code, .. }, Some(identity)) = (&msg, self.identity.as_mut()) {
                 match identity.admit(state.device.as_ref(), proof, code, name, self.now) {
                     Ok(admitted) => {
@@ -1000,6 +1010,15 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 vp::ViewerMessage::Hello { version: VERSION, tiles, .. } => {
                     state.greeted = true;
+                    // Another person: a seat of its own, while there's one free
+                    // (past MAX_SEATS, or watching only, it shares seat 0).
+                    let taken: Vec<u32> = self.viewers.values().map(|v| v.seat).filter(|&s| s != 0).collect();
+                    let free = (1..=ap::MAX_SEATS as u32).find(|s| !taken.contains(s));
+                    let Some(state) = self.viewers.get_mut(&viewer) else { return };
+                    if let (Some(name), Some(seat), false) = (own_seat, free, state.view_only) {
+                        state.seat = seat;
+                        state.seat_name = name;
+                    }
                     // Its tile cache: frames may refer to what it holds from the first.
                     state.tiles = tiles.map(|t| {
                         let mut index = pw_frame::tiles::TileIndex::new(t.slots);
@@ -1017,6 +1036,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::AudioStart(s.start.clone())));
                     }
                     self.viewer_greeted(viewer, out);
+                    if self.viewers.get(&viewer).is_some_and(|v| v.seat != 0) {
+                        self.seats_changed(out);
+                    }
                     // Attaching counts as using it: it drives until another viewer is used.
                     self.take_over(viewer, out);
                     self.pump(out);
@@ -1049,7 +1071,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         match msg {
             vp::ViewerMessage::Hello { .. } => self.close_viewer(viewer, "Hello sent twice".into(), out),
             vp::ViewerMessage::Input(input) => {
-                if self.driver() != Some(viewer) {
+                // A viewer with a seat of its own doesn't take the session over.
+                if state.seat == 0 && self.driver() != Some(viewer) {
                     self.take_over(viewer, out);
                 }
                 let Some(state) = self.viewers.get_mut(&viewer) else { return };
@@ -1071,7 +1094,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     }
                     self.recent_input.push_back((self.last_serial, viewer, self.now));
                     track_held(&mut state.held, input.window, &input.event);
-                    let msg = ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event };
+                    let msg =
+                        ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event, seat: state.seat };
                     out.push(Effect::ToApp(window.app, msg));
                 });
             }
@@ -1156,9 +1180,29 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
     }
 
-    /// The viewer the user is driving: the greeted one used last.
+    /// The viewer the user is driving: the greeted one sharing seat 0 used
+    /// last, or with none, the one with a seat of its own used last.
     fn driver(&self) -> Option<ViewerId> {
-        self.viewers.iter().filter(|(_, v)| v.greeted).max_by_key(|(_, v)| v.active).map(|(&id, _)| id)
+        let greeted = || self.viewers.iter().filter(|(_, v)| v.greeted);
+        greeted()
+            .filter(|(_, v)| v.seat == 0)
+            .max_by_key(|(_, v)| v.active)
+            .or_else(|| greeted().max_by_key(|(_, v)| v.active))
+            .map(|(&id, _)| id)
+    }
+
+    /// The seats besides seat 0 (draft 29), told to every app.
+    fn seats_changed(&mut self, out: &mut Vec<Effect>) {
+        let msg = ap::HostMessage::SeatsChanged(self.seats());
+        self.to_greeted_apps(out, msg);
+    }
+
+    /// Bound: MAX_SEATS (one per viewer with a seat of its own).
+    pub(crate) fn seats(&self) -> Vec<ap::Seat> {
+        let mut seats: Vec<ap::Seat> =
+            self.viewers.values().filter(|v| v.seat != 0).map(|v| ap::Seat { id: v.seat, name: v.seat_name.clone() }).collect();
+        seats.sort_by_key(|s| s.id);
+        seats
     }
 
     /// Tells each viewer whose part in audio changed: the driver plays it, as
@@ -1507,7 +1551,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn remove_viewer(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let was_driving = self.driver() == Some(viewer);
         self.release_held(viewer, out);
-        self.viewers.remove(&viewer);
+        let had_seat = self.viewers.remove(&viewer).is_some_and(|v| v.seat != 0);
+        if had_seat {
+            self.seats_changed(out);
+        }
         self.viewer_left(viewer, out);
         self.route_audio(out);
         if was_driving && let Some(next) = self.driver() {
@@ -1525,8 +1572,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             state.active = self.activity;
         }
         self.route_audio(out);
+        // One with a seat of its own drives only while no viewer shares seat 0.
+        let Some(viewer) = self.driver() else { return };
         if before != Some(viewer) {
-            if let Some(before) = before {
+            // What the last driver held on seat 0 is let go; a seat of its
+            // own keeps its keys.
+            if let Some(before) = before.filter(|b| self.viewers.get(b).is_some_and(|v| v.seat == 0)) {
                 self.release_held(before, out);
             }
             self.apply_sizes(viewer, out);
@@ -1564,6 +1615,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Releases at the apps the keys and buttons `viewer` holds down.
     fn release_held(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let Some(state) = self.viewers.get_mut(&viewer) else { return };
+        let seat = state.seat;
         for (window, held) in std::mem::take(&mut state.held) {
             let Some(w) = self.windows.get(window) else { continue };
             let event = match held {
@@ -1571,7 +1623,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Held::Button(button) => pw_proto::common::InputEvent::PointerButton { button, pressed: false },
             };
             self.last_serial += 1;
-            out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event }));
+            out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event, seat }));
         }
     }
 

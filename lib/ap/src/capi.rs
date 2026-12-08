@@ -108,6 +108,8 @@ pub struct PwApEvent {
     /// The microphone.
     pub stream: u32,
     pub samples: [f32; 480],
+    /// Input: whose (0 the session's own seat; else another person's).
+    pub seat: u32,
 }
 
 impl PwApEvent {
@@ -132,6 +134,7 @@ impl PwApEvent {
             granted: false,
             stream: 0,
             samples: [0.0; 480],
+            seat: 0,
         }
     }
 }
@@ -519,8 +522,8 @@ fn to_c(event: Event) -> PwApEvent {
         Event::FrameDone { window } => (e.kind, e.window) = (K::PwApEventFrameDone, window),
         Event::CloseRequested { window } => (e.kind, e.window) = (K::PwApEventCloseRequested, window),
         Event::Disconnected => e.kind = K::PwApEventDisconnected,
-        Event::Input { window, serial, event } => {
-            (e.kind, e.window, e.serial) = (K::PwApEventInput, window, serial);
+        Event::Input { window, serial, event, seat } => {
+            (e.kind, e.window, e.serial, e.seat) = (K::PwApEventInput, window, serial, seat);
             match event {
                 InputEvent::PointerMotion { x, y } => (e.input, e.x, e.y) = (I::PwApInputPointerMotion, x, y),
                 InputEvent::PointerLeave => e.input = I::PwApInputPointerLeave,
@@ -588,7 +591,9 @@ mod tests {
             window: 3,
             serial: 9,
             event: InputEvent::Key(crate::Key { code: "KeyA".into(), key: "a".into(), pressed: true, ..Default::default() }),
+            seat: 2,
         });
+        assert_eq!(e.seat, 2);
         assert_eq!(
             (e.kind, e.input, e.window, e.serial, e.pressed),
             (PwApEventKind::PwApEventInput, PwApInputKind::PwApInputKey, 3, 9, true)

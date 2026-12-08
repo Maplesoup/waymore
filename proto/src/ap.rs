@@ -345,6 +345,8 @@ pub enum HostMessage {
         window: LocalWindow,
         serial: u64,
         event: InputEvent,
+        /// Whose (draft 29): 0 the session's own seat, else one SeatsChanged named.
+        seat: u32,
     },
     CloseRequested {
         window: LocalWindow,
@@ -473,7 +475,19 @@ pub enum HostMessage {
         activated: bool,
         reason: String,
     },
+    /// The seats besides seat 0 (draft 29), at most [`MAX_SEATS`].
+    SeatsChanged(Vec<Seat>),
 }
+
+/// A seat of its own, for a viewer that's another person (draft 29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seat {
+    pub id: u32,
+    pub name: String,
+}
+
+/// The most seats besides seat 0 (draft 29).
+pub const MAX_SEATS: usize = 16;
 
 /// A program's name from the wire, within [`MAX_PROGRAM`].
 fn program(s: String) -> Result<String, DecodeError> {
@@ -897,7 +911,23 @@ impl Message for HostMessage {
                 HostMessage::Configure { window: c.window, width: c.width, height: c.height, scale: common::scale(c.scale)? }
             }
             Msg::FrameDone(f) => HostMessage::FrameDone { window: f.window },
-            Msg::Input(i) => HostMessage::Input { window: i.window, serial: i.serial, event: InputEvent::from_wire(i.event)? },
+            Msg::Input(i) => {
+                HostMessage::Input { window: i.window, serial: i.serial, event: InputEvent::from_wire(i.event)?, seat: i.seat }
+            }
+            Msg::Seats(m) => {
+                if m.seats.len() > MAX_SEATS {
+                    return Err(DecodeError::Invalid("more seats than the limit"));
+                }
+                let seats: Vec<Seat> = m
+                    .seats
+                    .into_iter()
+                    .map(|s| Ok(Seat { id: s.id, name: records::name(s.name, "seat name")? }))
+                    .collect::<Result<_, DecodeError>>()?;
+                if seats.iter().enumerate().any(|(i, a)| a.id == 0 || seats[..i].iter().any(|b| b.id == a.id)) {
+                    return Err(DecodeError::Invalid("a seat numbered 0 or twice"));
+                }
+                HostMessage::SeatsChanged(seats)
+            }
             Msg::CloseRequested(c) => HostMessage::CloseRequested { window: c.window },
             Msg::CommitCopied(c) => HostMessage::CommitCopied { window: c.window },
             Msg::A11yAction(a) => HostMessage::A11yAction { window: a.window, action: A11yAction::from_wire(a.action)? },
@@ -1030,8 +1060,11 @@ impl HostMessage {
                 Msg::Configure(w::Configure { window: *window, width: *width, height: *height, scale: *scale })
             }
             HostMessage::FrameDone { window } => Msg::FrameDone(w::FrameDone { window: *window }),
-            HostMessage::Input { window, serial, event } => {
-                Msg::Input(w::Input { window: *window, serial: *serial, event: Some(event.to_wire()) })
+            HostMessage::Input { window, serial, event, seat } => {
+                Msg::Input(w::Input { window: *window, serial: *serial, event: Some(event.to_wire()), seat: *seat })
+            }
+            HostMessage::SeatsChanged(seats) => {
+                Msg::Seats(w::SeatsChanged { seats: seats.iter().map(|s| w::Seat { id: s.id, name: s.name.clone() }).collect() })
             }
             HostMessage::CloseRequested { window } => Msg::CloseRequested(w::CloseRequested { window: *window }),
             HostMessage::CommitCopied { window } => Msg::CommitCopied(w::CommitCopied { window: *window }),

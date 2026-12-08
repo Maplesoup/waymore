@@ -238,6 +238,7 @@ impl Harness {
                 control: false,
                 proof: Vec::new(),
                 code: String::new(),
+                own_seat: false,
             },
         );
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
@@ -257,6 +258,7 @@ impl Harness {
                 control: false,
                 proof: Vec::new(),
                 code: String::new(),
+                own_seat: false,
             },
         );
         (viewer, out)
@@ -388,6 +390,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
         Case { name: "records: a theme that follows the device takes the driving viewer's light or dark", run: theme_follows_device },
         Case { name: "records: an app granted the theme sets it, settings and all, for everyone", run: theme_set_by_an_app },
+        Case { name: "seats: another person's viewer types on a seat of its own", run: seats },
         Case {
             name: "system clients: windows marked, apps can't claim it; the permission prompt hears requests and decides",
             run: system_windows,
@@ -444,6 +447,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             control: false,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         },
     );
     check!(
@@ -459,6 +463,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             control: false,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         },
     );
     check!(closed_viewer(&out, late), "a second hello accepted");
@@ -473,6 +478,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             control: false,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         },
     );
     check!(closed_viewer(&out, wrong), "a future draft accepted");
@@ -675,6 +681,7 @@ fn control_clients(h: &mut Harness) -> Verdict {
         control: true,
         proof: Vec::new(),
         code: String::new(),
+        own_seat: false,
     };
     let out = h.viewer_msg(control, hello);
     check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
@@ -1321,6 +1328,42 @@ fn theme_set_by_an_app(h: &mut Harness) -> Verdict {
     let out = h.app_msg(switcher, ap::AppMessage::SetTheme(Box::new(theme.clone())));
     check!(to_app(&out, other).contains(&&ap::HostMessage::Theme(Box::new(theme.clone()))), "the other app is told: {out:?}");
     check!(to_viewer(&out, v).contains(&&vp::HostMessage::Theme(Box::new(theme))), "and the viewer: {out:?}");
+    Ok(())
+}
+
+fn seats(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v1 = h.viewer(1)?;
+    let w = h.window(app, 1, v1)?;
+    let guest = ViewerId(2);
+    h.event(Event::ViewerConnected(guest));
+    let hello = vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: "guest".into(),
+        tiles: None,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: true,
+    };
+    let out = h.viewer_msg(guest, hello);
+    let seats = vec![ap::Seat { id: 1, name: "guest".into() }];
+    check!(to_app(&out, app).contains(&&ap::HostMessage::SeatsChanged(seats)), "the app hears of the seat: {out:?}");
+    let press = |seq| vp::ViewerMessage::Input(vp::Input { seq, window: w, event: InputEvent::PointerButton { button: 0, pressed: true } });
+    let out = h.viewer_msg(guest, press(1));
+    check!(
+        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::Input { seat: 1, .. })),
+        "the guest's input is on its seat: {out:?}"
+    );
+    let out = h.viewer_msg(v1, press(1));
+    check!(
+        to_app(&out, app).iter().all(|m| matches!(m, ap::HostMessage::Input { seat: 0, .. })),
+        "the first viewer's on seat 0, with nothing of the guest's let go: {out:?}"
+    );
+    let out = h.event(Event::ViewerGone(guest));
+    let released = to_app(&out, app).iter().position(|m| matches!(m, ap::HostMessage::Input { seat: 1, .. }));
+    let gone = to_app(&out, app).iter().position(|m| *m == &ap::HostMessage::SeatsChanged(Vec::new()));
+    check!(released.is_some() && released < gone, "its button let go on its seat, then the seat gone: {out:?}");
     Ok(())
 }
 

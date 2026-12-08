@@ -585,6 +585,7 @@ message HostMessage {
     A11yTreeOf a11y_tree_of = 32;
     A11yWatchEnded a11y_watch_ended = 33;
     NotificationClosed notification_closed = 34;
+    SeatsChanged seats = 35;
   }
 }
 
@@ -821,6 +822,25 @@ message Input {
   uint32 window = 1;
   uint64 serial = 2;
   common.v0.InputEvent event = 3;
+  // Whose input it is (draft 29): 0 the session's own seat, every viewer's
+  // but those with a seat of their own; else one of the seats SeatsChanged
+  // names. Each seat has its own focus, keys held and pointer. An app with
+  // one seat may take every seat's input as its one.
+  uint32 seat = 4;
+}
+
+// The seats besides seat 0 (draft 29), whenever they change, and after
+// Welcome if there are any: one for each viewer with a seat of its own (VP's
+// Hello `own_seat`), named as its device calls itself. At most 16; a number
+// let go may be given to another seat later. A seat that's gone has had its
+// held keys and buttons released first.
+message SeatsChanged {
+  repeated Seat seats = 1;
+}
+
+message Seat {
+  uint32 id = 1;
+  string name = 2;
 }
 
 // A viewer asked to close the window; the app decides.

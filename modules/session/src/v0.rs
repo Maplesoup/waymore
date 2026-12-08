@@ -166,6 +166,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     pub(crate) fn app_greeted(&mut self, app: AppId, out: &mut Vec<Effect>) {
         out.push(Effect::ToApp(app, ap::HostMessage::Theme(Box::new(self.theme.clone()))));
         out.push(Effect::ToApp(app, ap::HostMessage::AccessibilitySettings(self.settings)));
+        let seats = self.seats();
+        if !seats.is_empty() {
+            out.push(Effect::ToApp(app, ap::HostMessage::SeatsChanged(seats)));
+        }
         if let Some(layout) = self.driver().and_then(|v| self.viewers.get(&v)).and_then(|v| v.keyboard.clone()) {
             out.push(Effect::ToApp(app, ap::HostMessage::KeyboardLayout(layout)));
         }
@@ -868,7 +872,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 (Some(w), Ok(event)) => {
                     self.last_serial += 1;
                     let _ = viewer;
-                    out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event }));
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event, seat: 0 }));
                     R::Ok(true)
                 }
                 (None, _) => err("no such window"),

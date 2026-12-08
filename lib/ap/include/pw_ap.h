@@ -88,6 +88,8 @@ typedef struct PwApEvent {
   // The microphone.
   uint32_t stream;
   float samples[480];
+  // Input: whose (0 the session's own seat; else another person's).
+  uint32_t seat;
 } PwApEvent;
 
 #ifdef __cplusplus

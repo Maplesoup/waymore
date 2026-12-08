@@ -62,7 +62,7 @@ pub mod capi;
 pub use pw_proto::{
     ap::{
         AUDIO_RATES, AudioStream, BufferId, CaptureCandidate, GpuBuffer, GpuFormat, GpuPlane, LocalWindow as Window, MAX_GPU_PLANES,
-        NewWindow, PendingCapability, Region, Source,
+        MAX_SEATS, NewWindow, PendingCapability, Region, Seat, Source,
     },
     common::GrantScope,
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
@@ -113,11 +113,17 @@ pub enum Event {
         window: Window,
     },
     /// Input for the window. Report the last serial applied in each commit.
+    /// `seat`: whose (0 the session's own; else one [`Event::Seats`] named),
+    /// each with its own focus and keys held.
     Input {
         window: Window,
         serial: u64,
         event: InputEvent,
+        seat: u32,
     },
+    /// The seats besides seat 0: viewers that are other people, whose input
+    /// comes as seats of their own. Whenever they change.
+    Seats(Vec<Seat>),
     /// A viewer asked to close the window.
     CloseRequested {
         window: Window,
@@ -934,7 +940,8 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 }
                 ap::HostMessage::Configure { window, width, height, scale } => Event::Configure { window, width, height, scale },
                 ap::HostMessage::FrameDone { window } => Event::FrameDone { window },
-                ap::HostMessage::Input { window, serial, event } => Event::Input { window, serial, event },
+                ap::HostMessage::Input { window, serial, event, seat } => Event::Input { window, serial, event, seat },
+                ap::HostMessage::SeatsChanged(seats) => Event::Seats(seats),
                 ap::HostMessage::CloseRequested { window } => Event::CloseRequested { window },
                 ap::HostMessage::CommitCopied { window } => Event::CommitCopied { window },
                 ap::HostMessage::A11yAction { window, action } => Event::A11yAction { window, action },

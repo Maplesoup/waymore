@@ -685,6 +685,8 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     dark: Option<bool>,
     /// It shows the session as one desktop: it claims the layout on every connection.
     desktop: bool,
+    /// Another person: input as a seat of its own (draft 29), sent in every Hello.
+    own_seat: bool,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
     /// Windows shown before a reattach, not yet announced again.
     stale: std::collections::BTreeSet<WindowId>,
@@ -806,6 +808,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             credentials: (Vec::new(), String::new()),
             dark: None,
             desktop: false,
+            own_seat: false,
             stale: Default::default(),
             theme: Theme::default(),
             settings: AccessibilitySettings::default(),
@@ -823,7 +826,14 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     pub fn hello(&self, name: &str) -> ViewerMessage {
         let tiles = (self.tiles.capacity() > 0).then(|| vp::TileCacheOffer { slots: self.tiles.capacity(), held: self.tiles.held() });
         let (proof, code) = self.credentials.clone();
-        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles, control: false, proof, code }
+        ViewerMessage::Hello { version: VERSION, name: name.to_string(), tiles, control: false, proof, code, own_seat: self.own_seat }
+    }
+
+    /// Whether this viewer is another person (draft 29): its input reaches
+    /// apps as a seat of its own, and it doesn't take the session over from
+    /// the others. Sent in every Hello.
+    pub fn set_own_seat(&mut self, own: bool) {
+        self.own_seat = own;
     }
 
     /// What this device brings to be paired, if it isn't yet (draft 14): the

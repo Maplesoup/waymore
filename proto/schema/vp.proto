@@ -396,6 +396,13 @@ message Hello {
   // 64 bytes each.
   bytes local_proof = 5;
   string pairing_code = 6;
+  // Another person (draft 29): its input reaches apps as a seat of its own,
+  // with its own focus, keys held and pointer, so two people can type into
+  // different windows at once. It never takes the session over from the
+  // others: it doesn't drive (sizes, audio, the layout and the theme's
+  // device stay with the viewers sharing seat 0) unless no other viewer is
+  // attached. Past 16 such viewers, and for view-only devices, it's ignored.
+  bool own_seat = 7;
 }
 
 // Numbered by the viewer from 1 on each connection, in the order events

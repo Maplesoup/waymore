@@ -387,6 +387,16 @@ pub struct Bridge {
     /// Disconnecting clients say so here.
     clients_gone: smithay::reexports::calloop::channel::Sender<ClientId>,
     seat: Seat<Bridge>,
+    /// Seats of their own for viewers that are other people (AP draft 29),
+    /// by the host's seat number; a slot whose seat went (None) is given to
+    /// the next. Bound: pw_libap's MAX_SEATS slots, as seats can't be taken
+    /// out of a Wayland display (input past it goes to the bridge's seat).
+    seats: Vec<(Option<u32>, Seat<Bridge>)>,
+    /// The toplevel each seat's keyboard is in, shown active (Bound: one per
+    /// seat, the bridge's and `seats`).
+    focused: Vec<(Seat<Bridge>, WlSurface)>,
+    /// The keymap and repeat, for seats made later.
+    keyboard: (String, String, Option<String>, i32, i32),
     /// The bridge's PipeWire, apps' audio streams carried (Bound:
     /// audio::STREAMS, as the PipeWire thread captures at most that many),
     /// and the connections of apps that only play sound (Bound: one per
@@ -584,6 +594,15 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         gpu,
         seat_state,
         seat,
+        seats: Vec::new(),
+        focused: Vec::new(),
+        keyboard: (
+            options.kb_layout.clone(),
+            options.kb_variant.clone(),
+            options.kb_options.clone(),
+            options.repeat_delay,
+            options.repeat_rate,
+        ),
         audio: None,
         bus: None,
         relays: HashMap::new(),
@@ -1462,8 +1481,9 @@ impl Bridge {
                 let Some(surface) = self.by_ap(&client, window).map(|w| w.surface().clone()) else { return };
                 self.send_frames(&surface);
             }
-            ApEvent::Input { window, serial, event } => {
-                self.handle_input(&client, window, event);
+            ApEvent::Input { window, serial, event, seat } => {
+                let seat = self.seat_for(seat);
+                self.handle_input(&client, window, event, &seat);
                 if let Some(app) = self.apps.get_mut(&client) {
                     app.input_serial = serial;
                 }
@@ -1531,7 +1551,9 @@ impl Bridge {
             | ApEvent::CapturePick { .. }
             | ApEvent::HostControlReply(_)
             | ApEvent::A11yTreeOf { .. }
-            | ApEvent::A11yWatchEnded { .. } => {}
+            | ApEvent::A11yWatchEnded { .. }
+            // The bridge's own connection hears of seats for all.
+            | ApEvent::Seats(_) => {}
             ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
             // A window shared through the portal: its pictures feed its source.
             ApEvent::CaptureStarted { stream, title } => debug!(?client, stream, %title, "cast: the user picked a window to share"),
@@ -1586,6 +1608,7 @@ impl Bridge {
                 None => debug!(request, "a paste's contents for no paste"),
             },
             ApEvent::Disconnected => self.signal.stop(),
+            ApEvent::Seats(seats) => self.seats_changed(&seats),
             // Its apps' settings portal answers from it.
             ApEvent::Theme(theme) => {
                 if let Some(bus) = &self.bus {
@@ -1596,9 +1619,90 @@ impl Bridge {
         }
     }
 
-    /// Gives a window the keyboard: a toplevel, or a popup with a grab (a
-    /// menu); other popups pass it to their toplevel, which is shown active.
-    fn focus(&mut self, surface: &WlSurface, serial: Serial) {
+    /// The Wayland seat for the host's seat `id` (AP draft 29): the bridge's
+    /// own for 0; else the one given it, or a free slot, or a new seat while
+    /// there are fewer than MAX_SEATS (past them, the bridge's own).
+    fn seat_for(&mut self, id: u32) -> Seat<Bridge> {
+        if id == 0 {
+            return self.seat.clone();
+        }
+        if let Some((_, seat)) = self.seats.iter().find(|(s, _)| *s == Some(id)) {
+            return seat.clone();
+        }
+        if let Some(slot) = self.seats.iter_mut().find(|(s, _)| s.is_none()) {
+            slot.0 = Some(id);
+            return slot.1.clone();
+        }
+        if self.seats.len() >= pw_libap::MAX_SEATS {
+            debug!(id, "more seats than the limit: input goes to the bridge's seat");
+            return self.seat.clone();
+        }
+        let name = format!("post-wayland-{}", self.seats.len() + 1);
+        let mut seat: Seat<Bridge> = self.seat_state.new_wl_seat(&self.display_handle, name);
+        let (layout, variant, options, delay, rate) = self.keyboard.clone();
+        let xkb = XkbConfig { layout: &layout, variant: &variant, options: options.clone(), ..XkbConfig::default() };
+        if seat.add_keyboard(xkb, delay, rate).is_err() {
+            let xkb = XkbConfig { layout: &layout, variant: &variant, ..XkbConfig::default() };
+            if let Err(e) = seat.add_keyboard(xkb, delay, rate) {
+                warn!("a seat's keymap failed ({e}): its input goes to the bridge's seat");
+                return self.seat.clone();
+            }
+        }
+        seat.add_pointer();
+        info!(id, "a seat of its own for another person");
+        self.seats.push((Some(id), seat.clone()));
+        seat
+    }
+
+    /// The host's seats changed: those gone let go of their windows, and
+    /// their slots are free for the next; new ones get Wayland seats.
+    fn seats_changed(&mut self, now: &[pw_libap::Seat]) {
+        let gone: Vec<Seat<Bridge>> = self
+            .seats
+            .iter_mut()
+            .filter(|(id, _)| id.is_some_and(|id| !now.iter().any(|s| s.id == id)))
+            .map(|(id, seat)| {
+                *id = None;
+                seat.clone()
+            })
+            .collect();
+        for seat in gone {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = self.now_ms();
+            if let Some(keyboard) = seat.get_keyboard() {
+                keyboard.set_focus(self, None, serial);
+            }
+            if let Some(pointer) = seat.get_pointer() {
+                pointer.motion(self, None, &MotionEvent { location: (0.0, 0.0).into(), serial, time });
+                pointer.frame(self);
+            }
+            self.focused.retain(|(s, _)| *s != seat);
+            self.show_active();
+        }
+        // New ones are made now, so clients have bound them before their input.
+        for seat in now {
+            self.seat_for(seat.id);
+        }
+    }
+
+    /// Toplevels with a seat's keyboard in them are shown active, the rest not.
+    fn show_active(&mut self) {
+        for t in self.windows.iter().filter_map(Window::toplevel) {
+            let active = self.focused.iter().any(|(_, root)| root == t.wl_surface());
+            t.with_pending_state(|s| {
+                if active {
+                    s.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    s.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            t.send_pending_configure();
+        }
+    }
+
+    /// Gives a window `seat`'s keyboard: a toplevel, or a popup with a grab
+    /// (a menu); other popups pass it to their toplevel, which is shown active.
+    fn focus(&mut self, surface: &WlSurface, serial: Serial, seat: &Seat<Bridge>) {
         let Some(i) = self.window_index(surface) else { return };
         let (target, root) = match &self.windows[i].shell {
             Shell::Toplevel(t) => (Focus::Wayland(t.wl_surface().clone()), t.wl_surface().clone()),
@@ -1610,33 +1714,35 @@ impl Bridge {
             Shell::X11(x, _) if x.is_override_redirect() => return,
             Shell::X11(x, s) => (Focus::X11(x.clone()), s.clone()),
         };
-        let keyboard = self.seat.get_keyboard().expect("the seat has a keyboard");
+        let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
         if keyboard.current_focus().as_ref() == Some(&target) {
             return;
         }
-        let x11 = match &target {
-            Focus::X11(x) => Some(x.clone()),
-            Focus::Wayland(_) => None,
-        };
-        self.x11_activate(x11.as_ref());
-        keyboard.set_focus(self, Some(target), serial);
-        for t in self.windows.iter().filter_map(Window::toplevel) {
-            t.with_pending_state(|s| {
-                if *t.wl_surface() == root {
-                    s.states.set(xdg_toplevel::State::Activated);
-                } else {
-                    s.states.unset(xdg_toplevel::State::Activated);
-                }
-            });
-            t.send_pending_configure();
+        // X has one focus: the bridge's seat's.
+        if seat == &self.seat {
+            let x11 = match &target {
+                Focus::X11(x) => Some(x.clone()),
+                Focus::Wayland(_) => None,
+            };
+            self.x11_activate(x11.as_ref());
         }
+        keyboard.set_focus(self, Some(target), serial);
+        self.focused.retain(|(s, _)| s != seat);
+        self.focused.push((seat.clone(), root));
+        self.show_active();
     }
 
-    fn handle_input(&mut self, client: &AppKey, window: ApWindow, event: InputEvent) {
+    fn handle_input(&mut self, client: &AppKey, window: ApWindow, event: InputEvent, seat: &Seat<Bridge>) {
         let Some((surface, origin)) = self.by_ap(client, window).map(|w| (w.surface().clone(), w.origin)) else { return };
+        // A client that never bound the seat (GTK 4 binds only the first, as
+        // does Xwayland) gets it on the bridge's own: the keys arrive, with
+        // the modifiers shared.
+        let bound = |seat: &Seat<Bridge>| self.display_handle.get_client(surface.id()).is_ok_and(|c| !seat.client_seats(&c).is_empty());
+        let seat = if seat != &self.seat && !bound(seat) { &self.seat.clone() } else { seat };
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
-        let pointer = self.seat.get_pointer().expect("the seat has a pointer");
+        let pointer = seat.get_pointer().expect("the seat has a pointer");
+        let own = seat == &self.seat;
         match event {
             InputEvent::Key(key) => {
                 // Apps repeat held keys themselves (the repeat info the seat
@@ -1648,9 +1754,9 @@ impl Bridge {
                 let Some(evdev) = pw_keymap::evdev_from_code(&key.code) else {
                     return debug!(code = %key.code, "key with no evdev code");
                 };
-                self.focus(&surface, serial);
+                self.focus(&surface, serial, seat);
                 let state = if key.pressed { KeyState::Pressed } else { KeyState::Released };
-                let keyboard = self.seat.get_keyboard().expect("the seat has a keyboard");
+                let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
                 // XKB keycodes are evdev + 8.
                 keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, serial, time, |_, _, _| FilterResult::Forward);
             }
@@ -1678,7 +1784,10 @@ impl Bridge {
                 pointer.frame(self);
             }
             InputEvent::PointerMotion { x, y } => {
-                self.pointer_window = Some((client.clone(), window));
+                // The cursor shown is the bridge's seat's.
+                if own {
+                    self.pointer_window = Some((client.clone(), window));
+                }
                 // Each window's surface is its own space: (0, 0) at its surface's origin.
                 let location = (x + f64::from(origin.0), y + f64::from(origin.1));
                 pointer.motion(self, Some((surface, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
@@ -1693,7 +1802,7 @@ impl Bridge {
                 // Clicks outside a menu dismiss it at the viewer (its desktop's
                 // popup grab), which closes the popup window here.
                 if pressed {
-                    self.focus(&surface, serial);
+                    self.focus(&surface, serial, seat);
                 }
                 let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
                 pointer.button(self, &ButtonEvent { button, state, serial, time });
@@ -2360,6 +2469,10 @@ impl SeatHandler for Bridge {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
+        // Text input (and its caret) is the bridge's seat's.
+        if seat != &self.seat {
+            return;
+        }
         // Text input follows the keyboard (not its own focus getter: the
         // keyboard is locked while it calls us).
         if let Some(old) = self.text_inputs.focus().cloned()
@@ -2370,7 +2483,10 @@ impl SeatHandler for Bridge {
         self.text_inputs.set_focus(focused);
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+    fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {
+        if seat != &self.seat {
+            return;
+        }
         let Some((client, window)) = self.pointer_window.clone() else { return };
         self.cursor_surface = None;
         let Some(conn) = self.apps.get_mut(&client).map(|a| &mut a.conn) else { return };

@@ -53,6 +53,12 @@ struct Args {
     /// by the session layout (this viewer its authority while you use it).
     #[arg(long)]
     desktop: bool,
+    /// Another person: your input reaches apps as a seat of your own, with
+    /// your own focus and keys held, so you and whoever else is attached can
+    /// type into different windows at once. You don't take the session over
+    /// from them (draft 29).
+    #[arg(long)]
+    own_seat: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -149,6 +155,7 @@ fn main() -> anyhow::Result<()> {
                 let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_zstd::Zstd::new(1)?, pw_codec_ffmpeg::FfmpegH264::default());
                 viewer.set_text_measure(Box::new(presenter.fonts()));
                 viewer.set_credentials(proof, args.pair.unwrap_or_default());
+                viewer.set_own_seat(args.own_seat);
                 if args.desktop {
                     viewer.set_desktop_mode(true);
                     let (shell_tx, translated) = (canvas.lock().unwrap().shell(), canvas.clone());

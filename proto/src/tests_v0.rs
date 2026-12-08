@@ -299,6 +299,7 @@ fn the_tile_cache_round_trips() {
         control: false,
         proof: Vec::new(),
         code: String::new(),
+        own_seat: false,
     });
     // Holding a slot it doesn't have is refused.
     use crate::wire::vp::v0 as w;
@@ -480,4 +481,31 @@ fn draft_28_the_theme_on_the_control_channel() {
         request: Some(ControlRequest { id: 5, command: Some(Command::SetTheme(Box::new(bad))) }),
     }));
     assert!(set.is_err(), "from an app");
+}
+
+#[test]
+fn draft_29_seats() {
+    use crate::wire::ap::v0 as wap;
+    rt(vp::ViewerMessage::Hello {
+        version: crate::VERSION,
+        name: "guest".into(),
+        tiles: None,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: true,
+    });
+    rt(ap::HostMessage::Input { window: 1, serial: 2, event: InputEvent::PointerLeave, seat: 3 });
+    rt(ap::HostMessage::SeatsChanged(vec![ap::Seat { id: 1, name: "guest".into() }, ap::Seat { id: 4, name: String::new() }]));
+    rt(ap::HostMessage::SeatsChanged(Vec::new()));
+    let seats = |seats: Vec<wap::Seat>| {
+        let m = wap::HostMessage { msg: Some(wap::host_message::Msg::Seats(wap::SeatsChanged { seats })) };
+        ap::HostMessage::decode(Bytes::from(prost::Message::encode_to_vec(&m)))
+    };
+    let seat = |id: u32| wap::Seat { id, name: "s".into() };
+    assert!(seats((1..=ap::MAX_SEATS as u32).map(seat).collect()).is_ok(), "at the limit");
+    assert!(seats((1..=ap::MAX_SEATS as u32 + 1).map(seat).collect()).is_err(), "past it");
+    assert!(seats(vec![seat(0)]).is_err(), "seat 0 is the session's own, never listed");
+    assert!(seats(vec![seat(2), seat(2)]).is_err(), "twice");
+    assert!(seats(vec![wap::Seat { id: 1, name: "x".repeat(crate::records::MAX_NAME + 1) }]).is_err(), "a name too long");
 }

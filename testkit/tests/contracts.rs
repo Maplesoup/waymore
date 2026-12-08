@@ -478,6 +478,7 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
             control: false,
             proof: Vec::new(),
             code: String::new(),
+            own_seat: false,
         })
         .unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
