@@ -1863,11 +1863,8 @@ struct Size {
     states: pw_proto::common::WindowStates,
 }
 
-/// The scales a viewer may give windows (draft 35): beyond them its
-/// message is nonsense and the viewer is closed, as for a size out of
-/// range. A quarter to eight buffer pixels per logical pixel covers every
-/// desktop's.
-const SCALES: std::ops::RangeInclusive<f64> = 0.25..=8.0;
+/// The scales a viewer may give windows: the protocol's.
+use pw_proto::vp::SCALES;
 
 /// Keeps `held` in step with an input event: presses added (up to
 /// MAX_HELD), releases removed. Repeats change nothing.

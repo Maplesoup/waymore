@@ -56,8 +56,10 @@ use super::{AppKey, Bridge, clipboard};
 const MAX_READS: usize = clipboard::MAX_PASTES;
 /// The button a server-side drag says it started from (BTN_LEFT).
 const BTN_LEFT: u32 = 0x110;
-/// How long a client's drag waits for its icon's first picture.
-pub(super) const ICON_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a client's drag waits for its icon's first picture: only drags
+/// given an icon wait, and a client under load can take several frames to
+/// draw it (50 ms lost GTK's icon under CI's load).
+pub(super) const ICON_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A client's drag, sent to the host as its app's.
 struct Outgoing {

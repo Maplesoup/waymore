@@ -16,6 +16,12 @@ use crate::{
 /// The host's id for a window, the same for every viewer.
 pub type WindowId = u64;
 
+/// The scales a viewer may give windows (draft 35): a quarter to eight
+/// buffer pixels per logical pixel covers every desktop's. Beyond them the
+/// message is nonsense and the host closes the viewer, as for a size out of
+/// range.
+pub const SCALES: std::ops::RangeInclusive<f64> = 0.25..=8.0;
+
 /// Viewer -> host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewerMessage {
@@ -47,7 +53,8 @@ pub enum ViewerMessage {
         /// The states the viewer has the window in (draft 34).
         states: common::WindowStates,
         /// Its buffer pixels per logical pixel where the window is shown
-        /// (draft 35): finite and positive (0 on the wire reads as 1).
+        /// (draft 35): finite and positive (0 on the wire reads as 1), and
+        /// within [`SCALES`] or the host closes the viewer.
         scale: f64,
     },
     CloseWindow {

@@ -39,6 +39,28 @@ Checked by:
 - `testkit/tests/coexisting.rs`: a GTK 4 app's beep (`testkit/apps/bell.py`) reaches the viewer through the bridge for its window. The whole way, with visual alerts on, the reference viewer rings a stand-in desktop's bell, and the desktop sees the window go dark (inverted) and light again. Each mutation-checked: the bridge not passing the ring, the viewer not flashing, the viewer not ringing.
 - Unit tests: a flash inverts whatever filter is in use, within one step of rounding, across the colour cube; and flashes stay under three a second for a stream of bells.
 
+## The magnifier
+
+The settings record's `magnifier` (0 or 1: off) zooms the screen. `sdk/viewer/src/magnify.rs` is the pure part: a `Magnifier` holds one `View` of one screen, the screen from a point, magnified up to `MAX_ZOOM` (16). It follows whichever moved last:
+- **The pointer:** followed proportionally, as GNOME does by default. The view sits so that the point under the pointer is the point it would be over unzoomed. Moving across the screen reaches all of it, and nothing jumps while the pointer moves.
+- **The text caret and the accessibility focus:** pushed into view. The view moves only when they would leave it, and then far enough to keep a tenth of the view around them. Typing at the edge moves it once, not every character. Something bigger than the view shows from its top-left corner.
+
+Zoomed text stays sharp where it can (decisions 18 and 24). The presenter asks windows for `sharp_scale`: the desktop's scale times the zoom, within the protocol's scales (`pw_proto::vp::SCALES`, now shared with the session), and within `MAX_SHARP_PIXELS` (16 Mpx a picture), past which the app's drawing and the session's memory cost more than the sharpness gains. Only the driving viewer's scale reaches apps (draft 35); other viewers zoom the pictures they get.
+
+The reference viewer's desktop mode is the screen, so it magnifies there:
+- The canvas is laid out as before, and is placed, composed and hit-tested through the view. Pointer input is mapped back through it.
+- The canvas is now always composed at the desktop's scale. It used to be composed at the largest picture's scale, which would have made a magnified canvas zoom-squared times the pixels.
+- Screen readers get the windows' places as shown.
+- The caret comes from each window's text field, and the focus from its accessibility tree, each followed only when it moves.
+- When the view moves under a resting pointer, the window now under it hears the pointer's new place, so a click goes where it shows.
+
+On a desktop of its own (each window native), the desktop's own magnifier zooms, as it does for every other app.
+
+Checked by:
+- Unit tests of the core: the setting's range, zooming about the centre, a caret typing off the edge moving the view once and then not for the next characters, sharp scales within the protocol and the budget. Property tests: the point under the pointer is the one it would be over unzoomed, and the view stays on the screen; a caret is in view after it is shown.
+- Desktop mode's unit test. Zoomed twice, tiles are asked to draw at 2. The pointer near the edge reaches the right window at the right point, and the canvas composes the view at the desktop's scale. A caret, then a focus, are pushed into view, once each. The pointer at rest hears its new place when the view moves under it. Off, windows go back to the desktop's scale. Mutation-checked seven times: no sharp scale, input not mapped, composition not magnified, composed at the windows' scale, repeated carets and focuses followed again, and the pointer not told.
+- `testkit/tests/coexisting.rs`: with the session's magnifier at 2, the desktop-mode viewer on a stand-in desktop has a GTK app behind the bridge draw at 2. Mutation-checked: no sharp scale.
+
 ## Checked by
 
 - Unit tests for each aid, including chords, locking and the release when sticky keys is turned off.
@@ -47,6 +69,7 @@ Checked by:
 
 ## Not yet
 
-- The magnifier, large cursors and the on-screen keyboard in the reference viewer's presenter.
+- Large cursors and the on-screen keyboard in the reference viewer's presenter.
+- The magnifier redraws the whole canvas when the view moves, once for each pointer motion. Coalescing to the desktop's frames would save work at high pointer rates.
 - Viewer-local settings: today the aids follow the session's record, which a controlling viewer sets. A device that needs aids that others in the session don't (an own-seat viewer, draft 29) would want its own.
 - Mouse keys and sticky keys feedback (a sound or an on-screen indicator of latched modifiers), which presenters would show.

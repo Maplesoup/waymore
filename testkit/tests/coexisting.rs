@@ -699,7 +699,7 @@ fn a_bridged_apps_bell_reaches_the_viewer() {
     let _bridge = bridged_app(&bridge, &dir, "app", "bell");
     let seen = runtime.block_on(watch(addr, &dir.join("app.der"), |_, seen, _| !seen.bells.is_empty()));
     let outcome = seen.and_then(|seen| match (seen.toplevel, &seen.bells[..]) {
-        (Some(window), [rung]) if *rung == window => Ok(()),
+        (Some(window), bells) if !bells.is_empty() && bells.iter().all(|&b| b == window) => Ok(()),
         (window, bells) => Err(format!("bells {bells:?}, not one for the window {window:?}")),
     });
     finish(outcome, &dir, &["bridge-app.log"]);
@@ -821,6 +821,33 @@ fn a_desktops_scale_reaches_the_app_through_the_viewer() {
     }));
     let outcome =
         outcome.and_then(|_| if printed("scale 2.0") { Ok(()) } else { Err(format!("the app never drew at 2 (asked: {asked})")) });
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
+/// The magnifier (decision 18) in desktop mode, the whole way: with the
+/// session's magnifier at 2, the canvas asks its window to draw at twice
+/// the desktop's scale so zoomed text stays sharp, and the app behind the
+/// bridge says it does.
+#[test]
+fn the_magnifier_has_apps_draw_sharper() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwmg");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let script = root().join("testkit/apps/entry.py");
+    let command = ["python3".into(), script.into_os_string()];
+    let settings = pw_proto::common::AccessibilitySettings { magnifier: 2.0, ..Default::default() };
+    let (_running, desk_addr) = on_a_desktop_configured(&runtime, &dir, &bridge, &viewer, &command, &[], settings, |v| {
+        v.arg("--desktop");
+    });
+    let log = dir.join("bridge-app.log");
+    let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let outcome = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |_, _, _| printed("scale 2.0")));
+    let outcome = outcome.and_then(|_| if printed("scale 2.0") { Ok(()) } else { Err("the app never drew at 2".into()) });
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 

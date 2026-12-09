@@ -40,10 +40,11 @@ use pw_proto::{
 use pw_viewer_sdk::{
     Presenter, RemoteWindow, UiEvent,
     desktop::{self, Placed},
+    magnify::{self, Magnifier},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{Command, DesktopPresenter, NewNative, Shown};
+use crate::{Command, DesktopPresenter, NewNative, Shown, Sink};
 
 /// The canvas's own window number (no session window has it).
 pub const CANVAS: WindowId = u64::MAX;
@@ -66,13 +67,27 @@ pub struct Canvas {
     windows: BTreeMap<WindowId, Known>,
     layout: LayoutRecord,
     authority: bool,
-    /// Logical size, and buffer pixels per logical pixel (the most any
-    /// window's picture has: what the canvas is composed at).
+    /// Logical size.
     size: (u32, u32),
-    scale: f64,
     /// The desktop's buffer pixels per logical pixel where the canvas is
-    /// shown: what windows are told to draw at (draft 35).
+    /// shown: what the canvas is composed at, and what windows are told to
+    /// draw at (draft 35; more while magnified, to stay sharp).
     desk_scale: f64,
+    /// The magnifier (decision 18): its setting, and its view of the
+    /// canvas, which places, composing and input go through.
+    magnify: f64,
+    magnifier: Magnifier,
+    /// The caret and focus last followed, so only their moves move the
+    /// view: (window, caret rectangle) and (window, focused node).
+    followed_caret: Option<(WindowId, [f64; 4])>,
+    followed_focus: Option<(WindowId, u64)>,
+    /// The pointer on the canvas as the desktop gives it (None: off it),
+    /// so a view moved under it tells the app where it is now.
+    native_pointer: Option<(f64, f64)>,
+    /// Where composed canvases go (the backend), and the colour filter
+    /// they're painted through; none in tests.
+    sink: Option<Sink>,
+    filter: Option<pw_viewer_sdk::visual::Filter>,
     /// Bound: one entry per window shown.
     scene: Vec<Placed>,
     /// The window under the pointer, and the one keys go to.
@@ -139,8 +154,14 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         layout: LayoutRecord::default(),
         authority: false,
         size: START_SIZE,
-        scale: 1.0,
         desk_scale: 1.0,
+        magnify: 0.0,
+        magnifier: Magnifier::default(),
+        followed_caret: None,
+        followed_focus: None,
+        native_pointer: None,
+        sink: None,
+        filter: None,
         scene: Vec::new(),
         pointer: None,
         focus: None,
@@ -180,6 +201,7 @@ impl Canvas {
 
     /// A point on the canvas as a point of the layout.
     fn to_layout(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = self.magnifier.view().unshown(x, y);
         let (_, f, (ox, oy)) = self.view();
         ((x - ox) / f, (y - oy) / f)
     }
@@ -201,7 +223,9 @@ impl Canvas {
             let (w, h) = (p.rect.width.round().max(1.0) as u32, p.rect.height.round().max(1.0) as u32);
             let states = pw_proto::common::WindowStates { fullscreen: p.id == fullscreen, maximized: false };
             let size = if p.tiled { (w, h) } else { (k.info.width, k.info.height) };
-            let scale = self.desk_scale;
+            // Magnified, windows draw at more than the desktop's scale, so
+            // zoomed text stays sharp (within a budget).
+            let scale = magnify::sharp_scale(self.desk_scale, self.magnifier.view().zoom, size);
             if (p.tiled && (k.info.width, k.info.height) != (w, h)) || k.states != states || k.scale != scale {
                 (k.states, k.scale) = (states, scale);
                 let _ = self.shell.send(UiEvent::Resize { window: p.id, width: size.0, height: size.1, scale, states });
@@ -217,23 +241,138 @@ impl Canvas {
 
     /// The canvas's size in buffer pixels.
     fn buffer_size(&self) -> (u32, u32) {
-        let w = (f64::from(self.size.0) * self.scale).round() as u32;
-        let h = (f64::from(self.size.1) * self.scale).round() as u32;
+        let w = (f64::from(self.size.0) * self.desk_scale).round() as u32;
+        let h = (f64::from(self.size.1) * self.desk_scale).round() as u32;
         (w.max(1), h.max(1))
     }
 
     /// Where a placed window lands, in buffer pixels: x, y, width, height.
     fn place(&self, p: &Placed) -> (i64, i64, i64, i64) {
         let r = self.on_canvas(p.rect);
-        let s = self.scale;
+        let s = self.desk_scale;
         let (x, y) = ((r.x * s).round() as i64, (r.y * s).round() as i64);
         (x, y, (r.width * s).round().max(1.0) as i64, (r.height * s).round().max(1.0) as i64)
     }
 
-    /// A rectangle of the layout on the canvas, in logical pixels.
+    /// A rectangle of the layout on the canvas, in logical pixels: where
+    /// it's shown, through the magnifier.
     fn on_canvas(&self, r: Rect) -> Rect {
+        self.magnifier.view().shown_rect(self.on_screen(r))
+    }
+
+    /// A rectangle of the layout on the canvas unmagnified (the screen the
+    /// magnifier views).
+    fn on_screen(&self, r: Rect) -> Rect {
         let (_, f, (ox, oy)) = self.view();
         Rect { x: ox + r.x * f, y: oy + r.y * f, width: r.width * f, height: r.height * f }
+    }
+
+    /// The magnifier setting, or the canvas's size, changed: windows are
+    /// asked for their new sharp scales. Whether the view changed.
+    fn magnify(&mut self, setting: f64) -> bool {
+        self.magnify = setting;
+        let moved = self.magnifier.set(setting, (f64::from(self.size.0), f64::from(self.size.1)));
+        if moved {
+            self.rescene();
+        }
+        moved
+    }
+
+    /// Window `id`'s text caret is at `r` (its logical pixels; None: no
+    /// text field): magnified, a caret that moved is pushed into view.
+    /// Whether the view moved.
+    fn caret_moved(&mut self, id: WindowId, r: Option<Rect>) -> bool {
+        let Some(r) = r.filter(|_| self.magnifier.magnifying()) else { return false };
+        let key = (id, [r.x, r.y, r.width, r.height]);
+        if self.followed_caret.replace(key) == Some(key) {
+            return false;
+        }
+        self.follow(id, r)
+    }
+
+    /// Window `id`'s accessibility focus is node `focus` (0: none), with
+    /// these bounds: magnified, a focus that moved is pushed into view.
+    /// Whether the view moved.
+    fn focus_moved(&mut self, id: WindowId, focus: u64, bounds: Option<[f64; 4]>) -> bool {
+        let Some([x, y, width, height]) = bounds.filter(|_| self.magnifier.magnifying() && focus != 0) else { return false };
+        if self.followed_focus.replace((id, focus)) == Some((id, focus)) {
+            return false;
+        }
+        self.follow(id, Rect { x, y, width, height })
+    }
+
+    /// Pushes `r` (logical pixels of window `id`) into the magnifier's view,
+    /// if the window is placed. Whether the view moved.
+    fn follow(&mut self, id: WindowId, r: Rect) -> bool {
+        let Some(p) = self.scene.iter().find(|p| p.id == id) else { return false };
+        let Some(k) = self.windows.get(&id) else { return false };
+        // The window may be drawn at other than its size (a tile it hasn't taken yet).
+        let (sx, sy) = (p.rect.width / f64::from(k.info.width.max(1)), p.rect.height / f64::from(k.info.height.max(1)));
+        let r = Rect { x: p.rect.x + r.x * sx, y: p.rect.y + r.y * sy, width: r.width * sx, height: r.height * sy };
+        let r = self.on_screen(r);
+        let moved = self.magnifier.show(r);
+        // The pointer, unmoved, is over another place now: the window under
+        // it hears so, as though it had moved there, so a click goes where
+        // it shows.
+        if moved && let Some((x, y)) = self.native_pointer {
+            let (x, y) = self.to_layout(x, y);
+            self.at = (x, y);
+            for e in self.pointer_at(x, y) {
+                let _ = self.shell.send(e);
+            }
+        }
+        moved
+    }
+
+    /// The pointer at layout point `(x, y)`: leaving the window it was over
+    /// for the one there, in that window's coordinates.
+    fn pointer_at(&mut self, x: f64, y: f64) -> Vec<UiEvent> {
+        use pw_proto::common::InputEvent as E;
+        let mut out = Vec::new();
+        let under = desktop::hit(&self.scene, x, y);
+        if let Some(last) = self.pointer.filter(|&l| Some(l) != under.map(|u| u.0)) {
+            out.push(UiEvent::Input { window: last, event: E::PointerLeave });
+        }
+        self.pointer = under.map(|u| u.0);
+        if let Some((window, x, y)) = under {
+            out.push(UiEvent::Input { window, event: E::PointerMotion { x, y } });
+        }
+        out
+    }
+
+    /// Lays out (if asked), composes and shows the canvas, with where each
+    /// window is for screen readers.
+    fn redraw(&mut self, relayout: bool) {
+        if relayout {
+            self.manage();
+            self.rescene();
+        }
+        let shown = self.compose();
+        let places = self
+            .scene
+            .iter()
+            .filter_map(|p| {
+                let k = self.windows.get(&p.id)?;
+                let r = self.on_canvas(p.rect);
+                Some(crate::a11y::Place {
+                    window: p.id,
+                    rect: [r.x, r.y, r.width, r.height],
+                    size: (f64::from(k.info.width), f64::from(k.info.height)),
+                })
+            })
+            .collect();
+        if let Some(sink) = &self.sink {
+            sink.send(Command::Present(CANVAS, Shown { filter: self.filter, ..shown }));
+            sink.send(Command::GraftPlaces(CANVAS, places, self.focus.unwrap_or(0)));
+        }
+    }
+
+    /// A window's new picture, in its place on the canvas.
+    fn redraw_window(&mut self, id: WindowId) {
+        let shown = self.compose_window(id);
+        if let Some(sink) = &self.sink {
+            sink.send(Command::Present(CANVAS, Shown { filter: self.filter, ..shown }));
+        }
     }
 
     /// The whole canvas: every placed window's picture in its place, bottom
@@ -295,7 +434,7 @@ impl Canvas {
         Shown {
             width: b.size.0,
             height: b.size.1,
-            scale: self.scale,
+            scale: self.desk_scale,
             pixels: b.pixels.clone(),
             text: None,
             scroll: None,
@@ -564,9 +703,14 @@ impl Canvas {
     /// The native window's events, as the session's windows' (see the module docs).
     pub fn translate(&mut self, event: UiEvent) -> Vec<UiEvent> {
         use pw_proto::common::InputEvent as E;
-        // The pointer on the canvas, as a point of the layout (a mirror's is scaled).
+        // The pointer on the canvas, as a point of the layout (a mirror's is
+        // scaled; magnified, the view follows the pointer first).
         let event = match event {
             UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y } } => {
+                self.native_pointer = Some((x, y));
+                if self.magnifier.magnifying() && self.magnifier.pointer(x, y) {
+                    self.redraw(false);
+                }
                 let (x, y) = self.to_layout(x, y);
                 UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y } }
             }
@@ -579,18 +723,7 @@ impl Canvas {
         }
         match event {
             UiEvent::Input { window: CANVAS, event } => match event {
-                E::PointerMotion { x, y } => {
-                    let mut out = Vec::new();
-                    let under = desktop::hit(&self.scene, x, y);
-                    if let Some(last) = self.pointer.filter(|&l| Some(l) != under.map(|u| u.0)) {
-                        out.push(UiEvent::Input { window: last, event: E::PointerLeave });
-                    }
-                    self.pointer = under.map(|u| u.0);
-                    if let Some((window, x, y)) = under {
-                        out.push(UiEvent::Input { window, event: E::PointerMotion { x, y } });
-                    }
-                    out
-                }
+                E::PointerMotion { x, y } => self.pointer_at(x, y),
                 E::PointerButton { button, pressed } => {
                     if pressed {
                         // The window clicked takes the keys: its toplevel, unless it's a popup.
@@ -599,6 +732,7 @@ impl Canvas {
                     self.pointer.map(|window| UiEvent::Input { window, event: E::PointerButton { button, pressed } }).into_iter().collect()
                 }
                 E::PointerLeave => {
+                    self.native_pointer = None;
                     self.pointer.take().map(|window| UiEvent::Input { window, event: E::PointerLeave }).into_iter().collect()
                 }
                 event @ (E::Scroll { .. } | E::PointerRelative { .. }) => {
@@ -612,6 +746,7 @@ impl Canvas {
             UiEvent::Resize { window: CANVAS, width, height, scale, .. } => {
                 self.size = (width.max(1), height.max(1));
                 self.desk_scale = scale;
+                self.magnifier.set(self.magnify, (f64::from(self.size.0), f64::from(self.size.1)));
                 // As the authority, the layout says its new screen.
                 self.manage();
                 self.rescene();
@@ -709,6 +844,7 @@ impl DesktopMode {
             grab: false,
         }));
         inner.sink.send(Command::Fullscreen(CANVAS));
+        canvas.lock().unwrap().sink = Some(inner.sink.clone());
         DesktopMode { inner, canvas }
     }
 
@@ -723,41 +859,12 @@ impl DesktopMode {
 
     /// Lays out, composes and shows the canvas.
     fn redraw(&self, relayout: bool) {
-        let mut c = self.canvas.lock().unwrap();
-        if relayout {
-            c.manage();
-            c.rescene();
-        }
-        let shown = c.compose();
-        let places = relayout.then(|| {
-            let places = c
-                .scene
-                .iter()
-                .filter_map(|p| {
-                    let k = c.windows.get(&p.id)?;
-                    let r = c.on_canvas(p.rect);
-                    Some(crate::a11y::Place {
-                        window: p.id,
-                        rect: [r.x, r.y, r.width, r.height],
-                        size: (f64::from(k.info.width), f64::from(k.info.height)),
-                    })
-                })
-                .collect();
-            (places, c.focus.unwrap_or(0))
-        });
-        drop(c);
-        let shown = Shown { filter: self.inner.filter, ..shown };
-        self.inner.sink.send(Command::Present(CANVAS, shown));
-        if let Some((places, focus)) = places {
-            self.inner.sink.send(Command::GraftPlaces(CANVAS, places, focus));
-        }
+        self.canvas.lock().unwrap().redraw(relayout);
     }
 
     /// A window's new picture, in its place on the canvas.
     fn redraw_window(&self, id: WindowId) {
-        let shown = self.canvas.lock().unwrap().compose_window(id);
-        let shown = Shown { filter: self.inner.filter, ..shown };
-        self.inner.sink.send(Command::Present(CANVAS, shown));
+        self.canvas.lock().unwrap().redraw_window(id);
     }
 }
 
@@ -783,11 +890,24 @@ impl Presenter for DesktopMode {
     }
 
     fn settings_changed(&mut self, settings: &pw_proto::common::AccessibilitySettings) {
-        let before = self.inner.filter;
         self.inner.settings_changed(settings);
-        if self.inner.filter != before {
+        let mut c = self.canvas.lock().unwrap();
+        let filtered = c.filter != self.inner.filter;
+        c.filter = self.inner.filter;
+        // The magnifier zooms the canvas, and windows are asked to stay sharp.
+        let moved = c.magnify(settings.magnifier);
+        if filtered || moved {
             // The canvas again (the backend repaints it all through the new filter).
-            self.redraw(false);
+            c.redraw(false);
+        }
+    }
+
+    /// The magnifier follows the text caret.
+    fn window_changed(&mut self, w: &RemoteWindow) {
+        let caret = w.text_field.as_ref().and_then(|(f, _)| f.caret.as_ref()).and_then(|caret| caret.rect);
+        let mut c = self.canvas.lock().unwrap();
+        if c.caret_moved(w.id, caret) {
+            c.redraw(false);
         }
     }
 
@@ -797,9 +917,6 @@ impl Presenter for DesktopMode {
             let info =
                 desktop::Shown { id: w.id, width: w.width, height: w.height, role: w.role, parent: w.parent, positioner: w.positioner };
             let picture = w.picture.as_ref().map(|p| (p.width, p.height, p.pixels.clone()));
-            if let Some(p) = &w.picture {
-                c.scale = c.scale.max(p.scale);
-            }
             let (states, scale) = c.windows.get(&w.id).map_or((Default::default(), 1.0), |k| (k.states, k.scale));
             c.windows.insert(w.id, Known { info, picture, states, scale });
         }
@@ -844,9 +961,6 @@ impl Presenter for DesktopMode {
             let resized = (k.info.width, k.info.height) != (w.width, w.height);
             (k.info.width, k.info.height) = (w.width, w.height);
             k.picture = w.picture.as_ref().map(|p| (p.width, p.height, p.pixels.clone()));
-            if let Some(p) = &w.picture {
-                c.scale = c.scale.max(p.scale);
-            }
             resized
         };
         if relayout { self.redraw(true) } else { self.redraw_window(w.id) }
@@ -854,6 +968,13 @@ impl Presenter for DesktopMode {
 
     fn accessibility_changed(&mut self, w: &RemoteWindow, update: &A11yUpdate) {
         self.inner.sink.send(Command::GraftA11y(CANVAS, w.id, update.clone()));
+        // The magnifier follows the accessibility focus when it moves.
+        let focus = w.a11y.focus();
+        let bounds = w.a11y.get(focus).map(|n| n.bounds);
+        let mut c = self.canvas.lock().unwrap();
+        if c.focus_moved(w.id, focus, bounds) {
+            c.redraw(false);
+        }
     }
 
     fn announce(&mut self, _: &RemoteWindow, text: &str, assertive: bool) {
@@ -984,6 +1105,65 @@ mod tests {
         c.translate(key("MetaLeft", false, 0));
         let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: true } });
         assert_eq!(out, [UiEvent::Input { window: 2, event: E::PointerButton { button: 0, pressed: true } }]);
+    }
+
+    #[test]
+    fn magnified_the_canvas_follows_the_pointer_caret_and_focus_and_windows_draw_sharper() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        c.size = (200, 100);
+        c.authority = true;
+        c.windows.insert(1, known(1, 100, 100));
+        c.windows.insert(2, known(2, 100, 100));
+        c.manage();
+        c.rescene();
+        while rx.try_recv().is_ok() {}
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        // Twice: the tiles are asked to draw at 2, to stay sharp.
+        assert!(c.magnify(2.0));
+        let resizes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            resizes.contains(&UiEvent::Resize { window: 1, width: 100, height: 100, scale: 2.0, states: Default::default() }),
+            "{resizes:?}"
+        );
+        // The pointer near the right edge: the view follows it, and the
+        // point under it is where it would be unmagnified.
+        let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 190.0, y: 50.0 } });
+        assert_eq!(out, [UiEvent::Input { window: 2, event: E::PointerMotion { x: 90.0, y: 50.0 } }]);
+        assert_eq!(c.magnifier.view(), magnify::View { x: 95.0, y: 25.0, zoom: 2.0 });
+        // Composed magnified: canvas pixel 20 shows layout x 105 (window 2's),
+        // and pixel 0 layout x 95 (window 1's).
+        let shown = c.compose();
+        assert_eq!((shown.pixels[0], shown.pixels[20 * 4], shown.pixels[199 * 4]), (1, 2, 2));
+        // At the desktop's scale: zoomed, not composed at the windows' 2.
+        assert_eq!((shown.width, shown.height, shown.scale), (200, 100, 1.0));
+        // A caret moving off the view (window 2's x 60 is the layout's 160)
+        // is pushed in with a margin; the same caret again moves nothing.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 0.0, y: 0.0 } });
+        while rx.try_recv().is_ok() {}
+        assert!(c.caret_moved(2, Some(rect(60.0, 10.0, 2.0, 16.0))));
+        assert_eq!(c.magnifier.view().x, 160.0 + 2.0 + 10.0 - 100.0);
+        // The pointer, still at the canvas's corner, is over layout x 72 now:
+        // window 1 hears so.
+        let heard: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(heard, [UiEvent::Input { window: 1, event: E::PointerMotion { x: 72.0, y: 0.0 } }]);
+        // The pointer takes the view back; the caret unmoved doesn't take it again.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 0.0, y: 0.0 } });
+        assert!(!c.caret_moved(2, Some(rect(60.0, 10.0, 2.0, 16.0))), "not moved");
+        // The accessibility focus too, once per node.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 0.0, y: 0.0 } });
+        assert!(c.focus_moved(1, 5, Some([10.0, 60.0, 20.0, 20.0])));
+        assert_eq!(c.magnifier.view().y, 80.0 + 5.0 - 50.0);
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 0.0, y: 0.0 } });
+        assert!(!c.focus_moved(1, 5, Some([10.0, 60.0, 20.0, 20.0])), "the same node");
+        // Off: the whole canvas, and windows back at the desktop's scale.
+        while rx.try_recv().is_ok() {}
+        assert!(c.magnify(0.0));
+        assert_eq!(c.magnifier.view(), magnify::View::WHOLE);
+        let resizes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(resizes.iter().any(|e| matches!(e, UiEvent::Resize { window: 1, scale, .. } if *scale == 1.0)), "{resizes:?}");
+        assert!(!c.caret_moved(2, Some(rect(0.0, 0.0, 2.0, 16.0))), "unmagnified, nothing follows");
     }
 
     #[test]
