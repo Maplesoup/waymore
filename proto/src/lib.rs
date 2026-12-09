@@ -66,7 +66,7 @@ use bytes::{Buf, Bytes, BytesMut};
 /// told to apps with the size; draft 36 the system bell (rung by apps, rung
 /// and flashed by viewers); draft 37 keyboard focus (the desktop's focus on
 /// a viewer's window reaches its app, as input).
-pub const VERSION: u32 = 37;
+pub const VERSION: u32 = 38;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

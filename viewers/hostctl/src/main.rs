@@ -133,6 +133,9 @@ enum Command {
     /// window takes focus (pass it as XDG_ACTIVATION_TOKEN). Minted from
     /// your recent input on the viewer you're using; without any, refused.
     Token,
+    /// The host's counters: frame bytes it has copied on the CPU, into its
+    /// windows' pictures and into local viewers' slots.
+    Stats,
     /// The session's theme, as key=value lines; or change it (every app
     /// and viewer is told).
     Theme {
@@ -268,6 +271,7 @@ fn request(command: &Command) -> Request {
         // Read first; an edit is set once read (main).
         Command::Theme { .. } => Request::GetTheme(vp::GetTheme {}),
         Command::Token => Request::MintActivationToken(vp::MintActivationToken {}),
+        Command::Stats => Request::GetStats(vp::GetStats {}),
         Command::Type { .. } | Command::Key { .. } | Command::Click { .. } => unreachable!("scripts are several requests"),
     }
 }
@@ -333,6 +337,10 @@ async fn main() -> Result<()> {
         }
         Some(Reply::Color(c)) => println!("{c:08x}"),
         Some(Reply::ActivationToken(token)) => println!("{token}"),
+        Some(Reply::Stats(stats)) => {
+            println!("copied_into_windows={}", stats.copied_into_windows);
+            println!("copied_into_slots={}", stats.copied_into_slots);
+        }
         Some(Reply::PairingCode(code)) => {
             let fingerprint = match &trust {
                 pw_quic::trust::Trust::Cert(cert) => pw_quic::device::key_of(cert),

@@ -413,8 +413,28 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
         host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         match got_input.try_recv() {
-            Ok(InputEvent::PointerButton { pressed: true, .. }) => Ok(()),
-            other => Err(format!("the click didn't reach the app: {other:?}")),
+            Ok(InputEvent::PointerButton { pressed: true, .. }) => {}
+            other => return Err(format!("the click didn't reach the app: {other:?}")),
+        }
+        // The host's counters (draft 38): today's local path copies the
+        // picture twice, into the window and into the viewer's slot
+        // (docs/design/zero-copy.md).
+        use pw_proto::vp::{ControlRequest, GetStats, HostMessage, ViewerMessage, control_reply, control_request};
+        let ask = ControlRequest { id: 41, command: Some(control_request::Command::GetStats(GetStats {})) };
+        host.outgoing.send(ViewerMessage::Control(ask)).unwrap();
+        loop {
+            match tokio::time::timeout(WAIT, host.incoming.recv()).await {
+                Ok(Some(HostMessage::ControlReply(r))) if r.id == 41 => match r.result {
+                    Some(control_reply::Result::Stats(stats)) => {
+                        println!("devices: the local path copied {stats:?}");
+                        let copies = (stats.copied_into_windows, stats.copied_into_slots);
+                        break if copies == (64, 64) { Ok(()) } else { Err(format!("copied {copies:?}, not (64, 64)")) };
+                    }
+                    other => break Err(format!("stats: {other:?}")),
+                },
+                Ok(Some(_)) => {}
+                _ => break Err("no stats in time".into()),
+            }
         }
     });
     drop(child);

@@ -166,6 +166,10 @@ pub struct Windows {
     last_id: WindowId,
     /// Band buffers for every window's pictures.
     pool: BufferPool,
+    /// Bytes of frame data copied into pictures from apps' commits (inline,
+    /// shared memory or staged off the GPU), since the start: the host's
+    /// CPU copies the zero-copy gate counts (docs/design/zero-copy.md).
+    copied: u64,
 }
 
 impl Windows {
@@ -356,6 +360,7 @@ impl Windows {
             Ok(())
         };
         let pixels = Pixels::update_in(prev.map(|p| &p.pixels), w, h, &mut self.pool, change, fill)?;
+        self.copied += commit.regions.iter().map(|r| u64::from(r.width) * u64::from(r.height) * bpp as u64).sum::<u64>();
         let commit_count = window.picture.as_ref().map_or(0, |p| p.commit) + 1;
         window.picture = Some(Picture {
             pixels,
@@ -366,6 +371,11 @@ impl Windows {
             pts_us: commit.pts_us,
         });
         Ok(id)
+    }
+
+    /// Bytes of frame data copied into pictures from apps' commits so far.
+    pub fn copied_bytes(&self) -> u64 {
+        self.copied
     }
 
     /// Records the logical size, scale and states a viewer gave the window.

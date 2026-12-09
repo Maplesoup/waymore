@@ -376,10 +376,10 @@ pub struct AddedWindow {
 // types (checked on decode).
 pub use w::LayoutRecord;
 pub use w::{
-    AppCapability, ControlReply, ControlRequest, DeviceInfo, DeviceList, FloatingWindow, GetTheme, LayoutNode, ListDevices,
-    ListPermissions, ListWindows, MintActivationToken, MoveWindow, PairDevice, PairingCode, PendingCapability, PermissionList, PickColor,
-    ResizeWindowCommand, Screenshot, ScriptedInput, SetPermission, Split, WindowCommand, WindowInfo, WindowList, Workspace, control_reply,
-    control_request, layout_node,
+    AppCapability, ControlReply, ControlRequest, DeviceInfo, DeviceList, FloatingWindow, GetStats, GetTheme, HostStats, LayoutNode,
+    ListDevices, ListPermissions, ListWindows, MintActivationToken, MoveWindow, PairDevice, PairingCode, PendingCapability, PermissionList,
+    PickColor, ResizeWindowCommand, Screenshot, ScriptedInput, SetPermission, Split, WindowCommand, WindowInfo, WindowList, Workspace,
+    control_reply, control_request, layout_node,
 };
 
 fn selection(v: i32) -> Result<Selection, DecodeError> {

@@ -206,12 +206,26 @@ message ControlRequest {
     // decision 28): minted from the driving viewer's recent input, as an
     // app's own request is. Only from a device that controls the session.
     MintActivationToken mint_activation_token = 19;
+    // The host's counters (draft 38): what it has copied of frames.
+    GetStats get_stats = 20;
   }
 }
 
 message MintActivationToken {}
 
 message GetTheme {}
+
+message GetStats {}
+
+// What the host has done since it started (draft 38). Frame bytes it copied
+// on the CPU: into its windows' pictures from apps' commits (inline, from
+// shared memory, or read back off the GPU), and into local viewers'
+// shared-picture slots. The local path's zero-copy check reads these
+// (docs/design/zero-copy.md).
+message HostStats {
+  uint64 copied_into_windows = 1;
+  uint64 copied_into_slots = 2;
+}
 
 message ListPermissions {}
 
@@ -282,6 +296,8 @@ message ControlReply {
     common.v0.Theme theme = 10;
     // MintActivationToken's answer (draft 31).
     string activation_token = 11;
+    // GetStats's answer (draft 38).
+    HostStats stats = 12;
   }
 }
 

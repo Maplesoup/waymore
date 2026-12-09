@@ -3013,6 +3013,35 @@ mod shared_pictures {
         assert_eq!(shared(&out), [(0, vec![run(0, 599)], vec![run(0, 599)])]);
     }
 
+    /// The host's counters (draft 38): frame bytes copied into the window's
+    /// picture from commits, and into the viewer's slots.
+    #[test]
+    fn the_host_counts_the_frame_bytes_it_copies() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach_local(&mut s, true);
+        let stats = |s: &mut Session<Uncompressed>| {
+            let ask = vp::ControlRequest { id: 9, command: Some(vp::control_request::Command::GetStats(vp::GetStats {})) };
+            let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(ask)));
+            out.iter()
+                .find_map(|e| match e {
+                    Effect::ToViewer(VIEWER, V::ControlReply(r)) if r.id == 9 => match &r.result {
+                        Some(vp::control_reply::Result::Stats(stats)) => Some((stats.copied_into_windows, stats.copied_into_slots)),
+                        other => panic!("{other:?}"),
+                    },
+                    _ => None,
+                })
+                .expect("a reply")
+        };
+        assert_eq!(stats(&mut s), (0, 0));
+        // 4 x 40 at 4 bytes a pixel: all of it into the picture, and the slot.
+        s.handle(Event::FromApp(APP, commit(4, 40, 0, 40, 1)));
+        assert_eq!(stats(&mut s), (640, 640));
+        // Rows 20 and 21: 32 bytes into the picture; a fresh slot gets all 40 rows.
+        s.handle(Event::FromApp(APP, commit(4, 40, 20, 2, 2)));
+        assert_eq!(stats(&mut s), (672, 1280));
+    }
+
     #[test]
     fn a_viewer_whose_transport_cant_carry_memory_gets_encoded_frames() {
         let mut s = session();

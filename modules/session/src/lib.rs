@@ -502,6 +502,10 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// many were minted, and the live ones (token -> minted for, when).
     token_key: [u8; 32],
     tokens_minted: u64,
+    /// Bytes of frame data written into local viewers' shared-picture slots
+    /// so far (with `Windows::copied_bytes`, the host's CPU copies:
+    /// docs/design/zero-copy.md).
+    copied_into_slots: u64,
     /// Bound: Limits::tokens_per_app per app; minting another drops the app's oldest.
     tokens: BTreeMap<String, (ViewerId, u64, AppId)>,
     /// Bound: RECENT_INPUTS entries; the oldest is dropped.
@@ -584,6 +588,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             clipboard: Default::default(),
             token_key: [0; 32],
             tokens_minted: 0,
+            copied_into_slots: 0,
             tokens: BTreeMap::new(),
             recent_input: Default::default(),
             last_driver: None,
@@ -645,6 +650,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             clipboard: self.clipboard,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
+            copied_into_slots: self.copied_into_slots,
             tokens: self.tokens,
             recent_input: Default::default(),
             last_driver: None,
@@ -704,6 +710,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             clipboard: self.clipboard,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
+            copied_into_slots: self.copied_into_slots,
             tokens: self.tokens,
             recent_input: Default::default(),
             last_driver: None,
@@ -1480,6 +1487,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     held.frame = vw.sent;
                     held.pixels = Some(picture.pixels.clone());
                     vw.last = Some(picture.pixels.clone());
+                    let row_bytes = u64::from(width) * picture.format.bytes_per_pixel() as u64;
+                    self.copied_into_slots += write.iter().map(|r| u64::from(r.last - r.first + 1) * row_bytes).sum::<u64>();
                     out.push(Effect::SharePicture { viewer, window: id, slot: slot as u32, pixels: picture.pixels.clone(), rows: write });
                     out.push(Effect::ToViewer(
                         viewer,

@@ -825,6 +825,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 R::Ok(true)
             }
             Command::GetTheme(_) => R::Theme(Box::new(self.theme.clone())),
+            Command::GetStats(_) => {
+                R::Stats(vp::HostStats { copied_into_windows: self.windows.copied_bytes(), copied_into_slots: self.copied_into_slots })
+            }
             // Checked when decoded (pw_proto::records::control).
             Command::SetTheme(theme) => {
                 self.set_theme(*theme, out);
