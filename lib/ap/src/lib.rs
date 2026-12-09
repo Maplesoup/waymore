@@ -828,6 +828,7 @@ impl Connection {
             .collect();
         let pts_us = std::mem::take(&mut self.next_pts);
         self.send(&AppMessage::Commit(Commit {
+            whole: None,
             window,
             width,
             height,
@@ -901,6 +902,7 @@ impl Connection {
         check_scale(scale)?;
         let pts_us = std::mem::take(&mut self.next_pts);
         self.send(&AppMessage::Commit(Commit {
+            whole: None,
             window,
             width,
             height,
@@ -910,6 +912,35 @@ impl Connection {
             input_serial,
             pts_us,
         }))
+    }
+
+    /// Shows a buffer shared with the host as the window's picture, entire
+    /// (draft 38): memory from `offset` with rows `stride` bytes apart
+    /// ([`Source::Shared`]), or a GPU buffer's image from (x, y)
+    /// ([`Source::Gpu`]); BGRX, `width`×`height`. Only the `damage`
+    /// rectangles changed since the previous picture (all of it if empty).
+    /// The host may keep the buffer until [`Event::CommitCopied`] for this
+    /// commit (one per such commit, in order), so draw into two or three in
+    /// turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_buffer(
+        &mut self,
+        window: Window,
+        width: u32,
+        height: u32,
+        scale: f64,
+        whole: Source,
+        damage: &[Rect],
+        input_serial: u64,
+    ) -> Result<(), Error> {
+        check_scale(scale)?;
+        let format = PixelFormat::Bgrx8888;
+        let damage = damage.iter().filter_map(|r| r.clip(width, height)).map(|r| [r.x, r.y, r.width, r.height]);
+        let damage: Vec<[u32; 4]> = damage.collect();
+        let regions = Commit::whole_regions(&whole, format, width, height, damage.into_iter())
+            .ok_or(Error::Invalid("a whole buffer is shared memory or a GPU buffer, its offsets within 64 bits"))?;
+        let pts_us = std::mem::take(&mut self.next_pts);
+        self.send(&AppMessage::Commit(Commit { window, width, height, scale, format, regions, input_serial, pts_us, whole: Some(whole) }))
     }
 
     pub fn destroy_window(&mut self, window: Window) -> Result<(), Error> {

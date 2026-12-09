@@ -207,6 +207,7 @@ fn commit(case: &Case, picture: &Pixels, (x, y, w, h): (u32, u32, u32, u32), sha
         Source::Inline(Bytes::from(pixels))
     };
     Commit {
+        whole: None,
         window: 1,
         width: case.width,
         height: case.height,

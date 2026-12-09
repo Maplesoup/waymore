@@ -284,6 +284,7 @@ pub fn run(seed: u64, path: Path, keys: u64, interval_ms: u64) -> Measured {
 
 fn commit(input_serial: u64, pts_us: u64) -> ap::AppMessage {
     ap::AppMessage::Commit(ap::Commit {
+        whole: None,
         window: 1,
         width: 8,
         height: 8,

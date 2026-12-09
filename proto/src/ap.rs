@@ -329,6 +329,43 @@ pub struct Commit {
     pub input_serial: u64,
     /// When the picture is meant to be seen (host monotonic clock, µs); 0: now.
     pub pts_us: u64,
+    /// Draft 38: the picture is this buffer's image, entire (`Shared` from
+    /// its offset, or `Gpu` from its position; never `Inline`), and the
+    /// regions are its damage, their sources derived from it
+    /// ([`Commit::whole_regions`]). The host may hold the buffer until
+    /// CommitCopied.
+    pub whole: Option<Source>,
+}
+
+impl Commit {
+    /// A whole-buffer commit's regions: each damage rectangle `[x, y, width,
+    /// height]` with its pixels' place in `whole` (all of the picture if
+    /// there's no damage). None if `whole` is inline or a place overflows.
+    pub fn whole_regions(
+        whole: &Source,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        damage: impl ExactSizeIterator<Item = [u32; 4]>,
+    ) -> Option<Vec<Region>> {
+        let bpp = format.bytes_per_pixel() as u64;
+        let region = |[x, y, w, h]: [u32; 4]| {
+            let source = match *whole {
+                Source::Inline(_) => return None,
+                Source::Shared { buffer, offset, stride } => Source::Shared {
+                    buffer,
+                    offset: offset.checked_add(u64::from(y) * u64::from(stride))?.checked_add(u64::from(x) * bpp)?,
+                    stride,
+                },
+                Source::Gpu { buffer, x: bx, y: by } => Source::Gpu { buffer, x: bx.checked_add(x)?, y: by.checked_add(y)? },
+            };
+            Some(Region { x, y, width: w, height: h, source })
+        };
+        if damage.len() == 0 {
+            return Some(vec![region([0, 0, width, height])?]);
+        }
+        damage.map(region).collect()
+    }
 }
 
 /// A rectangle of the buffer and its new pixels.
@@ -652,16 +689,38 @@ impl Message for AppMessage {
                 })
             }
             Msg::SetTitle(s) => AppMessage::SetTitle { window: s.window, title: records::title(s.title)? },
-            Msg::Commit(c) => AppMessage::Commit(Commit {
-                window: c.window,
-                width: c.width,
-                height: c.height,
-                scale: common::scale(c.scale)?,
-                format: PixelFormat::from_wire(c.format)?,
-                regions: c.regions.into_iter().map(Region::from_wire).collect::<Result<_, _>>()?,
-                input_serial: c.input_serial,
-                pts_us: c.pts_us,
-            }),
+            Msg::Commit(c) => {
+                let format = PixelFormat::from_wire(c.format)?;
+                let whole = c.whole.map(|w| -> Result<Source, DecodeError> {
+                    match required(w.source, "whole buffer")? {
+                        w::whole_buffer::Source::Shared(s) => Ok(Source::Shared { buffer: s.buffer, offset: s.offset, stride: s.stride }),
+                        w::whole_buffer::Source::Gpu(g) => Ok(Source::Gpu { buffer: g.buffer, x: g.x, y: g.y }),
+                    }
+                });
+                let whole = whole.transpose()?;
+                let regions = match &whole {
+                    None => c.regions.into_iter().map(Region::from_wire).collect::<Result<_, _>>()?,
+                    Some(_) if c.regions.iter().any(|r| r.source.is_some()) => {
+                        return Err(DecodeError::Invalid("a whole-buffer commit's regions carry no pixels"));
+                    }
+                    Some(whole) => {
+                        let damage = c.regions.iter().map(|r| [r.x, r.y, r.width, r.height]);
+                        Commit::whole_regions(whole, format, c.width, c.height, damage)
+                            .ok_or(DecodeError::Invalid("a damage rectangle past the whole buffer's offsets"))?
+                    }
+                };
+                AppMessage::Commit(Commit {
+                    window: c.window,
+                    width: c.width,
+                    height: c.height,
+                    scale: common::scale(c.scale)?,
+                    format,
+                    regions,
+                    input_serial: c.input_serial,
+                    pts_us: c.pts_us,
+                    whole,
+                })
+            }
             Msg::DestroyWindow(d) => AppMessage::DestroyWindow { window: d.window },
             Msg::AddBuffer(b) => AppMessage::AddBuffer { buffer: b.buffer, gpu: b.gpu.map(GpuBuffer::from_wire).transpose()? },
             Msg::RemoveBuffer(b) => AppMessage::RemoveBuffer { buffer: b.buffer },
@@ -863,9 +922,25 @@ impl AppMessage {
                 height: c.height,
                 scale: c.scale,
                 format: c.format.to_wire(),
-                regions: c.regions.iter().map(Region::to_wire).collect(),
+                // A whole-buffer commit's regions are only its damage.
+                regions: match c.whole {
+                    None => c.regions.iter().map(Region::to_wire).collect(),
+                    Some(_) => {
+                        c.regions.iter().map(|r| w::Region { x: r.x, y: r.y, width: r.width, height: r.height, source: None }).collect()
+                    }
+                },
                 input_serial: c.input_serial,
                 pts_us: c.pts_us,
+                whole: c.whole.as_ref().and_then(|whole| {
+                    let source = match *whole {
+                        Source::Inline(_) => return None,
+                        Source::Shared { buffer, offset, stride } => {
+                            w::whole_buffer::Source::Shared(w::SharedPixels { buffer, offset, stride })
+                        }
+                        Source::Gpu { buffer, x, y } => w::whole_buffer::Source::Gpu(w::GpuPixels { buffer, x, y }),
+                    };
+                    Some(w::WholeBuffer { source: Some(source) })
+                }),
             }),
             AppMessage::DestroyWindow { window } => Msg::DestroyWindow(w::DestroyWindow { window: *window }),
             AppMessage::AddBuffer { buffer, gpu } => {
@@ -1368,6 +1443,7 @@ mod tests {
             },
             AppMessage::RemoveBuffer { buffer: 3 },
             AppMessage::Commit(Commit {
+                whole: None,
                 window: 1,
                 width: 4,
                 height: 2,
@@ -1517,5 +1593,48 @@ mod tests {
             })),
         };
         assert!(matches!(AppMessage::decode(commit.encode_to_vec().into()), Err(DecodeError::Missing("region pixels"))));
+    }
+
+    /// Draft 38: a whole-buffer commit's regions are damage; each region's
+    /// pixels are found in the buffer, and none is all of it.
+    #[test]
+    fn a_whole_buffer_commits_damage_finds_its_pixels_in_the_buffer() {
+        let decode = |whole: w::whole_buffer::Source, regions: Vec<w::Region>| {
+            let commit = w::Commit {
+                width: 8,
+                height: 4,
+                scale: 1.0,
+                format: 1,
+                regions,
+                whole: Some(w::WholeBuffer { source: Some(whole) }),
+                ..Default::default()
+            };
+            match AppMessage::decode(w::AppMessage { msg: Some(w::app_message::Msg::Commit(commit)) }.encode_to_vec().into()) {
+                Ok(AppMessage::Commit(c)) => Ok(c),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => Err(e),
+            }
+        };
+        let shared = w::whole_buffer::Source::Shared(w::SharedPixels { buffer: 3, offset: 100, stride: 64 });
+        let damage = w::Region { x: 2, y: 1, width: 3, height: 2, source: None };
+        let c = decode(shared, vec![damage.clone()]).unwrap();
+        assert_eq!(c.whole, Some(Source::Shared { buffer: 3, offset: 100, stride: 64 }));
+        // Row 1 at 100 + 64, pixel 2 at 4 bytes a pixel.
+        assert_eq!(c.regions, [Region { x: 2, y: 1, width: 3, height: 2, source: Source::Shared { buffer: 3, offset: 172, stride: 64 } }]);
+        // No damage: the whole picture.
+        let c = decode(shared, vec![]).unwrap();
+        assert_eq!(c.regions, [Region { x: 0, y: 0, width: 8, height: 4, source: Source::Shared { buffer: 3, offset: 100, stride: 64 } }]);
+        let gpu = w::whole_buffer::Source::Gpu(w::GpuPixels { buffer: 5, x: 10, y: 20 });
+        let c = decode(gpu, vec![damage.clone()]).unwrap();
+        assert_eq!(c.regions[0].source, Source::Gpu { buffer: 5, x: 12, y: 21 });
+        // Pixels in a whole-buffer commit's region, or an offset past u64, are refused.
+        let with_pixels = w::Region { source: Some(w::region::Source::Pixels(Bytes::from_static(&[0; 24]))), ..damage.clone() };
+        assert!(matches!(decode(shared, vec![with_pixels]), Err(DecodeError::Invalid(_))));
+        let far = w::whole_buffer::Source::Shared(w::SharedPixels { buffer: 3, offset: u64::MAX - 8, stride: 64 });
+        assert!(matches!(decode(far, vec![damage]), Err(DecodeError::Invalid(_))));
+        // And they go back as they came.
+        let c = decode(w::whole_buffer::Source::Gpu(w::GpuPixels { buffer: 5, x: 0, y: 0 }), vec![]).unwrap();
+        let again = AppMessage::decode(AppMessage::Commit(c.clone()).encode().into()).unwrap();
+        assert_eq!(again, AppMessage::Commit(c));
     }
 }

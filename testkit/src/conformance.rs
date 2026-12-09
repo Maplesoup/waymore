@@ -281,6 +281,7 @@ impl Harness {
 /// A whole-window inline commit of a 4 x 4 window.
 pub fn commit(window: u32, value: u8, input_serial: u64) -> ap::AppMessage {
     ap::AppMessage::Commit(ap::Commit {
+        whole: None,
         window,
         width: 4,
         height: 4,
@@ -365,6 +366,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "viewer: hello gets a welcome and the windows; wrong drafts and second hellos are refused", run: viewer_lifecycle },
         Case { name: "window: created, titled, drawn, taken, destroyed", run: window_lifecycle },
         Case { name: "window: commits from shared buffers are copied, and buffers forgotten", run: shared_buffers },
+        Case { name: "window: a whole-buffer commit's picture is its buffer, its damage read (draft 38)", run: whole_buffers },
         Case { name: "window: GPU buffers in the layouts offered are read like shared memory; others refused", run: gpu_buffers },
         Case { name: "window: viewers resize and close it; the app decides", run: resize_and_close },
         Case { name: "window: states asked by the app, decided by the driving viewer, told with the size", run: window_states },
@@ -624,6 +626,81 @@ fn shared_buffers(h: &mut Harness) -> Verdict {
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
     let out = h.app_msg(app, ap::AppMessage::RemoveBuffer { buffer: 5 });
     check!(out.contains(&Effect::ForgetBuffer(app, 5)), "forgotten: {out:?}");
+    Ok(())
+}
+
+fn whole_buffers(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    // A 4x4 picture from offset 16, rows 16 bytes apart, each row's bytes 10 * row + 1.
+    let mut memory = vec![0xee; 16];
+    memory.extend((0..4u8).flat_map(|row| [10 * row + 1; 16]));
+    h.buffers.0.borrow_mut().insert((app, 5), memory);
+    h.app_msg(app, ap::AppMessage::AddBuffer { buffer: 5, gpu: None });
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
+    let Some(id) = to_viewer(&out, v).iter().find_map(|m| if let vp::HostMessage::WindowAdded(a) = m { Some(a.window) } else { None })
+    else {
+        return Err(format!("no window: {out:?}"));
+    };
+    let whole = ap::Source::Shared { buffer: 5, offset: 16, stride: 16 };
+    let commit = |damage: [u32; 4]| {
+        let regions = ap::Commit::whole_regions(&whole, PixelFormat::Bgrx8888, 4, 4, std::iter::once(damage)).expect("in range");
+        let mut c = commit(1, 0, 0);
+        if let ap::AppMessage::Commit(c) = &mut c {
+            (c.regions, c.whole) = (regions, Some(whole.clone()));
+        }
+        c
+    };
+    // A control client picks colours and reads the host's counters.
+    let control = ViewerId(51);
+    h.event(Event::ViewerConnected(control));
+    let hello = vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: "hostctl".into(),
+        tiles: None,
+        control: true,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: false,
+    };
+    h.viewer_msg(control, hello);
+    let ask = |h: &mut Harness, command| {
+        let out = h.viewer_msg(control, vp::ViewerMessage::Control(vp::ControlRequest { id: 8, command: Some(command) }));
+        to_viewer(&out, control).iter().find_map(|m| match m {
+            vp::HostMessage::ControlReply(r) if r.id == 8 => r.result.clone(),
+            _ => None,
+        })
+    };
+    let red = |h: &mut Harness, y| match ask(h, vp::control_request::Command::PickColor(vp::PickColor { window: id, x: 0, y })) {
+        Some(vp::control_reply::Result::Color(c)) => Ok(c >> 24),
+        other => Err(format!("no colour: {other:?}")),
+    };
+    let before = match ask(h, vp::control_request::Command::GetStats(vp::GetStats {})) {
+        Some(vp::control_reply::Result::Stats(s)) => s.copied_into_windows,
+        other => return Err(format!("no stats: {other:?}")),
+    };
+    // The window's first picture: all of the buffer, though one pixel is damaged.
+    let out = h.app_msg(app, commit([1, 1, 1, 1]));
+    check!(to_app(&out, app).iter().filter(|m| matches!(m, ap::HostMessage::CommitCopied { window: 1 })).count() == 1, "copied: {out:?}");
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "shown");
+    check!((red(h, 0)?, red(h, 3)?) == (1, 31), "the buffer's picture, entire: rows 0 and 3 are {} and {}", red(h, 0)?, red(h, 3)?);
+    // Then only the damage: rows 2 and 3 change in the buffer, row 2 is damaged.
+    h.buffers.0.borrow_mut().get_mut(&(app, 5)).expect("the buffer")[16 + 32..].fill(0x99);
+    let out = h.app_msg(app, commit([0, 2, 4, 1]));
+    check!(to_app(&out, app).contains(&&ap::HostMessage::CommitCopied { window: 1 }), "copied again: {out:?}");
+    check!((red(h, 2)?, red(h, 3)?) == (0x99, 31), "the damaged row read, the other not: {} and {}", red(h, 2)?, red(h, 3)?);
+    let after = match ask(h, vp::control_request::Command::GetStats(vp::GetStats {})) {
+        Some(vp::control_reply::Result::Stats(s)) => s.copied_into_windows,
+        other => return Err(format!("no stats: {other:?}")),
+    };
+    check!(after - before == 64 + 16, "copied {} bytes into the window, not the picture and then a row", after - before);
+    // Damage past the buffer's end closes the app, as any read past it does.
+    let out = h.app_msg(app, commit([0, 0, 4, 4]));
+    check!(!closed_app(&out, app), "a whole commit in range refused: {out:?}");
+    h.buffers.0.borrow_mut().get_mut(&(app, 5)).expect("the buffer").truncate(40);
+    let out = h.app_msg(app, commit([0, 3, 4, 1]));
+    check!(closed_app(&out, app), "damage past the buffer's end accepted: {out:?}");
     Ok(())
 }
 

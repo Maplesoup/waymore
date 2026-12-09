@@ -16,6 +16,7 @@ It checks:
 - **A host that sends garbage:** a malformed message, a length past the limit, or a message the decoder refuses. The app is told it's disconnected.
 - **A host that goes away:** the app is told, told again at once whenever it asks, and its calls return errors.
 - **A C app** writing to a host that went away gets an error, not SIGPIPE.
+- **Whole-buffer commits from C** (draft 38): a memory buffer shared with `pw_ap_add_buffer` and committed with damage, whose region's pixels the host finds at the right offset, and a GPU buffer committed whole, as SDL's driver does.
 
 ## What it found, now fixed (2026-12-09)
 

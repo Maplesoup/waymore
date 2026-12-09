@@ -163,6 +163,7 @@ impl FakeApp {
         self.committed.push(pixels);
         let input_serial = self.inputs.last().map_or(0, |(s, _)| *s);
         AppMessage::Commit(Commit {
+            whole: None,
             window: 1,
             width: self.canvas.width,
             height: self.canvas.height(),

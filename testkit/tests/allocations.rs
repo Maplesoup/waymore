@@ -151,6 +151,7 @@ fn session_with_window<A: pw_audio::AudioCodec>(s: &mut Session<pw_codec_zstd::Z
 fn commit(w: u32, h: u32, region: (u32, u32, u32, u32), data: Bytes) -> AppMessage {
     let (x, y, rw, rh) = region;
     AppMessage::Commit(Commit {
+        whole: None,
         window: 1,
         width: w,
         height: h,

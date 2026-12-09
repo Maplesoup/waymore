@@ -270,6 +270,15 @@ int pw_ap_gpu_layouts(struct PwApConnection *conn,
                       uint64_t *out,
                       uintptr_t capacity);
 
+// Shares a buffer of memory (a memfd or other shared-memory file
+// descriptor) with the host, for `pw_ap_commit_buffer`. The host keeps its
+// own handle: the caller may close `fd` afterwards. The buffer's number, or
+// 0 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `fd` is open.
+uint32_t pw_ap_add_buffer(struct PwApConnection *conn, int fd);
+
 // Shares a GPU buffer (on Linux, a dmabuf: `planes` descriptors, 1 to 4,
 // with each plane's offset and stride) of `width` x `height` pixels of
 // `format` (as `pw_ap_gpu_layouts`) in `layout`, which the host must list.
@@ -308,6 +317,29 @@ int pw_ap_commit_gpu(struct PwApConnection *conn,
                      const struct PwApRect *damage,
                      uintptr_t n_damage,
                      uint64_t input_serial);
+
+// Shows memory buffer `buffer` (from `pw_ap_add_buffer`) as the window's
+// picture, entire (draft 38): `width` x `height` BGRX from `offset` bytes
+// in, rows `stride` bytes apart, at `scale`; only the `damage` rectangles
+// changed (all of it if `n_damage` is 0). The host may keep the buffer
+// until a `PwApEventCommitCopied` for this commit (one per such commit, in
+// order), so draw into two or three in turn. `input_serial` is the last
+// input serial the picture reflects. 0, or -1 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `damage` points to `n_damage`
+// rectangles (or is NULL with 0).
+int pw_ap_commit_buffer(struct PwApConnection *conn,
+                        uint32_t window,
+                        uint32_t buffer,
+                        uint64_t offset,
+                        uint32_t stride,
+                        uint32_t width,
+                        uint32_t height,
+                        double scale,
+                        const struct PwApRect *damage,
+                        uintptr_t n_damage,
+                        uint64_t input_serial);
 
 // The host forgets buffer `buffer` once it has handled the commits before
 // this. 0, or -1 on failure.

@@ -452,15 +452,8 @@ pub unsafe extern "C" fn pw_ap_commit(
     }
     // SAFETY: the caller promises these lengths.
     let pixels = unsafe { std::slice::from_raw_parts(pixels, len) };
-    let damage: Vec<Rect> = if n_damage == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: as above.
-        unsafe { std::slice::from_raw_parts(damage, n_damage) }
-            .iter()
-            .map(|r| Rect { x: r.x, y: r.y, width: r.width, height: r.height })
-            .collect()
-    };
+    // SAFETY: as above.
+    let damage = unsafe { rects(damage, n_damage) };
     c.commit(window, width, height, scale, pixels, &damage, input_serial).map_or_else(fail, |()| 0)
 }
 
@@ -495,6 +488,32 @@ fn pixel_format(format: u32) -> Option<crate::PixelFormat> {
         0 => Some(crate::PixelFormat::Bgrx8888),
         1 => Some(crate::PixelFormat::Bgra8888Premultiplied),
         _ => None,
+    }
+}
+
+/// Shares a buffer of memory (a memfd or other shared-memory file
+/// descriptor) with the host, for `pw_ap_commit_buffer`. The host keeps its
+/// own handle: the caller may close `fd` afterwards. The buffer's number, or
+/// 0 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `fd` is open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_add_buffer(conn: *mut PwApConnection, fd: c_int) -> u32 {
+    // SAFETY: as documented.
+    let Ok(c) = (unsafe { connection(conn) }) else { return 0 };
+    if fd < 0 {
+        fail("the buffer's descriptor isn't open");
+        return 0;
+    }
+    // SAFETY: open for the call, as documented.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    match c.add_buffer(fd) {
+        Ok(id) => id,
+        Err(e) => {
+            fail(e);
+            0
+        }
     }
 }
 
@@ -581,15 +600,62 @@ pub unsafe extern "C" fn pw_ap_commit_gpu(
     if damage.is_null() && n_damage > 0 {
         return fail("null damage");
     }
-    let full = [PwApRect { x: 0, y: 0, width, height }];
     // SAFETY: the caller promises `n_damage` rectangles.
-    let damage = if n_damage == 0 { &full[..] } else { unsafe { std::slice::from_raw_parts(damage, n_damage) } };
-    let regions = damage
-        .iter()
-        .filter_map(|r| Rect { x: r.x, y: r.y, width: r.width, height: r.height }.clip(width, height))
-        .map(|r| crate::Region { x: r.x, y: r.y, width: r.width, height: r.height, source: crate::Source::Gpu { buffer, x: r.x, y: r.y } })
-        .collect();
-    c.commit_regions(window, width, height, scale, regions, input_serial).map_or_else(fail, |()| 0)
+    let damage = unsafe { rects(damage, n_damage) };
+    // The buffer is the picture (draft 38).
+    c.commit_buffer(window, width, height, scale, crate::Source::Gpu { buffer, x: 0, y: 0 }, &damage, input_serial)
+        .map_or_else(fail, |()| 0)
+}
+
+/// Shows memory buffer `buffer` (from `pw_ap_add_buffer`) as the window's
+/// picture, entire (draft 38): `width` x `height` BGRX from `offset` bytes
+/// in, rows `stride` bytes apart, at `scale`; only the `damage` rectangles
+/// changed (all of it if `n_damage` is 0). The host may keep the buffer
+/// until a `PwApEventCommitCopied` for this commit (one per such commit, in
+/// order), so draw into two or three in turn. `input_serial` is the last
+/// input serial the picture reflects. 0, or -1 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `damage` points to `n_damage`
+/// rectangles (or is NULL with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_commit_buffer(
+    conn: *mut PwApConnection,
+    window: u32,
+    buffer: u32,
+    offset: u64,
+    stride: u32,
+    width: u32,
+    height: u32,
+    scale: f64,
+    damage: *const PwApRect,
+    n_damage: usize,
+    input_serial: u64,
+) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if damage.is_null() && n_damage > 0 {
+        return fail("null damage");
+    }
+    // SAFETY: the caller promises `n_damage` rectangles.
+    let damage = unsafe { rects(damage, n_damage) };
+    let whole = crate::Source::Shared { buffer, offset, stride };
+    c.commit_buffer(window, width, height, scale, whole, &damage, input_serial).map_or_else(fail, |()| 0)
+}
+
+/// `n` rectangles at `rects` (none if 0).
+///
+/// # Safety
+/// `rects` points to `n` rectangles, or `n` is 0.
+unsafe fn rects(rects: *const PwApRect, n: usize) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    // SAFETY: as documented.
+    unsafe { std::slice::from_raw_parts(rects, n) }.iter().map(|r| Rect { x: r.x, y: r.y, width: r.width, height: r.height }).collect()
 }
 
 /// The host forgets buffer `buffer` once it has handled the commits before

@@ -203,6 +203,11 @@ fn calls(conn: &mut Connection, peer: &mut Peer) {
     let shared = Region { x: 0, y: 0, width: 2, height: 2, source: Source::Shared { buffer, offset: 0, stride: 8 } };
     sends!(peer, conn.commit_regions(w, 2, 2, 1.0, vec![shared.clone()], 5),
         AppMessage::Commit(c) if c.regions == [shared.clone()] && c.input_serial == 5);
+    // Draft 38: the buffer is the picture, the damage's pixels found in it.
+    let whole = Source::Shared { buffer, offset: 8, stride: 16 };
+    let damaged = Region { x: 1, y: 1, width: 1, height: 1, source: Source::Shared { buffer, offset: 8 + 16 + 4, stride: 16 } };
+    sends!(peer, conn.commit_buffer(w, 2, 2, 1.0, whole.clone(), &[pw_libap::Rect { x: 1, y: 1, width: 1, height: 1 }], 6),
+        AppMessage::Commit(c) if c.whole == Some(whole.clone()) && c.regions == [damaged.clone()] && c.input_serial == 6);
     assert_eq!(conn.gpu_formats(), [offered()]);
     let gpu = GpuBuffer { width: 4, height: 4, format: PixelFormat::Bgrx8888, layout: 0, planes: vec![GpuPlane { offset: 0, stride: 16 }] };
     let gpu_buffer = sends!(peer, conn.add_gpu_buffer(gpu.clone(), &[memory.fd()]),
@@ -466,6 +471,7 @@ fn limits(conn: &mut Connection, peer: &mut Peer) -> Vec<String> {
         ),
         ("a scale of zero", Box::new(move |c| c.commit(w, 1, 1, 0.0, &[0; 4], &[], 0))),
         ("a scale not a number", Box::new(move |c| c.commit_regions(w, 1, 1, f64::NAN, vec![], 0))),
+        ("a whole buffer that's inline", Box::new(move |c| c.commit_buffer(w, 1, 1, 1.0, Source::Inline(Bytes::new()), &[], 0))),
         (
             "too many clipboard types",
             Box::new(move |c| c.clipboard_offer(Selection::Clipboard, many(records::MAX_CLIPBOARD_TYPES + 1), false)),
@@ -670,20 +676,91 @@ fn a_host_that_never_answers_is_a_refusal_in_time() {
     assert!(took >= pw_libap::CONNECT_TIMEOUT && took < pw_libap::CONNECT_TIMEOUT + Duration::from_secs(2), "{took:?}");
 }
 
+/// A C program built against libap's static library in `dir`, or None
+/// (skipped) without a C compiler or the library.
+fn c_program(dir: &Path, name: &str, code: &str) -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let lib = root.join("target/debug/libpw_libap.a");
+    if !lib.exists() || std::process::Command::new("cc").arg("--version").output().is_err() {
+        println!("libap: no cc or no target/debug/libpw_libap.a (cargo build -p pw-libap): skipped");
+        return None;
+    }
+    let source = dir.join(format!("{name}.c"));
+    std::fs::write(&source, code).unwrap();
+    let program = dir.join(name);
+    let built = std::process::Command::new("cc")
+        .args(["-std=c11", "-Wall", "-I"])
+        .arg(root.join("lib/ap/include"))
+        .arg(&source)
+        .arg(&lib)
+        .args(["-lpthread", "-ldl", "-lm", "-o"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    Some(program)
+}
+
+/// Draft 38 from C: a memory buffer shared and committed whole with damage,
+/// and a GPU buffer committed whole (as SDL's driver does at every swap).
+#[test]
+fn a_c_app_commits_whole_buffers() {
+    let dir = dir("pwlibapw");
+    let code = r#"#define _GNU_SOURCE
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <pw_ap.h>
+int main(void) {
+    struct PwApConnection *conn = pw_ap_connect("org.example.Whole");
+    if (!conn) { puts("no connection"); return 2; }
+    uint32_t window = pw_ap_create_window(conn, "Whole", 4, 4);
+    int fd = memfd_create("whole", 0);
+    if (ftruncate(fd, 4096) != 0) return 3;
+    uint32_t buffer = pw_ap_add_buffer(conn, fd);
+    struct PwApRect damage = { 1, 2, 2, 1 };
+    int failed = !window || !buffer || pw_ap_commit_buffer(conn, window, buffer, 64, 32, 4, 4, 1.0, &damage, 1, 7) != 0;
+    uint32_t offset = 0, stride = 16;
+    uint32_t gpu = pw_ap_add_gpu_buffer(conn, 4, 4, 0, 0, 1, &fd, &offset, &stride);
+    failed |= !gpu || pw_ap_commit_gpu(conn, window, gpu, 4, 4, 1.0, NULL, 0, 8) != 0;
+    failed |= pw_ap_add_buffer(conn, -1) != 0;
+    printf("failed: %d (%s)\n", failed, pw_ap_last_error());
+    pw_ap_disconnect(conn);
+    return failed;
+}
+"#;
+    let Some(program) = c_program(&dir, "whole", code) else { return };
+    let names = Arc::new(Names::load());
+    let host = Host::new(&dir, "host.sock", names, Arc::default());
+    let child =
+        std::process::Command::new(&program).env("POST_WAYLAND_SOCKET", &host.path).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut peer = host.accept();
+    peer.recv().unwrap();
+    peer.send(HostMessage::Welcome { version: VERSION, gpu_formats: vec![offered()] });
+    let mut got = Vec::new();
+    while let Ok(m) = peer.recv() {
+        got.push(m);
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{:?}: {}", out.status, String::from_utf8_lossy(&out.stdout));
+    let commits: Vec<_> = got.iter().filter_map(|m| if let AppMessage::Commit(c) = m { Some(c) } else { None }).collect();
+    assert_eq!(commits.len(), 2, "{got:?}");
+    let (memory, gpu) = (commits[0], commits[1]);
+    let Some(Source::Shared { buffer, offset: 64, stride: 32 }) = memory.whole else { panic!("{memory:?}") };
+    // Row 2 at 64 + 2 * 32, pixel 1 at 4 bytes a pixel.
+    let damaged = Region { x: 1, y: 2, width: 2, height: 1, source: Source::Shared { buffer, offset: 64 + 64 + 4, stride: 32 } };
+    assert_eq!((memory.regions.as_slice(), memory.input_serial), (&[damaged][..], 7));
+    let Some(Source::Gpu { x: 0, y: 0, .. }) = gpu.whole else { panic!("{gpu:?}") };
+    assert_eq!((gpu.regions.len(), gpu.regions[0].width, gpu.regions[0].height, gpu.input_serial), (1, 4, 4, 8), "no damage: all of it");
+}
+
 /// A C app (which, unlike a Rust one, doesn't ignore SIGPIPE) writing to a
 /// host that went away gets an error, not killed by the signal.
 #[test]
 fn a_c_app_writing_to_a_host_that_went_gets_an_error_not_sigpipe() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let lib = root.join("target/debug/libpw_libap.a");
-    if !lib.exists() || std::process::Command::new("cc").arg("--version").output().is_err() {
-        return println!("libap: no cc or no target/debug/libpw_libap.a (cargo build -p pw-libap): skipped");
-    }
     let dir = dir("pwlibapc");
-    let source = dir.join("gone.c");
-    std::fs::write(
-        &source,
-        r#"#define _GNU_SOURCE
+    let code = r#"#define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -711,20 +788,8 @@ int main(void) {
     pw_ap_disconnect(conn);
     return failed ? 0 : 1;
 }
-"#,
-    )
-    .unwrap();
-    let program = dir.join("gone");
-    let built = std::process::Command::new("cc")
-        .args(["-std=c11", "-Wall", "-I"])
-        .arg(root.join("lib/ap/include"))
-        .arg(&source)
-        .arg(&lib)
-        .args(["-lpthread", "-ldl", "-lm", "-o"])
-        .arg(&program)
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+"#;
+    let Some(program) = c_program(&dir, "gone", code) else { return };
     let names = Arc::new(Names::load());
     let host = Host::new(&dir, "host.sock", names, Arc::default());
     let child =

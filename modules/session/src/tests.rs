@@ -17,6 +17,7 @@ fn session() -> Session<Uncompressed> {
 
 fn full_commit(value: u8, input_serial: u64) -> AppMessage {
     AppMessage::Commit(Commit {
+        whole: None,
         window: 1,
         width: 4,
         height: 4,
@@ -230,6 +231,7 @@ fn protocol_errors_close_the_offender() {
     app_with_window(&mut s);
     attach(&mut s, VIEWER);
     let bad = AppMessage::Commit(Commit {
+        whole: None,
         window: 1,
         width: 4,
         height: 4,
@@ -262,6 +264,7 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
     assert!(s.handle(Event::FromApp(APP, AppMessage::AddBuffer { buffer: 5, gpu: None })).is_empty());
     let region = Region { x: 0, y: 0, width: 4, height: 4, source: Source::Shared { buffer: 5, offset: 0, stride: 16 } };
     let commit = AppMessage::Commit(Commit {
+        whole: None,
         window: 1,
         width: 4,
         height: 4,
@@ -958,6 +961,7 @@ fn refresh_bands_wait_for_acks_past_max_bands_ahead() {
     let tall = |v: u8| {
         let pixels: Vec<u8> = (0..16u8).flat_map(|y| [y.wrapping_mul(7).wrapping_add(v); 16]).collect();
         AppMessage::Commit(Commit {
+            whole: None,
             window: 1,
             width: 4,
             height: 16,
@@ -2909,6 +2913,7 @@ mod shared_pictures {
 
     fn commit(width: u32, height: u32, y: u32, rows: u32, value: u8) -> AppMessage {
         AppMessage::Commit(Commit {
+            whole: None,
             window: 1,
             width,
             height,
