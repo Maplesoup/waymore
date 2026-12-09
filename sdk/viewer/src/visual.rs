@@ -75,6 +75,22 @@ impl Filter {
     }
 }
 
+/// The sizes cursors are shown at, logical pixels (the protocol's pictures
+/// go to 256 pixels a side).
+pub const CURSOR_SIZES: std::ops::RangeInclusive<f64> = 8.0..=256.0;
+
+/// Large cursors (decision 18): the size to show cursors at, in logical
+/// pixels, from the settings' `cursor_size` (0: the desktop's own), a
+/// magnifier's zoom (a magnified screen's cursor is magnified with it)
+/// and the desktop's own size. None: the desktop's own size, unmagnified,
+/// which the desktop draws as it likes.
+pub fn cursor_size(setting: f64, zoom: f64, desktop: f64) -> Option<f64> {
+    let zoom = if zoom.is_finite() && zoom > 1.0 { zoom } else { 1.0 };
+    let base = if setting.is_finite() && setting > 0.0 { setting } else { desktop };
+    let size = (base * zoom).clamp(*CURSOR_SIZES.start(), *CURSOR_SIZES.end());
+    (base != desktop || zoom != 1.0).then_some(size)
+}
+
 /// What a visual alert's flash paints through (draft 36): the colour
 /// filter in use, if any, then inverted.
 pub fn flashed(filter: Option<Filter>) -> Filter {
@@ -145,6 +161,17 @@ mod tests {
         // they differ in blue, which they see.
         let (red, green) = (f.pixel(0x00ff_0000), f.pixel(0x0000_ff00));
         assert!((red & 0xff) > 60 && (green & 0xff) < 10, "red {red:06x}, green {green:06x}");
+    }
+
+    #[test]
+    fn cursors_are_the_desktops_unless_set_or_magnified() {
+        assert_eq!(cursor_size(0.0, 1.0, 24.0), None, "the desktop's");
+        assert_eq!(cursor_size(24.0, 1.0, 24.0), None, "the desktop's size anyway");
+        assert_eq!(cursor_size(48.0, 1.0, 24.0), Some(48.0));
+        assert_eq!(cursor_size(0.0, 2.0, 32.0), Some(64.0), "magnified with the screen");
+        assert_eq!(cursor_size(48.0, 3.0, 24.0), Some(144.0));
+        assert_eq!(cursor_size(200.0, 4.0, 24.0), Some(256.0), "at most the protocol's");
+        assert_eq!(cursor_size(f64::NAN, 1.0, 24.0), None);
     }
 
     #[test]

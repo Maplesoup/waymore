@@ -131,6 +131,9 @@ enum Command {
     Announce(WindowId, String, bool),
     /// Flash or badge the window (the desktop marks it urgent); don't focus it.
     Attention(WindowId),
+    /// Show cursors at this size, logical pixels (None: the desktop's own;
+    /// large cursors, decision 18).
+    CursorSize(Option<f64>),
     /// Ring the desktop's bell, for the window (0: none; draft 36).
     Bell(WindowId),
     /// A visual alert: the window's next pictures are painted inverted for

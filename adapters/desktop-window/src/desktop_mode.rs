@@ -88,6 +88,8 @@ pub struct Canvas {
     /// they're painted through; none in tests.
     sink: Option<Sink>,
     filter: Option<pw_viewer_sdk::visual::Filter>,
+    /// The cursor size last told the backend (outer None: none yet).
+    cursor_size: Option<Option<f64>>,
     /// Bound: one entry per window shown.
     scene: Vec<Placed>,
     /// The window under the pointer, and the one keys go to.
@@ -162,6 +164,7 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         native_pointer: None,
         sink: None,
         filter: None,
+        cursor_size: None,
         scene: Vec::new(),
         pointer: None,
         focus: None,
@@ -896,6 +899,12 @@ impl Presenter for DesktopMode {
         c.filter = self.inner.filter;
         // The magnifier zooms the canvas, and windows are asked to stay sharp.
         let moved = c.magnify(settings.magnifier);
+        // Large cursors, magnified with the screen: the canvas is the screen.
+        let size = pw_viewer_sdk::visual::cursor_size(settings.cursor_size, c.magnifier.view().zoom, crate::cursor::desktop_size());
+        if c.cursor_size != Some(size) {
+            c.cursor_size = Some(size);
+            self.inner.sink.send(Command::CursorSize(size));
+        }
         if filtered || moved {
             // The canvas again (the backend repaints it all through the new filter).
             c.redraw(false);

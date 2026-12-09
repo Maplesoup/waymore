@@ -214,6 +214,8 @@ struct Seen {
     focused: Vec<WindowId>,
     /// Bells rung (their windows; draft 36).
     bells: Vec<WindowId>,
+    /// The latest cursor a window was given.
+    cursor: Option<(WindowId, pw_proto::common::Cursor)>,
 }
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
@@ -260,6 +262,7 @@ async fn watch(
                     Effect::StateRequested { window, state, on } => seen.states.push((window, state, on)),
                     Effect::FocusWindow(id) => seen.focused.push(id),
                     Effect::Bell { window, .. } => seen.bells.push(window),
+                    Effect::Cursor { window, cursor } => seen.cursor = Some((window, cursor)),
                     Effect::ClipboardRequest { request, .. } => seen.requests.push(request),
                     Effect::ClipboardContents { request, data } => seen.contents.push((request, data.map(|d| d.to_vec()))),
                     Effect::Repositioned(id) if seen.popup.is_some_and(|p| p.0 == id) => {
@@ -848,6 +851,50 @@ fn the_magnifier_has_apps_draw_sharper() {
     let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
     let outcome = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |_, _, _| printed("scale 2.0")));
     let outcome = outcome.and_then(|_| if printed("scale 2.0") { Ok(()) } else { Err("the app never drew at 2".into()) });
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
+/// Large cursors (decision 18) in desktop mode, the whole way: with the
+/// session's cursor size at 32 and the magnifier at 2, the canvas's cursor
+/// is drawn from the XCursor theme at 64 logical pixels (the desktop
+/// would otherwise get a named shape at its own size), and the stand-in
+/// desktop gets it as a picture standing for that size.
+#[test]
+fn large_cursors_are_drawn_at_the_settings_size_magnified() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    if !Path::new("/usr/share/icons/Adwaita/cursors/default").exists() {
+        return println!("coexisting: the Adwaita cursor theme isn't installed: skipped");
+    }
+    let dir = private_dir("pwlc");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let script = root().join("testkit/apps/entry.py");
+    let command = ["python3".into(), script.into_os_string()];
+    let settings = pw_proto::common::AccessibilitySettings { cursor_size: 32.0, magnifier: 2.0, ..Default::default() };
+    let (_running, desk_addr) = on_a_desktop_configured(&runtime, &dir, &bridge, &viewer, &command, &[], settings, |v| {
+        v.arg("--desktop").env("XCURSOR_THEME", "Adwaita").env("XCURSOR_SIZE", "24");
+    });
+    let mut pointed = false;
+    let size = |seen: &Seen| match seen.cursor.as_ref().and_then(|(_, c)| c.cursor.as_ref()) {
+        Some(pw_proto::common::CursorKind::Image(i)) => Some(f64::from(i.width) / i.scale),
+        _ => None,
+    };
+    let outcome = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, seen, out| {
+        let Some(canvas) = viewer.windows().find(|w| w.app_id == "org.post-wayland.Desktop").map(|w| w.id) else { return false };
+        if !pointed {
+            pointed = true;
+            out.push(viewer.input(canvas, InputEvent::PointerMotion { x: 100.0, y: 100.0 }));
+        }
+        size(seen).is_some_and(|s| (62.0..=66.0).contains(&s))
+    }));
+    let outcome = outcome.and_then(|seen| match size(&seen) {
+        Some(s) if (62.0..=66.0).contains(&s) => Ok(()),
+        _ => Err(format!("the canvas's cursor is {:?}, not a picture of about 64 logical pixels (pointed: {pointed})", seen.cursor)),
+    });
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 

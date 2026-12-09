@@ -2337,8 +2337,13 @@ impl CompositorHandler for Bridge {
             // may become one) is copied.
             let pictured = [smithay::wayland::seat::CURSOR_IMAGE_ROLE, smithay::wayland::selection::data_device::DND_ICON_ROLE];
             if (role.is_none() || role.is_some_and(|r| pictured.contains(&r)))
-                && let Some(picture) = cursor::read(&buffer, f64::from(buffer_scale.max(1)))
+                && let Some(mut picture) = cursor::read(&buffer, f64::from(buffer_scale.max(1)))
             {
+                // A viewport's destination is the picture's logical size
+                // (clients size cursors so: fractional scales, large cursors).
+                if let Some(d) = dst.filter(|d| d.w > 0) {
+                    picture.scale = f64::from(picture.width) / f64::from(d.w);
+                }
                 self.cursor_pictures.retain(|(id, _)| *id != surface.id());
                 if self.cursor_pictures.len() >= CURSOR_PICTURES {
                     self.cursor_pictures.pop_front();

@@ -87,6 +87,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winit = "0.30"
+xcursor = "0.3"
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.14"

@@ -201,6 +201,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         reposition_token: 0,
         clipboard,
         bell,
+        cursor_size: None,
+        themed: Default::default(),
         handle: event_loop.handle(),
         screen_reader: false,
         exit: false,
@@ -406,6 +408,10 @@ pub struct State {
     clipboard: clipboard::Clipboard,
     /// The desktop's system bell, if it has one (draft 36).
     bell: Option<XdgSystemBellV1>,
+    /// Large cursors: the size to show them at (None: the desktop's, by
+    /// cursor-shape), and the theme's shapes drawn for it.
+    cursor_size: Option<f64>,
+    themed: cursor::Themed,
     /// The event loop, for flashes' timers.
     handle: LoopHandle<'static, State>,
     screen_reader: bool,
@@ -529,6 +535,12 @@ impl State {
                 if let Some(adapter) = &mut n.accesskit {
                     let (tree, announcer) = (&n.tree, &n.announcer);
                     adapter.update_if_active(|| a11y::announcement(tree, announcer));
+                }
+            }
+            Command::CursorSize(size) => {
+                self.cursor_size = size;
+                if let Some(id) = self.pointer_focus {
+                    self.apply_cursor(id);
                 }
             }
             Command::Bell(id) => {
@@ -997,6 +1009,9 @@ impl State {
         let Some(pointer) = &self.pointer else { return };
         let serial = self.enter_serial;
         let cursor = self.natives.get(&id).and_then(|n| n.cursor.clone()).unwrap_or_default();
+        // Large cursors: a size the desktop wouldn't draw makes a picture.
+        let scale = self.natives.get(&id).map_or(1.0, |n| n.scale);
+        let cursor = cursor::sized(&cursor, self.cursor_size, scale, &mut self.themed);
         if let Some(CursorKind::Image(image)) = &cursor.cursor {
             return self.picture_cursor(image);
         }

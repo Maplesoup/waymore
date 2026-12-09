@@ -61,6 +61,23 @@ Checked by:
 - Desktop mode's unit test. Zoomed twice, tiles are asked to draw at 2. The pointer near the edge reaches the right window at the right point, and the canvas composes the view at the desktop's scale. A caret, then a focus, are pushed into view, once each. The pointer at rest hears its new place when the view moves under it. Off, windows go back to the desktop's scale. Mutation-checked seven times: no sharp scale, input not mapped, composition not magnified, composed at the windows' scale, repeated carets and focuses followed again, and the pointer not told.
 - `testkit/tests/coexisting.rs`: with the session's magnifier at 2, the desktop-mode viewer on a stand-in desktop has a GTK app behind the bridge draw at 2. Mutation-checked: no sharp scale.
 
+## Large cursors
+
+The settings record's `cursor_size` (0: the desktop's own) sets the size cursors are shown at. A magnified screen's cursor is magnified with it. `visual::cursor_size` is the rule: the setting, else the desktop's size, times the zoom, within 8 to 256 logical pixels. It returns None when that is just the desktop's own size, unmagnified, which the desktop then draws as it likes.
+
+In the reference viewer, `cursor::sized` turns a cursor at such a size into a picture, so both backends' picture paths show it:
+- A named shape is drawn from the XCursor theme (`XCURSOR_THEME`), by its CSS name or its older names. It takes the theme's nearest size to the pixels wanted, and its picture's scale makes it stand for the size asked. Up to 16 drawn shapes are kept.
+- An app's own picture is enlarged by the size over the desktop's (`XCURSOR_SIZE`, else 24) by lowering its scale. winit's picture path now enlarges, up to 256 pixels.
+- Without a theme, shapes stay the desktop's.
+
+Desktop mode applies the setting, since the canvas is the screen. On a desktop of its own, the desktop's own cursor size applies, as its magnifier does.
+
+The Wayland bridge now reads a cursor surface's viewport. Clients size cursors with it, for fractional scales as for large cursors, and the bridge used to report such pictures at their buffer scale.
+
+Checked by:
+- Unit tests: the size rule, which is the desktop's unless set or magnified, magnified with the screen, and at most 256; a picture enlarged, hidden staying hidden, and a themed shape standing for 48 logical pixels; winit enlarging a picture.
+- `testkit/tests/coexisting.rs`: with the session's cursor size at 32 and the magnifier at 2, a desktop-mode viewer on a stand-in desktop gives the canvas a picture cursor standing for 64 logical pixels. Without the setting it would be a named shape. Mutation-checked three times: desktop mode not telling the backend, cursors not sized, and the bridge ignoring the viewport (it saw 72).
+
 ## Checked by
 
 - Unit tests for each aid, including chords, locking and the release when sticky keys is turned off.
@@ -69,7 +86,9 @@ Checked by:
 
 ## Not yet
 
-- Large cursors and the on-screen keyboard in the reference viewer's presenter.
+- The on-screen keyboard in the reference viewer's presenter.
+- Animated themed cursors (the first frame is shown).
+- Large cursors on winit's own shapes off Linux: Windows and macOS have no XCursor themes, so their shapes stay the system's size.
 - The magnifier redraws the whole canvas when the view moves, once for each pointer motion. Coalescing to the desktop's frames would save work at high pointer rates.
 - Viewer-local settings: today the aids follow the session's record, which a controlling viewer sets. A device that needs aids that others in the session don't (an own-seat viewer, draft 29) would want its own.
 - Mouse keys and sticky keys feedback (a sound or an on-screen indicator of latched modifiers), which presenters would show.

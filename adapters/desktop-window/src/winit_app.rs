@@ -63,6 +63,8 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         modifiers: ModifiersState::empty(),
         columns: Vec::new(),
         files: Default::default(),
+        cursor_size: None,
+        themed: Default::default(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -88,6 +90,8 @@ struct Native {
     grafts: Option<a11y::Grafts>,
     /// A visual alert shows until then (draft 36).
     flash_until: Option<Instant>,
+    /// The session's cursor for it, kept to show again at a new size.
+    cursor: Option<pw_proto::common::Cursor>,
 }
 
 struct App {
@@ -110,6 +114,10 @@ struct App {
     columns: Vec<Option<usize>>,
     /// Files dragged in from the desktop.
     files: crate::files::FileDrag,
+    /// Large cursors: the size to show them at (None: the desktop's), and
+    /// the theme's shapes drawn for it.
+    cursor_size: Option<f64>,
+    themed: cursor::Themed,
 }
 
 impl App {
@@ -220,6 +228,7 @@ impl App {
                 grafts: None,
                 announcer: Default::default(),
                 flash_until: None,
+                cursor: None,
             },
         );
     }
@@ -236,6 +245,35 @@ impl App {
         for &menu in self.menus.iter().rev() {
             if !kept.contains(&menu) && (root == 0 || self.root(menu) == root) {
                 self.send(UiEvent::Close { window: menu });
+            }
+        }
+    }
+
+    /// Shows a window's cursor: at the large-cursor size if one is set.
+    fn apply_cursor(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) else { return };
+        let Some(cursor) = native.cursor.clone() else { return };
+        let cursor = cursor::sized(&cursor, self.cursor_size, native.window.scale_factor(), &mut self.themed);
+        let look = cursor::look(&cursor);
+        match &look {
+            cursor::Look::Picture { width, height, .. } => tracing::debug!(window = id, width, height, "cursor picture"),
+            other => tracing::debug!(window = id, look = ?other, "cursor"),
+        }
+        let Some(native) = self.native(id) else { return };
+        match look {
+            cursor::Look::Hidden => native.window.set_cursor_visible(false),
+            cursor::Look::Shape(icon) => {
+                native.window.set_cursor_visible(true);
+                native.window.set_cursor(icon);
+            }
+            cursor::Look::Picture { rgba, width, height, hotspot } => {
+                match winit::window::CustomCursor::from_rgba(rgba, width, height, hotspot.0, hotspot.1) {
+                    Ok(source) => {
+                        native.window.set_cursor_visible(true);
+                        native.window.set_cursor(event_loop.create_custom_cursor(source));
+                    }
+                    Err(e) => tracing::debug!(error = %e, "a cursor picture winit refused"),
+                }
             }
         }
     }
@@ -367,27 +405,15 @@ impl ApplicationHandler<Command> for App {
         match command {
             Command::Add(new) => self.add(event_loop, new),
             Command::Cursor(id, cursor) => {
-                let Some(native) = self.native(id) else { return };
-                let look = cursor::look(&cursor);
-                match &look {
-                    cursor::Look::Picture { width, height, .. } => tracing::debug!(window = id, width, height, "cursor picture"),
-                    other => tracing::debug!(window = id, look = ?other, "cursor"),
-                }
-                match look {
-                    cursor::Look::Hidden => native.window.set_cursor_visible(false),
-                    cursor::Look::Shape(icon) => {
-                        native.window.set_cursor_visible(true);
-                        native.window.set_cursor(icon);
-                    }
-                    cursor::Look::Picture { rgba, width, height, hotspot } => {
-                        match winit::window::CustomCursor::from_rgba(rgba, width, height, hotspot.0, hotspot.1) {
-                            Ok(source) => {
-                                native.window.set_cursor_visible(true);
-                                native.window.set_cursor(event_loop.create_custom_cursor(source));
-                            }
-                            Err(e) => tracing::debug!(error = %e, "a cursor picture winit refused"),
-                        }
-                    }
+                let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) else { return };
+                native.cursor = Some(cursor);
+                self.apply_cursor(event_loop, id);
+            }
+            Command::CursorSize(size) => {
+                self.cursor_size = size;
+                let ids: Vec<WindowId> = self.windows.values().filter(|n| n.cursor.is_some()).map(|n| n.remote).collect();
+                for id in ids {
+                    self.apply_cursor(event_loop, id);
                 }
             }
             // A popup's new rules: placed again and moved there.

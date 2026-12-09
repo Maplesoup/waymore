@@ -25,6 +25,7 @@ fontdue.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 winit.workspace = true
+xcursor.workspace = true
 
 [dev-dependencies]
 accesskit_consumer = "0.39"
