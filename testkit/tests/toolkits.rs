@@ -49,6 +49,9 @@ struct Rig {
     socket: PathBuf,
     /// The last cursor the viewer was told of ([`Rig::until_tree`]).
     cursor: Option<pw_proto::common::Cursor>,
+    /// Bytes of messages the viewer received in [`Rig::until`], encoded
+    /// (the session's bandwidth to it, before the transport's own).
+    received: u64,
 }
 
 impl Rig {
@@ -89,17 +92,18 @@ impl Rig {
             host.outgoing.send(viewer.hello("sdl")).unwrap();
             (host, viewer)
         });
-        Rig { runtime, host, viewer, window: None, socket, cursor: None }
+        Rig { runtime, host, viewer, window: None, socket, cursor: None, received: 0 }
     }
 
     /// Runs the viewer until `done` says so of the first window's picture,
     /// or it settles for `settle` (with `settle` set), or time's up.
     fn until(&mut self, settle: Option<Duration>, mut done: impl FnMut(&Picture) -> bool) -> Option<Picture> {
-        let Rig { runtime, host, viewer, window, .. } = self;
+        let Rig { runtime, host, viewer, window, received, .. } = self;
         runtime.block_on(async {
             let (started, mut changed) = (Instant::now(), Instant::now());
             while started.elapsed() < GIVE_UP {
                 if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await {
+                    *received += pw_proto::Message::encode_sized(&msg, |len, _| len) as u64;
                     for effect in viewer.handle(msg).ok()? {
                         match effect {
                             Effect::Send(m) => host.outgoing.send(m).ok()?,
@@ -380,10 +384,15 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
     let latency = click_latency(&mut rig, 6);
     println!("sdl: bridged: click to picture, median of 10: {latency:?}");
     let bridged_costs = measured(&mut rig, bridge_process.id(), "sdl: bridged");
-    // Native must do no worse on the app side's CPU and bytes (Stage 3), with
-    // room for noise in CPU on a shared machine.
-    let (n, b) = (native_costs.1, bridged_costs.1);
-    assert!(n.cpu_ns <= b.cpu_ns + b.cpu_ns / 4, "native app side CPU {n:?} against bridged {b:?}");
+    // Stage 3: native is equal or better on every metric (latency, CPU,
+    // memory, bandwidth), with room for noise in time and CPU on a shared
+    // machine.
+    let (n, b) = (native_costs, bridged_costs);
+    assert!(n.latency <= b.latency + b.latency / 10, "native click latency {:?} against bridged {:?}", n.latency, b.latency);
+    assert!(n.app.cpu_ns <= b.app.cpu_ns + b.app.cpu_ns / 4, "native app side CPU {:?} against bridged {:?}", n.app, b.app);
+    assert!(n.app.rss_kib <= b.app.rss_kib, "native app side memory {:?} against bridged {:?}", n.app, b.app);
+    assert!(n.host.cpu_ns <= b.host.cpu_ns + b.host.cpu_ns / 4, "native host CPU {:?} against bridged {:?}", n.host, b.host);
+    assert!(n.sent <= b.sent + b.sent / 20, "native bytes to the viewer {} against bridged {}", n.sent, b.sent);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -439,23 +448,37 @@ fn usage(pid: &str) -> Usage {
 
 /// The click workload's cost: the app side (`pid`'s tree: the app, or the
 /// bridge and the app) and this process (the host and the viewer core).
-fn measured(rig: &mut Rig, pid: u32, label: &str) -> (Duration, Usage, Usage) {
-    let (app0, host0) = (usage(&pid.to_string()), usage("self"));
+fn measured(rig: &mut Rig, pid: u32, label: &str) -> Costs {
+    let (app0, host0, bytes0) = (usage(&pid.to_string()), usage("self"), rig.received);
     let mut times = Vec::new();
     for row in 1..6 {
         times.push(click_latency(rig, row));
     }
-    let (app, host) = (usage(&pid.to_string()) - app0, usage("self") - host0);
+    let (app, host, sent) = (usage(&pid.to_string()) - app0, usage("self") - host0, rig.received - bytes0);
     times.sort();
     let median = times[times.len() / 2];
     println!(
-        "{label}: 50 clicks: median of medians {median:?}; app side {:.1} ms CPU, {} KiB resident, {} KiB written; host and viewer {:.1} ms CPU",
+        "{label}: 50 clicks: median of medians {median:?}; app side {:.1} ms CPU, {} KiB resident, {} KiB written; host and viewer {:.1} ms CPU; {} bytes to the viewer",
         app.cpu_ns as f64 / 1e6,
         app.rss_kib,
         app.written / 1024,
-        host.cpu_ns as f64 / 1e6
+        host.cpu_ns as f64 / 1e6,
+        sent
     );
-    (median, app, host)
+    Costs { latency: median, app, host, sent }
+}
+
+/// A path's costs for the click workload ([`measured`]).
+#[derive(Clone, Copy, Debug)]
+struct Costs {
+    /// Click to picture, median of medians.
+    latency: Duration,
+    /// The app side: the app, or the bridge and the app.
+    app: Usage,
+    /// This process: the host and the viewer core.
+    host: Usage,
+    /// Bytes the viewer received.
+    sent: u64,
 }
 
 trait TapMkdir {
