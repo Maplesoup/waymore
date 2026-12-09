@@ -534,7 +534,26 @@ fn early_data_beyond_the_hello_waits_for_the_handshake() {
     let first = runtime.block_on(client.connect(listening.local_addr)).unwrap();
     first.outgoing.send(hello()).unwrap();
     until(&mut events, "the first Hello", &|e| matches!(e, Event::FromViewer(_, vp::ViewerMessage::Hello { .. })));
-    std::thread::sleep(Duration::from_millis(200));
+    // Session tickets arrive after the handshake, on the host's time: until
+    // a direct connection resumes, the client may have none (on a loaded
+    // machine 200 ms wasn't always enough), and the proxied one below would
+    // be a full handshake, held by the proxy for good.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let probe = runtime.block_on(client.connect(listening.local_addr)).unwrap();
+        let resumed = probe.early;
+        if resumed {
+            // Its own tickets too, for the connection through the proxy.
+            probe.outgoing.send(hello()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        probe.close();
+        if resumed {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no connection resumed: no session tickets");
+    }
     first.close();
     events.clear();
 
@@ -581,6 +600,7 @@ fn early_data_beyond_the_hello_waits_for_the_handshake() {
         addr
     });
     let second = runtime.block_on(client.connect(proxy)).unwrap();
+    assert!(second.early, "the connection through the proxy didn't resume its TLS session");
     second.outgoing.send(hello()).unwrap();
     let input = vp::Input { seq: 1, window: 1, event: pw_proto::common::InputEvent::PointerMotion { x: 1.0, y: 1.0 } };
     second.outgoing.send(vp::ViewerMessage::Input(input)).unwrap();

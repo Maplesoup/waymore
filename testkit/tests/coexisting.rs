@@ -663,8 +663,10 @@ fn held_key_on_sway(config: &str, repeats: bool) {
             .max()
             .unwrap_or(0)
     };
-    // Held 1.5 s: sway repeats after 600 ms at 25 a second.
-    let _ = sway.command("wtype").args(["-s", "800", "-P", "a", "-s", "1500", "-p", "a"]).output();
+    // Held 3 s: sway repeats after 600 ms at 25 a second, about 60 a's.
+    // (Long enough that a viewer starved for a while on a loaded machine
+    // still repeats a few times.)
+    let _ = sway.command("wtype").args(["-s", "800", "-P", "a", "-s", "3000", "-p", "a"]).output();
     // What the hold typed, once the entry has caught up (unchanged for
     // 500 ms); then whether anything runs on.
     let (mut held, mut since, settling) = (longest(), Instant::now(), Instant::now());
@@ -680,13 +682,13 @@ fn held_key_on_sway(config: &str, repeats: bool) {
     let outcome = if !repeats {
         if held == 1 && after == 1 { Ok(()) } else { Err(format!("with repeat off, holding A gave {held} then {after} a's, not 1")) }
     } else if held < 5 {
-        Err(format!("held 1.5 s, the key gave {held} a's: it didn't repeat"))
-    } else if held > 40 {
-        Err(format!("held 1.5 s, the key gave {held} a's: more than sway's rate allows"))
+        Err(format!("held 3 s, the key gave {held} a's: it didn't repeat"))
+    } else if held > 70 {
+        Err(format!("held 3 s, the key gave {held} a's: more than sway's rate allows"))
     } else if after != held {
         Err(format!("it ran on after the release: {held} then {after}"))
     } else {
-        println!("coexisting: held 1.5 s, {held} a's");
+        println!("coexisting: held 3 s, {held} a's");
         Ok(())
     };
     drop(sway);
