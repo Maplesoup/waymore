@@ -41,6 +41,7 @@ use pw_viewer_sdk::{
     Presenter, RemoteWindow, UiEvent,
     desktop::{self, Placed},
     magnify::{self, Magnifier},
+    osk::{self, Keyboard},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -48,6 +49,10 @@ use crate::{Command, DesktopPresenter, NewNative, Shown, Sink};
 
 /// The canvas's own window number (no session window has it).
 pub const CANVAS: WindowId = u64::MAX;
+/// The on-screen keyboard's, for its accessibility tree under the canvas
+/// (grafts want small ids; the host counts its windows from 1, and won't
+/// reach this).
+const OSK: WindowId = 1 << 48;
 
 /// The canvas's size before the desktop gives it one.
 const START_SIZE: (u32, u32) = (1280, 800);
@@ -90,6 +95,12 @@ pub struct Canvas {
     filter: Option<pw_viewer_sdk::visual::Filter>,
     /// The cursor size last told the backend (outer None: none yet).
     cursor_size: Option<Option<f64>>,
+    /// The on-screen keyboard while the setting's on, shown in a panel
+    /// across the canvas's foot (the layout gets the screen above it),
+    /// whether the pointer is over it, and the fonts its labels are in.
+    osk: Option<Keyboard>,
+    over_osk: bool,
+    fonts: Option<crate::echo::Fonts>,
     /// Bound: one entry per window shown.
     scene: Vec<Placed>,
     /// The window under the pointer, and the one keys go to.
@@ -165,6 +176,9 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         sink: None,
         filter: None,
         cursor_size: None,
+        osk: None,
+        over_osk: false,
+        fonts: None,
         scene: Vec::new(),
         pointer: None,
         focus: None,
@@ -193,7 +207,7 @@ impl Canvas {
     /// maps onto the canvas: scale, then offset. The canvas's own when it
     /// doesn't mirror; else the authority's, scaled to fit and centred.
     fn view(&self) -> ((f64, f64), f64, (f64, f64)) {
-        let own = (f64::from(self.size.0), f64::from(self.size.1));
+        let own = self.screen();
         if !self.mirroring() {
             return (own, 1.0, (0.0, 0.0));
         }
@@ -270,11 +284,61 @@ impl Canvas {
         Rect { x: ox + r.x * f, y: oy + r.y * f, width: r.width * f, height: r.height * f }
     }
 
+    /// The canvas less the on-screen keyboard's panel: the screen windows
+    /// are laid out on and the magnifier views (logical pixels).
+    fn screen(&self) -> (f64, f64) {
+        let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
+        (w, h - self.panel_height())
+    }
+
+    fn panel_height(&self) -> f64 {
+        let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
+        if self.osk.is_some() { osk::panel_height(w, h) } else { 0.0 }
+    }
+
+    /// The keyboard's panel in buffer pixels: x, y, width, height.
+    fn panel_place(&self) -> (i64, i64, i64, i64) {
+        let s = self.desk_scale;
+        let top = (self.screen().1 * s).round() as i64;
+        let (w, h) = self.buffer_size();
+        (0, top, i64::from(w), i64::from(h) - top)
+    }
+
+    /// The on-screen keyboard setting: shown or hidden, and the screen
+    /// above it laid out again. Whether it changed.
+    fn set_osk(&mut self, on: bool) -> bool {
+        if on == self.osk.is_some() {
+            return false;
+        }
+        self.osk = on.then(Keyboard::default);
+        self.over_osk = false;
+        self.magnifier.set(self.magnify, self.screen());
+        true
+    }
+
+    /// The events a key of the keyboard gave, for the window keys go to.
+    fn keyed(&self, events: Vec<pw_proto::common::InputEvent>) -> Vec<UiEvent> {
+        let target = self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id));
+        target.map_or_else(Vec::new, |window| events.into_iter().map(|event| UiEvent::Input { window, event }).collect())
+    }
+
+    /// The keyboard's panel again, and its tree (a key lit, or labels shifted).
+    fn redraw_osk(&mut self) {
+        let shown = self.compose_window_rect(self.panel_place());
+        if let Some(sink) = &self.sink {
+            sink.send(Command::Present(CANVAS, Shown { filter: self.filter, ..shown }));
+            if let Some(kb) = &self.osk {
+                let (w, h) = (f64::from(self.size.0), self.panel_height());
+                sink.send(Command::GraftA11y(CANVAS, OSK, kb.tree(w, h)));
+            }
+        }
+    }
+
     /// The magnifier setting, or the canvas's size, changed: windows are
     /// asked for their new sharp scales. Whether the view changed.
     fn magnify(&mut self, setting: f64) -> bool {
         self.magnify = setting;
-        let moved = self.magnifier.set(setting, (f64::from(self.size.0), f64::from(self.size.1)));
+        let moved = self.magnifier.set(setting, self.screen());
         if moved {
             self.rescene();
         }
@@ -363,11 +427,68 @@ impl Canvas {
                     size: (f64::from(k.info.width), f64::from(k.info.height)),
                 })
             })
+            .chain(self.osk.map(|_| {
+                let (w, top, h) = (f64::from(self.size.0), self.screen().1, self.panel_height());
+                crate::a11y::Place { window: OSK, rect: [0.0, top, w, h], size: (w, h) }
+            }))
             .collect();
         if let Some(sink) = &self.sink {
             sink.send(Command::Present(CANVAS, Shown { filter: self.filter, ..shown }));
             sink.send(Command::GraftPlaces(CANVAS, places, self.focus.unwrap_or(0)));
         }
+    }
+
+    /// The on-screen keyboard's part of the canvas's events: the pointer
+    /// over its panel (the window under it left), presses and releases on
+    /// its keys, and its buttons' clicks from assistive technology. None:
+    /// not the keyboard's.
+    fn osk_input(&mut self, event: &UiEvent) -> Option<Vec<UiEvent>> {
+        use pw_proto::common::{A11yAction, InputEvent as E};
+        let mut kb = self.osk?;
+        let ((width, top), height) = (self.screen(), self.panel_height());
+        let events = match event {
+            UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y } } => {
+                if *y < top {
+                    self.over_osk = false;
+                    return None;
+                }
+                self.native_pointer = Some((*x, *y));
+                let mut out = Vec::new();
+                if !std::mem::replace(&mut self.over_osk, true)
+                    && let Some(window) = self.pointer.take()
+                {
+                    out.push(UiEvent::Input { window, event: E::PointerLeave });
+                }
+                return Some(out);
+            }
+            // A key down is let go wherever the pointer comes up.
+            UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed } }
+                if self.over_osk || (!pressed && kb.holding()) =>
+            {
+                let (x, y) = self.native_pointer?;
+                match (pressed, Keyboard::hit(width, height, x, y - top)) {
+                    (true, Some((row, col))) => kb.press(row, col),
+                    (true, None) => return Some(Vec::new()),
+                    (false, _) => kb.release(),
+                }
+            }
+            UiEvent::Input { window: CANVAS, event: E::PointerButton { .. } | E::Scroll { .. } } if self.over_osk => {
+                return Some(Vec::new());
+            }
+            UiEvent::A11yAction { window: OSK, action: A11yAction::Click { node } } => match Keyboard::key_of(*node) {
+                Some((row, col)) => {
+                    let mut events = kb.press(row, col);
+                    events.extend(kb.release());
+                    events
+                }
+                None => return Some(Vec::new()),
+            },
+            UiEvent::A11yAction { window: OSK, .. } => return Some(Vec::new()),
+            _ => return None,
+        };
+        self.osk = Some(kb);
+        self.redraw_osk();
+        Some(self.keyed(events))
     }
 
     /// A window's new picture, in its place on the canvas.
@@ -390,6 +511,11 @@ impl Canvas {
     fn compose_window(&mut self, id: WindowId) -> Shown {
         let rect = self.scene.iter().find(|p| p.id == id).map(|p| self.place(p));
         self.compose_into(rect)
+    }
+
+    /// Only `rect` (buffer pixels) recomposed.
+    fn compose_window_rect(&mut self, rect: (i64, i64, i64, i64)) -> Shown {
+        self.compose_into(Some(rect))
     }
 
     /// Composes `changed` (None: everything) into the canvas not shown last,
@@ -458,6 +584,8 @@ impl Canvas {
             return;
         }
         let places: Vec<(WindowId, (i64, i64, i64, i64))> = self.scene.iter().map(|p| (p.id, self.place(p))).collect();
+        let keyboard = self.osk.map(|kb| (kb, self.panel_place(), self.fonts.clone()));
+        let scale = self.desk_scale;
         let target = &mut self.buffers[buffer];
         // Ours alone unless the backend still holds it from two pictures ago
         // (then it's copied, and still correct).
@@ -487,6 +615,10 @@ impl Canvas {
                     dst_row[x as usize * 4..][..4].copy_from_slice(&src_row[sx * 4..][..4]);
                 }
             }
+        }
+        // The keyboard over the windows' feet.
+        if let Some((kb, place, fonts)) = keyboard {
+            paint_keyboard(pixels, width as usize, &kb, place, (cx0, cy0, cx1, cy1), scale, fonts.as_ref());
         }
     }
 
@@ -518,7 +650,7 @@ impl Canvas {
             }
         }
         // The layout says what screen it's laid out at, for mirrors.
-        (record.screen_width, record.screen_height) = (f64::from(self.size.0), f64::from(self.size.1));
+        (record.screen_width, record.screen_height) = self.screen();
         if record != self.layout {
             self.layout = record.clone();
             let _ = self.shell.send(UiEvent::SetLayout(record));
@@ -695,7 +827,7 @@ impl Canvas {
 
     /// A new layout: laid out here at once, and sent to the host.
     fn publish(&mut self, mut record: LayoutRecord) {
-        (record.screen_width, record.screen_height) = (f64::from(self.size.0), f64::from(self.size.1));
+        (record.screen_width, record.screen_height) = self.screen();
         if record != self.layout {
             self.layout = record.clone();
             self.rescene();
@@ -706,6 +838,9 @@ impl Canvas {
     /// The native window's events, as the session's windows' (see the module docs).
     pub fn translate(&mut self, event: UiEvent) -> Vec<UiEvent> {
         use pw_proto::common::InputEvent as E;
+        if let Some(out) = self.osk_input(&event) {
+            return out;
+        }
         // The pointer on the canvas, as a point of the layout (a mirror's is
         // scaled; magnified, the view follows the pointer first).
         let event = match event {
@@ -749,7 +884,7 @@ impl Canvas {
             UiEvent::Resize { window: CANVAS, width, height, scale, .. } => {
                 self.size = (width.max(1), height.max(1));
                 self.desk_scale = scale;
-                self.magnifier.set(self.magnify, (f64::from(self.size.0), f64::from(self.size.1)));
+                self.magnifier.set(self.magnify, self.screen());
                 // As the authority, the layout says its new screen.
                 self.manage();
                 self.rescene();
@@ -758,6 +893,54 @@ impl Canvas {
             UiEvent::WindowShown { window: CANVAS, shown } => vec![UiEvent::WindowShown { window: 0, shown }],
             UiEvent::Close { window: CANVAS } | UiEvent::PopupPlaced { window: CANVAS, .. } => Vec::new(),
             other => vec![other],
+        }
+    }
+}
+
+/// The on-screen keyboard's panel at `place` (buffer pixels) within
+/// `clip`: keys with a gap between, lit ones in the accent, locked ones
+/// brighter, labels over them.
+fn paint_keyboard(
+    pixels: &mut [u8],
+    width: usize,
+    kb: &Keyboard,
+    place: (i64, i64, i64, i64),
+    clip: (i64, i64, i64, i64),
+    scale: f64,
+    fonts: Option<&crate::echo::Fonts>,
+) {
+    const PANEL: [u8; 3] = [0x1e, 0x1e, 0x22];
+    const KEY: [u8; 3] = [0x3a, 0x3a, 0x42];
+    const LIT: [u8; 3] = [0x35, 0x84, 0xe4];
+    const LOCKED: [u8; 3] = [0x62, 0xa0, 0xea];
+    let (px, py, pw, ph) = place;
+    let (cx0, cy0, cx1, cy1) = (clip.0.max(px), clip.1.max(py), clip.2.min(px + pw), clip.3.min(py + ph));
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let fill = |pixels: &mut [u8], (x0, y0, x1, y1): (i64, i64, i64, i64), [r, g, b]: [u8; 3]| {
+        for y in y0.max(cy0)..y1.min(cy1) {
+            for x in x0.max(cx0)..x1.min(cx1) {
+                pixels[(y as usize * width + x as usize) * 4..][..4].copy_from_slice(&[b, g, r, 0xff]);
+            }
+        }
+    };
+    fill(pixels, (px, py, px + pw, py + ph), PANEL);
+    let gap = (2.0 * scale).round() as i64;
+    for ((row, col), r) in Keyboard::keys(pw as f64, ph as f64) {
+        let (x0, y0) = (px + r.x.round() as i64 + gap, py + r.y.round() as i64 + gap);
+        let (x1, y1) = (px + (r.x + r.width).round() as i64 - gap, py + (r.y + r.height).round() as i64 - gap);
+        let colour = if kb.locked(row, col) {
+            LOCKED
+        } else if kb.lit(row, col) {
+            LIT
+        } else {
+            KEY
+        };
+        fill(pixels, (x0, y0, x1, y1), colour);
+        if let Some(fonts) = fonts {
+            let size = ((y1 - y0) as f32 * 0.45).max(6.0);
+            fonts.label(pixels, width, (x0, y0, x1 - x0, y1 - y0), (cx0, cy0, cx1, cy1), kb.label(row, col), size, [0xee; 3]);
         }
     }
 }
@@ -847,7 +1030,11 @@ impl DesktopMode {
             grab: false,
         }));
         inner.sink.send(Command::Fullscreen(CANVAS));
-        canvas.lock().unwrap().sink = Some(inner.sink.clone());
+        {
+            let mut c = canvas.lock().unwrap();
+            c.sink = Some(inner.sink.clone());
+            c.fonts = Some(inner.fonts());
+        }
         DesktopMode { inner, canvas }
     }
 
@@ -899,6 +1086,16 @@ impl Presenter for DesktopMode {
         c.filter = self.inner.filter;
         // The magnifier zooms the canvas, and windows are asked to stay sharp.
         let moved = c.magnify(settings.magnifier);
+        // The on-screen keyboard: its panel, and the screen above it laid out again.
+        if c.set_osk(settings.on_screen_keyboard) {
+            if c.osk.is_none() {
+                self.inner.sink.send(Command::GraftGone(CANVAS, OSK));
+            }
+            c.redraw(true);
+            if c.osk.is_some() {
+                c.redraw_osk();
+            }
+        }
         // Large cursors, magnified with the screen: the canvas is the screen.
         let size = pw_viewer_sdk::visual::cursor_size(settings.cursor_size, c.magnifier.view().zoom, crate::cursor::desktop_size());
         if c.cursor_size != Some(size) {
@@ -1173,6 +1370,65 @@ mod tests {
         let resizes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(resizes.iter().any(|e| matches!(e, UiEvent::Resize { window: 1, scale, .. } if *scale == 1.0)), "{resizes:?}");
         assert!(!c.caret_moved(2, Some(rect(0.0, 0.0, 2.0, 16.0))), "unmagnified, nothing follows");
+    }
+
+    #[test]
+    fn the_on_screen_keyboard_takes_the_canvas_foot_and_types_into_the_focused_window() {
+        use pw_proto::common::{A11yAction, Key, TextEdit};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        c.size = (300, 200);
+        c.authority = true;
+        c.windows.insert(1, known(1, 300, 200));
+        c.manage();
+        c.rescene();
+        // On: an 80-pixel panel (four fifths of a 20-pixel unit, five rows),
+        // and the window tiled in the 120 above it.
+        assert!(c.set_osk(true));
+        c.redraw(true);
+        assert_eq!(c.layout.screen_height, 120.0);
+        let resizes: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(resizes.iter().any(|e| matches!(e, UiEvent::Resize { window: 1, width: 300, height: 120, .. })), "{resizes:?}");
+        // Drawn over the windows' feet: the panel's colour in its corner.
+        let shown = c.compose();
+        let at = (199 * 300 + 1) * 4;
+        assert_eq!(shown.pixels[at..at + 3], [0x22, 0x1e, 0x1e]);
+        // The pointer from the window onto the keyboard: the window hears it
+        // leave; a press and release on A type an a into it.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 50.0, y: 50.0 } });
+        let key = |code: &str| {
+            Keyboard::keys(300.0, 80.0).find(|((r, col), _)| Keyboard::cap(*r, *col).unwrap().code == code).map(|(_, r)| r).unwrap()
+        };
+        let a = key("KeyA");
+        let (x, y) = (a.x + a.width / 2.0, 120.0 + a.y + a.height / 2.0);
+        let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y } });
+        assert_eq!(out, [UiEvent::Input { window: 1, event: E::PointerLeave }]);
+        let typed = |out: Vec<UiEvent>| -> Vec<(bool, String)> {
+            out.into_iter()
+                .map(|e| match e {
+                    UiEvent::Input { window: 1, event: E::Key(Key { key, pressed, .. }) } => (pressed, key),
+                    UiEvent::Input { window: 1, event: E::Text(TextEdit::Commit { text, .. }) } => (true, format!("text {text}")),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: true } });
+        assert_eq!(typed(out), [(true, "a".into()), (true, "text a".into())]);
+        // Released off the panel, the key is still let go.
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x: 50.0, y: 50.0 } });
+        let out = c.translate(UiEvent::Input { window: CANVAS, event: E::PointerButton { button: 0, pressed: false } });
+        assert_eq!(typed(out), [(false, "a".into())]);
+        // Assistive technology clicks a button: pressed and released.
+        let tree = c.osk.unwrap().tree(300.0, 80.0);
+        let b =
+            tree.nodes.iter().find(|n| n.set.iter().any(|p| matches!(p, pw_proto::common::A11yProperty::Label(l) if l == "b"))).unwrap().id;
+        let out = c.translate(UiEvent::A11yAction { window: OSK, action: A11yAction::Click { node: b } });
+        assert_eq!(typed(out), [(true, "b".into()), (true, "text b".into()), (false, "b".into())]);
+        // Off: the whole canvas is the screen again.
+        assert!(c.set_osk(false));
+        c.manage();
+        assert_eq!(c.layout.screen_height, 200.0);
     }
 
     #[test]

@@ -77,6 +77,61 @@ fn colours(buffer: &[u32], width: usize, (x, y, w, h): (usize, usize, usize, usi
 }
 
 impl Fonts {
+    /// Draws `text` centred in `rect` (x, y, width, height: pixels of a
+    /// BGRA canvas `width` pixels wide), `size` pixels tall in the sans
+    /// font, in `colour` (red, green, blue) over what's there, within
+    /// `clip` (x0, y0, x1, y1). The on-screen keyboard's labels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn label(
+        &self,
+        pixels: &mut [u8],
+        width: usize,
+        rect: (i64, i64, i64, i64),
+        clip: (i64, i64, i64, i64),
+        text: &str,
+        size: f32,
+        colour: [u8; 3],
+    ) {
+        const NAME: &str = "sans";
+        let Ok(mut cache) = self.inner.lock() else { return };
+        let Some(font) = cache.font(NAME) else { return };
+        let advance: f32 = text.chars().map(|c| font.metrics(c, size).advance_width).sum();
+        let (ascent, descent) = font.horizontal_line_metrics(size).map_or((size * 0.8, -size * 0.2), |m| (m.ascent, m.descent));
+        let (x, y, w, h) = rect;
+        let mut pen = x as f32 + (w as f32 - advance) / 2.0;
+        let baseline = y + ((h as f32 + ascent + descent) / 2.0).round() as i64;
+        let rows = pixels.len() / 4 / width.max(1);
+        for ch in text.chars() {
+            let key = (NAME.to_string(), ch, size.to_bits());
+            if !cache.glyphs.contains_key(&key) {
+                let Some(glyph) = cache.font(NAME).map(|f| f.rasterize(ch, size)) else { return };
+                cache.glyphs.insert(key.clone(), glyph);
+            }
+            let (metrics, coverage) = &cache.glyphs[&key];
+            let top = baseline - metrics.height as i64 - i64::from(metrics.ymin);
+            let left = pen.round() as i64 + i64::from(metrics.xmin);
+            for gy in 0..metrics.height {
+                let row = top + gy as i64;
+                if row < clip.1.max(0) || row >= clip.3.min(rows as i64) {
+                    continue;
+                }
+                for gx in 0..metrics.width {
+                    let col = left + gx as i64;
+                    if col < clip.0.max(0) || col >= clip.2.min(width as i64) {
+                        continue;
+                    }
+                    let a = u32::from(coverage[gy * metrics.width + gx]);
+                    let at = (row as usize * width + col as usize) * 4;
+                    for (i, c) in [colour[2], colour[1], colour[0]].into_iter().enumerate() {
+                        let under = u32::from(pixels[at + i]);
+                        pixels[at + i] = ((u32::from(c) * a + under * (255 - a)) / 255) as u8;
+                    }
+                }
+            }
+            pen += metrics.advance_width;
+        }
+    }
+
     /// Draws the overlay into a window buffer (XRGB, `width` × `height`
     /// physical pixels, `scale` per logical pixel), over the picture already
     /// in it.

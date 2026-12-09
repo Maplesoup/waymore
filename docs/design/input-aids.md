@@ -78,6 +78,26 @@ Checked by:
 - Unit tests: the size rule, which is the desktop's unless set or magnified, magnified with the screen, and at most 256; a picture enlarged, hidden staying hidden, and a themed shape standing for 48 logical pixels; winit enlarging a picture.
 - `testkit/tests/coexisting.rs`: with the session's cursor size at 32 and the magnifier at 2, a desktop-mode viewer on a stand-in desktop gives the canvas a picture cursor standing for 64 logical pixels. Without the setting it would be a named shape. Mutation-checked three times: desktop mode not telling the backend, cursors not sized, and the bridge ignoring the viewport (it saw 72).
 
+## The on-screen keyboard
+
+For people who can point but can't type on a keyboard: with a mouse, a head pointer, dwell click, or a switch scanning a screen reader's buttons. The settings record's `on_screen_keyboard` turns it on. `sdk/viewer/src/osk.rs` is the pure part: a `Keyboard` holds the US QWERTY layout (five rows of 15 units), hit-testing, and what is latched, locked and held.
+- **Keys behave as a physical keyboard's:** a press when the pointer goes down on one and a release when it comes up, wherever that is. So the input aids apply to them as to real keys: slow keys wants a key held, and bounce keys drops a quick repeat. Characters come as the key and its text, as from a desktop's keyboard (decision 23), with no text when Ctrl, Alt or Super goes with them.
+- **Modifiers latch,** since one pointer can't hold two keys. Shift, Ctrl, Alt or Super tapped once applies to the next key and lets go after it. Tapped again while latched it locks, and a third tap unlocks. Each key is sent inside its modifiers' presses and releases.
+- **For assistive technology,** `Keyboard::tree` is a group of buttons, latched and locked modifiers checked, labels shifted with Shift. A button's click presses and releases its key.
+
+Desktop mode shows it across the canvas's foot, as the canvas is the screen:
+- Its panel is at most two-fifths of the screen. The layout gets the screen above it, and so does the magnifier.
+- The pointer over the panel leaves the window it was over.
+- Its keys type into the window keys go to.
+- Its tree is grafted under the canvas beside the windows', so a screen reader or switch access finds its buttons.
+
+On a desktop of its own, the desktop's keyboard (squeekboard, Maliit, GNOME's) serves.
+
+Checked by:
+- Unit tests of the core: rows fill the width, and every key is hit at its centre; a character is its key and its text; modifiers latch, lock and unlock, and Ctrl with a letter gives the shortcut and no text; the tree has a clickable, labelled button for every key, found again from its node. A property test over random presses and releases: every press is released once, and nothing is released unpressed. Mutation-checked: latches never let go, and a second tap not locking.
+- Desktop mode's unit test. On, the window is tiled above an 80-pixel panel drawn over the canvas's foot. The pointer onto the keyboard leaves the window, and a press and release on A types an a into it, even when released off the panel. A button clicked by assistive technology types its key. Off, the screen is whole again. Mutation-checked four times: the screen not shortened, the panel not drawn, a release off the panel lost, and a click not released.
+- `testkit/tests/coexisting.rs`: a stand-in desktop clicks H and I on a desktop-mode viewer's keyboard, and a GTK entry behind the bridge gets "hi". Mutation-checked: the keyboard taking no input, and the setting not applied.
+
 ## Checked by
 
 - Unit tests for each aid, including chords, locking and the release when sticky keys is turned off.
@@ -86,7 +106,7 @@ Checked by:
 
 ## Not yet
 
-- The on-screen keyboard in the reference viewer's presenter.
+- More layouts for the on-screen keyboard than US QWERTY, following the device's keyboard layout; word suggestions; scanning of its own for switch users without a screen reader.
 - Animated themed cursors (the first frame is shown).
 - Large cursors on winit's own shapes off Linux: Windows and macOS have no XCursor themes, so their shapes stay the system's size.
 - The magnifier redraws the whole canvas when the view moves, once for each pointer motion. Coalescing to the desktop's frames would save work at high pointer rates.

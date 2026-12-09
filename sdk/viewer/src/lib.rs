@@ -25,6 +25,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub mod aids;
 pub mod desktop;
 pub mod magnify;
+pub mod osk;
 pub mod place;
 pub mod predict;
 pub mod status;

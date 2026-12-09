@@ -898,6 +898,55 @@ fn large_cursors_are_drawn_at_the_settings_size_magnified() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 
+/// The on-screen keyboard (decision 18) in desktop mode, the whole way:
+/// with the session's setting on, the stand-in desktop clicks H and I on
+/// the keyboard across the canvas's foot, and the GTK entry behind the
+/// bridge gets "hi".
+#[test]
+fn the_on_screen_keyboard_types_into_an_app() {
+    use pw_viewer_sdk::osk::{self, Keyboard};
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwok");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let script = root().join("testkit/apps/entry.py");
+    let command = ["python3".into(), script.into_os_string()];
+    let settings = pw_proto::common::AccessibilitySettings { on_screen_keyboard: true, ..Default::default() };
+    let (_running, desk_addr) = on_a_desktop_configured(&runtime, &dir, &bridge, &viewer, &command, &[], settings, |v| {
+        v.arg("--desktop");
+    });
+    let log = dir.join("bridge-app.log");
+    let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let mut clicked = None;
+    let outcome = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, _, out| {
+        if clicked.is_none() && printed("scale 1.0") {
+            let Some(canvas) = viewer.windows().find(|w| w.app_id == "org.post-wayland.Desktop" && w.picture.is_some()) else {
+                return false;
+            };
+            let (w, h) = (f64::from(canvas.width), f64::from(canvas.height));
+            let panel = osk::panel_height(w, h);
+            let id = canvas.id;
+            for code in ["KeyH", "KeyI"] {
+                let (_, r) = Keyboard::keys(w, panel).find(|((r, c), _)| Keyboard::cap(*r, *c).unwrap().code == code).unwrap();
+                let (x, y) = (r.x + r.width / 2.0, h - panel + r.y + r.height / 2.0);
+                out.push(viewer.input(id, InputEvent::PointerMotion { x, y }));
+                out.push(viewer.input(id, InputEvent::PointerButton { button: 0, pressed: true }));
+                out.push(viewer.input(id, InputEvent::PointerButton { button: 0, pressed: false }));
+            }
+            clicked = Some((w, h));
+        }
+        printed("text: hi")
+    }));
+    let outcome = outcome.and_then(|_| {
+        if printed("text: hi") { Ok(()) } else { Err(format!("the entry never got \"hi\" (clicked on a canvas of {clicked:?})")) }
+    });
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
+}
+
 /// A Wayland app launched with a token the host minted from the user's
 /// input (hostrun's `XDG_ACTIVATION_TOKEN`, draft 31) takes focus when its
 /// window opens: GTK spends the token through xdg-activation, and the
