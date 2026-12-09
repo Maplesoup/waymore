@@ -26,6 +26,7 @@
 //!   The lint only asks for the statement; review judges it.
 
 mod abi;
+mod semver;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,7 +113,10 @@ fn main() -> ExitCode {
         Some("check-abi") => {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the workspace root");
             let update = std::env::args().nth(2).as_deref() == Some("--update");
-            if abi::check(root, update) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+            // Both halves run, so one report shows every break.
+            let c = abi::check(root, update);
+            let rust = semver::check(root, update);
+            if c && rust { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         _ => {
             eprintln!("usage: cargo xtask check-arch | check-abi [--update]");

@@ -17,7 +17,13 @@ Beside each header is a baseline (`pw_ap.abi`, `pw_viewer.abi`): the ABI as last
 
 The baselines were first recorded at ABI 1, the headers as of draft 30. The parser understands what cbindgen writes for these headers, and its tests (`xtask/src/abi.rs`) cover a header of that shape and both real headers. A construct it doesn't understand fails the check rather than passing it.
 
+## The Rust crate: cargo-semver-checks
+
+Since 2026-12-09, `check-abi` also checks libap's Rust API (`xtask/src/semver.rs`). The baseline beside the crate, `lib/ap/semver.baseline`, records the release: a git commit and the crate's version. The check runs `cargo semver-checks -p pw-libap --baseline-rev <commit>`, which builds both versions' rustdoc and compares them (208 checks today). It checks as a minor release, so anything that would need a major release fails: a public item removed or renamed, a signature changed, a variant added to an exhaustive enum. A break is planned when the crate's major version goes above the baseline's; the check then runs as a major release and reports the break without failing. `--update` records the current commit and version alongside the C baselines.
+
+The first baseline is commit 1cf4efb (version 0.0.0, the last commit pushed). Renaming `Connection::create_window` fails the check (`inherent_method_missing`), and so does any other removal. Without cargo-semver-checks installed the check is skipped with a note, as Kani and cargo-deny are. Installing it: `cargo install --locked cargo-semver-checks`.
+
 ## Not yet
 
-- **`cargo-semver-checks` on the Rust crates.** It isn't installed here. It compares against a published version or a git revision, and nothing is published yet. Add it at the first release, with the baseline taken from that release's tag.
+- **The viewer SDK's Rust crates.** Only libap's Rust API is checked. The SDK's Rust API (`pw-viewer-sdk`) keeps changing with the reference viewers; it joins when it is frozen.
 - **Event structs that can grow.** Adding a field to `PwApEvent` or `PwViewerEvent` is a break each time. A size field set by the caller (as Win32 does) or reserved space would let them grow without one. Decide this before ABI 1 is released.

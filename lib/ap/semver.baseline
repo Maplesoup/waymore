@@ -1,0 +1,3 @@
+# libap's Rust crate as last released (cargo xtask check-abi --update rewrites it).
+rev 1cf4efb
+version 0.0.0

@@ -9,6 +9,8 @@
 //! - **Unless planned:** a break passes if the header's `PW_*_ABI` is above
 //!   the baseline's. Record the new baseline when releasing:
 //!   `cargo xtask check-abi --update`.
+//!
+//! The Rust crate's API is checked too, with cargo-semver-checks (`semver.rs`).
 
 use std::{collections::BTreeMap, path::Path};
 
