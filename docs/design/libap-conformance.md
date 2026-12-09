@@ -23,4 +23,6 @@ It checks:
 - **SIGPIPE killed C apps.** Sharing a buffer after the host had gone killed a C app with SIGPIPE: Rust programs ignore the signal, C programs don't. SDL's driver shares a buffer at every swap, so an SDL game would die when the host restarted. libap now sends everything with `MSG_NOSIGNAL`.
 - **Asking again after `Disconnected` hung.** The `Disconnected` event came once; asking for an event again waited forever (`next_event`, or `pw_ap_next_event` with no timeout). Now every later wait says `Disconnected` at once.
 
-Each fix was mutation-checked: undone, the suite fails. The suite also fails if a call is left out of it, or if two of an event's fields are swapped in libap's reader.
+- **A host closing before its welcome was an I/O error, sometimes.** If the host closed the connection before the app's Hello was written, the write failed with `EPIPE` and `connect` returned `Error::Io` instead of `Error::Refused`. It came up once in a loaded CI run. Now either side finding the host gone during the handshake means `Refused`. This one can't be forced from outside `connect`, so it isn't mutation-checked. The suite passed 25 runs in a row with the fix.
+
+Each other fix was mutation-checked: undone, the suite fails. The suite also fails if a call is left out of it, or if two of an event's fields are swapped in libap's reader.

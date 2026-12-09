@@ -420,7 +420,15 @@ impl Connection {
             return Err(Error::Invalid("an app id is at most 256 bytes"));
         }
         let stream = UnixStream::connect(path)?;
-        write_all(&stream, &AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited())?;
+        // A host that closes before its welcome refuses, whether the Hello's
+        // write or the read of the welcome finds it gone.
+        let hello = AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited();
+        match write_all(&stream, &hello) {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {
+                return Err(Error::Refused);
+            }
+            r => r?,
+        }
         let (welcome_tx, welcome_rx) = mpsc::channel();
         let reader = stream.try_clone()?;
         thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, on_event))?;
