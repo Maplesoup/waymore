@@ -85,11 +85,12 @@ impl SharedMemory for Buffers {
     }
 }
 
-/// Envelope oneof field numbers to names, from the schema's descriptors.
-struct Names(BTreeMap<String, BTreeMap<i32, String>>);
+/// Envelope oneof field numbers to names, from the schema's descriptors
+/// (also read by the libap suite, `testkit/tests/libap.rs`).
+pub struct Names(BTreeMap<String, BTreeMap<i32, String>>);
 
 impl Names {
-    fn load() -> Self {
+    pub fn load() -> Self {
         let set = prost_types::FileDescriptorSet::decode(pw_proto::DESCRIPTORS).expect("the schema's descriptors");
         let mut out = BTreeMap::new();
         for file in &set.file {
@@ -106,12 +107,12 @@ impl Names {
     }
 
     /// Every envelope message the schema defines, as "ap.AppMessage.hello".
-    fn all(&self) -> BTreeSet<String> {
+    pub fn all(&self) -> BTreeSet<String> {
         self.0.iter().flat_map(|(envelope, fields)| fields.values().map(move |f| format!("{envelope}.{f}"))).collect()
     }
 
     /// The name of an encoded envelope's message (its first field's tag).
-    fn name(&self, envelope: &str, encoded: &[u8]) -> String {
+    pub fn name(&self, envelope: &str, encoded: &[u8]) -> String {
         let mut tag = 0u64;
         for (i, b) in encoded.iter().take(10).enumerate() {
             tag |= u64::from(b & 0x7f) << (7 * i);

@@ -38,7 +38,7 @@
 
 use std::{
     fs::File,
-    io::{IoSlice, Read, Write},
+    io::{IoSlice, Read},
     mem::MaybeUninit,
     os::{
         fd::{AsFd, BorrowedFd},
@@ -91,6 +91,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("the host refused the connection or didn't answer")]
     Refused,
+    /// An argument libap refuses, or one past the protocol's limits that the
+    /// host would refuse (dropping the connection): nothing was sent.
     #[error("{0}")]
     Invalid(&'static str),
 }
@@ -370,6 +372,8 @@ pub struct Connection {
     /// Bound: the host's events not yet taken, as the socket's own buffer
     /// would hold them; wake-ups at most one per wake call.
     events: Option<mpsc::Receiver<Item>>,
+    /// The host has gone: every later wait says so again at once.
+    gone: std::cell::Cell<bool>,
     waker: Option<Waker>,
     last_window: Window,
     last_buffer: BufferId,
@@ -415,8 +419,8 @@ impl Connection {
         if app_id.len() > pw_proto::records::MAX_NAME {
             return Err(Error::Invalid("an app id is at most 256 bytes"));
         }
-        let mut stream = UnixStream::connect(path)?;
-        stream.write_all(&AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited())?;
+        let stream = UnixStream::connect(path)?;
+        write_all(&stream, &AppMessage::Hello { version: VERSION, app_id: app_id.to_string() }.encode_delimited())?;
         let (welcome_tx, welcome_rx) = mpsc::channel();
         let reader = stream.try_clone()?;
         thread::Builder::new().name("libap-reader".into()).spawn(move || read_loop(reader, welcome_tx, on_event))?;
@@ -424,6 +428,7 @@ impl Connection {
             Ok((VERSION, gpu_formats)) => Ok(Self {
                 stream,
                 events: None,
+                gone: std::cell::Cell::new(false),
                 waker: None,
                 last_window: 0,
                 last_buffer: 0,
@@ -797,6 +802,7 @@ impl Connection {
         if pixels.len() != stride * height as usize {
             return Err(Error::Invalid("pixels aren't width x height x 4 bytes"));
         }
+        check_scale(scale)?;
         let full = [Rect { x: 0, y: 0, width, height }];
         let damage = if damage.is_empty() { &full[..] } else { damage };
         let arena = &mut self.arena;
@@ -884,6 +890,7 @@ impl Connection {
         regions: Vec<Region>,
         input_serial: u64,
     ) -> Result<(), Error> {
+        check_scale(scale)?;
         let pts_us = std::mem::take(&mut self.next_pts);
         self.send(&AppMessage::Commit(Commit {
             window,
@@ -937,9 +944,9 @@ impl Connection {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_GPU_PLANES))];
         let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
         control.push(rustix::net::SendAncillaryMessage::ScmRights(fds));
-        let sent = rustix::net::sendmsg(&self.stream, &[IoSlice::new(&self.out)], &mut control, rustix::net::SendFlags::empty())
+        let sent = rustix::net::sendmsg(&self.stream, &[IoSlice::new(&self.out)], &mut control, rustix::net::SendFlags::NOSIGNAL)
             .map_err(std::io::Error::from)?;
-        self.stream.write_all(&self.out[sent..])?;
+        write_all(&self.stream, &self.out[sent..])?;
         Ok(buffer)
     }
 
@@ -985,24 +992,63 @@ impl Connection {
     /// Waits up to `timeout` (None: until an event or a wake-up).
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Option<Event> {
         let Some(events) = &self.events else { return Some(Event::Disconnected) };
+        if self.gone.get() {
+            return Some(Event::Disconnected);
+        }
         let item = match timeout {
             None => events.recv().map_err(|_| true),
             Some(Duration::ZERO) => events.try_recv().map_err(|e| e == mpsc::TryRecvError::Disconnected),
             Some(t) => events.recv_timeout(t).map_err(|e| e == mpsc::RecvTimeoutError::Disconnected),
         };
         match item {
-            Ok(Item::Event(e)) => Some(e),
+            Ok(Item::Event(e)) => {
+                self.gone.set(e == Event::Disconnected);
+                Some(e)
+            }
             Ok(Item::Wake) | Err(false) => None,
             // Every sender gone can't happen while the waker's here; kept for safety.
             Err(true) => Some(Event::Disconnected),
         }
     }
 
+    /// Sends `msg` if the host would take it: past the protocol's limits
+    /// it's an [`Error::Invalid`] here, where the host would drop the
+    /// connection. The host's own decoder judges, so libap and the host never
+    /// disagree; commits and audio, the hot paths, are built here from
+    /// arguments already checked.
     fn send(&mut self, msg: &AppMessage) -> Result<(), Error> {
         self.out.clear();
         msg.encode_delimited_into(&mut self.out);
-        Ok(self.stream.write_all(&self.out)?)
+        if !matches!(msg, AppMessage::Commit(_) | AppMessage::AudioData { .. }) {
+            let prefix = self.out.iter().position(|b| b & 0x80 == 0).map_or(0, |i| i + 1);
+            AppMessage::decode(bytes::Bytes::copy_from_slice(&self.out[prefix..])).map_err(|e| match e {
+                pw_proto::DecodeError::Invalid(what) | pw_proto::DecodeError::Missing(what) => Error::Invalid(what),
+                pw_proto::DecodeError::TooLarge { .. } => Error::Invalid("a message past the protocol's size limit"),
+                pw_proto::DecodeError::Wire(_) => Error::Invalid("a message the host can't read"),
+            })?;
+        }
+        Ok(write_all(&self.stream, &self.out)?)
     }
+}
+
+/// A picture's scale: finite and above zero, as the host takes it.
+fn check_scale(scale: f64) -> Result<(), Error> {
+    if scale.is_finite() && scale > 0.0 { Ok(()) } else { Err(Error::Invalid("a scale is finite and above zero")) }
+}
+
+/// Writes all of `data`, with no SIGPIPE if the host has gone: an error
+/// instead. Rust programs ignore the signal, but C programs on the C ABI
+/// (SDL's driver among them) would be killed by it.
+fn write_all(stream: &UnixStream, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match rustix::net::send(stream, data, rustix::net::SendFlags::NOSIGNAL) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Connection {
