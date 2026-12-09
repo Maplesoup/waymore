@@ -611,6 +611,108 @@ fn on_sway_popups_are_placed_and_dialogs_float() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
 }
 
+/// Stage 2's screen-reader criterion, with a scripted reader standing in
+/// for Orca (`testkit/apps/screen_reader.py`, which also plays the
+/// accessibility bus launcher on the test's bus, saying a screen reader
+/// runs): the viewer on sway shows a bridged GTK entry, as a Wayland app or
+/// (`x11`) an X11 app through the bridge's Xwayland, and the reader finds its
+/// window and entry on the viewer's tree, hears focus reach the entry, and
+/// as sway's keyboard types hears each character inserted (key echo), the
+/// text and the caret after it.
+fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    let atspi = Command::new("python3").args(["-c", "import gi; gi.require_version('Atspi', '2.0')"]).status().is_ok_and(|s| s.success());
+    if !gtk4_python() || !atspi || Command::new("wtype").output().is_err() {
+        return println!("coexisting: GTK 4's or AT-SPI's Python bindings, or wtype, aren't installed: skipped");
+    }
+    if x11 && !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return println!("coexisting: Xwayland isn't installed: skipped");
+    }
+    let dir = private_dir(if x11 { "pwsx" } else { "pwsa" });
+    if bus_for(&dir).is_none() {
+        return println!("coexisting: dbus-daemon isn't installed: skipped");
+    }
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let heard = dir.join("reader.log");
+    let said = |line: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let mut reader = Command::new("python3");
+    reader.arg(root().join("testkit/apps/screen_reader.py")).args(["--tree", "Entry"]);
+    let _reader = spawn(reader, &heard);
+    let started = Instant::now();
+    while !said("ready") && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let mut app = Command::new(&bridge);
+    app.arg("--socket").arg(dir.join("app.sock")).args(["--wayland-socket", "sr-0", "--"]);
+    app.arg("python3").arg(root().join("testkit/apps/entry.py"));
+    app.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug")]).env("XDG_RUNTIME_DIR", &dir);
+    if x11 {
+        app.envs([("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo")]);
+    }
+    let _app = spawn(app, &dir.join("bridge-app.log"));
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+
+    let has = |prefix: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim_start().starts_with(prefix));
+    let started = Instant::now();
+    while !(said("window: Entry") && has("node:") && has("node:   ")) && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let outcome = if !said("ready") {
+        Err("the scripted reader didn't start".to_string())
+    } else if !said("window: Entry") {
+        Err("the reader never found the entry's window on the viewer's tree".into())
+    } else {
+        sway.wait_views(|views| views.iter().any(|v| v["name"] == "Entry"));
+        let _ = sway.command("swaymsg").arg("[title=\"Entry\"] focus").output();
+        let started = Instant::now();
+        while !said("text: Hi in entry") && !said("text: Hi in text") && started.elapsed() < GIVE_UP {
+            let _ = sway.command("wtype").args(["-s", "800", "-d", "50", "Hi"]).output();
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(3) && !said("text: Hi in entry") && !said("text: Hi in text") {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let all = std::fs::read_to_string(&heard).unwrap_or_default();
+        let through_x11 = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default().contains("X11 window");
+        if x11 != through_x11 {
+            Err(format!("the app came through X11: {through_x11}, not {x11}"))
+        } else if !(said("text: Hi in entry") || said("text: Hi in text")) {
+            Err("the reader never heard \"Hi\" typed into the entry".into())
+        } else if !said("inserted: H") || !said("inserted: i") {
+            Err("no key echo: the reader didn't hear each character inserted".into())
+        } else if !all.lines().any(|l| l.starts_with("caret: 2 in ")) {
+            Err("the reader never heard the caret after the typed text".into())
+        } else if !all.lines().any(|l| l.starts_with("focus: entry") || l.starts_with("focus: text")) {
+            Err("the reader never heard focus reach the entry".into())
+        } else {
+            Ok(())
+        }
+    };
+    drop(sway);
+    finish(outcome, &dir, &["reader.log", "viewer.log", "bridge-app.log"]);
+}
+
+/// [`a_scripted_screen_reader_reads_a_bridged_app`], a Wayland app.
+#[test]
+fn on_sway_a_scripted_screen_reader_reads_a_bridged_gtk_app() {
+    a_scripted_screen_reader_reads_a_bridged_app(false);
+}
+
+/// [`a_scripted_screen_reader_reads_a_bridged_app`], an X11 app.
+#[test]
+fn on_sway_a_scripted_screen_reader_reads_a_bridged_x11_app() {
+    a_scripted_screen_reader_reads_a_bridged_app(true);
+}
+
 /// On a real compositor: given the keyboard by sway, the app shows itself
 /// active and copies, and sway's clipboard (`wl-paste`) has it; copied in
 /// sway (`wl-copy`), the app pastes it; sway's keyboard gone to another

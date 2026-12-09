@@ -213,3 +213,17 @@ Stage 3 asks that every first-party app pass a lint: every control has a name, a
 Where it runs: the permission prompt's end-to-end tests (`testkit/tests/prompt.rs`) lint both its dialogs, the request and the window picker, as a viewer with a screen reader receives them. A mutation check (taking the focus action off its buttons) fails them with both buttons named. `pw-prompt` is the only first-party app so far. The libap examples are test apps: `paint` and `click` publish no tree at all and would fail. Each new first-party app gets the same check in its own end-to-end test.
 
 Not yet: a way for third-party developers to lint their windows in a running session, such as a `hostctl` command (the control channel doesn't carry trees yet); and checks the static lint can't make, such as whether Tab reaches every control in order (the prompt's tests drive its keys separately).
+
+## A scripted screen reader on the guest viewer (2026-12-09, Stage 2)
+
+Stage 2's accessibility criterion asks for Orca on the guest viewer's desktop to read a bridged GTK app and a bridged X11 app, with focus, text cursor and key echo working. Two tests in `testkit/tests/coexisting.rs` check it, with a scripted reader standing in for Orca (`testkit/apps/screen_reader.py`; Orca isn't installed on the machine and would need a speech synthesizer to listen to):
+- **The desktop:** headless sway. Its keyboard is wtype's virtual one.
+- **The buses:** the test's own bus is both the session bus and the accessibility bus, with at-spi2-registryd on it. The reader plays the accessibility bus launcher there (`org.a11y.Bus`: the bus's address, with `IsEnabled` and `ScreenReaderEnabled` true), which is how a running Orca tells apps and the viewer's AccessKit that a screen reader is on.
+- **The session:** the reference viewer on sway attached to a host whose bridge runs a GTK 4 entry. The entry runs as a Wayland app, or (`GDK_BACKEND=x11`) as an X11 app through the bridge's Xwayland, which the test confirms in the bridge's log.
+- **What the reader does:** it listens as Orca does, for focus, caret moves and inserted text. It finds the window on the desktop by its name and walks its tree. Sway focuses the window and wtype types "Hi".
+
+Both pass. The reader finds the window "Entry" with its tree (the frame, the entry, the title bar's buttons), hears focus move to the frame and then the entry, hears "H" and "i" inserted with the text after each ("H", "Hi"), and hears the caret at 0, 1 and 2. Each test takes under 2 s. Mutations of the reader's focus, caret and echo lines, and running the X11 case as a Wayland app, each fail the tests.
+
+One thing it shows: GTK 4's entry is two accessible objects (the entry and the text inside it), and both report each insertion and caret move. The viewer mirrors the app's tree as it is, so a reader hears from both; Orca speaks only for the focused one.
+
+Still a people test: a person listening with Orca, which these tests don't replace.

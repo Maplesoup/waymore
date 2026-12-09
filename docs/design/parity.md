@@ -8,7 +8,7 @@ Stage 2 asks for the workflow parity suite to run nightly through the bridges, s
 | xdotool and wmctrl as an app | pass | `parity`: an app granted window control and input injection lists the windows, finds a bridged GTK entry and types into it; without screen capture it gets no screenshot |
 | force-quit | pass | `parity`: `hostctl kill` ends a bridged app at once |
 | colour pick, screenshots | pass | `parity`: `hostctl pick` and `screenshot` read a bridged GTK window's colour |
-| screen readers (bridged app) | pass | `parity`: a viewer whose screen reader runs gets the GTK entry's tree, its text input included |
+| screen readers (bridged app) | pass | `parity`: a viewer whose screen reader runs gets the GTK entry's tree, its text input included. `coexisting` (2026-12-09): a scripted reader in Orca's place, on the viewer's desktop (headless sway), reads the bridged entry through AT-SPI, as a Wayland app and as an X11 app: its window and tree, focus, key echo and the caret |
 | agents drive apps (MCP) | pass | `parity`: `pw-mcp`, as a coding agent runs it, lists the windows, reads the bridged GTK entry's tree and types into it; a screenshot it wasn't granted waits on the user in the host's prompt |
 | assistive technology as an app | pass | `parity`: an app granted assistive technology watches every window's tree and gets the bridged GTK entry's, its text input included |
 | multi-window apps | pass | `coexisting`: popups and dialogs as windows of their parent, and on the desktop as its own |
