@@ -124,6 +124,12 @@ where
                     None => std::future::pending().await,
                 }
             } => {
+                // What the user did first (select! picks among ready branches
+                // at random): a key's release already waiting must stop its
+                // repeat, not lose to it after a stall.
+                if !ui.is_empty() {
+                    continue;
+                }
                 viewer.aids_tick(now_ms(), &mut aided);
                 for msg in aided.drain(..) {
                     send(msg)?;
@@ -257,6 +263,10 @@ where
                     }
                     continue;
                 }
+                if let UiEvent::KeyRepeat { delay_ms, rate } = event {
+                    viewer.platform_repeat(delay_ms, rate);
+                    continue;
+                }
                 if let UiEvent::Microphone(data) = event {
                     if let Some(msg) = viewer.microphone(data) {
                         send(msg)?;
@@ -264,7 +274,7 @@ where
                     continue;
                 }
                 send(match event {
-                    UiEvent::Microphone(_) => unreachable!("handled above"),
+                    UiEvent::Microphone(_) | UiEvent::KeyRepeat { .. } => unreachable!("handled above"),
                     UiEvent::Input { .. } => unreachable!("handled above"),
                     UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
                     UiEvent::Resize { window, width, height, scale, states } => viewer.resize_scaled(window, width, height, scale, states),

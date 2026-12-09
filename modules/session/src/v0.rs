@@ -385,11 +385,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
         self.tokens_minted += 1;
         let n = self.tokens_minted;
-        let token = format!(
-            "{:016x}{:016x}",
-            xxhash_rust::xxh3::xxh3_64_with_seed(&n.to_le_bytes(), self.token_seed),
-            xxhash_rust::xxh3::xxh3_64_with_seed(&n.to_le_bytes(), self.token_seed.rotate_left(32) ^ 0x9e37_79b9_7f4a_7c15)
-        );
+        // 128 bits of HMAC-SHA256 under the session's secret key: knowing
+        // tokens it was given tells an app nothing about others.
+        let token: String = hmac_sha256(&self.token_key, &n.to_le_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect();
         self.tokens.retain(|_, (_, at, _)| self.now.saturating_sub(*at) <= TOKEN_LIFETIME_US);
         // At the app's limit its oldest token goes (other apps' stay).
         let mine = || self.tokens.iter().filter(|(_, t)| t.2 == app);
@@ -995,5 +993,30 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// The app id of the window's app (as ListWindows names it; empty if none).
     pub(crate) fn window_app_id(&self, id: WindowId) -> &str {
         self.windows.get(id).and_then(|w| self.apps.get(&w.app)).map_or("", |a| a.app_id.as_str())
+    }
+}
+
+/// HMAC-SHA256 (RFC 2104) of `message` under `key` (32 bytes, under SHA-256's
+/// 64-byte block).
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let (mut inner, mut outer) = ([0x36u8; 64], [0x5cu8; 64]);
+    for (i, k) in key.iter().enumerate() {
+        inner[i] ^= k;
+        outer[i] ^= k;
+    }
+    let inner = Sha256::new().chain_update(inner).chain_update(message).finalize();
+    Sha256::new().chain_update(outer).chain_update(inner).finalize().into()
+}
+
+#[cfg(test)]
+mod hmac_tests {
+    /// Against Python's `hmac` module for a 32-byte key.
+    #[test]
+    fn hmac_sha256_matches_a_reference() {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let mac = super::hmac_sha256(&key, b"waymore");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "9a14c4e312c32f0c978450ca4654c83d3e4ccc06e29b20f1b87b7304f4abd0b5");
     }
 }

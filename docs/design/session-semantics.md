@@ -119,7 +119,7 @@ Before this, anyone who could reach the host's port and had its certificate (whi
 
 ### Design (for the external review the plan requires before Stage 2 exits)
 
-- **Channel.** QUIC with TLS 1.3, end to end between viewer and host (no relay). The host has a self-signed certificate per run, which viewers pin (`host-cert.der`), so they know they reach the right host.
+- **Channel.** QUIC with TLS 1.3, end to end between viewer and host (no relay). The host has a self-signed certificate, which viewers pin (`host-cert.der`, or its fingerprint), so they know they reach the right host. It was per run at first; since 2026-12-04 the host keeps its key across restarts (below).
 - **Devices.** Each viewer device makes its own key pair and self-signed certificate on first use (`$XDG_CONFIG_HOME/post-wayland/device.{der,key}`, the key readable only by the user). It presents the certificate as a TLS client certificate. The host accepts any certificate the handshake proves the client holds the key for (there's nothing to chain to). It knows the device by the certificate's SHA-256 (`adapters/quic/src/device.rs`).
 - **Admission** (`modules/identity`, pure). A session with an identity admits a device at its Hello only if its key is paired, or it brings one of these:
   - **The local proof:** 32 random bytes the host writes at startup to `$XDG_RUNTIME_DIR/post-wayland/local-proof` (0600, in a 0700 directory). A device that can read it runs as the same user on this machine, so it's paired as control. That keeps `hostrun` and local hostctl free of any pairing step.
@@ -128,7 +128,7 @@ Before this, anyone who could reach the host's port and had its certificate (whi
   A device with no certificate, an unknown key and no credential, a wrong or expired code, or past 256 paired devices is refused, and its connection closed with the reason.
   - **Guessing:** after 5 wrong codes, every pending code is void.
   - **Timing:** codes and proofs are compared in constant time.
-- **Before admission, nothing leaks.** The transport reports the device's key to the session before passing on any of its messages. That's at once for a resumed TLS session, which carries the client certificate, so 0-RTT reattach keeps working (10 of 10 reattaches with 0-RTT, 4.0 ms to the first picture with checks on against 4.3 ms off, on loopback). Otherwise it's once the handshake has proved the certificate. The session sends nothing but a refusal until the Hello is admitted. Replayed 0-RTT data is a Hello, which admits nothing a replay couldn't already.
+- **Before admission, nothing leaks.** The transport reports the device's key to the session before passing on any of its messages. That's at once for a resumed TLS session, which carries the client certificate, so 0-RTT reattach keeps working (10 of 10 reattaches with 0-RTT, 4.0 ms to the first picture with checks on against 4.3 ms off, on loopback). Otherwise it's once the handshake has proved the certificate. The session sends nothing but a refusal until the Hello is admitted. Early data can be replayed, so only its Hello is acted on before the handshake completes: anything after it (input on the stream, input and microphone datagrams) waits for that, a round trip at most (2026-12-09, crypto review W5; before that, the claim here that replayed early data is only a Hello was wrong, since a viewer could send input in it). A replayed Hello admits nothing a replay couldn't already.
 - **Roles.**
   - **View:** the device gets windows, frames, audio and trees. Its input, sizes, closes, clipboard, records and layout claims are dropped. Its control requests are refused with an error, and it never drives the session.
   - **Control:** everything.
@@ -373,6 +373,32 @@ The process's resident memory is sampled every 10 s. `PW_SOAK_SECS`, `PW_SOAK_AT
 
 The viewer's tile cache fills towards its bound as new content arrives: 2048 slots of 16 KB, the 35 MB between the second and third runs. The rest of the creep is glibc spreading allocations from tokio's threads over per-thread arenas: with one arena, memory is flat. Neither grows without bound.
 
+### As separate processes, with real apps (2026-12-09)
+
+`processes_stay_flat_over_a_long_session_with_real_apps_and_viewers` in the same file is the plan's soak as it would run on a dedicated runner. Every part is its own process:
+- **The host:** `pw-host`, checking devices.
+- **The apps:** the Wayland bridge running a GTK 4 entry, with foot on the bridge printing without pause.
+- **The device's desktop:** headless sway.
+- **The viewers:** the reference viewer on sway, started and stopped again and again. They connect alternately over local VP and QUIC, and every fourth is killed (SIGKILL) instead of stopped. While each is attached, sway's virtual keyboard (wtype) types "abc" into the entry and deletes it.
+
+Every 10 s it samples each process's resident memory, open descriptors and threads (the bridge's children too: its bus, PipeWire, Xwayland and the app). At the end it fits a line through the samples after the first quarter. The host's and the bridge's memory may not grow by more than 5% plus 2 MB over that span, nor their descriptors or threads at all beyond a small allowance. Most viewers must show the session, and typing must reach the entry in most attaches. `PW_SOAK_SECS`, `PW_SOAK_ATTACHED_MS`, `PW_SOAK_DETACHED_MS`, `PW_SOAK_CSV` (every sample), `PW_SOAK_LOG` (the processes' log level) and `PW_SOAK_KEEP` (keep the logs) set the run. For the 72 hours: `PW_SOAK_SECS=259200 PW_SOAK_CSV=soak.csv cargo test -p pw-testkit --release --test soak processes -- --ignored --nocapture`.
+
+A 20-minute run here (debug builds, 136 viewers):
+
+| Process | Resident memory | Fitted growth after the first 5 min | Descriptors, threads |
+| --- | --- | --- | --- |
+| host | 133.5 MB (118 MB at first, 135 MB by 2.5 min) | +0.16 MB | 28, 24: unchanged |
+| bridge | 28.8 MB | +0.01 MB | 78, 11: unchanged |
+| the GTK app | 96.1 MB | +0.43 MB | unchanged |
+| foot | 27.7 MB | +0.13 MB | unchanged |
+| Xwayland, PipeWire, the bridge's bus | 65.9, 8.9, 4.3 MB | 0 | unchanged |
+
+Memory is flat. The run also found a real fault: typing reached the entry in only 77 of 136 attaches. The entry showed "abccc": keys repeated. The bridge still told its apps to repeat held keys themselves (after 200 ms), which decision 23 rules out because a release that arrives late makes the app run on. On a loaded machine (or a link with jitter, or a release lost and resent) the release came over 200 ms after its press. Now the viewer SDK repeats keys, as an input aid (`sdk/viewer/src/aids.rs`), at the desktop's own delay and rate (the settings record's if it sets them), and the bridge tells its apps not to repeat (`docs/design/input-aids.md`). Run again after that fix (20 minutes, 145 viewers), typing reached the entry in 141. Memory was flat again: the host 137.4 MB with +1.17 MB fitted growth, the bridge 28.9 MB with +0.01 MB, and descriptors and threads unchanged everywhere. Two fixes to the test came first:
+- **Focus.** It waits for foot's window as well as the entry's, and focuses the entry before every burst: foot's window mapping late had taken sway's focus, and the keys went to foot.
+- **A clean entry.** Each burst starts by emptying the entry (Control+A, Backspace), so one stray burst doesn't spoil the cycles after it.
+
+The four misses aren't explained yet. In cycles 75 to 77, nothing reached the entry for three viewers in a row, then typing came back; cycle 129 lost part of a burst. The logs were gone by the time the run ended. When typing misses now, the soak prints how many of sway's and wtype's commands failed and which window sway had focused, and keeps that viewer's log (with `PW_SOAK_KEEP`), so the next run can tell the desktop's failures from ours.
+
 Left:
-- **The plan's 72-hour soak** on a dedicated runner, with the host, bridge and viewer as separate processes and real apps.
+- **The 72 hours** on a dedicated runner, through the test above.
 - **Whether the host should cap malloc arenas** (or use another allocator) to keep its memory lower and steadier.

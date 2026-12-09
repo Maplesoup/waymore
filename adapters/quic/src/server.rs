@@ -248,19 +248,29 @@ where
     // viewer resuming a TLS session sends it as 0-RTT data, and its windows go
     // back as 0.5-RTT data, a round trip sooner. Only the resumed session's
     // holder can read them, and the resumed session carries the device's
-    // certificate. Replayed early data must stay harmless: a Hello is.
+    // certificate. Replayed early data must stay harmless, so only the Hello
+    // is acted on before the handshake completes: anything after it (input,
+    // the microphone) waits for that, a round trip at most.
     let (conn, handshake) = match connecting.into_0rtt() {
         Ok((conn, accepted)) => (conn, Some(accepted)),
         Err(connecting) => (connecting.await?, None),
     };
+    // Whether the handshake has completed (true at once without 0-RTT).
+    let (completed, handshaken) = tokio::sync::watch::channel(handshake.is_none());
     // The device, before anything of its reaches the session: from the
     // resumed session at once, else once the handshake has proved it.
     let mut device = crate::device::peer_key(&conn);
-    if device.is_none()
-        && let Some(handshake) = handshake
-    {
-        handshake.await;
-        device = crate::device::peer_key(&conn);
+    if let Some(handshake) = handshake {
+        if device.is_none() {
+            handshake.await;
+            device = crate::device::peer_key(&conn);
+            let _ = completed.send(true);
+        } else {
+            tokio::spawn(async move {
+                handshake.await;
+                let _ = completed.send(true);
+            });
+        }
     }
     let (control, mut recv) = conn.accept_bi().await?;
     tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), resumed = ?memory, "viewer connected");
@@ -274,7 +284,8 @@ where
     // Input datagrams go to the session only after the Hello has (they can
     // overtake it, and the session closes a viewer that speaks first).
     let greeted = Arc::new(tokio::sync::Notify::new());
-    let datagrams = tokio::spawn(read_datagrams(conn.clone(), viewer, sink.clone(), greeted.clone()));
+    let datagrams = tokio::spawn(read_datagrams(conn.clone(), viewer, sink.clone(), greeted.clone(), handshaken.clone()));
+    let mut handshaken = handshaken;
     let mut hello_seen = false;
     let mut deframer = Deframer::for_message::<vp::ViewerMessage>();
     let result = async {
@@ -286,6 +297,10 @@ where
             }
             while let Some(bytes) = deframer.next_message().map_err(io)? {
                 let msg = vp::ViewerMessage::decode(bytes).map_err(io)?;
+                // After the Hello, nothing more until the handshake completes.
+                if hello_seen && handshaken.wait_for(|done| *done).await.is_err() {
+                    return Ok(());
+                }
                 if let vp::ViewerMessage::FrameAck { window, seq } = msg {
                     let _ = tx.send(Outgoing::Ack { window, seq });
                 }
@@ -314,9 +329,20 @@ where
     result
 }
 
-/// Passes the viewer's datagrams (input, the microphone) to the session, once it has the Hello.
-async fn read_datagrams<S: EventSink + 'static>(conn: quinn::Connection, viewer: ViewerId, sink: S, greeted: Arc<tokio::sync::Notify>) {
+/// Passes the viewer's datagrams (input, the microphone) to the session, once
+/// it has the Hello and the handshake has completed (never from early data,
+/// which can be replayed).
+async fn read_datagrams<S: EventSink + 'static>(
+    conn: quinn::Connection,
+    viewer: ViewerId,
+    sink: S,
+    greeted: Arc<tokio::sync::Notify>,
+    mut handshaken: tokio::sync::watch::Receiver<bool>,
+) {
     greeted.notified().await;
+    if handshaken.wait_for(|done| *done).await.is_err() {
+        return;
+    }
     while let Ok(bytes) = conn.read_datagram().await {
         match vp::ViewerDatagram::decode(bytes) {
             Ok(vp::ViewerDatagram::Input(input)) => sink.push(Event::FromViewer(viewer, vp::ViewerMessage::Input(input))),

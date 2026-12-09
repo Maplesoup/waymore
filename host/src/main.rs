@@ -3,7 +3,7 @@
 //! Composition root only: configuration and wiring.
 //!
 //!     pw-host                       # viewers on this machine only
-//!     pw-host --listen 0.0.0.0:4433 # viewers on the network (no device auth until Stage 2)
+//!     pw-host --listen 0.0.0.0:4433 # viewers on the network (paired devices only)
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -48,8 +48,9 @@ struct Args {
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     gpu_buffers: String,
     /// Admit only paired viewer devices (this user's own on this machine pair
-    /// themselves; others with a code from `hostctl pair`). Off: anyone with
-    /// the certificate, as before draft 14.
+    /// themselves; others with a code from `hostctl pair`). Off: any client
+    /// that can reach the host, as before draft 14 (a client checks the
+    /// host's certificate; the host checks nothing).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]
     devices: String,
     /// The permission prompt (`pw-prompt`, beside this program or on PATH),
@@ -70,13 +71,6 @@ fn random_bytes() -> anyhow::Result<[u8; 32]> {
     let mut bytes = [0; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)
-}
-
-/// A random value for activation tokens (std's per-process hasher keys,
-/// with the time): apps mustn't guess the tokens other apps were given.
-fn random_seed() -> u64 {
-    use std::hash::BuildHasher;
-    std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now())
 }
 
 #[tokio::main]
@@ -166,7 +160,7 @@ async fn main() -> anyhow::Result<()> {
     let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(args.zstd_level)?, apps.shared_memory())
         .with_video(video, mode)
         .with_audio(pw_codec_opus::Opus)
-        .with_token_seed(random_seed())
+        .with_token_key(random_bytes()?)
         .with_gpu_formats(apps.gpu_formats())
         .with_permissions(permissions);
     let session = match records {

@@ -5,7 +5,8 @@
 //! on a unidirectional stream of their own, so a big frame of one window never
 //! holds up another window or the control messages.
 //!
-//! Security: the host makes a self-signed certificate per run and writes it
+//! Security: the host has a self-signed certificate (kept across restarts by
+//! `pw-host`, `trust::HostKey`; per run for `server::listen`) and writes it
 //! where the viewer can pin it; each viewer device presents a certificate of
 //! its own (`device`), whose key the session checks against the paired
 //! devices (draft 14).

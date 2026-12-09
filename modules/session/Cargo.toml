@@ -19,7 +19,7 @@ pw-clipboard.workspace = true
 pw-identity.workspace = true
 pw-permissions.workspace = true
 pw-status.workspace = true
-xxhash-rust.workspace = true
+sha2 = "0.10"
 bytes.workspace = true
 
 [dev-dependencies]

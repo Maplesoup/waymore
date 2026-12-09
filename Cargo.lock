@@ -3325,7 +3325,7 @@ dependencies = [
  "pw-proto",
  "pw-status",
  "pw-windows",
- "xxhash-rust",
+ "sha2",
 ]
 
 [[package]]

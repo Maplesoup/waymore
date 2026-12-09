@@ -43,10 +43,12 @@ struct Args {
     kb_variant: String,
     #[arg(long)]
     kb_options: Option<String>,
-    /// Key repeat delay in ms and rate per second.
-    #[arg(long, default_value_t = 200)]
+    /// Apps' own key repeat: delay in ms and rate per second. Off by default
+    /// (rate 0): the viewer repeats held keys (decision 23), since an app
+    /// repeating them runs on when a release arrives late.
+    #[arg(long, default_value_t = 500)]
     repeat_delay: i32,
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 0)]
     repeat_rate: i32,
     /// Run X11 apps too (rootless Xwayland on a free display).
     #[arg(long, default_value = "on", value_parser = ["on", "off"])]

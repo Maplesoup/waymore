@@ -486,6 +486,114 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
     viewer_port_contract(&mut QuicViewers { port: listening.server, viewer, host, sink, runtime });
 }
 
+/// 0-RTT early data can be replayed by anyone on the path, so the host acts
+/// on nothing after the Hello until the handshake has completed (crypto
+/// review W5). A device resumes its TLS session through a proxy that, once
+/// the host has answered, holds the device's packets, so the handshake can't
+/// complete: the Hello still arrives (it came as early data), but the input
+/// sent with it doesn't until the proxy lets the handshake through.
+#[test]
+fn early_data_beyond_the_hello_waits_for_the_handshake() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = temp_dir("early");
+    let cert = dir.join("cert.der");
+    let sink = VecSink::default();
+    let listening = {
+        let _guard = runtime.enter();
+        pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink.clone(), server_options()).unwrap()
+    };
+    runtime.spawn(listening.accept);
+    let device = pw_quic::device::DeviceCert::load_or_create(&dir.join("device")).unwrap();
+    let client =
+        pw_quic::client::Client::with_device(&std::fs::read(&cert).unwrap(), Some(&device), pw_fec_rs::ReedSolomon::default).unwrap();
+    let hello = || vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: "early".into(),
+        tiles: None,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: false,
+    };
+    // Events so far, kept (wait_for drops what it passes over).
+    let mut events = Vec::new();
+    let until = |events: &mut Vec<Event>, what: &str, f: &dyn Fn(&Event) -> bool| {
+        let deadline = std::time::Instant::now() + WAIT;
+        while !events.iter().any(f) {
+            assert!(std::time::Instant::now() < deadline, "{what} never came: {events:?}");
+            events.extend(sink.take());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // A first connection, for a session ticket to resume with.
+    let first = runtime.block_on(client.connect(listening.local_addr)).unwrap();
+    first.outgoing.send(hello()).unwrap();
+    until(&mut events, "the first Hello", &|e| matches!(e, Event::FromViewer(_, vp::ViewerMessage::Hello { .. })));
+    std::thread::sleep(Duration::from_millis(200));
+    first.close();
+    events.clear();
+
+    // The proxy: the device's packets pass until the host's first answer
+    // has, then wait until released.
+    let release = Arc::new(AtomicBool::new(false));
+    let proxy = runtime.block_on(async {
+        let device_side = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = device_side.local_addr().unwrap();
+        let (host, release) = (listening.local_addr, release.clone());
+        tokio::spawn(async move {
+            let host_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (mut from_device, mut from_host) = (vec![0u8; 65536], vec![0u8; 65536]);
+            let (mut device, mut answered, mut held) = (None, false, Vec::<Vec<u8>>::new());
+            let mut tick = tokio::time::interval(Duration::from_millis(5));
+            loop {
+                tokio::select! {
+                    got = device_side.recv_from(&mut from_device) => {
+                        let Ok((n, from)) = got else { return };
+                        device = Some(from);
+                        if answered && !release.load(Ordering::Relaxed) {
+                            held.push(from_device[..n].to_vec());
+                        } else {
+                            let _ = host_side.send_to(&from_device[..n], host).await;
+                        }
+                    }
+                    got = host_side.recv_from(&mut from_host) => {
+                        let Ok((n, _)) = got else { return };
+                        if let Some(d) = device {
+                            let _ = device_side.send_to(&from_host[..n], d).await;
+                            answered = true;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if release.load(Ordering::Relaxed) {
+                            for packet in held.drain(..) {
+                                let _ = host_side.send_to(&packet, host).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        addr
+    });
+    let second = runtime.block_on(client.connect(proxy)).unwrap();
+    second.outgoing.send(hello()).unwrap();
+    let input = vp::Input { seq: 1, window: 1, event: pw_proto::common::InputEvent::PointerMotion { x: 1.0, y: 1.0 } };
+    second.outgoing.send(vp::ViewerMessage::Input(input)).unwrap();
+    until(&mut events, "the resumed Hello, as early data", &|e| matches!(e, Event::FromViewer(_, vp::ViewerMessage::Hello { .. })));
+    std::thread::sleep(Duration::from_millis(300));
+    events.extend(sink.take());
+    let is_input = |e: &Event| matches!(e, Event::FromViewer(_, vp::ViewerMessage::Input(_)));
+    assert!(!events.iter().any(is_input), "early input acted on before the handshake completed: {events:?}");
+    release.store(true, Ordering::Relaxed);
+    until(&mut events, "the input, once the handshake completed", &is_input);
+    second.close();
+}
+
 struct LocalViewers {
     port: pw_vp_local::LocalServer,
     viewer: ViewerId,

@@ -1348,6 +1348,22 @@ impl KeyboardHandler for State {
         self.evdev_keycodes = pw_keymap::evdev_keycodes(&keymap.as_string());
         tracing::debug!(evdev = self.evdev_keycodes, "the desktop's keymap");
     }
+
+    /// The desktop's key repeat: the SDK repeats held keys at it.
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        info: smithay_client_toolkit::seat::keyboard::RepeatInfo,
+    ) {
+        use smithay_client_toolkit::seat::keyboard::RepeatInfo;
+        let (delay_ms, rate) = match info {
+            RepeatInfo::Repeat { rate, delay } => (delay, rate.get()),
+            RepeatInfo::Disable => (0, 0),
+        };
+        self.send(UiEvent::KeyRepeat { delay_ms, rate });
+    }
 }
 
 impl PointerHandler for State {

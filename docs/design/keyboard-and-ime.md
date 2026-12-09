@@ -29,7 +29,7 @@ Rules:
 - **Lag is normal.** Each edit names the revision it was made against. If that revision is stale, the app applies the edit relative to its current caret and publishes a new revision. text-input-v3's serial handshake "fails on lags" (FOSDEM 2026).
 - **Plain typing sends a key event and a commit**, as browsers send `keydown` then `input`. Apps insert text only from commits.
 - **Every physical key reaches the host**, even when the viewer's IME used it. Such keys are marked `composing`, like UI Events' `isComposing`. Apps take no text from them, but assistive tools still hear them.
-- **Only the viewer generates key repeat.** A host repeating keys runs on when a key-up arrives late (xpra's `--no-keyboard-sync`).
+- **Only the viewer generates key repeat.** A host repeating keys runs on when a key-up arrives late (xpra's `--no-keyboard-sync`). Built 2026-12-09: the viewer SDK's input aids repeat held keys at the desktop's delay and rate, and the Wayland bridge tells its apps not to repeat (`docs/design/input-aids.md`).
 - **Preedit is dropped when focus moves.** If the viewer's OS commits text on blur (Korean-style input), the viewer sends that commit before the focus change.
 - **The layout table is plain data** (W3C codes and strings), so rule 2 holds. Bridges compile it into XKB keymaps. Apps can use it for key labels.
 

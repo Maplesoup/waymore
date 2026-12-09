@@ -279,7 +279,7 @@ async fn main() -> Result<()> {
     let known_hosts = pw_quic::trust::known_hosts_path(&device_dir);
     let trust = pw_quic::trust::resolve(args.connect, args.cert.as_deref(), args.fingerprint.as_deref(), Some(&known_hosts))?;
     let device = pw_quic::device::DeviceCert::load_or_create(&device_dir)?;
-    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
+    let proof = pw_quic::device::local_proof_for(args.connect);
     let mut host = pw_quic::client::Client::trusting(&trust, Some(&device), pw_fec_rs::ReedSolomon::default)?
         .connect(args.connect)
         .await

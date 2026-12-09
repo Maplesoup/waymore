@@ -160,7 +160,7 @@ fn hostctl_mints_activation_tokens_for_launches() {
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
         let session =
-            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_token_seed(0x5eed);
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_token_key([0x5e; 32]);
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });

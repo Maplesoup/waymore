@@ -556,7 +556,7 @@ mod v0 {
 
     #[test]
     fn activation_tokens_come_from_recent_input_on_the_driving_viewer_and_work_once() {
-        let mut s = session().with_token_seed(42);
+        let mut s = session().with_token_key([42; 32]);
         app_with_window(&mut s);
         attach(&mut s, V1);
         input(&mut s, V1, 1, 1_000_000);
@@ -578,7 +578,7 @@ mod v0 {
     fn the_control_channel_mints_tokens_for_launches_from_recent_input() {
         use vp::{control_reply::Result as R, control_request::Command};
         const CTL: ViewerId = ViewerId(7);
-        let mut s = session().with_token_seed(9);
+        let mut s = session().with_token_key([9; 32]);
         app_with_window(&mut s);
         attach(&mut s, V1);
         s.handle(Event::ViewerConnected(CTL));
@@ -631,7 +631,7 @@ mod v0 {
     #[test]
     fn menus_and_tokens_have_limits_per_window_and_per_app() {
         let limits = Limits { menus_per_window: 2, tokens_per_app: 2, ..Limits::default() };
-        let mut s = session().with_token_seed(7).with_limits(limits);
+        let mut s = session().with_token_key([7; 32]).with_limits(limits);
         app_with_window(&mut s);
         attach(&mut s, V1);
         let anchor = Rect { x: 1.0, y: 1.0, width: 1.0, height: 1.0 };
@@ -3186,4 +3186,67 @@ mod drag {
     fn drag_idle() -> u64 {
         crate::drag::IDLE_US
     }
+}
+
+/// Connections must say Hello within HELLO_WITHIN_US, or they're closed:
+/// a few that never do can't hold every viewer slot (crypto review W7).
+/// The session asks to be woken at the deadline; viewers and control
+/// clients that said Hello stay.
+#[test]
+fn connections_that_never_say_hello_are_closed_in_time() {
+    let (silent, viewer, control) = (ViewerId(1), ViewerId(2), ViewerId(3));
+    let mut s = session();
+    app_with_window(&mut s);
+    let out = s.handle_at(Event::ViewerConnected(silent), 1_000_000);
+    assert!(out.contains(&Effect::WakeAt(1_000_000 + HELLO_WITHIN_US)), "woken at the deadline: {out:?}");
+    s.handle_at(Event::ViewerConnected(viewer), 1_000_000);
+    attach(&mut s, viewer);
+    s.handle_at(Event::ViewerConnected(control), 1_000_000);
+    let hello = ViewerMessage::Hello {
+        version: VERSION,
+        name: "hostctl".into(),
+        tiles: None,
+        control: true,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: false,
+    };
+    s.handle_at(Event::FromViewer(control, hello), 1_000_000);
+    let closed = |out: &[Effect]| -> Vec<ViewerId> {
+        out.iter().filter_map(|e| if let Effect::CloseViewer(v, _) = e { Some(*v) } else { None }).collect()
+    };
+    assert!(closed(&s.handle_at(Event::Wake, 1_000_000 + HELLO_WITHIN_US - 1)).is_empty(), "not yet");
+    assert_eq!(closed(&s.handle_at(Event::Wake, 1_000_000 + HELLO_WITHIN_US)), [silent]);
+    assert!(closed(&s.handle_at(Event::Wake, 100_000_000)).is_empty(), "the others stay, and it's closed once");
+}
+
+/// Activation tokens are HMAC-SHA256 of a count under the session's secret
+/// key (crypto review W1): 128 bits, different under another key, and not
+/// repeating.
+#[test]
+fn activation_tokens_depend_on_the_secret_key() {
+    let tokens = |key: [u8; 32]| -> Vec<String> {
+        let mut s = session().with_token_key(key);
+        app_with_window(&mut s);
+        attach(&mut s, VIEWER);
+        let input = vp::Input { seq: 1, window: 1, event: InputEvent::PointerMotion { x: 1.0, y: 1.0 } };
+        s.handle_at(Event::FromViewer(VIEWER, ViewerMessage::Input(input)), 1_000_000);
+        (0..3)
+            .map(|request| {
+                let out = s.handle_at(Event::FromApp(APP, AppMessage::RequestActivationToken { request, input_serial: 1 }), 1_100_000);
+                out.iter()
+                    .find_map(|e| match e {
+                        Effect::ToApp(APP, ap::HostMessage::ActivationToken { token: Some(t), .. }) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no token: {out:?}"))
+            })
+            .collect()
+    };
+    let (a, b) = (tokens([1; 32]), tokens([2; 32]));
+    assert!(a.iter().all(|t| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit())), "{a:?}");
+    assert!(a[0] != a[1] && a[1] != a[2], "{a:?}");
+    assert!(a.iter().all(|t| !b.contains(t)), "another key gives other tokens");
+    assert_eq!(a, tokens([1; 32]), "the same key and count give the same token");
 }

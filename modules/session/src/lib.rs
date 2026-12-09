@@ -216,6 +216,8 @@ pub(crate) fn asker(apps: &BTreeMap<AppId, App>, app: AppId) -> pw_permissions::
 
 #[derive(Debug)]
 struct Viewer<E> {
+    /// When it connected: one that hasn't said Hello within [`HELLO_WITHIN_US`] is closed.
+    connected_at: u64,
     /// It said Hello as a viewer of the session (windows, frames, audio, input).
     greeted: bool,
     /// It said Hello as a control client (draft 12): control requests only,
@@ -335,6 +337,11 @@ struct Stream<E> {
     /// The last packet's number (packets no one heard count too).
     seq: u64,
 }
+
+/// How long a connection has to say Hello before it's closed (10 s): long
+/// enough for a handshake on any path, short enough that connections that
+/// never say it can't hold the viewer slots.
+pub const HELLO_WITHIN_US: u64 = 10_000_000;
 
 /// What the session holds for apps at most (bounded state), beyond the
 /// window limits. Past one, an app's request is refused: a stream or window
@@ -490,9 +497,10 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Menus shown and not yet answered: (window, the app's menu number) -> the viewer showing it.
     menus: BTreeMap<(WindowId, u32), ViewerId>,
     clipboard: pw_clipboard::Clipboard<AppId, ViewerId>,
-    /// Activation tokens (decision 28): the seed they're derived from, how
+    /// Activation tokens (decision 28): the secret key they're derived from
+    /// (HMAC-SHA256 of a count: apps mustn't guess other apps' tokens), how
     /// many were minted, and the live ones (token -> minted for, when).
-    token_seed: u64,
+    token_key: [u8; 32],
     tokens_minted: u64,
     /// Bound: Limits::tokens_per_app per app; minting another drops the app's oldest.
     tokens: BTreeMap<String, (ViewerId, u64, AppId)>,
@@ -574,7 +582,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             answered_by: None,
             menus: BTreeMap::new(),
             clipboard: Default::default(),
-            token_seed: 0,
+            token_key: [0; 32],
             tokens_minted: 0,
             tokens: BTreeMap::new(),
             recent_input: Default::default(),
@@ -635,7 +643,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             answered_by: None,
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
-            token_seed: self.token_seed,
+            token_key: self.token_key,
             tokens_minted: self.tokens_minted,
             tokens: self.tokens,
             recent_input: Default::default(),
@@ -694,7 +702,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             answered_by: None,
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
-            token_seed: self.token_seed,
+            token_key: self.token_key,
             tokens_minted: self.tokens_minted,
             tokens: self.tokens,
             recent_input: Default::default(),
@@ -762,8 +770,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self
     }
 
-    pub fn with_token_seed(mut self, seed: u64) -> Self {
-        self.token_seed = seed;
+    /// The secret key activation tokens are derived from: 32 bytes from the
+    /// operating system's random source (the default, zeros, is for tests).
+    pub fn with_token_key(mut self, key: [u8; 32]) -> Self {
+        self.token_key = key;
         self
     }
 
@@ -786,6 +796,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.now = self.now.max(now);
         self.expire_grants(out);
         self.drag_idle(out);
+        self.close_silent(out);
         self.on_event(event, out);
         let driver = self.driver();
         if driver != self.last_driver {
@@ -818,6 +829,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             .chain(self.captures.next_due())
             .chain(self.in_control_due())
             .chain(self.permissions.next_end())
+            .chain(self.viewers.values().filter(|v| !v.greeted && !v.control).map(|v| v.connected_at + HELLO_WITHIN_US))
             .filter(|&at| at > self.now)
             .min()
     }
@@ -850,6 +862,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.viewers.insert(
                     viewer,
                     Viewer {
+                        connected_at: self.now,
                         greeted: false,
                         control: false,
                         held: Vec::new(),
@@ -1759,6 +1772,20 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     fn close_app(&mut self, app: AppId, reason: String, out: &mut Vec<Effect>) {
         out.push(Effect::CloseApp(app, reason));
         self.drop_app(app, out);
+    }
+
+    /// Closes connections that haven't said Hello in time: otherwise a few
+    /// that never do would hold every viewer slot (crypto review W7).
+    fn close_silent(&mut self, out: &mut Vec<Effect>) {
+        let now = self.now;
+        while let Some(viewer) = self
+            .viewers
+            .iter()
+            .find(|(_, v)| !v.greeted && !v.control && now.saturating_sub(v.connected_at) >= HELLO_WITHIN_US)
+            .map(|(&id, _)| id)
+        {
+            self.close_viewer(viewer, "no Hello in time".into(), out);
+        }
     }
 
     fn close_viewer(&mut self, viewer: ViewerId, reason: String, out: &mut Vec<Effect>) {

@@ -308,6 +308,15 @@ int pw_viewer_pointer(struct PwViewer *viewer, uint64_t window, double x, double
 // `viewer` is from `pw_viewer_connect`.
 int pw_viewer_keyboard_focus(struct PwViewer *viewer, uint64_t window, bool focused);
 
+// The platform's key repeat: the delay in milliseconds and the rate per
+// second (0: none). The SDK repeats held keys itself at it (decision 23),
+// so don't send the platform's repeats; until told, it uses the session's
+// settings or 500 ms and 30 a second.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+int pw_viewer_key_repeat(struct PwViewer *viewer, uint32_t delay_ms, uint32_t rate);
+
 // A button (W3C: 0 primary, 1 middle, 2 secondary) went down or up.
 //
 // # Safety

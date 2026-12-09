@@ -382,11 +382,12 @@ pub unsafe extern "C" fn pw_viewer_connect_with_code(
     // SAFETY: as documented.
     let (address, cert_path, name, code) = unsafe { (text(address), text(cert_path), text(name), text(code)) };
     let code = code.unwrap_or_default().to_string();
-    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
     let Some(addr) = address.and_then(|a| a.parse::<SocketAddr>().ok()) else {
         fail("not an address (host:port)");
         return std::ptr::null_mut();
     };
+    // The local proof only for a host on this machine.
+    let proof = pw_quic::device::local_proof_for(addr);
     let cert = match cert_path.map(std::fs::read) {
         Some(Ok(cert)) => cert,
         Some(Err(e)) => {
@@ -943,6 +944,19 @@ pub unsafe extern "C" fn pw_viewer_pointer(viewer: *mut PwViewer, window: u64, x
 pub unsafe extern "C" fn pw_viewer_keyboard_focus(viewer: *mut PwViewer, window: u64, focused: bool) -> c_int {
     // SAFETY: as documented.
     unsafe { send(viewer, input(window, InputEvent::KeyboardFocus { focused })) }
+}
+
+/// The platform's key repeat: the delay in milliseconds and the rate per
+/// second (0: none). The SDK repeats held keys itself at it (decision 23),
+/// so don't send the platform's repeats; until told, it uses the session's
+/// settings or 500 ms and 30 a second.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_key_repeat(viewer: *mut PwViewer, delay_ms: u32, rate: u32) -> c_int {
+    // SAFETY: as documented.
+    unsafe { send(viewer, UiEvent::KeyRepeat { delay_ms, rate }) }
 }
 
 /// A button (W3C: 0 primary, 1 middle, 2 secondary) went down or up.

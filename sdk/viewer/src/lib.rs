@@ -474,6 +474,12 @@ pub enum UiEvent {
         window: WindowId,
         action: A11yAction,
     },
+    /// The platform's key repeat: the delay in milliseconds and the rate
+    /// per second (0: none). The SDK repeats held keys at it (decision 23).
+    KeyRepeat {
+        delay_ms: u32,
+        rate: u32,
+    },
     /// The platform's screen reader started or stopped (trees flow only while it runs).
     ScreenReader {
         active: bool,
@@ -1560,6 +1566,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         self.aids.tick(now_ms, &mut aided);
         out.extend(aided.drain(..).map(|(w, e)| self.input(w, e)));
         self.aided = aided;
+    }
+
+    /// The platform's key repeat (a Wayland desktop's `repeat_info`): the
+    /// delay in milliseconds and the rate per second, 0 for none. Held keys
+    /// repeat at it unless the settings record says otherwise ([`aids`]).
+    pub fn platform_repeat(&mut self, delay_ms: u32, rate: u32) {
+        self.aids.platform_repeat(delay_ms, rate);
     }
 
     /// When [`Viewer::aids_tick`] is next due, if the aids wait for time.

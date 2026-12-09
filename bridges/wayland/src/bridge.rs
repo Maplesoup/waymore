@@ -146,7 +146,7 @@ pub struct Options {
     pub kb_layout: String,
     pub kb_variant: String,
     pub kb_options: Option<String>,
-    /// Key repeat: delay (ms) and rate (per second). Apps repeat keys themselves.
+    /// Apps' own key repeat: delay (ms) and rate (per second; 0, the default, off: the viewer repeats keys).
     pub repeat_delay: i32,
     pub repeat_rate: i32,
     /// Run X11 apps too (rootless Xwayland).
@@ -1846,10 +1846,12 @@ impl Bridge {
         let own = seat == &self.seat;
         match event {
             InputEvent::Key(key) => {
-                // Apps repeat held keys themselves (the repeat info the seat
-                // sends); keys the viewer's input method used aren't forwarded
-                // (docs/design/keyboard-and-ime.md).
-                if key.repeat || key.composing {
+                // Keys the viewer's input method used aren't forwarded
+                // (docs/design/keyboard-and-ime.md). Repeats come from the
+                // viewer (decision 23; apps are told not to repeat): each is
+                // the key pressed again, as apps and Xwayland take a press of
+                // a key already down.
+                if key.composing || (key.repeat && !key.pressed) {
                     return;
                 }
                 let Some(evdev) = pw_keymap::evdev_from_code(&key.code) else {

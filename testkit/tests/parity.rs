@@ -809,3 +809,63 @@ fn a_guests_keys_reach_an_app_that_binds_one_seat() {
     })();
     s.finish(outcome);
 }
+
+/// Key repeat comes only from the viewer (decision 23): a key held 800 ms
+/// types one character into a bridged GTK entry (the app doesn't repeat it
+/// itself, so a late release can't run on), and a key the viewer repeats
+/// twice types three.
+#[test]
+fn held_keys_repeat_from_the_viewer_not_the_app() {
+    use pw_proto::common::{InputEvent, Key};
+    use pw_viewer_sdk::{Effect, Viewer};
+    let Some(s) = Setup::new("pwrp", "entry") else { return };
+    let outcome = (|| {
+        s._runtime.block_on(async {
+            let mut host =
+                pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("repeating")).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let window = loop {
+                if started.elapsed() > GIVE_UP {
+                    return Err("the entry's window never showed".to_string());
+                }
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                        if let Effect::Send(m) = effect {
+                            host.outgoing.send(m).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                if let Some(w) = viewer.windows().find(|w| w.app_id == "org.waymore.EntryTest").map(|w| w.id) {
+                    break w;
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let key = |code: &str, pressed: bool, repeat: bool| {
+                InputEvent::Key(Key { code: code.into(), key: code[3..].to_lowercase(), pressed, repeat, ..Default::default() })
+            };
+            host.outgoing.send(viewer.input(window, key("KeyA", true, false))).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            host.outgoing.send(viewer.input(window, key("KeyA", false, false))).map_err(|e| e.to_string())?;
+            host.outgoing.send(viewer.input(window, key("KeyB", true, false))).map_err(|e| e.to_string())?;
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                host.outgoing.send(viewer.input(window, key("KeyB", true, true))).map_err(|e| e.to_string())?;
+            }
+            host.outgoing.send(viewer.input(window, key("KeyB", false, false))).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        })?;
+        if !s.wait_for("text: abbb") {
+            return Err(format!("the entry didn't end as \"abbb\":\n{}", s.log()));
+        }
+        if s.log().lines().any(|l| l.trim().starts_with("text: aa")) {
+            return Err(format!("the app repeated the held key itself:\n{}", s.log()));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}

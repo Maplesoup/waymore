@@ -152,7 +152,7 @@ impl Harness {
         let buffers = Buffers::default();
         let host = Session::with_shared_memory(Uncompressed, buffers.clone())
             .with_audio(pw_audio::Raw)
-            .with_token_seed(7)
+            .with_token_key([7; 32])
             .with_gpu_formats(gpu_formats());
         Harness { host, buffers, now: 1_000_000, names, seen: BTreeSet::new() }
     }

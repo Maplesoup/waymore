@@ -120,12 +120,15 @@ fn main() -> anyhow::Result<()> {
             Route::Quic(std::sync::Arc::new(client), args.connect)
         }
     };
-    let proof = args
-        .proof_file
-        .clone()
-        .or_else(pw_quic::device::default_local_proof_path)
-        .map(|p| pw_quic::device::read_local_proof(&p))
-        .unwrap_or_default();
+    // The proof given, else this machine's host's: over the local socket, or
+    // to a host on this machine only (another machine's must never learn it).
+    let proof = match (&args.proof_file, &route) {
+        (Some(path), _) => pw_quic::device::read_local_proof(path),
+        (None, Route::Local(_)) => {
+            pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default()
+        }
+        (None, Route::Quic(_, addr)) => pw_quic::device::local_proof_for(*addr),
+    };
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     if args.audio == Audio::Always {
         ui_tx.send(pw_viewer_sdk::UiEvent::AudioPreference { always: true })?;

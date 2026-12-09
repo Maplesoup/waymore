@@ -92,6 +92,22 @@ pub fn read_local_proof(path: &Path) -> Vec<u8> {
     std::fs::read(path).ok().filter(|p| p.len() <= 64).unwrap_or_default()
 }
 
+/// This user's host's local proof, to present to the host at `addr` only if
+/// that's on this machine (a loopback address): another machine's host must
+/// never learn it, or it could pair itself with this one's (crypto review
+/// W2). Empty otherwise, or if there's none.
+pub fn local_proof_for(addr: std::net::SocketAddr) -> Vec<u8> {
+    proof_for(addr, default_local_proof_path().as_deref())
+}
+
+/// As [`local_proof_for`], the proof at `path`.
+fn proof_for(addr: std::net::SocketAddr, path: Option<&Path>) -> Vec<u8> {
+    match path {
+        Some(path) if addr.ip().is_loopback() => read_local_proof(path),
+        _ => Vec::new(),
+    }
+}
+
 /// A certificate's key: its SHA-256.
 pub fn key_of(cert: &[u8]) -> [u8; 32] {
     Sha256::digest(cert).into()
@@ -199,6 +215,21 @@ mod tests {
         assert_eq!(first.key(), again.key(), "made once, then read back");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.join("device.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_local_proof_goes_only_to_hosts_on_this_machine() {
+        let dir = std::env::temp_dir().join(format!("pw-proof-{}", std::process::id()));
+        let path = dir.join("local-proof");
+        write_local_proof(&path, &[7; 32]).unwrap();
+        for here in ["127.0.0.1:4433", "[::1]:4433"] {
+            assert_eq!(proof_for(here.parse().unwrap(), Some(&path)), [7; 32], "{here}");
+        }
+        for elsewhere in ["192.168.1.20:4433", "10.0.0.1:4433", "[2001:db8::1]:4433"] {
+            assert!(proof_for(elsewhere.parse().unwrap(), Some(&path)).is_empty(), "{elsewhere} learnt it");
+        }
+        assert!(proof_for("127.0.0.1:4433".parse().unwrap(), None).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

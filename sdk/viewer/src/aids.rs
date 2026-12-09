@@ -24,12 +24,19 @@
 //!   while another key is pressed works as usual.
 //! - **Dwell click:** once the pointer has moved and then rests for
 //!   `dwell_click_ms`, it clicks the primary button there.
-//!
-//! Key repeat is the platform's (the settings' delays are for viewers that
-//! generate repeats themselves).
+//! - **Key repeat** (decision 23: only the viewer repeats keys, since a host
+//!   repeating them runs on when a release arrives late): a key other than
+//!   a modifier, held past the delay, is sent again every interval, marked
+//!   `repeat`, with the text its press committed, until it's released,
+//!   another key is pressed or the window loses the keyboard. After a stall
+//!   it sends one repeat, not the ones it missed. The delay and interval are
+//!   the settings record's if it sets them, else the platform's
+//!   ([`InputAids::platform_repeat`]), else [`DEFAULT_REPEAT_DELAY_MS`] and
+//!   [`DEFAULT_REPEAT_INTERVAL_MS`]. The platform's own repeats are dropped:
+//!   this is the one source.
 
 use pw_proto::{
-    common::{AccessibilitySettings, InputEvent, Key, Modifiers},
+    common::{AccessibilitySettings, InputEvent, Key, Modifiers, TextEdit},
     vp::WindowId,
 };
 
@@ -49,6 +56,10 @@ const MOUSE_TICK_MS: u64 = 16;
 const MOUSE_MIN: f64 = 1.0;
 const MOUSE_MAX: f64 = 10.0;
 const MOUSE_ACCEL_MS: u64 = 1000;
+/// Key repeat when neither the settings nor the platform say (GNOME's).
+pub const DEFAULT_REPEAT_DELAY_MS: u64 = 500;
+pub const DEFAULT_REPEAT_INTERVAL_MS: u64 = 33;
+
 /// Dwell click: how far the pointer may wander and still rest (logical px).
 const DWELL_SLOP: f64 = 3.0;
 
@@ -89,6 +100,19 @@ struct StickyMod {
     swallow_up: bool,
     /// This press's release unlocks it.
     unlock: bool,
+}
+
+/// The key being repeated.
+#[derive(Clone, Debug)]
+struct Repeating {
+    window: WindowId,
+    key: Key,
+    /// The text its press committed, sent again with each repeat.
+    text: Option<TextEdit>,
+    /// When the next repeat is due.
+    next: u64,
+    /// Whether one was sent yet (the press's text comes just after it).
+    sent: bool,
 }
 
 /// What a pressed mouse key does.
@@ -157,6 +181,12 @@ pub struct InputAids {
     rest: (f64, f64),
     rested_at: u64,
     armed: bool,
+    /// Key repeat: the settings' delay and interval (0: unset), the
+    /// platform's (None: unknown; an interval of 0: repeat off), and the key
+    /// held.
+    settings_repeat: (u64, u64),
+    platform_repeat: Option<(u64, u64)>,
+    repeating: Option<Repeating>,
 }
 
 impl InputAids {
@@ -187,16 +217,49 @@ impl InputAids {
         if self.dwell_ms == 0 {
             self.armed = false;
         }
+        self.settings_repeat = (u64::from(settings.repeat_delay_ms), u64::from(settings.repeat_interval_ms));
+        if self.repeat().is_none() {
+            self.repeating = None;
+        }
     }
 
-    /// Whether any aid is on (else events pass unchanged).
+    /// The platform's key repeat (a Wayland desktop's `repeat_info`): the
+    /// delay in milliseconds and the rate per second, 0 for none.
+    pub fn platform_repeat(&mut self, delay_ms: u32, rate: u32) {
+        let interval = if rate == 0 { 0 } else { (1000 / u64::from(rate)).max(1) };
+        self.platform_repeat = Some((u64::from(delay_ms), interval));
+        if self.repeat().is_none() {
+            self.repeating = None;
+        }
+    }
+
+    /// The delay and interval keys repeat at, or None when repeat is off.
+    fn repeat(&self) -> Option<(u64, u64)> {
+        let (delay, interval) = match (self.settings_repeat, self.platform_repeat) {
+            ((d, i), _) if i > 0 => (if d > 0 { d } else { DEFAULT_REPEAT_DELAY_MS }, i),
+            (_, Some(platform)) => platform,
+            _ => (DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_INTERVAL_MS),
+        };
+        (interval > 0).then_some((delay, interval))
+    }
+
+    /// Whether any aid is on (else events pass unchanged): key repeat is,
+    /// unless the platform turned it off.
     pub fn active(&self) -> bool {
-        self.sticky || self.slow_ms > 0 || self.bounce_ms > 0 || self.mouse || self.dwell_ms > 0
+        self.sticky || self.slow_ms > 0 || self.bounce_ms > 0 || self.mouse || self.dwell_ms > 0 || self.repeat().is_some()
     }
 
     /// One of the user's events at `now`: the events to send, onto `out`.
     pub fn input(&mut self, now: u64, window: WindowId, event: InputEvent, out: &mut Vec<Aided>) {
+        let start = out.len();
+        self.stages(now, window, event, out);
+        self.watch_repeat(now, start, out);
+    }
+
+    fn stages(&mut self, now: u64, window: WindowId, event: InputEvent, out: &mut Vec<Aided>) {
         match event {
+            // The platform's repeats: these aids repeat keys themselves.
+            InputEvent::Key(key) if key.repeat => {}
             InputEvent::Key(key) => self.bounce(now, window, key, out),
             InputEvent::PointerMotion { x, y } => {
                 self.pointer = Some((window, x, y));
@@ -216,6 +279,48 @@ impl InputAids {
 
     /// Time passed: what's due by `now`, onto `out`.
     pub fn tick(&mut self, now: u64, out: &mut Vec<Aided>) {
+        let start = out.len();
+        self.tick_stages(now, out);
+        self.watch_repeat(now, start, out);
+        // Key repeat: one each interval while held; one only after a stall.
+        let repeat = self.repeat();
+        if let (Some(r), Some((_, interval))) = (&mut self.repeating, repeat)
+            && r.next <= now
+        {
+            out.push((r.window, InputEvent::Key(Key { repeat: true, ..r.key.clone() })));
+            if let Some(text) = &r.text {
+                out.push((r.window, InputEvent::Text(text.clone())));
+            }
+            r.sent = true;
+            r.next = if r.next + interval > now { r.next + interval } else { now + interval };
+        }
+    }
+
+    /// What the stages gave (`out[start..]`) starts, feeds or stops key repeat.
+    fn watch_repeat(&mut self, now: u64, start: usize, out: &[Aided]) {
+        let Some((delay, _)) = self.repeat() else { return };
+        for (window, event) in &out[start..] {
+            match event {
+                InputEvent::Key(key) if key.pressed && !key.repeat && !key.composing && modifier(&key.code).is_none() => {
+                    self.repeating = Some(Repeating { window: *window, key: key.clone(), text: None, next: now + delay, sent: false });
+                }
+                InputEvent::Key(key) if !key.pressed && self.repeating.as_ref().is_some_and(|r| r.key.code == key.code) => {
+                    self.repeating = None;
+                }
+                InputEvent::Text(text) => {
+                    if let Some(r) = self.repeating.as_mut().filter(|r| r.window == *window && !r.sent && r.text.is_none()) {
+                        r.text = Some(text.clone());
+                    }
+                }
+                InputEvent::KeyboardFocus { focused: false } if self.repeating.as_ref().is_some_and(|r| r.window == *window) => {
+                    self.repeating = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn tick_stages(&mut self, now: u64, out: &mut Vec<Aided>) {
         // Slow keys: held long enough.
         let mut i = 0;
         while i < self.pending.len() {
@@ -249,7 +354,8 @@ impl InputAids {
         let slow = self.pending.iter().map(|p| p.0).min();
         let mouse = (!self.moving.is_empty()).then_some(self.next_step);
         let dwell = (self.armed && self.dwell_ms > 0).then_some(self.rested_at + self.dwell_ms);
-        [slow, mouse, dwell].into_iter().flatten().min()
+        let repeat = self.repeating.as_ref().filter(|_| self.repeat().is_some()).map(|r| r.next);
+        [slow, mouse, dwell, repeat].into_iter().flatten().min()
     }
 
     fn dwell_moved(&mut self, now: u64, x: f64, y: f64) {
@@ -511,6 +617,9 @@ mod tests {
     #[test]
     fn nothing_on_passes_everything() {
         let mut a = aids(|_| {});
+        // Key repeat is on unless the platform turns it off.
+        assert!(a.active());
+        a.platform_repeat(600, 0);
         assert!(!a.active());
         let out = feed(&mut a, &[(0, key("KeyA", true)), (1, key("KeyA", false))]);
         assert_eq!(keys(&out), [("KeyA".into(), true, 0), ("KeyA".into(), false, 0)]);
@@ -702,5 +811,104 @@ mod tests {
             prop_assert!(down.is_empty(), "still down: {down:?}");
             prop_assert_eq!(buttons, 0);
         }
+    }
+
+    /// Repeats as sent: (time due, code, repeat flag), with any text after.
+    fn sent(out: &[Aided]) -> Vec<String> {
+        out.iter()
+            .map(|(_, e)| match e {
+                InputEvent::Key(k) => {
+                    format!("{} {}{}", k.code, if k.pressed { "down" } else { "up" }, if k.repeat { " repeat" } else { "" })
+                }
+                InputEvent::Text(TextEdit::Commit { text, .. }) => format!("text {text}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Ticks `a` whenever it is due, up to `to` ms.
+    fn run(a: &mut InputAids, to: u64, out: &mut Vec<Aided>) {
+        while let Some(due) = a.deadline().filter(|&d| d <= to) {
+            a.tick(due, out);
+        }
+    }
+
+    /// Decision 23: the viewer repeats held keys (with the text their press
+    /// committed), at the platform's delay and rate unless the settings say
+    /// otherwise, and stops on release; modifiers don't repeat.
+    #[test]
+    fn held_keys_repeat_with_their_text_until_released() {
+        let mut a = aids(|_| {});
+        a.platform_repeat(300, 25);
+        let mut out = Vec::new();
+        a.input(0, 1, key("ShiftLeft", true), &mut out);
+        a.input(0, 1, key("KeyA", true), &mut out);
+        a.input(0, 1, InputEvent::Text(TextEdit::commit(0, "A")), &mut out);
+        assert_eq!(a.deadline(), Some(300), "the first repeat after the delay");
+        run(&mut a, 390, &mut out);
+        a.input(390, 1, key("KeyA", false), &mut out);
+        run(&mut a, 2000, &mut out);
+        assert_eq!(
+            sent(&out),
+            [
+                "ShiftLeft down",
+                "KeyA down",
+                "text A",
+                "KeyA down repeat",
+                "text A",
+                "KeyA down repeat",
+                "text A",
+                "KeyA down repeat",
+                "text A",
+                "KeyA up"
+            ],
+            "at 300, 340 and 380 ms, then nothing"
+        );
+        assert_eq!(a.deadline(), None);
+        // A modifier held alone never repeats.
+        let mut out = Vec::new();
+        a.input(3000, 1, key("ControlLeft", true), &mut out);
+        assert_eq!(a.deadline(), None);
+    }
+
+    /// The platform's own repeats are dropped (one source); the settings'
+    /// delay and interval win over the platform's; another key takes over;
+    /// losing the keyboard stops it; a stall gives one repeat, not a burst;
+    /// with repeat off nothing repeats.
+    #[test]
+    fn repeat_has_one_source_and_follows_settings_platform_and_focus() {
+        let mut a = aids(|s| (s.repeat_delay_ms, s.repeat_interval_ms) = (100, 50));
+        a.platform_repeat(600, 10);
+        let mut out = Vec::new();
+        a.input(0, 1, key("KeyA", true), &mut out);
+        a.input(
+            10,
+            1,
+            InputEvent::Key(Key {
+                repeat: true,
+                ..match key("KeyA", true) {
+                    InputEvent::Key(k) => k,
+                    _ => unreachable!(),
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(sent(&out), ["KeyA down"], "the platform's repeat dropped");
+        assert_eq!(a.deadline(), Some(100), "the settings' delay");
+        a.input(20, 1, key("KeyB", true), &mut out);
+        assert_eq!(a.deadline(), Some(120), "the newest key repeats");
+        // A stall: ticked only at 1000 ms, one repeat.
+        a.tick(1000, &mut out);
+        assert_eq!(sent(&out[1..]), ["KeyB down", "KeyB down repeat"]);
+        assert_eq!(a.deadline(), Some(1050));
+        a.input(1010, 1, InputEvent::KeyboardFocus { focused: false }, &mut out);
+        assert_eq!(a.deadline(), None, "the window lost the keyboard");
+        // Defaults when nothing says.
+        let mut d = aids(|_| {});
+        d.input(0, 1, key("KeyA", true), &mut Vec::new());
+        assert_eq!(d.deadline(), Some(DEFAULT_REPEAT_DELAY_MS));
+        // The platform turning repeat off stops a held key.
+        d.platform_repeat(500, 0);
+        assert_eq!(d.deadline(), None);
     }
 }
