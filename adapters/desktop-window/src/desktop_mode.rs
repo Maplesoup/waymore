@@ -106,6 +106,11 @@ pub struct Canvas {
     /// The window under the pointer, and the one keys go to.
     pointer: Option<WindowId>,
     focus: Option<WindowId>,
+    /// Whether the desktop gave the canvas the keyboard, and the window
+    /// last told it has it (draft 37): the one keys go to, while the
+    /// canvas has the keyboard.
+    canvas_focused: bool,
+    told_focus: Option<WindowId>,
     /// Window management (as the authority): where the pointer is on the
     /// canvas, whether Super is held, a move or resize under way, and the
     /// keys whose presses it took (their releases are taken too).
@@ -182,6 +187,8 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         scene: Vec::new(),
         pointer: None,
         focus: None,
+        canvas_focused: false,
+        told_focus: None,
         at: (0.0, 0.0),
         super_held: false,
         drag: None,
@@ -227,6 +234,10 @@ impl Canvas {
         let shown: Vec<desktop::Shown> = self.windows.values().map(|k| k.info.clone()).collect();
         let (screen, _, _) = self.view();
         self.scene = desktop::scene(&self.layout, &shown, screen);
+        // A window come or gone may change which has the keyboard.
+        for event in self.tell_focus() {
+            let _ = self.shell.send(event);
+        }
         // A mirror asks nothing of windows: the authority sizes and places them.
         if self.mirroring() {
             return;
@@ -837,6 +848,34 @@ impl Canvas {
 
     /// The native window's events, as the session's windows' (see the module docs).
     pub fn translate(&mut self, event: UiEvent) -> Vec<UiEvent> {
+        let mut out = self.translate_event(event);
+        out.extend(self.tell_focus());
+        out
+    }
+
+    /// The window keys go to, if the canvas has the keyboard.
+    fn keyboard_window(&self) -> Option<WindowId> {
+        let target = self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id));
+        target.filter(|_| self.canvas_focused)
+    }
+
+    /// Tells the window that lost the keyboard and the one that has it now
+    /// (draft 37), when that changed: a click, Super+arrows, or the desktop
+    /// focusing the canvas or something else.
+    fn tell_focus(&mut self) -> Vec<UiEvent> {
+        use pw_proto::common::InputEvent as E;
+        let now = self.keyboard_window();
+        if now == self.told_focus {
+            return Vec::new();
+        }
+        let gone = self.told_focus.filter(|w| self.windows.contains_key(w));
+        self.told_focus = now;
+        let lost = gone.map(|window| UiEvent::Input { window, event: E::KeyboardFocus { focused: false } });
+        let got = now.map(|window| UiEvent::Input { window, event: E::KeyboardFocus { focused: true } });
+        lost.into_iter().chain(got).collect()
+    }
+
+    fn translate_event(&mut self, event: UiEvent) -> Vec<UiEvent> {
         use pw_proto::common::InputEvent as E;
         if let Some(out) = self.osk_input(&event) {
             return out;
@@ -875,6 +914,11 @@ impl Canvas {
                 }
                 event @ (E::Scroll { .. } | E::PointerRelative { .. }) => {
                     self.pointer.map(|window| UiEvent::Input { window, event }).into_iter().collect()
+                }
+                // The canvas's own focus: the window keys go to hears it.
+                E::KeyboardFocus { focused } => {
+                    self.canvas_focused = focused;
+                    Vec::new()
                 }
                 event => {
                     let target = self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id));
@@ -1252,6 +1296,55 @@ mod tests {
             states: Default::default(),
             scale: 1.0,
         }
+    }
+
+    #[test]
+    fn the_window_keys_go_to_hears_it_has_the_keyboard_while_the_canvas_has_it() {
+        use pw_proto::common::{Key, Modifiers};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = canvas(tx);
+        let mut c = shared.lock().unwrap();
+        c.size = (200, 100);
+        c.authority = true;
+        c.windows.insert(1, known(1, 10, 10));
+        c.manage();
+        c.rescene();
+        let focus_of = |events: Vec<UiEvent>| {
+            events
+                .into_iter()
+                .filter_map(|e| match e {
+                    UiEvent::Input { window, event: E::KeyboardFocus { focused } } => Some((window, focused)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Told through what translate returns and what goes to the shell.
+        let told = |c: &mut Canvas, rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiEvent>, event: E| {
+            let out = c.translate(UiEvent::Input { window: CANVAS, event });
+            focus_of(out.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())).collect())
+        };
+        assert!(told(&mut c, &mut rx, E::PointerMotion { x: 50.0, y: 20.0 }).is_empty(), "the canvas hasn't the keyboard");
+        assert_eq!(told(&mut c, &mut rx, E::KeyboardFocus { focused: true }), [(1, true)], "the desktop focused the canvas");
+        assert_eq!(told(&mut c, &mut rx, E::KeyboardFocus { focused: true }), [], "once");
+        // A second window tiles to the right: with none clicked yet, the
+        // newest has the keys. A click on the first moves them back.
+        c.windows.insert(2, known(2, 10, 10));
+        c.manage();
+        c.rescene();
+        let shell = focus_of(std::iter::from_fn(|| rx.try_recv().ok()).collect());
+        assert_eq!(shell, [(1, false), (2, true)], "told as the window came, before any input");
+        let left = c.scene.iter().find(|p| p.id == 1).map(|p| (p.rect.x + 5.0, p.rect.y + 5.0)).expect("placed");
+        assert_eq!(told(&mut c, &mut rx, E::PointerMotion { x: left.0, y: left.1 }), []);
+        assert_eq!(told(&mut c, &mut rx, E::PointerButton { button: 0, pressed: true }), [(2, false), (1, true)]);
+        told(&mut c, &mut rx, E::PointerButton { button: 0, pressed: false });
+        // Super+Right moves them on.
+        let key =
+            |code: &str, pressed| E::Key(Key { code: code.into(), pressed, modifiers: Modifiers(Modifiers::META), ..Default::default() });
+        assert_eq!(told(&mut c, &mut rx, key("ArrowRight", true)), [(1, false), (2, true)]);
+        told(&mut c, &mut rx, key("ArrowRight", false));
+        // The desktop focused something else.
+        assert_eq!(told(&mut c, &mut rx, E::KeyboardFocus { focused: false }), [(2, false)]);
+        assert_eq!(told(&mut c, &mut rx, key("ArrowLeft", true)), [], "no keyboard, nothing told");
     }
 
     #[test]

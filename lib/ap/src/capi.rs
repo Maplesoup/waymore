@@ -115,6 +115,9 @@ pub enum PwApInputKind {
     PwApInputText = 6,
     /// Unaccelerated movement `x`, `y`.
     PwApInputPointerRelative = 7,
+    /// The keyboard entered the window (`pressed` true: show it active) or
+    /// left it (false).
+    PwApInputKeyboardFocus = 8,
 }
 
 /// An event. Strings are NUL-terminated, cut to fit.
@@ -1065,6 +1068,7 @@ fn to_c(event: Event, contents: &mut Option<(u32, Vec<u8>)>) -> PwApEvent {
                 }
                 InputEvent::Scroll { dx, dy } => (e.input, e.x, e.y) = (I::PwApInputScroll, dx, dy),
                 InputEvent::PointerRelative { dx, dy } => (e.input, e.x, e.y) = (I::PwApInputPointerRelative, dx, dy),
+                InputEvent::KeyboardFocus { focused } => (e.input, e.pressed) = (I::PwApInputKeyboardFocus, focused),
                 InputEvent::Key(k) => {
                     (e.input, e.pressed, e.modifiers) = (I::PwApInputKey, k.pressed, k.modifiers.0);
                     copy_into(&k.code, &mut e.code);

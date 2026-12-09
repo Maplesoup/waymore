@@ -174,9 +174,27 @@ Not yet:
 
 The bridge runs a PipeWire of its own, as it runs an Xwayland of its own. Apps it or `hostrun` launch play to it, never to the desktop's speakers. It captures each stream and sends it on the AP connection of the app whose process plays it, tied to the app's window (a browser's helper process counts as the browser). See `docs/design/audio.md`, "The audio bridge".
 
+## A real compositor: sway, headless (2026-12-09)
+
+The stand-in desktop (a second bridge) covers the protocol. A real compositor also enforces its own rules and places popups itself. `testkit/tests/coexisting.rs` now runs the reference viewer on sway 1.12 on wlroots' headless backend, drawing with pixman. Each test gets its own runtime directory and config, so the user's desktop is never touched. The tests skip if sway isn't installed. Headless Hyprland isn't used: it needs the session's own environment.
+- **Window rules:** a `for_window [app_id="org.waymore.EntryTest"]` rule marks and floats the viewer's window, so sway sees the app's own id.
+- **Popups and dialogs:** sway places the app's popup itself, and the app hears where. Its dialog, a child of its window, floats.
+- **Typing:** a virtual keyboard (wtype's, as on-screen keyboards' are) types "Hi!" into a GTK entry behind the bridge. A virtual keyboard's keymap numbers keys its own way, from 9 in the order it needs them, so reading its keycodes as evdev's typed digits. The viewer now asks the keymap whether it numbers keys as evdev does (`<AC01>` = 38, `pw_keymap::evdev_keycodes`). If not, it reads each key from its symbol, with Shift around it where a US keyboard needs it (`code_for_symbol`).
+- **Clipboard and focus:** given sway's keyboard, the app shows itself active and copies; `wl-paste` reads it, and a `wl-copy` reaches the app. Moved to another workspace, the app shows itself inactive. This needed draft 37, keyboard focus (below). Before it, a bridged app became active only at its first key or click.
+
+Headless sway has no pointer device. Its `seat cursor` commands move a cursor no client hears, so clicks and cursors aren't checked there.
+
+### Keyboard focus (AP/VP draft 37)
+
+The desktop's keyboard focus on a viewer's window reaches its app as input: `InputEvent::KeyboardFocus { focused }` (`common.KeyboardFocus`), the keyboard entering or leaving.
+- **Viewer:** the Wayland backend sends it at `wl_keyboard.enter` and `leave`, and winit at `Focused`. Desktop mode tells the window keys go to, while the canvas has the keyboard, and tells again when that changes: a click, Super+arrows, a window come or gone. The C ABI has `pw_viewer_keyboard_focus`.
+- **Session:** only the driving viewer's focus (or an own-seat viewer's, on its seat) reaches apps. Focus is the desktop's act, not the user's: desktops focus new windows by themselves, so a focus never takes the session over and earns no activation token. A viewer's focus is held like its keys. When another viewer takes over, or it leaves, the app hears the keyboard leave.
+- **Apps:** the bridge gives the window the seat's keyboard, or takes it out if it's there. A late leave for one window after another took the keyboard changes nothing. Apps then show themselves active, as on any desktop. In libap the event is an input event; in its C ABI it's `PwApInputKeyboardFocus`, with `pressed` meaning focused. SDL's driver sets SDL's keyboard focus (`FOCUS_GAINED`/`LOST`), and pw-winit sends `Focused` and answers `has_focus`.
+- **Checked:** a conformance case covers the driver's focus reaching the app, earning no token, a non-driver's focus being dropped without taking over, and focus let go on handoff and on leaving. Also unit tests for desktop mode and pw-winit, SDL's checkers losing and regaining focus natively, and the sway test above. Each was mutation-checked.
+
 ## What's left for coexisting
 
 In order:
-1. **Nested-compositor CI:** Hyprland and others, nested, with the viewer, checking window rules, popups, the clipboard and cursors. The stand-in desktop (a second bridge) covers the protocol; a real compositor also enforces its rules (the mapped-parent one above) and places popups itself.
+1. **Nested-compositor CI, further:** clicks and cursors need a pointer device sway can be given headless (a virtual pointer client, none installed here); other compositors (KWin's and Mutter's headless modes).
 2. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
 3. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.

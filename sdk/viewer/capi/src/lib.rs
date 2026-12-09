@@ -934,6 +934,17 @@ pub unsafe extern "C" fn pw_viewer_pointer(viewer: *mut PwViewer, window: u64, x
     unsafe { send(viewer, input(window, InputEvent::PointerMotion { x, y })) }
 }
 
+/// The desktop gave the window the keyboard (`focused`), or took it away
+/// (draft 37): its app shows itself active while it has it.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_keyboard_focus(viewer: *mut PwViewer, window: u64, focused: bool) -> c_int {
+    // SAFETY: as documented.
+    unsafe { send(viewer, input(window, InputEvent::KeyboardFocus { focused })) }
+}
+
 /// A button (W3C: 0 primary, 1 middle, 2 secondary) went down or up.
 ///
 /// # Safety

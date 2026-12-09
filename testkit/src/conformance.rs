@@ -395,6 +395,10 @@ pub fn cases() -> Vec<Case> {
         Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
         Case { name: "drag and drop: from a held button, run by the driving viewer, read from the source, both ways", run: drag_and_drop },
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
+        Case {
+            name: "focus: the driving viewer's desktop focus to the app, let go on handoff and leaving, earning no token",
+            run: keyboard_focus,
+        },
         Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
         Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
@@ -1217,6 +1221,40 @@ fn clipboard(h: &mut Harness) -> Verdict {
         to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ClipboardContents { request: 9, .. })),
         "the device got it: {out:?}"
     );
+    Ok(())
+}
+
+fn keyboard_focus(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let w = h.window(app, 1, v)?;
+    let focus = |focused| InputEvent::KeyboardFocus { focused };
+    let told = |out: &[Effect], on: bool| {
+        to_app(out, app).iter().find_map(|m| match m {
+            ap::HostMessage::Input { window: 1, event: InputEvent::KeyboardFocus { focused }, serial, seat: 0 } if *focused == on => {
+                Some(*serial)
+            }
+            _ => None,
+        })
+    };
+    let out = h.viewer_msg(v, input(1, w, focus(true)));
+    let serial = told(&out, true).ok_or_else(|| format!("the driving viewer's focus reaches the app: {out:?}"))?;
+    // The desktop's act, not the user's: no activation token for it.
+    let out = h.app_msg(app, ap::AppMessage::RequestActivationToken { request: 1, input_serial: serial });
+    check!(
+        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::ActivationToken { token: None, .. })),
+        "no token for focus: {out:?}"
+    );
+    // Another viewer attaches and drives: the first's focus is let go.
+    let (v2, out) = h.attach(2);
+    check!(told(&out, false).is_some(), "the viewer that stopped driving lets it go: {out:?}");
+    // A viewer that isn't driving neither takes over by focus nor reaches the app.
+    let out = h.viewer_msg(v, input(2, w, focus(true)));
+    check!(to_app(&out, app).is_empty(), "a non-driver's focus dropped: {out:?}");
+    let out = h.viewer_msg(v2, input(1, w, focus(true)));
+    check!(told(&out, true).is_some(), "still the second's to give: {out:?}");
+    let out = h.event(Event::ViewerGone(v2));
+    check!(told(&out, false).is_some(), "a viewer that leaves lets it go: {out:?}");
     Ok(())
 }
 

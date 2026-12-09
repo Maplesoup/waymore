@@ -1514,6 +1514,8 @@ mod tests {
         round_trip(ViewerMessage::Input(Input { seq: 11, window: 3, event: InputEvent::Text(preedit) }));
         round_trip(ViewerMessage::Input(Input { seq: 12, window: 3, event: InputEvent::PointerRelative { dx: -1.5, dy: 2.0 } }));
         round_trip(ViewerMessage::Input(Input { seq: 10, window: 3, event: InputEvent::PointerLeave }));
+        round_trip(ViewerMessage::Input(Input { seq: 13, window: 3, event: InputEvent::KeyboardFocus { focused: true } }));
+        round_trip(ViewerMessage::Input(Input { seq: 14, window: 3, event: InputEvent::KeyboardFocus { focused: false } }));
         round_trip(ViewerMessage::FrameAck { window: 3, seq: 9 });
         round_trip(ViewerMessage::ResizeWindow { window: 3, width: 800, height: 600, states: Default::default(), scale: 1.0 });
         let states = common::WindowStates { fullscreen: true, maximized: true };

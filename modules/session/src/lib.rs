@@ -241,8 +241,9 @@ struct Viewer<E> {
     /// The model of its tile cache, if it keeps one (VP draft 8).
     tiles: Option<pw_frame::tiles::TileIndex>,
     /// Bound: MAX_HELD; a press past it isn't tracked (nor released on handoff).
-    /// Keys and buttons it holds down, by window: released at the app when
-    /// another viewer takes over or it leaves.
+    /// Keys and buttons it holds down, and the window it gave the keyboard
+    /// (draft 37; one at most), by window: released at the app when another
+    /// viewer takes over or it leaves.
     held: Vec<(WindowId, Held)>,
     /// Bound: one per window (Limits::windows), removed with the window.
     /// The size, scale and states it last gave each window: applied while
@@ -273,11 +274,12 @@ struct Viewer<E> {
     shared: bool,
 }
 
-/// A key or button a viewer holds down.
+/// A key or button a viewer holds down, or the keyboard it gave a window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Held {
     Key(pw_proto::common::Key),
     Button(u32),
+    Focus,
 }
 
 /// Keys and buttons tracked per viewer (more are held only by unusual hands).
@@ -1154,10 +1156,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         match msg {
             vp::ViewerMessage::Hello { .. } => self.close_viewer(viewer, "Hello sent twice".into(), out),
             vp::ViewerMessage::Input(input) => {
+                // Keyboard focus (draft 37) is the desktop's, not the user's
+                // act: desktops focus new windows by themselves, so a viewer
+                // that isn't driving takes nothing over with it, and its
+                // focus is dropped.
+                let focus = matches!(input.event, pw_proto::common::InputEvent::KeyboardFocus { .. });
                 // A viewer with a seat of its own doesn't take the session over.
-                if state.seat == 0 && self.driver() != Some(viewer) {
+                if state.seat == 0 && self.driver() != Some(viewer) && !focus {
                     self.take_over(viewer, out);
                 }
+                let driving = self.driver() == Some(viewer);
                 let Some(state) = self.viewers.get_mut(&viewer) else { return };
                 // A copy too far ahead is dropped (Pushed::TooFarAhead): its
                 // stream copy comes in order.
@@ -1170,12 +1178,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         None => {}
                     }
                     let Some(window) = self.windows.get(input.window) else { return };
+                    let focus = matches!(input.event, pw_proto::common::InputEvent::KeyboardFocus { .. });
+                    if focus && state.seat == 0 && !driving {
+                        return;
+                    }
                     self.last_serial += 1;
                     state.log.record(self.last_serial, input.seq);
-                    if self.recent_input.len() == v0::RECENT_INPUTS {
-                        self.recent_input.pop_front();
+                    // Activation tokens need the user's own recent input.
+                    if !focus {
+                        if self.recent_input.len() == v0::RECENT_INPUTS {
+                            self.recent_input.pop_front();
+                        }
+                        self.recent_input.push_back((self.last_serial, viewer, self.now));
                     }
-                    self.recent_input.push_back((self.last_serial, viewer, self.now));
                     track_held(&mut state.held, input.window, &input.event);
                     let msg =
                         ap::HostMessage::Input { window: window.local, serial: self.last_serial, event: input.event, seat: state.seat };
@@ -1828,6 +1843,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             let event = match held {
                 Held::Key(key) => pw_proto::common::InputEvent::Key(pw_proto::common::Key { pressed: false, repeat: false, ..key }),
                 Held::Button(button) => pw_proto::common::InputEvent::PointerButton { button, pressed: false },
+                Held::Focus => pw_proto::common::InputEvent::KeyboardFocus { focused: false },
             };
             self.last_serial += 1;
             out.push(Effect::ToApp(w.app, ap::HostMessage::Input { window: w.local, serial: self.last_serial, event, seat }));
@@ -1873,6 +1889,15 @@ fn track_held(held: &mut Vec<(WindowId, Held)>, window: WindowId, event: &pw_pro
     let (item, pressed) = match event {
         E::Key(k) if !k.repeat => (Held::Key(pw_proto::common::Key { pressed: true, repeat: false, ..k.clone() }), k.pressed),
         E::PointerButton { button, pressed } => (Held::Button(*button), *pressed),
+        // One window has the keyboard: given to another, it moved; taken
+        // from this one, it's gone (a late leave for another keeps it).
+        E::KeyboardFocus { focused } => {
+            held.retain(|h| !(h.1 == Held::Focus && (*focused || h.0 == window)));
+            if *focused && held.len() < MAX_HELD {
+                held.push((window, Held::Focus));
+            }
+            return;
+        }
         _ => return,
     };
     let same = |h: &(WindowId, Held)| match (&h.1, &item) {

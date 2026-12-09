@@ -301,6 +301,13 @@ int pw_viewer_text(struct PwViewer *viewer, uint64_t window, const char *typed);
 // `viewer` is from `pw_viewer_connect`.
 int pw_viewer_pointer(struct PwViewer *viewer, uint64_t window, double x, double y);
 
+// The desktop gave the window the keyboard (`focused`), or took it away
+// (draft 37): its app shows itself active while it has it.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+int pw_viewer_keyboard_focus(struct PwViewer *viewer, uint64_t window, bool focused);
+
 // A button (W3C: 0 primary, 1 middle, 2 secondary) went down or up.
 //
 // # Safety

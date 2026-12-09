@@ -29,7 +29,17 @@ message InputEvent {
         Key key = 5;
     TextEdit text = 6;
     PointerRelative pointer_relative = 7;
+    KeyboardFocus keyboard_focus = 8;
   }
+}
+
+// The keyboard entered or left the window (draft 37): the user focused it
+// on their desktop (clicked it, or switched to it), or focused something
+// else. Apps show themselves active while they have it, as with any
+// desktop's focus. Keys come only while the window has the keyboard, but
+// a key may also come without this first (a viewer that never says).
+message KeyboardFocus {
+  bool focused = 1;
 }
 
 // Unaccelerated pointer movement in logical pixels, sent while the window

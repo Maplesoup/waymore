@@ -408,6 +408,267 @@ fn on_a_desktop_configured(
     (running, desk_addr)
 }
 
+/// A real compositor for the viewer to run on (nested-compositor CI,
+/// `docs/design/coexisting.md`): sway on wlroots' headless backend,
+/// drawing with pixman, with `dir` as its runtime directory, so nothing of
+/// the user's desktop is touched. Stopped when dropped.
+struct Sway {
+    _running: Running,
+    dir: PathBuf,
+    /// Its Wayland display's name, in `dir`.
+    display: String,
+}
+
+impl Sway {
+    /// Sway with `rules` added to a config of one 1280 x 800 output and no
+    /// Xwayland; None if sway isn't installed or doesn't start.
+    fn start(dir: &Path, rules: &str) -> Option<Sway> {
+        Command::new("sway").arg("--version").output().ok().filter(|o| o.status.success())?;
+        let config = dir.join("sway.config");
+        std::fs::write(&config, format!("output HEADLESS-1 resolution 1280x800\nxwayland disable\n{rules}\n")).ok()?;
+        let mut cmd = Command::new("sway");
+        cmd.arg("-c")
+            .arg(&config)
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("SWAYSOCK", dir.join("sway.sock"))
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_RENDERER", "pixman")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+        let running = spawn(cmd, &dir.join("sway.log"));
+        let started = Instant::now();
+        loop {
+            let display = std::fs::read_dir(dir)
+                .ok()?
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .find(|n| n.starts_with("wayland-") && !n.ends_with(".lock"));
+            if let Some(display) = display.filter(|_| dir.join("sway.sock").exists()) {
+                return Some(Sway { _running: running, dir: dir.to_path_buf(), display });
+            }
+            if started.elapsed() > GIVE_UP {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A program on sway's display.
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("WAYLAND_DISPLAY", &self.display).env("XDG_RUNTIME_DIR", &self.dir).env("SWAYSOCK", self.dir.join("sway.sock"));
+        cmd
+    }
+
+    /// swaymsg's answer.
+    fn msg(&self, args: &[&str]) -> Option<serde_json::Value> {
+        let out = self.command("swaymsg").args(args).output().ok()?;
+        serde_json::from_slice(&out.stdout).ok()
+    }
+
+    /// Every view in sway's tree (tiled or floating), depth first.
+    fn views(&self) -> Vec<serde_json::Value> {
+        fn walk(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+            if node.get("app_id").is_some_and(|a| !a.is_null()) {
+                out.push(node.clone());
+            }
+            for key in ["nodes", "floating_nodes"] {
+                for child in node.get(key).and_then(|n| n.as_array()).into_iter().flatten() {
+                    walk(child, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(tree) = self.msg(&["-t", "get_tree"]) {
+            walk(&tree, &mut out);
+        }
+        out
+    }
+
+    /// Waits until `done` holds of sway's views, or gives up.
+    fn wait_views(&self, mut done: impl FnMut(&[serde_json::Value]) -> bool) -> Vec<serde_json::Value> {
+        let started = Instant::now();
+        loop {
+            let views = self.views();
+            if done(&views) || started.elapsed() > GIVE_UP {
+                return views;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A keyboard on sway's seat until dropped (headless sway has none, so
+    /// nothing has the keyboard): a virtual one, wtype's, held open by a
+    /// long pause before it types a Shift.
+    fn keyboard(&self, log: &Path) -> Running {
+        let mut cmd = self.command("wtype");
+        cmd.args(["-s", "600000", "-k", "Shift_L"]);
+        spawn(cmd, log)
+    }
+}
+
+/// The session's app (`command`) behind the bridge, and the reference
+/// viewer on `sway`; the app host's viewer address.
+fn on_sway(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    bridge: &Path,
+    viewer: &Path,
+    sway: &Sway,
+    app: &str,
+) -> (Vec<Running>, SocketAddr) {
+    let addr = host(runtime, dir, "app");
+    let running = vec![bridged_app(bridge, dir, "app", app)];
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
+    cmd.env("XDG_CONFIG_HOME", dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let mut running = running;
+    running.push(spawn(cmd, &dir.join("viewer.log")));
+    (running, addr)
+}
+
+/// On a real compositor: sway's window rule matches the app's own id (the
+/// viewer's window takes it), and sway's keyboard reaches the GTK entry
+/// behind the bridge: a virtual one (wtype, as on-screen keyboards are),
+/// whose keymap numbers keys its own way, typing "Hi!".
+#[test]
+fn on_sway_window_rules_match_the_apps_id_and_typing_reaches_it() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsr");
+    let Some(sway) = Sway::start(&dir, "for_window [app_id=\"org.waymore.EntryTest\"] mark ruled, floating enable") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "entry");
+    let ruled = |v: &serde_json::Value| {
+        v["app_id"] == "org.waymore.EntryTest"
+            && v["marks"].as_array().is_some_and(|m| m.iter().any(|m| m == "ruled"))
+            && v["type"] == "floating_con"
+    };
+    let views = sway.wait_views(|views| views.iter().any(ruled));
+    let log = dir.join("bridge-app.log");
+    let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let outcome = if !views.iter().any(ruled) {
+        Err(format!("no view matched the rule: {:?}", views.iter().map(|v| (&v["app_id"], &v["marks"], &v["type"])).collect::<Vec<_>>()))
+    } else {
+        let started = Instant::now();
+        while !printed("text: Hi!") && started.elapsed() < GIVE_UP {
+            let _ = sway.command("wtype").args(["-s", "800", "Hi!"]).output();
+            std::thread::sleep(Duration::from_millis(500));
+            if printed("text: Hi!") || std::fs::read_to_string(&log).unwrap_or_default().contains("text: H") {
+                break;
+            }
+        }
+        let started = Instant::now();
+        while !printed("text: Hi!") && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if printed("text: Hi!") { Ok(()) } else { Err("sway's typing never reached the entry as \"Hi!\"".into()) }
+    };
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+}
+
+/// On a real compositor: sway places the app's popup itself and the app
+/// hears where, and its dialog, a child of its window, floats there.
+#[test]
+fn on_sway_popups_are_placed_and_dialogs_float() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsp");
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "popups");
+    let log = dir.join("bridge-app.log");
+    let placed = || std::fs::read_to_string(&log).unwrap_or_default().contains("popup placed");
+    // GTK gives a plain window (the dialog) its program's name as app id.
+    let window = |v: &&serde_json::Value| v["app_id"] == "org.waymore.PopupTest" && v["type"] == "con";
+    let dialog = |v: &&serde_json::Value| v["name"] == "A dialog" && v["type"] == "floating_con";
+    let views = sway.wait_views(|views| placed() && views.iter().any(|v| window(&v)) && views.iter().any(|v| dialog(&v)));
+    let outcome = if !placed() {
+        Err("sway's placement of the popup never reached the app".into())
+    } else if views.iter().any(|v| window(&v)) && views.iter().any(|v| dialog(&v)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "not a tiled window and a floating dialog: {:?}",
+            views.iter().map(|v| (&v["app_id"], &v["name"], &v["type"])).collect::<Vec<_>>()
+        ))
+    };
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+}
+
+/// On a real compositor: given the keyboard by sway, the app shows itself
+/// active and copies, and sway's clipboard (`wl-paste`) has it; copied in
+/// sway (`wl-copy`), the app pastes it; sway's keyboard gone to another
+/// workspace, the app shows itself inactive (draft 37).
+#[test]
+fn on_sway_the_clipboard_crosses_both_ways() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() || Command::new("wl-copy").arg("--version").output().is_err() || Command::new("wtype").output().is_err() {
+        return println!("coexisting: GTK 4's Python bindings, wl-clipboard or wtype aren't installed: skipped");
+    }
+    let dir = private_dir("pwsc");
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "clipboard");
+    let log = dir.join("bridge-app.log");
+    let said = |s: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(s);
+    sway.wait_views(|views| views.iter().any(|v| v["app_id"] == "org.waymore.ClipboardTest"));
+    let paste = || sway.command("wl-paste").arg("-n").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let _keyboard = sway.keyboard(&dir.join("wtype.log"));
+    let started = Instant::now();
+    let mut desk = None;
+    while started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(200));
+        desk = paste();
+        if desk.as_deref() == Some("copied in the session") {
+            break;
+        }
+    }
+    let outcome = if desk.as_deref() != Some("copied in the session") {
+        Err(format!("sway's clipboard has {desk:?}, not the app's copy (copied: {})", said("copied")))
+    } else {
+        let copy = sway.command("wl-copy").arg("from the desk").spawn();
+        let started = Instant::now();
+        while !said("pasted: from the desk") && started.elapsed() < GIVE_UP {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Ok(mut c) = copy {
+            let _ = c.wait();
+        }
+        if !said("pasted: from the desk") {
+            Err("the app never pasted sway's copy".into())
+        } else {
+            let _ = sway.command("swaymsg").arg("workspace 2").output();
+            let started = Instant::now();
+            while !said("active: False") && started.elapsed() < GIVE_UP {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if said("active: False") { Ok(()) } else { Err("the app still shows itself active with sway's keyboard elsewhere".into()) }
+        }
+    };
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+}
+
 /// The clipboard both ways, watched at `addr`: click the window, read what
 /// the app copied, copy from the watcher's device, until the app's log
 /// (`log`) says it pasted that.

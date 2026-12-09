@@ -151,6 +151,10 @@ pub enum InputEvent {
         dx: f64,
         dy: f64,
     },
+    /// The keyboard entered (`focused`) or left the window (draft 37).
+    KeyboardFocus {
+        focused: bool,
+    },
 }
 
 impl InputEvent {
@@ -190,6 +194,7 @@ impl InputEvent {
                 },
             }),
             InputEvent::PointerRelative { dx, dy } => Event::PointerRelative(w::PointerRelative { dx: *dx, dy: *dy }),
+            InputEvent::KeyboardFocus { focused } => Event::KeyboardFocus(w::KeyboardFocus { focused: *focused }),
         };
         w::InputEvent { event: Some(event) }
     }
@@ -233,6 +238,7 @@ impl InputEvent {
                 }
             }),
             Event::PointerRelative(r) => InputEvent::PointerRelative { dx: finite(r.dx)?, dy: finite(r.dy)? },
+            Event::KeyboardFocus(f) => InputEvent::KeyboardFocus { focused: f.focused },
         })
     }
 }

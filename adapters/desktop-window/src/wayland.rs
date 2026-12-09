@@ -201,6 +201,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         reposition_token: 0,
         clipboard,
         bell,
+        evdev_keycodes: true,
         cursor_size: None,
         themed: Default::default(),
         handle: event_loop.handle(),
@@ -408,6 +409,9 @@ pub struct State {
     clipboard: clipboard::Clipboard,
     /// The desktop's system bell, if it has one (draft 36).
     bell: Option<XdgSystemBellV1>,
+    /// Whether the desktop's keymap numbers keys as evdev does (a real
+    /// keyboard's), or its own way (a virtual keyboard's).
+    evdev_keycodes: bool,
     /// Large cursors: the size to show them at (None: the desktop's, by
     /// cursor-shape), and the theme's shapes drawn for it.
     cursor_size: Option<f64>,
@@ -1053,14 +1057,34 @@ impl State {
 
     fn key(&mut self, event: &KeyEvent, pressed: bool) {
         let Some(window) = self.keyboard_focus else { return };
-        let Some(code) = pw_keymap::code_from_evdev(event.raw_code) else {
-            return tracing::debug!(evdev = event.raw_code, "a key with no W3C code");
+        let m = self.modifiers;
+        // A real keyboard's key by its keycode; a virtual keyboard's by its
+        // symbol, with Shift around it where a US keyboard needs it (apps
+        // and bridges play keys by code).
+        let (code, shift) = if self.evdev_keycodes {
+            (pw_keymap::code_from_evdev(event.raw_code), false)
+        } else {
+            let name = event.keysym.name().map(|n| n.trim_start_matches("XK_").to_string()).unwrap_or_default();
+            pw_keymap::code_for_symbol(&name, event.keysym.key_char()).map_or((None, false), |(c, s)| (Some(c), s && !m.shift))
+        };
+        let Some(code) = code else {
+            return tracing::debug!(evdev = event.raw_code, keysym = ?event.keysym, "a key with no W3C code");
         };
         let key = key_name(event.keysym, event.utf8.as_deref());
-        let m = self.modifiers;
-        let modifiers = keys::modifiers(m.shift, m.ctrl, m.alt, m.logo);
+        let modifiers = keys::modifiers(m.shift || shift, m.ctrl, m.alt, m.logo);
+        let shifted = |pressed: bool| {
+            keys::events("ShiftLeft".into(), "Shift".into(), pressed, false, keys::modifiers(pressed, m.ctrl, m.alt, m.logo), None)
+        };
+        let mut events = Vec::new();
+        if shift && pressed {
+            events.extend(shifted(true));
+        }
         // No repeats: apps repeat held keys themselves.
-        for event in keys::events(code.to_string(), key, pressed, false, modifiers, event.utf8.as_deref()) {
+        events.extend(keys::events(code.to_string(), key, pressed, false, modifiers, event.utf8.as_deref()));
+        if shift && !pressed {
+            events.extend(shifted(false));
+        }
+        for event in events {
             self.send(UiEvent::Input { window, event });
         }
     }
@@ -1280,6 +1304,10 @@ impl KeyboardHandler for State {
         if let Some(adapter) = self.keyboard_focus.and_then(|id| self.natives.get_mut(&id)).and_then(|n| n.accesskit.as_mut()) {
             adapter.update_window_focus_state(true);
         }
+        // The app shows itself active (draft 37).
+        if let Some(window) = self.keyboard_focus {
+            self.send(UiEvent::Input { window, event: InputEvent::KeyboardFocus { focused: true } });
+        }
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, _: u32) {
@@ -1291,6 +1319,7 @@ impl KeyboardHandler for State {
                 self.keyboard_focus = None;
                 self.focus.set(None);
             }
+            self.send(UiEvent::Input { window: id, event: InputEvent::KeyboardFocus { focused: false } });
         }
     }
 
@@ -1305,6 +1334,19 @@ impl KeyboardHandler for State {
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
         self.modifiers = modifiers;
+    }
+
+    /// A virtual keyboard's keymap numbers keys its own way: their codes
+    /// come from their symbols then.
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        keymap: smithay_client_toolkit::seat::keyboard::Keymap<'_>,
+    ) {
+        self.evdev_keycodes = pw_keymap::evdev_keycodes(&keymap.as_string());
+        tracing::debug!(evdev = self.evdev_keycodes, "the desktop's keymap");
     }
 }
 

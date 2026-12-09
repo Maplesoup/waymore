@@ -90,6 +90,12 @@ int main(int argc, char **argv)
         case SDL_EVENT_TEXT_INPUT:
             printf("text %s\n", e.text.text);
             break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            printf("focus gained\n");
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            printf("focus lost\n");
+            break;
         default:
             break;
         }

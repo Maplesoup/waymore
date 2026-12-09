@@ -1779,6 +1779,28 @@ impl Bridge {
         }
     }
 
+    /// Takes `seat`'s keyboard out of the window `surface` is part of, if
+    /// it's there (its toplevel's family has it); else leaves it be (the
+    /// desktop's leave for one window can come after another took it).
+    fn unfocus(&mut self, surface: &WlSurface, serial: Serial, seat: &Seat<Bridge>) {
+        let Some(i) = self.window_index(surface) else { return };
+        let root = match &self.windows[i].shell {
+            Shell::Toplevel(t) => t.wl_surface().clone(),
+            Shell::Popup(p) => smithay::desktop::find_popup_root_surface(&PopupKind::Xdg(p.clone())).unwrap_or_else(|_| surface.clone()),
+            Shell::X11(x, _) if x.is_override_redirect() => return,
+            Shell::X11(_, s) => s.clone(),
+        };
+        if !self.focused.iter().any(|(s, r)| s == seat && *r == root) {
+            return;
+        }
+        if seat == &self.seat {
+            self.x11_activate(None);
+        }
+        seat.get_keyboard().expect("the seat has a keyboard").set_focus(self, None, serial);
+        self.focused.retain(|(s, _)| s != seat);
+        self.show_active();
+    }
+
     /// Gives a window `seat`'s keyboard: a toplevel, or a popup with a grab
     /// (a menu); other popups pass it to their toplevel, which is shown active.
     fn focus(&mut self, surface: &WlSurface, serial: Serial, seat: &Seat<Bridge>) {
@@ -1842,6 +1864,11 @@ impl Bridge {
             // Text input (zwp_text_input_v3) comes in a later slice; keys carry
             // typing meanwhile.
             InputEvent::Text(_) => {}
+            // The desktop focused the viewer's window, or something else
+            // (draft 37): the seat's keyboard goes in or comes out, so the
+            // app shows itself active as on any desktop.
+            InputEvent::KeyboardFocus { focused: true } => self.focus(&surface, serial, seat),
+            InputEvent::KeyboardFocus { focused: false } => self.unfocus(&surface, serial, seat),
             // Unaccelerated motion, while the pointer's locked (a game's look).
             InputEvent::PointerRelative { dx, dy } => {
                 // Relative motion goes where the pointer is: into the window

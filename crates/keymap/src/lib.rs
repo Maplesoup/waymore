@@ -253,6 +253,30 @@ pub fn describe(code: &str, modifiers: u32) -> String {
     out
 }
 
+/// Whether an XKB keymap (its text form) numbers keys as evdev does
+/// (keycode = evdev + 8, as every real keyboard's keymap does), so a key's
+/// code can be read from its keycode. Virtual keyboards (wtype, on-screen
+/// keyboards) upload keymaps of their own, numbering keys as they please:
+/// their keys' codes come from the symbols instead ([`code_for_symbol`]).
+/// Read by the standard name of A's position, `<AC01>`, which evdev numbers
+/// 38.
+pub fn evdev_keycodes(keymap: &str) -> bool {
+    let Some(at) = keymap.find("<AC01>") else { return false };
+    let rest = keymap[at + "<AC01>".len()..].trim_start();
+    let Some(rest) = rest.strip_prefix('=') else { return false };
+    rest.trim_start().split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok()) == Some(38)
+}
+
+/// The key a virtual keyboard's symbol stands for, on a US layout: its W3C
+/// code, and whether Shift goes with it. By the character the keysym is
+/// (presses and releases alike have it), else by its name (named keys).
+pub fn code_for_symbol(keysym: &str, ch: Option<char>) -> Option<(&'static str, bool)> {
+    if let Some(found) = ch.filter(|c| !c.is_control()).and_then(us_key) {
+        return Some(found);
+    }
+    code_from_keysym(keysym).map(|code| (code, false))
+}
+
 /// The W3C code of the key typing `ch` on a US keyboard, and whether Shift
 /// is held for it.
 pub fn us_key(ch: char) -> Option<(&'static str, bool)> {
@@ -308,6 +332,23 @@ pub fn us_key(ch: char) -> Option<(&'static str, bool)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_virtual_keyboards_keymap_is_told_from_a_real_one_and_its_symbols_read() {
+        let real = "xkb_keycodes \"evdev+aliases(qwerty)\" {\n  minimum = 8;\n  <ESC> = 9;\n  <AC01> = 38;\n};";
+        assert!(evdev_keycodes(real));
+        // wtype's: keys numbered from 9 in the order it needed them.
+        let wtype = "xkb_keycodes \"(unnamed)\" {\n  minimum = 8;\n  <K1> = 9;\n  <K2> = 10;\n};";
+        assert!(!evdev_keycodes(wtype));
+        assert!(!evdev_keycodes("xkb_keycodes { <AC01> = 9; };"), "a name, but not evdev's number");
+        assert_eq!(code_for_symbol("h", Some('h')), Some(("KeyH", false)));
+        assert_eq!(code_for_symbol("H", Some('H')), Some(("KeyH", true)));
+        assert_eq!(code_for_symbol("exclam", Some('!')), Some(("Digit1", true)));
+        assert_eq!(code_for_symbol("Return", Some('\r')), Some(("Enter", false)));
+        assert_eq!(code_for_symbol("BackSpace", None), Some(("Backspace", false)));
+        assert_eq!(code_for_symbol("eacute", Some('é')), None, "not on a US keyboard");
+    }
+
     use super::*;
 
     #[test]

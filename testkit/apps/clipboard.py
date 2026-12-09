@@ -24,6 +24,7 @@ def activate(app):
     copied = []
 
     def on_active(window, _):
+        print(f"active: {window.is_active()}", flush=True)
         if window.is_active() and not copied:
             copied.append(True)
             clipboard.set_content(Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(OURS.encode())))

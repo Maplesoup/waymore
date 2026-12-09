@@ -94,6 +94,9 @@ typedef enum PwApInputKind {
   PwApInputText = 6,
   // Unaccelerated movement `x`, `y`.
   PwApInputPointerRelative = 7,
+  // The keyboard entered the window (`pressed` true: show it active) or
+  // left it (false).
+  PwApInputKeyboardFocus = 8,
 } PwApInputKind;
 
 // A connection to the host (opaque).

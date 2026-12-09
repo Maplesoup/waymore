@@ -402,6 +402,7 @@ impl ActiveEventLoop for Active {
             cursor: Mutex::new((Cursor::default(), true)),
             text_field: Mutex::default(),
             states: Mutex::default(),
+            focused: AtomicBool::new(false),
         });
         let first = {
             let mut s = self.state.lock().unwrap();
@@ -545,6 +546,8 @@ struct WindowState {
     text_field: Mutex<pw_libap::TextField>,
     /// The states the viewer has it in (draft 34).
     states: Mutex<pw_libap::WindowStates>,
+    /// Whether it has the keyboard (draft 37).
+    focused: AtomicBool,
 }
 
 impl WindowState {
@@ -646,6 +649,11 @@ impl WindowState {
                 }
             },
             InputEvent::PointerRelative { .. } => {} // device events: not yet
+            InputEvent::KeyboardFocus { focused } => {
+                if self.focused.swap(focused, Ordering::AcqRel) != focused {
+                    emit(WindowEvent::Focused(focused));
+                }
+            }
         }
     }
 }
@@ -992,7 +1000,7 @@ impl CoreWindow for Window {
     }
     fn focus_window(&self) {}
     fn has_focus(&self) -> bool {
-        false
+        self.state.focused.load(Ordering::Acquire)
     }
     fn request_user_attention(&self, request: Option<UserAttentionType>) {
         if request.is_some() {
@@ -1102,6 +1110,7 @@ mod tests {
             cursor: Mutex::new((Cursor::default(), true)),
             text_field: Mutex::default(),
             states: Mutex::default(),
+            focused: AtomicBool::new(false),
         }
     }
 
@@ -1148,6 +1157,11 @@ mod tests {
         let out = events(&w, InputEvent::Scroll { dx: 0.0, dy: 40.0 });
         assert!(matches!(out[..], [WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(d), .. }] if d.y == -80.0));
         let out = events(&w, InputEvent::PointerLeave);
+        // Keyboard focus is winit's Focused, once per change.
+        assert!(matches!(events(&w, InputEvent::KeyboardFocus { focused: true })[..], [WindowEvent::Focused(true)]));
+        assert!(events(&w, InputEvent::KeyboardFocus { focused: true }).is_empty(), "no change, no event");
+        assert!(w.focused.load(Ordering::Acquire));
+        assert!(matches!(events(&w, InputEvent::KeyboardFocus { focused: false })[..], [WindowEvent::Focused(false)]));
         assert!(matches!(out[..], [WindowEvent::PointerLeft { position: Some(_), .. }]));
     }
 }

@@ -329,6 +329,11 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
         expect_line(&rx, "text é");
         rig.input(InputEvent::Scroll { dx: 0.0, dy: -40.0 });
         expect_line(&rx, "wheel 1");
+        // The desktop's keyboard focus (draft 37): taken away, and back.
+        rig.input(InputEvent::KeyboardFocus { focused: false });
+        expect_line(&rx, "focus lost");
+        rig.input(InputEvent::KeyboardFocus { focused: true });
+        expect_line(&rx, "focus gained");
         let latency = click_latency(&mut rig, 6);
         println!("sdl: native: click to picture, median of 10: {latency:?}");
         let costs = measured(&mut rig, child.id(), "sdl: native");

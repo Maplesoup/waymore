@@ -228,6 +228,16 @@ static void WAYMORE_HandleInput(SDL_VideoDevice *_this, SDL_Window *window, cons
         }
         SDL_SendKeyboardText(e->text);
         break;
+    case PwApInputKeyboardFocus:
+        // The desktop focused the viewer's window, or something else (draft 37).
+        if (e->pressed) {
+            if (SDL_GetKeyboardFocus() != window) {
+                SDL_SetKeyboardFocus(window);
+            }
+        } else if (SDL_GetKeyboardFocus() == window) {
+            SDL_SetKeyboardFocus(NULL);
+        }
+        break;
     default:
         break;
     }

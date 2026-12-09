@@ -566,12 +566,17 @@ impl ApplicationHandler<Command> for App {
                     self.send(UiEvent::Resize { window: remote, width: w, height: h, scale, states });
                 }
             }
-            WindowEvent::Focused(true) => self.focus.set(Some(remote)),
+            WindowEvent::Focused(true) => {
+                self.focus.set(Some(remote));
+                // The app shows itself active (draft 37).
+                self.send(UiEvent::Input { window: remote, event: InputEvent::KeyboardFocus { focused: true } });
+            }
             // Focus went to another program: its menus close.
             WindowEvent::Focused(false) => {
                 if self.focus.get() == Some(remote) {
                     self.focus.set(None);
                 }
+                self.send(UiEvent::Input { window: remote, event: InputEvent::KeyboardFocus { focused: false } });
                 if !popup {
                     self.dismiss_menus(0, remote);
                 }
