@@ -13,8 +13,10 @@ runs), then listens as Orca does, printing one line per event:
     text: <whole text> in <role>         the focused text's contents after it
 
 It prints "ready" once it owns the launcher's name and listens, and with
---tree <window name> prints the frame's tree ("node: <role> <name>") once it
-shows.
+--tree <window name> (or part of it) prints the frame's tree ("node: <role>
+<name>") once it shows. With --press <name> too, it does the action of the
+first control of that name in the frame, once it's there, as a user does
+through Orca, saying "pressed: <role> <name>" as it does.
 """
 
 import sys
@@ -38,7 +40,9 @@ LAUNCHER = """
 
 address = GLib.getenv("AT_SPI_BUS_ADDRESS") or GLib.getenv("DBUS_SESSION_BUS_ADDRESS")
 tree_of = sys.argv[sys.argv.index("--tree") + 1] if "--tree" in sys.argv else None
+press = sys.argv[sys.argv.index("--press") + 1] if "--press" in sys.argv else None
 shown = set()
+pressed = False
 
 
 def say(line):
@@ -76,8 +80,21 @@ def tree(acc, depth=0):
             tree(child, depth + 1)
 
 
+def control(acc, wanted):
+    """The first control named `wanted` under `acc` that can act."""
+    if name(acc) == wanted and acc.get_action_iface() is not None:
+        return acc
+    for i in range(acc.get_child_count()):
+        child = acc.get_child_at_index(i)
+        found = control(child, wanted) if child is not None else None
+        if found is not None:
+            return found
+    return None
+
+
 def look_for_windows():
     """Frames the viewer shows, as Orca finds them on the desktop."""
+    global pressed
     desktop = Atspi.get_desktop(0)
     for i in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(i)
@@ -85,12 +102,26 @@ def look_for_windows():
             continue
         for j in range(app.get_child_count()):
             frame = app.get_child_at_index(j)
-            if frame is None or name(frame) in shown or not name(frame):
+            if frame is None or not name(frame):
                 continue
-            shown.add(name(frame))
-            say(f"window: {name(frame)}")
-            if name(frame) == tree_of:
-                tree(frame)
+            mine = tree_of is not None and tree_of in name(frame)
+            # Announced before anything's pressed: pressing can close it.
+            if name(frame) not in shown:
+                shown.add(name(frame))
+                say(f"window: {name(frame)}")
+                if mine:
+                    tree(frame)
+            if press and mine and not pressed:
+                target = control(frame, press)
+                if target is not None:
+                    # Said first: the press closes the prompt, and the
+                    # reply can come late.
+                    say(f"pressed: {role(target)} {name(target)}")
+                    pressed = True
+                    try:
+                        Atspi.Action.do_action(target, 0)
+                    except GLib.Error as e:
+                        say(f"press failed: {e.message}")
     return True
 
 

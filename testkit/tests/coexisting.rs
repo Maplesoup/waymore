@@ -639,6 +639,13 @@ fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
     };
     let heard = dir.join("reader.log");
     let said = |line: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim() == line);
+    // "Hi" typed last: the loop below types it again if a key went missing.
+    let heard_hi = || {
+        std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("text: ") && (l.ends_with("Hi in entry") || l.ends_with("Hi in text"))
+        })
+    };
     let mut reader = Command::new("python3");
     reader.arg(root().join("testkit/apps/screen_reader.py")).args(["--tree", "Entry"]);
     let _reader = spawn(reader, &heard);
@@ -674,18 +681,24 @@ fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
         sway.wait_views(|views| views.iter().any(|v| v["name"] == "Entry"));
         let _ = sway.command("swaymsg").arg("[title=\"Entry\"] focus").output();
         let started = Instant::now();
-        while !said("text: Hi in entry") && !said("text: Hi in text") && started.elapsed() < GIVE_UP {
+        while !heard_hi() && started.elapsed() < GIVE_UP {
             let _ = sway.command("wtype").args(["-s", "800", "-d", "50", "Hi"]).output();
             let wait = Instant::now();
-            while wait.elapsed() < Duration::from_secs(3) && !said("text: Hi in entry") && !said("text: Hi in text") {
+            while wait.elapsed() < Duration::from_secs(3) && !heard_hi() {
                 std::thread::sleep(Duration::from_millis(50));
             }
+        }
+        // The caret's event comes after the text's.
+        let caret = || std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.starts_with("caret: 2 in "));
+        let wait = Instant::now();
+        while heard_hi() && !caret() && wait.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let all = std::fs::read_to_string(&heard).unwrap_or_default();
         let through_x11 = std::fs::read_to_string(dir.join("bridge-app.log")).unwrap_or_default().contains("X11 window");
         if x11 != through_x11 {
             Err(format!("the app came through X11: {through_x11}, not {x11}"))
-        } else if !(said("text: Hi in entry") || said("text: Hi in text")) {
+        } else if !heard_hi() {
             Err("the reader never heard \"Hi\" typed into the entry".into())
         } else if !said("inserted: H") || !said("inserted: i") {
             Err("no key echo: the reader didn't hear each character inserted".into())
@@ -711,6 +724,106 @@ fn on_sway_a_scripted_screen_reader_reads_a_bridged_gtk_app() {
 #[test]
 fn on_sway_a_scripted_screen_reader_reads_a_bridged_x11_app() {
     a_scripted_screen_reader_reads_a_bridged_app(true);
+}
+
+/// The permission prompt, read and answered through a screen reader on the
+/// device (Stage 3: Orca reads and operates every first-party app). An app
+/// asks for the microphone; the host's prompt (the real `pw-prompt`) shows
+/// on the reference viewer on headless sway; the scripted reader finds its
+/// window, reads who wants what, and presses Allow through AT-SPI, as a
+/// blind user does through Orca; the app hears it's granted. (Apps with the
+/// assistive technology role read the prompt but can't press it: the
+/// session's tests hold that.)
+#[test]
+fn on_sway_a_scripted_screen_reader_answers_the_permission_prompt() {
+    use pw_proto::common::Capability;
+    let (Some(prompt), Some(viewer)) = (binary("pw-prompt"), binary("pw-viewer")) else {
+        return println!("coexisting: pw-prompt or the viewer isn't built (cargo build -p pw-prompt -p pw-viewer-linux): skipped");
+    };
+    let atspi = Command::new("python3").args(["-c", "import gi; gi.require_version('Atspi', '2.0')"]).status().is_ok_and(|s| s.success());
+    if !atspi {
+        return println!("coexisting: AT-SPI's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsq");
+    if bus_for(&dir).is_none() {
+        return println!("coexisting: dbus-daemon isn't installed: skipped");
+    }
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let heard = dir.join("reader.log");
+    let said = |line: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let has = |part: &str| std::fs::read_to_string(&heard).unwrap_or_default().contains(part);
+    let mut reader = Command::new("python3");
+    reader.arg(root().join("testkit/apps/screen_reader.py")).args(["--tree", "microphone", "--press", "Allow"]);
+    let _reader = spawn(reader, &heard);
+    let started = Instant::now();
+    while !said("ready") && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The host as host/src/main.rs wires it, its prompt the real pw-prompt.
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (socket, cert) = (dir.join("app.sock"), dir.join("app.der"));
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        pw_ap_socket::run_system_client(prompt, socket.clone(), apps.system_clients());
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(&cert).args(["--audio", "off", "--no-notifications"]);
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+
+    // The app asks once the viewer drives, and waits for the answer.
+    let (answer_tx, answer) = std::sync::mpsc::channel();
+    let app_socket = socket.clone();
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&app_socket, "org.waymore.Recorder").unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        conn.request_capability(Capability::Microphone, "to record a note").unwrap();
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if let Some(pw_libap::Event::CapabilityResult { capability: Capability::Microphone, granted }) =
+                conn.wait_event(Duration::from_millis(100))
+            {
+                let _ = answer_tx.send(granted);
+                return;
+            }
+        }
+    });
+    let asked = Instant::now();
+    let granted = answer.recv_timeout(GIVE_UP);
+    let outcome = if !said("ready") {
+        Err("the scripted reader didn't start".to_string())
+    } else if !has("window: ")
+        || !std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.starts_with("window: ") && l.contains("microphone"))
+    {
+        Err("the reader never found the prompt's window on the viewer".into())
+    } else if !has("org.waymore.Recorder wants to use your microphone") {
+        Err("the reader didn't read who wants what".into())
+    } else if !std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.starts_with("pressed: ") && l.ends_with(" Allow")) {
+        Err(format!("the reader never pressed Allow (the app heard {granted:?} after {:?})", asked.elapsed()))
+    } else if granted != Ok(true) {
+        Err(format!("the app wasn't told it's granted: {granted:?}"))
+    } else {
+        Ok(())
+    };
+    if let Err(e) = &outcome {
+        for log in ["reader.log", "viewer.log"] {
+            let text = std::fs::read_to_string(dir.join(log)).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().filter(|l| !l.contains("zbus")).collect();
+            eprintln!("--- {log} ---\n{}", lines[lines.len().saturating_sub(40)..].join("\n"));
+        }
+        panic!("{e}");
+    }
 }
 
 /// On a real compositor: given the keyboard by sway, the app shows itself

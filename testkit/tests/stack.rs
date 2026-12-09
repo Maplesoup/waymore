@@ -449,3 +449,284 @@ fn a_waker_ends_a_wait_for_events_from_another_thread() {
     // Nothing left over: the next wait times out.
     assert_eq!(conn.wait_event(Duration::from_millis(20)), None);
 }
+
+/// A small seeded generator (xorshift), so a failing tree can be rebuilt.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    /// Words with multibyte characters among them.
+    fn text(&mut self) -> String {
+        const WORDS: &[&str] = &["Save", "naïve", "日本語", "Ünïcödé", "emoji 🦀", "Привет", "a", "", "OK", "e\u{301}"];
+        (0..1 + self.below(4)).map(|_| WORDS[self.below(WORDS.len())]).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// A text run's node: its characters' lengths and word starts follow its value.
+fn text_run(id: u64, value: String) -> pw_proto::common::A11yNode {
+    let character_lengths: Vec<u8> = value.chars().map(|c| c.len_utf8() as u8).collect();
+    let mut word_starts = Vec::new();
+    for (i, c) in value.chars().enumerate() {
+        if i < 256 && (i == 0 || value.chars().nth(i - 1) == Some(' ')) && c != ' ' {
+            word_starts.push(i as u8);
+        }
+    }
+    pw_proto::common::A11yNode { id, role: "TextRun".into(), value, character_lengths, word_starts, ..Default::default() }
+}
+
+/// The app's own model of its tree, changed at random and sent as updates.
+struct Model {
+    nodes: std::collections::BTreeMap<u64, pw_proto::common::A11yNode>,
+    focus: u64,
+    next: u64,
+}
+
+impl Model {
+    const ROOT: u64 = 1;
+
+    fn new(rng: &mut Seeded) -> Self {
+        let window = pw_proto::common::A11yNode { id: Self::ROOT, role: "Window".into(), label: "Round trip".into(), ..Default::default() };
+        let mut m = Model { nodes: [(Self::ROOT, window)].into(), focus: Self::ROOT, next: 2 };
+        for _ in 0..60 {
+            m.add(rng);
+        }
+        m
+    }
+
+    /// A new control under a random container: a button, a check box, a
+    /// list of items, or a text field with a run and a selection in it.
+    fn add(&mut self, rng: &mut Seeded) -> Vec<u64> {
+        use pw_proto::common::{A11yNode, A11yTextSelection};
+        let containers: Vec<u64> =
+            self.nodes.values().filter(|n| ["Window", "List", "Group"].contains(&n.role.as_str())).map(|n| n.id).collect();
+        let parent = containers[rng.below(containers.len())];
+        let id = self.next;
+        let mut added = vec![id];
+        let bounds = [rng.below(800) as f64, rng.below(600) as f64, 10.0 + rng.below(200) as f64, 20.0];
+        let node = match rng.below(5) {
+            0 => A11yNode {
+                id,
+                role: "Button".into(),
+                label: rng.text(),
+                actions: 1,
+                states: A11yNode::FOCUSABLE,
+                bounds,
+                ..Default::default()
+            },
+            1 => A11yNode {
+                id,
+                role: "CheckBox".into(),
+                label: rng.text(),
+                states: A11yNode::FOCUSABLE | A11yNode::CHECKED,
+                bounds,
+                ..Default::default()
+            },
+            2 => A11yNode { id, role: "List".into(), label: rng.text(), bounds, ..Default::default() },
+            3 => A11yNode { id, role: "Group".into(), description: rng.text(), bounds, ..Default::default() },
+            _ => {
+                let run = id + 1;
+                let value = rng.text();
+                let chars = value.chars().count() as u32;
+                self.nodes.insert(run, text_run(run, value.clone()));
+                added.push(run);
+                let selection = A11yTextSelection { anchor_node: run, anchor_character: 0, focus_node: run, focus_character: chars };
+                A11yNode {
+                    id,
+                    role: "TextInput".into(),
+                    label: rng.text(),
+                    value,
+                    states: A11yNode::FOCUSABLE | A11yNode::EDITABLE,
+                    children: vec![run],
+                    text_selection: Some(selection),
+                    bounds,
+                    ..Default::default()
+                }
+            }
+        };
+        self.next = id + added.len() as u64;
+        self.nodes.insert(id, node);
+        self.nodes.get_mut(&parent).unwrap().children.push(id);
+        added
+    }
+
+    /// The node and everything under it.
+    fn subtree(&self, id: u64, out: &mut Vec<u64>) {
+        out.push(id);
+        for &child in &self.nodes[&id].children {
+            self.subtree(child, out);
+        }
+    }
+
+    fn whole(&self) -> pw_proto::common::A11yUpdate {
+        pw_proto::common::A11yUpdate {
+            nodes: self.nodes.values().map(pw_a11y::whole).collect(),
+            removed: vec![],
+            root: Self::ROOT,
+            focus: self.focus,
+            reset: true,
+        }
+    }
+
+    /// One random change, as the update that makes it.
+    fn change(&mut self, rng: &mut Seeded) -> pw_proto::common::A11yUpdate {
+        let before = self.nodes.clone();
+        let mut removed = Vec::new();
+        let ids: Vec<u64> = self.nodes.keys().copied().filter(|&id| id != Self::ROOT).collect();
+        let pick = ids[rng.below(ids.len())];
+        match rng.below(6) {
+            0 => {
+                let n = self.nodes.get_mut(&pick).unwrap();
+                if n.role != "TextRun" {
+                    n.label = rng.text();
+                }
+            }
+            1 => {
+                // New text in a field: its run, value and selection follow.
+                let fields: Vec<u64> = self.nodes.values().filter(|n| n.role == "TextInput").map(|n| n.id).collect();
+                if let Some(&field) = fields.get(rng.below(fields.len().max(1))) {
+                    let value = rng.text();
+                    let run = self.nodes[&field].children[0];
+                    let chars = value.chars().count() as u32;
+                    self.nodes.insert(run, text_run(run, value.clone()));
+                    let f = self.nodes.get_mut(&field).unwrap();
+                    f.value = value;
+                    f.text_selection = Some(pw_proto::common::A11yTextSelection {
+                        anchor_node: run,
+                        anchor_character: chars / 2,
+                        focus_node: run,
+                        focus_character: chars,
+                    });
+                }
+            }
+            2 => {
+                self.add(rng);
+            }
+            3 => {
+                // Remove a control and all under it (never a field's run alone).
+                if self.nodes[&pick].role != "TextRun" && self.nodes.len() > 10 {
+                    self.subtree(pick, &mut removed);
+                    for id in &removed {
+                        self.nodes.remove(id);
+                    }
+                    for n in self.nodes.values_mut() {
+                        n.children.retain(|c| *c != pick);
+                    }
+                    if removed.contains(&self.focus) {
+                        self.focus = Self::ROOT;
+                    }
+                }
+            }
+            4 => {
+                let focusable: Vec<u64> =
+                    self.nodes.values().filter(|n| n.states & pw_proto::common::A11yNode::FOCUSABLE != 0).map(|n| n.id).collect();
+                if !focusable.is_empty() {
+                    self.focus = focusable[rng.below(focusable.len())];
+                }
+            }
+            _ => {
+                let n = self.nodes.get_mut(&pick).unwrap();
+                n.states ^= pw_proto::common::A11yNode::CHECKED | pw_proto::common::A11yNode::DISABLED;
+                n.bounds[0] += 1.0;
+            }
+        }
+        let nodes: Vec<_> = self
+            .nodes
+            .values()
+            .filter_map(|n| match before.get(&n.id) {
+                Some(old) => pw_a11y::diff(old, n),
+                None => Some(pw_a11y::whole(n)),
+            })
+            .collect();
+        pw_proto::common::A11yUpdate { nodes, removed, root: Self::ROOT, focus: self.focus, reset: false }
+    }
+}
+
+/// Accessibility end to end (Stage 3): a tree an app publishes through
+/// libap, and every change to it, arrives intact at a viewer whose screen
+/// reader runs, through the real host. Text in many scripts, text runs with
+/// selections, controls added, changed, focused and removed.
+#[test]
+fn a_published_tree_arrives_intact_at_a_viewer() {
+    let dir = temp_dir("a11y");
+    let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, server_options()).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+
+    const STEPS: usize = 40;
+    // What the viewer should hold after each step, and its word that it does.
+    let (expect_tx, expect_rx) = mpsc::channel::<(usize, pw_proto::common::A11yUpdate)>();
+    let (seen_tx, seen_rx) = mpsc::channel::<usize>();
+    let app_socket = socket.clone();
+    let app = std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.post-wayland.TreeTest").unwrap();
+        let window = conn.create_window("Tree test", W, H).unwrap();
+        conn.commit(window, W, H, 1.0, &pattern(10), &[], 0).unwrap();
+        let mut rng = Seeded(0x9e37_79b9_7f4a_7c15);
+        let mut model = Model::new(&mut rng);
+        // The app's own copy, kept by the same rules as the viewer's.
+        let mut expected = pw_a11y::Tree::default();
+        for step in 0..=STEPS {
+            let update = if step == 0 { model.whole() } else { model.change(&mut rng) };
+            expected.apply(&update).unwrap_or_else(|e| panic!("step {step}: the generator made a bad update: {e}"));
+            conn.a11y_update(window, update, 0).unwrap();
+            expect_tx.send((step, expected.snapshot())).unwrap();
+            assert_eq!(seen_rx.recv_timeout(WAIT), Ok(step), "the viewer holds step {step}'s tree");
+        }
+        drop(conn);
+    });
+
+    runtime.block_on(async {
+        let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.unwrap();
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("tree test")).unwrap();
+        host.outgoing.send(viewer.screen_reader(true)).unwrap();
+        let mut window = None;
+        let mut waiting: Option<(usize, pw_proto::common::A11yUpdate)> = None;
+        let deadline = tokio::time::Instant::now() + WAIT * 6;
+        loop {
+            if waiting.is_none() {
+                waiting = expect_rx.try_recv().ok();
+            }
+            if let (Some((step, want)), Some(id)) = (&waiting, window) {
+                let holds = viewer.window(id).unwrap().a11y.snapshot();
+                if holds == *want {
+                    seen_tx.send(*step).unwrap();
+                    if *step == STEPS {
+                        break;
+                    }
+                    waiting = None;
+                    continue;
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the viewer's tree never matched step {:?}", waiting.as_ref().map(|w| w.0));
+            let Ok(msg) = tokio::time::timeout(Duration::from_millis(20), host.incoming.recv()).await else { continue };
+            for effect in viewer.handle(msg.expect("connected")).unwrap() {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                    Effect::WindowAdded(id) => window = Some(id),
+                    _ => {}
+                }
+            }
+        }
+    });
+    app.join().unwrap();
+}

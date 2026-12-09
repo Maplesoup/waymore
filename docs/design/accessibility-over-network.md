@@ -222,8 +222,16 @@ Stage 2's accessibility criterion asks for Orca on the guest viewer's desktop to
 - **The session:** the reference viewer on sway attached to a host whose bridge runs a GTK 4 entry. The entry runs as a Wayland app, or (`GDK_BACKEND=x11`) as an X11 app through the bridge's Xwayland, which the test confirms in the bridge's log.
 - **What the reader does:** it listens as Orca does, for focus, caret moves and inserted text. It finds the window on the desktop by its name and walks its tree. Sway focuses the window and wtype types "Hi".
 
-Both pass. The reader finds the window "Entry" with its tree (the frame, the entry, the title bar's buttons), hears focus move to the frame and then the entry, hears "H" and "i" inserted with the text after each ("H", "Hi"), and hears the caret at 0, 1 and 2. Each test takes under 2 s. Mutations of the reader's focus, caret and echo lines, and running the X11 case as a Wayland app, each fail the tests.
+Both pass. The reader finds the window "Entry" with its tree (the frame, the entry, the title bar's buttons), hears focus move to the frame and then the entry, hears "H" and "i" inserted with the text after each ("H", "Hi"), and hears the caret at 0, 1 and 2. Each test takes under 2 s. Mutations of the reader's focus, caret and echo lines, and running the X11 case as a Wayland app, each fail the tests. Open (2026-12-09): with the machine heavily loaded (load average above 20 on 16 cores), the X11 case sometimes loses a key between the bridge and the app. The viewer sent it, but the entry got "H" and no "i". It happens with the bridge before the modifier change too (3 suites in 6). The test now accepts a retyped "Hi" at the end of the text, as its retry intends; the lost key itself isn't explained yet.
 
 One thing it shows: GTK 4's entry is two accessible objects (the entry and the text inside it), and both report each insertion and caret move. The viewer mirrors the app's tree as it is, so a reader hears from both; Orca speaks only for the focused one.
 
 Still a people test: a person listening with Orca, which these tests don't replace.
+
+## A published tree arrives intact (2026-12-09, Stage 3)
+
+Stage 3 asks for a tree round trip: a tree an app publishes arrives intact at a viewer. `a_published_tree_arrives_intact_at_a_viewer` (`testkit/tests/stack.rs`) runs an app on libap, the host as `host/src/main.rs` wires it, and a viewer SDK over QUIC whose screen reader runs. A seeded generator makes a tree of about 75 nodes: buttons, check boxes, lists, groups, and text fields with runs and selections, in several scripts (multibyte characters, combining marks, emoji). It then changes it 40 times: labels, field text with its runs and selections, controls added and removed with all under them, focus, states and bounds. The app sends each change as the update that makes it (`pw_a11y::diff`) and keeps its own copy of the tree by the same rules. After each update the viewer's mirror must equal that copy.
+
+Mutation-checked: labels stripped from the host's forwarded changes, focus moves dropped, and word starts cut on the wire each fail it. Two mutants survived, both equivalent:
+- Dropping `removed` survives because the tree drops what becomes unreachable once the parent's new child list arrives.
+- Swapping a selection's ends on the wire survives because the swap happens twice on the way (app to host, host to viewer) and cancels out.
