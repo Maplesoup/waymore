@@ -575,6 +575,124 @@ fn on_sway_window_rules_match_the_apps_id_and_typing_reaches_it() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
 }
 
+/// On a real compositor: a key held on sway's virtual keyboard repeats in
+/// the bridged entry as sway's repeat says, and stops when it's let go
+/// (decision 23: the viewer repeats; here smithay-client-toolkit's repeats
+/// in the reference viewer pace the SDK's, `pw_viewer_sdk::aids`).
+#[test]
+fn on_sway_a_held_key_repeats_and_stops() {
+    held_key_on_sway("", true);
+}
+
+/// With the desktop's repeat off, keys still arrive (smithay-client-toolkit
+/// 0.19's repeating keyboard dropped every press then) and a held key gives
+/// one character.
+#[test]
+fn on_sway_with_repeat_off_keys_arrive_and_dont_repeat() {
+    held_key_on_sway("input * repeat_rate 0", false);
+}
+
+/// On a real compositor: Ctrl+A from a virtual keyboard, which says Ctrl is
+/// down with no Ctrl key pressed, selects all in the bridged entry (the
+/// bridge holds the modifiers a key comes with), and BackSpace empties it.
+#[test]
+fn on_sway_modifiers_without_their_keys_reach_the_app() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() || Command::new("wtype").output().is_err() {
+        return println!("coexisting: GTK 4's Python bindings or wtype aren't installed: skipped");
+    }
+    let dir = private_dir("pwsm");
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "entry");
+    sway.wait_views(|views| views.iter().any(|v| v["app_id"] == "org.waymore.EntryTest"));
+    let log = dir.join("bridge-app.log");
+    let said = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    let wait_for = |line: &str| {
+        let started = Instant::now();
+        while !said().iter().any(|l| l == line) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        said().iter().any(|l| l == line)
+    };
+    let _ = sway.command("wtype").args(["-s", "800", "Hi"]).output();
+    let outcome = if !wait_for("text: Hi") {
+        Err("typing never reached the entry".to_string())
+    } else {
+        let _ = sway.command("wtype").args(["-s", "400", "-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"]).output();
+        if wait_for("text:") {
+            Ok(())
+        } else {
+            Err(format!("Ctrl+A then BackSpace didn't empty the entry: {:?}", said().iter().rev().take(4).collect::<Vec<_>>()))
+        }
+    };
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+}
+
+/// Holds A for 1.5 s on sway (configured with `config`) and checks the
+/// entry's run of a's: repeated at sway's rate and stopped on release, or
+/// (`repeats` false) one.
+fn held_key_on_sway(config: &str, repeats: bool) {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() || Command::new("wtype").output().is_err() {
+        return println!("coexisting: GTK 4's Python bindings or wtype aren't installed: skipped");
+    }
+    let dir = private_dir("pwsk");
+    let Some(sway) = Sway::start(&dir, config) else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "entry");
+    sway.wait_views(|views| views.iter().any(|v| v["app_id"] == "org.waymore.EntryTest"));
+    let log = dir.join("bridge-app.log");
+    // The longest run of "a" the entry has said.
+    let longest = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("text: "))
+            .filter(|t| !t.is_empty() && t.chars().all(|c| c == 'a'))
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
+    };
+    // Held 1.5 s: sway repeats after 600 ms at 25 a second.
+    let _ = sway.command("wtype").args(["-s", "800", "-P", "a", "-s", "1500", "-p", "a"]).output();
+    // What the hold typed, once the entry has caught up (unchanged for
+    // 500 ms); then whether anything runs on.
+    let (mut held, mut since, settling) = (longest(), Instant::now(), Instant::now());
+    while since.elapsed() < Duration::from_millis(500) && settling.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = longest();
+        if now != held {
+            (held, since) = (now, Instant::now());
+        }
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let after = longest();
+    let outcome = if !repeats {
+        if held == 1 && after == 1 { Ok(()) } else { Err(format!("with repeat off, holding A gave {held} then {after} a's, not 1")) }
+    } else if held < 5 {
+        Err(format!("held 1.5 s, the key gave {held} a's: it didn't repeat"))
+    } else if held > 40 {
+        Err(format!("held 1.5 s, the key gave {held} a's: more than sway's rate allows"))
+    } else if after != held {
+        Err(format!("it ran on after the release: {held} then {after}"))
+    } else {
+        println!("coexisting: held 1.5 s, {held} a's");
+        Ok(())
+    };
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+}
+
 /// On a real compositor: sway places the app's popup itself and the app
 /// hears where, and its dialog, a child of its window, floats there.
 #[test]
@@ -1397,8 +1515,17 @@ fn the_on_screen_keyboard_types_into_an_app() {
     });
     let log = dir.join("bridge-app.log");
     let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    // "hi" typed last (after a key or two of an attempt too early).
+    let typed =
+        || std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim().starts_with("text: ") && l.trim().ends_with("hi"));
     let mut clicked = None;
+    let mut clicked_at = Instant::now();
     let outcome = runtime.block_on(watch(desk_addr, &dir.join("desk.der"), |viewer, _, out| {
+        // Clicked before the desktop placed the app's window, keys had
+        // nowhere to go: click again.
+        if clicked.is_some() && !typed() && clicked_at.elapsed() > Duration::from_millis(1500) {
+            clicked = None;
+        }
         if clicked.is_none() && printed("scale 1.0") {
             let Some(canvas) = viewer.windows().find(|w| w.app_id == "org.post-wayland.Desktop" && w.picture.is_some()) else {
                 return false;
@@ -1414,12 +1541,12 @@ fn the_on_screen_keyboard_types_into_an_app() {
                 out.push(viewer.input(id, InputEvent::PointerButton { button: 0, pressed: false }));
             }
             clicked = Some((w, h));
+            clicked_at = Instant::now();
         }
-        printed("text: hi")
+        typed()
     }));
-    let outcome = outcome.and_then(|_| {
-        if printed("text: hi") { Ok(()) } else { Err(format!("the entry never got \"hi\" (clicked on a canvas of {clicked:?})")) }
-    });
+    let outcome = outcome
+        .and_then(|_| if typed() { Ok(()) } else { Err(format!("the entry never got \"hi\" (clicked on a canvas of {clicked:?})")) });
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 

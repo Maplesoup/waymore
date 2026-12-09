@@ -53,6 +53,7 @@ Rules:
 |---|---|
 | Key, not composing | `wl_keyboard.key`, through a keymap compiled from the sending viewer's layout table; its commit is dropped when the keymap yields the same text |
 | Key, composing | Not forwarded (fcitx works the same way when it holds the keyboard) |
+| A key's modifiers, with no modifier key held | Built 2026-12-09: before a press, the bridge presses the left key of each modifier the event carries that its seat doesn't hold, and lets it go at the next press without it. Wayland apps read modifiers from the keys held, and a desktop can say Ctrl is down with no Ctrl key pressed (a virtual keyboard's modifiers, as `wtype -M ctrl`; Ctrl held before the window took the keyboard). Until then Ctrl+A typed "a" (`on_sway_modifiers_without_their_keys_reach_the_app`). |
 | Other commits, preedit | text-input-v3 `commit_string` or `preedit_string` if the client enabled it (GTK 3 and 4, Qt 6.7+, Chromium since 2025, winit) |
 | Commit, client has no text-input | A temporary keymap containing the keysym, then the key (the virtual-keyboard technique). Legacy fallback only. |
 

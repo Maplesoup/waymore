@@ -192,6 +192,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         cursor_surface: None,
         cursor_buffer: None,
         modifiers: Modifiers::default(),
+        repeat_info: Some((600, std::time::Duration::from_millis(40))),
+        held: None,
         keyboard_focus: None,
         focus,
         activation,
@@ -416,8 +418,14 @@ pub struct State {
     /// cursor-shape), and the theme's shapes drawn for it.
     cursor_size: Option<f64>,
     themed: cursor::Themed,
-    /// The event loop, for flashes' timers.
+    /// The event loop, for flashes' and key repeat's timers.
     handle: LoopHandle<'static, State>,
+    /// The desktop's key repeat (delay in ms, interval), None when off.
+    repeat_info: Option<(u32, std::time::Duration)>,
+    /// The key held and its timer: its repeats pace the SDK's (see
+    /// `pw_viewer_sdk::aids`). Timed on this thread, beside the
+    /// compositor's events, so a release read stops them.
+    held: Option<(KeyEvent, smithay_client_toolkit::reexports::calloop::RegistrationToken)>,
     screen_reader: bool,
     exit: bool,
 }
@@ -767,6 +775,7 @@ impl State {
             if self.keyboard_focus == Some(id) {
                 self.keyboard_focus = None;
                 self.focus.set(None);
+                self.hold(None);
             }
             if self.pointer_focus == Some(id) {
                 self.pointer_focus = None;
@@ -1055,7 +1064,32 @@ impl State {
         self.cursor_buffer = Some(buffer);
     }
 
-    fn key(&mut self, event: &KeyEvent, pressed: bool) {
+    /// Holds `key` (pressed), or lets go of the key held (None): while
+    /// held, the desktop's repeat sends it again as a repeat each interval
+    /// past the delay.
+    fn hold(&mut self, key: Option<KeyEvent>) {
+        if let Some((_, token)) = self.held.take() {
+            self.handle.remove(token);
+        }
+        let (Some(key), Some((delay, gap))) = (key, self.repeat_info) else { return };
+        let timer = Timer::from_duration(std::time::Duration::from_millis(u64::from(delay)));
+        let repeat = move |_, _: &mut (), state: &mut State| match &state.held {
+            Some((key, _)) => {
+                let key = key.clone();
+                state.key(&key, true, true);
+                TimeoutAction::ToDuration(gap)
+            }
+            None => TimeoutAction::Drop,
+        };
+        match self.handle.insert_source(timer, repeat) {
+            Ok(token) => self.held = Some((key, token)),
+            Err(e) => tracing::warn!(error = %e, "no key repeat timer"),
+        }
+    }
+
+    /// A key pressed, released or repeated (sctk's repeats, which pace the
+    /// SDK's: see `pw_viewer_sdk::aids`).
+    fn key(&mut self, event: &KeyEvent, pressed: bool, repeat: bool) {
         let Some(window) = self.keyboard_focus else { return };
         let m = self.modifiers;
         // A real keyboard's key by its keycode; a virtual keyboard's by its
@@ -1070,17 +1104,18 @@ impl State {
         let Some(code) = code else {
             return tracing::debug!(evdev = event.raw_code, keysym = ?event.keysym, "a key with no W3C code");
         };
+        // The desktop's time beside the log's shows how late keys are read.
+        tracing::debug!(code, pressed, time = event.time, "key");
         let key = key_name(event.keysym, event.utf8.as_deref());
         let modifiers = keys::modifiers(m.shift || shift, m.ctrl, m.alt, m.logo);
         let shifted = |pressed: bool| {
             keys::events("ShiftLeft".into(), "Shift".into(), pressed, false, keys::modifiers(pressed, m.ctrl, m.alt, m.logo), None)
         };
         let mut events = Vec::new();
-        if shift && pressed {
+        if shift && pressed && !repeat {
             events.extend(shifted(true));
         }
-        // No repeats: apps repeat held keys themselves.
-        events.extend(keys::events(code.to_string(), key, pressed, false, modifiers, event.utf8.as_deref()));
+        events.extend(keys::events(code.to_string(), key, pressed, repeat, modifiers, event.utf8.as_deref()));
         if shift && !pressed {
             events.extend(shifted(false));
         }
@@ -1256,6 +1291,9 @@ impl SeatHandler for State {
         }
         self.clipboard.seat(qh, &seat);
         if capability == Capability::Keyboard && self.keyboard.is_none() {
+            // Not sctk's repeating keyboard: 0.19 drops presses with repeat
+            // off (fixed in 0.20, docs/upstream.md); this adapter times
+            // repeats itself (`State::hold`).
             match self.seats.get_keyboard(qh, &seat, None) {
                 Ok(k) => self.keyboard = Some(k),
                 Err(e) => tracing::warn!(error = %e, "no keyboard"),
@@ -1318,6 +1356,7 @@ impl KeyboardHandler for State {
             if self.keyboard_focus == Some(id) {
                 self.keyboard_focus = None;
                 self.focus.set(None);
+                self.hold(None);
             }
             self.send(UiEvent::Input { window: id, event: InputEvent::KeyboardFocus { focused: false } });
         }
@@ -1325,11 +1364,18 @@ impl KeyboardHandler for State {
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, serial: u32, event: KeyEvent) {
         self.input_serial = serial;
-        self.key(&event, true);
+        self.key(&event, true, false);
+        // Modifiers don't repeat, nor stop the key held from repeating.
+        if !event.keysym.is_modifier_key() {
+            self.hold(Some(event));
+        }
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, event: KeyEvent) {
-        self.key(&event, false);
+        if self.held.as_ref().is_some_and(|(held, _)| held.raw_code == event.raw_code) {
+            self.hold(None);
+        }
+        self.key(&event, false, false);
     }
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
@@ -1362,6 +1408,10 @@ impl KeyboardHandler for State {
             RepeatInfo::Repeat { rate, delay } => (delay, rate.get()),
             RepeatInfo::Disable => (0, 0),
         };
+        self.repeat_info = (rate > 0).then(|| (delay_ms, std::time::Duration::from_micros(1_000_000 / u64::from(rate))));
+        if self.repeat_info.is_none() {
+            self.hold(None);
+        }
         self.send(UiEvent::KeyRepeat { delay_ms, rate });
     }
 }

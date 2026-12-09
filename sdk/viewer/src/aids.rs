@@ -32,8 +32,13 @@
 //!   it sends one repeat, not the ones it missed. The delay and interval are
 //!   the settings record's if it sets them, else the platform's
 //!   ([`InputAids::platform_repeat`]), else [`DEFAULT_REPEAT_DELAY_MS`] and
-//!   [`DEFAULT_REPEAT_INTERVAL_MS`]. The platform's own repeats are dropped:
-//!   this is the one source.
+//!   [`DEFAULT_REPEAT_INTERVAL_MS`]. Where the platform sends repeats of its
+//!   own (a Wayland toolkit's, an OS's), they pace these: a repeat goes only
+//!   on one, when it's due, since the platform's repeat proves the key is
+//!   still held. A clock of our own can't know that a release is waiting
+//!   unread in a stalled thread, and would repeat on. The platform's
+//!   repeats are never passed on themselves; with the platform's repeat off,
+//!   or none seen yet, these aids keep time themselves.
 
 use pw_proto::{
     common::{AccessibilitySettings, InputEvent, Key, Modifiers, TextEdit},
@@ -187,6 +192,9 @@ pub struct InputAids {
     settings_repeat: (u64, u64),
     platform_repeat: Option<(u64, u64)>,
     repeating: Option<Repeating>,
+    /// The platform sends repeats of its own (one was seen, and its repeat
+    /// isn't off): they pace repeats, and no clock of ours does.
+    paced: bool,
 }
 
 impl InputAids {
@@ -228,6 +236,9 @@ impl InputAids {
     pub fn platform_repeat(&mut self, delay_ms: u32, rate: u32) {
         let interval = if rate == 0 { 0 } else { (1000 / u64::from(rate)).max(1) };
         self.platform_repeat = Some((u64::from(delay_ms), interval));
+        if interval == 0 {
+            self.paced = false;
+        }
         if self.repeat().is_none() {
             self.repeating = None;
         }
@@ -258,8 +269,8 @@ impl InputAids {
 
     fn stages(&mut self, now: u64, window: WindowId, event: InputEvent, out: &mut Vec<Aided>) {
         match event {
-            // The platform's repeats: these aids repeat keys themselves.
-            InputEvent::Key(key) if key.repeat => {}
+            // The platform's repeats only pace these aids' own.
+            InputEvent::Key(key) if key.repeat => self.platform_repeated(now, window, &key, out),
             InputEvent::Key(key) => self.bounce(now, window, key, out),
             InputEvent::PointerMotion { x, y } => {
                 self.pointer = Some((window, x, y));
@@ -282,7 +293,13 @@ impl InputAids {
         let start = out.len();
         self.tick_stages(now, out);
         self.watch_repeat(now, start, out);
-        // Key repeat: one each interval while held; one only after a stall.
+        if !self.paced {
+            self.repeat_if_due(now, out);
+        }
+    }
+
+    /// Key repeat: one each interval while held; one only after a stall.
+    fn repeat_if_due(&mut self, now: u64, out: &mut Vec<Aided>) {
         let repeat = self.repeat();
         if let (Some(r), Some((_, interval))) = (&mut self.repeating, repeat)
             && r.next <= now
@@ -293,6 +310,18 @@ impl InputAids {
             }
             r.sent = true;
             r.next = if r.next + interval > now { r.next + interval } else { now + interval };
+        }
+    }
+
+    /// The platform repeated a key: from now on its repeats pace ours, and
+    /// this one sends ours if the key repeating is this one and due.
+    fn platform_repeated(&mut self, now: u64, window: WindowId, key: &Key, out: &mut Vec<Aided>) {
+        if self.platform_repeat.is_some_and(|(_, interval)| interval == 0) {
+            return;
+        }
+        self.paced = true;
+        if self.repeating.as_ref().is_some_and(|r| r.window == window && r.key.code == key.code) {
+            self.repeat_if_due(now, out);
         }
     }
 
@@ -354,7 +383,7 @@ impl InputAids {
         let slow = self.pending.iter().map(|p| p.0).min();
         let mouse = (!self.moving.is_empty()).then_some(self.next_step);
         let dwell = (self.armed && self.dwell_ms > 0).then_some(self.rested_at + self.dwell_ms);
-        let repeat = self.repeating.as_ref().filter(|_| self.repeat().is_some()).map(|r| r.next);
+        let repeat = self.repeating.as_ref().filter(|_| self.repeat().is_some() && !self.paced).map(|r| r.next);
         [slow, mouse, dwell, repeat].into_iter().flatten().min()
     }
 
@@ -871,35 +900,22 @@ mod tests {
         assert_eq!(a.deadline(), None);
     }
 
-    /// The platform's own repeats are dropped (one source); the settings'
-    /// delay and interval win over the platform's; another key takes over;
-    /// losing the keyboard stops it; a stall gives one repeat, not a burst;
-    /// with repeat off nothing repeats.
+    /// With no repeats from the platform, these aids keep time: the
+    /// settings' delay and interval win over the platform's; another key
+    /// takes over; losing the keyboard stops it; a stall gives one repeat,
+    /// not a burst; with repeat off nothing repeats.
     #[test]
-    fn repeat_has_one_source_and_follows_settings_platform_and_focus() {
+    fn repeat_follows_settings_platform_and_focus() {
         let mut a = aids(|s| (s.repeat_delay_ms, s.repeat_interval_ms) = (100, 50));
         a.platform_repeat(600, 10);
         let mut out = Vec::new();
         a.input(0, 1, key("KeyA", true), &mut out);
-        a.input(
-            10,
-            1,
-            InputEvent::Key(Key {
-                repeat: true,
-                ..match key("KeyA", true) {
-                    InputEvent::Key(k) => k,
-                    _ => unreachable!(),
-                }
-            }),
-            &mut out,
-        );
-        assert_eq!(sent(&out), ["KeyA down"], "the platform's repeat dropped");
         assert_eq!(a.deadline(), Some(100), "the settings' delay");
         a.input(20, 1, key("KeyB", true), &mut out);
         assert_eq!(a.deadline(), Some(120), "the newest key repeats");
         // A stall: ticked only at 1000 ms, one repeat.
         a.tick(1000, &mut out);
-        assert_eq!(sent(&out[1..]), ["KeyB down", "KeyB down repeat"]);
+        assert_eq!(sent(&out), ["KeyA down", "KeyB down", "KeyB down repeat"]);
         assert_eq!(a.deadline(), Some(1050));
         a.input(1010, 1, InputEvent::KeyboardFocus { focused: false }, &mut out);
         assert_eq!(a.deadline(), None, "the window lost the keyboard");
@@ -910,5 +926,57 @@ mod tests {
         // The platform turning repeat off stops a held key.
         d.platform_repeat(500, 0);
         assert_eq!(d.deadline(), None);
+    }
+
+    fn platform_repeat_of(code: &str) -> InputEvent {
+        match key(code, true) {
+            InputEvent::Key(k) => InputEvent::Key(Key { repeat: true, ..k }),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Where the platform repeats keys itself, its repeats pace ours (each
+    /// proves the key still held, which no clock of ours can know when a
+    /// release waits unread in a stalled thread): no timer runs; a repeat
+    /// goes on a platform repeat of the held key once due, with the press's
+    /// text, never the platform's own; slower settings thin them; a stall
+    /// with the key released sends nothing; repeat turned off on the
+    /// platform hands timing back to the aids.
+    #[test]
+    fn the_platforms_repeats_pace_ours() {
+        let mut a = aids(|_| {});
+        a.platform_repeat(300, 25);
+        let mut out = Vec::new();
+        a.input(0, 1, key("KeyA", true), &mut out);
+        a.input(0, 1, InputEvent::Text(TextEdit::commit(0, "a")), &mut out);
+        // Not due yet: the platform's repeat is taken as pacing, nothing sent.
+        a.input(200, 1, platform_repeat_of("KeyA"), &mut out);
+        assert_eq!(sent(&out), ["KeyA down", "text a"]);
+        assert_eq!(a.deadline(), None, "no timer once the platform paces");
+        // Due: sent on the platform's repeat, with the press's text.
+        a.input(300, 1, platform_repeat_of("KeyA"), &mut out);
+        a.input(340, 1, platform_repeat_of("KeyA"), &mut out);
+        assert_eq!(sent(&out[2..]), ["KeyA down repeat", "text a", "KeyA down repeat", "text a"]);
+        // Another key's or window's repeat sends nothing for this one.
+        let before = out.len();
+        a.input(380, 1, platform_repeat_of("KeyB"), &mut out);
+        a.input(380, 2, platform_repeat_of("KeyA"), &mut out);
+        assert_eq!(out.len(), before);
+        // A stall: time passes, the release comes; ticks send nothing.
+        a.tick(2000, &mut out);
+        a.input(2000, 1, key("KeyA", false), &mut out);
+        assert_eq!(sent(&out[before..]), ["KeyA up"], "no repeat on our own clock after a stall");
+        // Slower settings: one platform repeat in two goes.
+        let mut slow = aids(|s| (s.repeat_delay_ms, s.repeat_interval_ms) = (300, 80));
+        slow.platform_repeat(300, 25);
+        let mut out = Vec::new();
+        slow.input(0, 1, key("KeyA", true), &mut out);
+        for t in [300, 340, 380, 420, 460, 500] {
+            slow.input(t, 1, platform_repeat_of("KeyA"), &mut out);
+        }
+        assert_eq!(sent(&out).iter().filter(|s| s.ends_with("repeat")).count(), 3, "at 300, 380 and 460: {:?}", sent(&out));
+        // The platform's repeat turned off: our clock again.
+        slow.platform_repeat(0, 0);
+        assert_eq!(slow.deadline(), Some(540), "settings' interval, on our own clock");
     }
 }

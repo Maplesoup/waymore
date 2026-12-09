@@ -29,7 +29,8 @@ pub fn events(code: String, key: String, pressed: bool, repeat: bool, modifiers:
         modifiers,
         composing: false,
     })];
-    if let Some(text) = text.filter(|t| pressed && !t.is_empty() && !t.chars().any(char::is_control)) {
+    // A repeat's text is the SDK's to send (the press's, with each repeat it paces).
+    if let Some(text) = text.filter(|t| pressed && !repeat && !t.is_empty() && !t.chars().any(char::is_control)) {
         // Revision 0: at the app's current caret (this viewer doesn't mirror the field yet).
         out.push(InputEvent::Text(TextEdit::commit(0, text.to_string())));
     }

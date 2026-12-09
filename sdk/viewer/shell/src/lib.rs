@@ -131,6 +131,9 @@ where
                     continue;
                 }
                 viewer.aids_tick(now_ms(), &mut aided);
+                if !aided.is_empty() {
+                    tracing::debug!(messages = aided.len(), "input aids' tick (repeats, slow keys' acceptance, mouse keys)");
+                }
                 for msg in aided.drain(..) {
                     send(msg)?;
                 }
@@ -251,6 +254,9 @@ where
                 }
                 // Input goes through the settings' input aids (none, one or a few messages).
                 if let UiEvent::Input { window, event: input } = event {
+                    if let pw_proto::common::InputEvent::Key(key) = &input {
+                        tracing::debug!(code = key.code, pressed = key.pressed, repeat = key.repeat, "key from the desktop");
+                    }
                     // Predictive echo shows at once: redraw if it changed.
                     let predicted = |v: &Viewer<D, V>| v.window(window).map(|w| (w.text_prediction.clone(), w.scroll_prediction));
                     let before = predicted(viewer);

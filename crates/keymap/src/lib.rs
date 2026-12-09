@@ -132,6 +132,12 @@ const TABLE: &[(&str, u32)] = &[
     ("F24", 194),
 ];
 
+/// Whether a W3C `KeyboardEvent.code` is a modifier the protocol's
+/// `Modifiers` carries (Shift, Control, Alt or Meta, either side).
+pub fn is_modifier_code(code: &str) -> bool {
+    matches!(code, "ShiftLeft" | "ShiftRight" | "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight")
+}
+
 /// The evdev code of a W3C `KeyboardEvent.code`.
 pub fn evdev_from_code(code: &str) -> Option<u32> {
     TABLE.iter().find(|(c, _)| *c == code).map(|&(_, e)| e)

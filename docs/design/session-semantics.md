@@ -397,7 +397,11 @@ Memory is flat. The run also found a real fault: typing reached the entry in onl
 - **Focus.** It waits for foot's window as well as the entry's, and focuses the entry before every burst: foot's window mapping late had taken sway's focus, and the keys went to foot.
 - **A clean entry.** Each burst starts by emptying the entry (Control+A, Backspace), so one stray burst doesn't spoil the cycles after it.
 
-The four misses aren't explained yet. In cycles 75 to 77, nothing reached the entry for three viewers in a row, then typing came back; cycle 129 lost part of a burst. The logs were gone by the time the run ended. When typing misses now, the soak prints how many of sway's and wtype's commands failed and which window sway had focused, and keeps that viewer's log (with `PW_SOAK_KEEP`), so the next run can tell the desktop's failures from ours.
+The misses are explained (2026-12-09). A 40-minute run kept its logs: 281 of 289 viewers typed through, the host's memory flat from the eighth minute (150 to 155 MB). Its misses looked like spurious repeats ("aaaabc"), but the bridge logged no repeat at all. Each chain of misses began with a burst cut short when the soak stopped its viewer, which it does on purpose. That left text in the entry, and the step meant to clear it never worked, for two reasons:
+- **Ctrl+A typed "a".** `wtype -M ctrl` says Ctrl is down with no Ctrl key pressed. The viewer sent that in the key's modifiers, but the bridge plays keys into its Wayland seat by keycode and dropped them. It now presses what's missing (`docs/design/keyboard-and-ime.md`), and a sway test checks it. A user holding Ctrl before the window took the keyboard hit the same.
+- **The step's keys were often lost at sway.** A new virtual keyboard's first keys can go while sway switches to its keymap. The step now waits first, as the bursts did.
+
+On the way, a fault in the reference viewer turned up. smithay-client-toolkit 0.19's repeating keyboard drops every press when the desktop's repeat is off (`docs/upstream.md`). The adapter now times repeats itself, on its Wayland thread, and they pace the SDK's (`docs/design/input-aids.md`). Under the same load (16 busy processes, 8 minutes), the old build typed 56 of 58 through, the repeat change alone 55 of 58, and both fixes with the harness's 52 of 52.
 
 Left:
 - **The 72 hours** on a dedicated runner, through the test above.

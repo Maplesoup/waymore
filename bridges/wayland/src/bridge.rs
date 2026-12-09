@@ -425,6 +425,10 @@ pub struct Bridge {
     /// The toplevel each seat's keyboard is in, shown active (Bound: one per
     /// seat, the bridge's and `seats`).
     focused: Vec<(Seat<Bridge>, WlSurface)>,
+    /// Modifiers each seat's keyboard holds only because keys came saying
+    /// so (`Bridge::match_modifiers`), as `pw_proto::common::Modifiers`
+    /// bits (Bound: one per seat, the bridge's and `seats`).
+    added_modifiers: Vec<(Seat<Bridge>, u32)>,
     /// The keymap and repeat, for seats made later.
     keyboard: (String, String, Option<String>, i32, i32),
     /// The bridge's PipeWire, apps' audio streams carried (Bound:
@@ -628,6 +632,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         seat,
         seats: Vec::new(),
         focused: Vec::new(),
+        added_modifiers: Vec::new(),
         keyboard: (
             options.kb_layout.clone(),
             options.kb_variant.clone(),
@@ -1833,6 +1838,40 @@ impl Bridge {
         self.show_active();
     }
 
+    /// Makes the seat's modifiers those a key came with: Wayland apps read
+    /// modifiers from the keys held, but a viewer's desktop can say Ctrl is
+    /// down with no Ctrl key pressed (a virtual keyboard's modifiers, as
+    /// `wtype -M ctrl` sends; Ctrl held before the window took the
+    /// keyboard). The left key of each one missing is pressed, and let go
+    /// when a later key comes without it; keys really held are left alone.
+    fn match_modifiers(&mut self, seat: &Seat<Bridge>, wanted: u32, time: u32) {
+        use pw_proto::common::Modifiers;
+        let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
+        let have = keyboard.modifier_state();
+        let added = self.added_modifiers.iter().find(|(s, _)| s == seat).map_or(0, |(_, bits)| *bits);
+        let mut now = added;
+        for (bit, held, code) in [
+            (Modifiers::SHIFT, have.shift, "ShiftLeft"),
+            (Modifiers::CONTROL, have.ctrl, "ControlLeft"),
+            (Modifiers::ALT, have.alt, "AltLeft"),
+            (Modifiers::META, have.logo, "MetaLeft"),
+        ] {
+            let state = match (wanted & bit != 0, held, added & bit != 0) {
+                (true, false, _) => KeyState::Pressed,
+                (false, true, true) => KeyState::Released,
+                _ => continue,
+            };
+            let Some(evdev) = pw_keymap::evdev_from_code(code) else { continue };
+            now = if state == KeyState::Pressed { now | bit } else { now & !bit };
+            keyboard
+                .input::<(), _>(self, Keycode::from(evdev + 8), state, SERIAL_COUNTER.next_serial(), time, |_, _, _| FilterResult::Forward);
+        }
+        self.added_modifiers.retain(|(s, _)| s != seat);
+        if now != 0 {
+            self.added_modifiers.push((seat.clone(), now));
+        }
+    }
+
     fn handle_input(&mut self, client: &AppKey, window: ApWindow, event: InputEvent, seat: &Seat<Bridge>) {
         let Some((surface, origin)) = self.by_ap(client, window).map(|w| (w.surface().clone(), w.origin)) else { return };
         // A client that never bound the seat (GTK 4 binds only the first, as
@@ -1851,6 +1890,7 @@ impl Bridge {
                 // viewer (decision 23; apps are told not to repeat): each is
                 // the key pressed again, as apps and Xwayland take a press of
                 // a key already down.
+                tracing::debug!(code = key.code, pressed = key.pressed, repeat = key.repeat, "key");
                 if key.composing || (key.repeat && !key.pressed) {
                     return;
                 }
@@ -1858,6 +1898,9 @@ impl Bridge {
                     return debug!(code = %key.code, "key with no evdev code");
                 };
                 self.focus(&surface, serial, seat);
+                if key.pressed && !pw_keymap::is_modifier_code(&key.code) {
+                    self.match_modifiers(seat, key.modifiers.0, time);
+                }
                 let state = if key.pressed { KeyState::Pressed } else { KeyState::Released };
                 let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
                 // XKB keycodes are evdev + 8.

@@ -355,8 +355,10 @@ fn processes_stay_flat_over_a_long_session_with_real_apps_and_viewers() {
             };
             while typing.elapsed() < Duration::from_millis(attached_ms) {
                 // The entry has the keys, and starts empty (Control+A, Backspace).
+                // wtype waits first: a new virtual keyboard's first keys can
+                // be lost while sway switches to its keymap.
                 ran(on_sway("swaymsg").arg("[app_id=\"org.waymore.EntryTest\"] focus"));
-                ran(on_sway("wtype").args(["-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"]));
+                ran(on_sway("wtype").args(["-s", "400", "-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"]));
                 ran(on_sway("wtype").args(["-s", "400", "-d", "20", "abc", "-k", "BackSpace", "-k", "BackSpace", "-k", "BackSpace"]));
                 std::thread::sleep(Duration::from_millis(200));
             }
