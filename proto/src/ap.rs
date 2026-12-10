@@ -284,38 +284,7 @@ pub struct AudioOpen {
 /// An app's own number for a buffer it shared.
 pub type BufferId = u32;
 
-/// The most planes a GPU buffer has.
-pub const MAX_GPU_PLANES: usize = 4;
-/// The most layouts the host offers for one GPU format.
-pub const MAX_GPU_LAYOUTS: usize = 64;
-
-/// An image in GPU memory (draft 11): `width` x `height` pixels of `format`,
-/// arranged as `layout` says (on Linux, a DRM format modifier), one handle
-/// per plane beside the AddBuffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GpuBuffer {
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-    pub layout: u64,
-    /// 1 to [`MAX_GPU_PLANES`].
-    pub planes: Vec<GpuPlane>,
-}
-
-/// Where a GPU buffer's plane starts in its handle's memory, and its pitch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GpuPlane {
-    pub offset: u32,
-    pub stride: u32,
-}
-
-/// A format the host reads from GPU memory, in these layouts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GpuFormat {
-    pub format: PixelFormat,
-    /// At most [`MAX_GPU_LAYOUTS`].
-    pub layouts: Vec<u64>,
-}
+pub use crate::common::{GpuBuffer, GpuFormat, GpuPlane, MAX_GPU_LAYOUTS, MAX_GPU_PLANES};
 
 /// A new picture for a window; regions replace parts of the previous one.
 #[derive(Clone, Debug, PartialEq)]
@@ -1373,48 +1342,6 @@ impl Region {
     }
 }
 
-impl GpuBuffer {
-    /// 1 to MAX_DIMENSION pixels a side, a known format, 1 to MAX_GPU_PLANES planes.
-    fn from_wire(b: w::GpuBuffer) -> Result<Self, DecodeError> {
-        if !(1..=crate::MAX_DIMENSION).contains(&b.width) || !(1..=crate::MAX_DIMENSION).contains(&b.height) {
-            return Err(DecodeError::Invalid("GPU buffer size"));
-        }
-        if !(1..=MAX_GPU_PLANES).contains(&b.planes.len()) {
-            return Err(DecodeError::Invalid("GPU buffer planes"));
-        }
-        Ok(GpuBuffer {
-            width: b.width,
-            height: b.height,
-            format: PixelFormat::from_wire(b.format)?,
-            layout: b.layout,
-            planes: b.planes.into_iter().map(|p| GpuPlane { offset: p.offset, stride: p.stride }).collect(),
-        })
-    }
-
-    fn to_wire(&self) -> w::GpuBuffer {
-        w::GpuBuffer {
-            width: self.width,
-            height: self.height,
-            format: self.format.to_wire(),
-            layout: self.layout,
-            planes: self.planes.iter().map(|p| w::GpuPlane { offset: p.offset, stride: p.stride }).collect(),
-        }
-    }
-}
-
-impl GpuFormat {
-    fn from_wire(f: w::GpuFormat) -> Result<Self, DecodeError> {
-        if f.layouts.len() > MAX_GPU_LAYOUTS {
-            return Err(DecodeError::Invalid("GPU layouts"));
-        }
-        Ok(GpuFormat { format: PixelFormat::from_wire(f.format)?, layouts: f.layouts })
-    }
-
-    fn to_wire(&self) -> w::GpuFormat {
-        w::GpuFormat { format: self.format.to_wire(), layouts: self.layouts.clone() }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,7 +1487,13 @@ mod tests {
     #[test]
     fn gpu_buffers_and_formats_have_limits() {
         let add = |width, planes: usize| {
-            let gpu = w::GpuBuffer { width, height: 8, format: 1, planes: vec![w::GpuPlane::default(); planes], ..Default::default() };
+            let gpu = crate::wire::common::v0::GpuBuffer {
+                width,
+                height: 8,
+                format: 1,
+                planes: vec![crate::wire::common::v0::GpuPlane::default(); planes],
+                ..Default::default()
+            };
             let m = w::AppMessage { msg: Some(w::app_message::Msg::AddBuffer(w::AddBuffer { buffer: 1, gpu: Some(gpu) })) };
             AppMessage::decode(m.encode_to_vec().into())
         };
@@ -1568,11 +1501,11 @@ mod tests {
         assert!(matches!(add(0, 1), Err(DecodeError::Invalid("GPU buffer size"))));
         assert!(matches!(add(8, 0), Err(DecodeError::Invalid("GPU buffer planes"))));
         assert!(matches!(add(8, MAX_GPU_PLANES + 1), Err(DecodeError::Invalid("GPU buffer planes"))));
-        let welcome = |formats: Vec<w::GpuFormat>| {
+        let welcome = |formats: Vec<crate::wire::common::v0::GpuFormat>| {
             let m = w::HostMessage { msg: Some(w::host_message::Msg::Welcome(w::Welcome { version: 1, gpu_formats: formats })) };
             HostMessage::decode(m.encode_to_vec().into())
         };
-        let format = |format, layouts: usize| w::GpuFormat { format, layouts: vec![0; layouts] };
+        let format = |format, layouts: usize| crate::wire::common::v0::GpuFormat { format, layouts: vec![0; layouts] };
         assert!(welcome(vec![format(1, MAX_GPU_LAYOUTS), format(2, 1)]).is_ok());
         assert!(matches!(welcome(vec![format(1, MAX_GPU_LAYOUTS + 1)]), Err(DecodeError::Invalid("GPU layouts"))));
         assert!(matches!(welcome(vec![format(1, 1), format(1, 1)]), Err(DecodeError::Invalid("a GPU format offered twice"))));

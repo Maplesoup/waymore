@@ -46,10 +46,10 @@ Copies per frame: app to window model (as before), window model to slot (changed
 
 **Still to measure:** host and viewer CPU for a 4K window changing every frame, local shared against local encoded and against a Wayland compositor (the Stage 3 budget). That needs the bare-metal runner.
 
-**Since (draft 38, 2026-12-10):** apps' own memory buffers are passed through to viewers that take them, so for an app making whole-buffer commits the host copies nothing on this path (`docs/design/zero-copy.md`). Shared pictures remain for commits with regions and for mixed viewers.
+**Since (draft 38, 2026-12-10):** apps' own buffers are passed through to viewers that take them, so for an app making whole-buffer commits the host copies nothing on this path (`docs/design/zero-copy.md`). Memory buffers are read by the viewer SDK. GPU buffers go to viewers whose presenter imports their format and layout, as a compositor does: the SDK tells the presenter of each buffer, and the presenter takes its dmabufs from the transport and shows pictures in them as they are. The C SDK's `pw_viewer_connect_local_importing` gives them to C. Shared pictures remain for commits with regions and for mixed viewers. Passed buffers go only to viewers that take shared pictures too, since a shared picture following a passed one is sent whole.
 
 ## Not yet
 
-- **GPU buffers aren't passed through yet.** Apps' memory buffers are (draft 38); dmabufs passed straight to the viewer and imported by its presenter are zero copy's next slice (`docs/design/zero-copy.md`).
+- **The reference viewer imports no GPU buffers.** It draws on the CPU, so it takes memory buffers only. A compositor (a Hyprland plugin, migration step 2) is what GPU buffers are for.
 - **Not measured against a Wayland compositor** (the Stage 3 budget), or with large, busy windows (4K video). That belongs with the shared-picture slice.
 

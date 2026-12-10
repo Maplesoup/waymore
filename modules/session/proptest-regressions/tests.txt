@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 5cdc6536ef6239b9d10849214154fa8d58b9ed4f9885037d1da7acef2609afb2 # shrinks to ops = [0, 3, 0]
 cc 98cc75c44a2bbc91a9bb02dd30c27b62cb4a48c7780e488be73b18ec200fbc04 # shrinks to ops = [0, 0, 0, 4, 1, 3, 1, 0]
+cc 64bfe36256db0775aa53ef1f76e4b87fa43f177092229270166de3b5104a206e # shrinks to gpu = true, ops = [0, 3, 0, 0, 0]
+cc bc69103b3cf1fb8dd440506dbed5e9cf68608519a8091ffd8e6e4ae8c5d92860 # shrinks to gpu = true, ops = [(1, 1), (2, 1), (4, 1), (0, 5), (0, 3), (5, 1), (5, 1), (1, 1), (4, 1), (5, 1), (5, 1), (5, 1), (5, 1), (5, 1), (0, 1), (4, 1), (0, 1), (0, 1), (5, 1), (2, 1), (1, 1), (0, 1), (0, 1), (0, 1), (4, 1), (0, 9)]

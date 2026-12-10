@@ -32,6 +32,7 @@ pw-session-shell.workspace = true
 pw-ap-socket.workspace = true
 pw-codec-zstd.workspace = true
 pw-libap.workspace = true
+rustix.workspace = true
 tokio.workspace = true
 
 [lints]

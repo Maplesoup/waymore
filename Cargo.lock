@@ -3424,6 +3424,7 @@ dependencies = [
  "pw-viewer-sdk",
  "pw-viewer-shell",
  "pw-vp-local",
+ "rustix 1.1.6",
  "tokio",
  "tracing",
 ]

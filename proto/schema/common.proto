@@ -701,3 +701,34 @@ message A11yAction {
 message A11yFocus {}
 
 message A11yClick {}
+
+// --- GPU buffers (AP draft 11, VP draft 38) ---
+
+// An image in GPU memory: `width` x `height` pixels of `format`, arranged as
+// `layout` says. Its handles, one per plane, travel beside the message that
+// carries it (AP's AddBuffer, VP's PassedBuffer), never in it.
+message GpuBuffer {
+  uint32 width = 1;
+  uint32 height = 2;
+  PixelFormat format = 3;
+  // How the pixels are arranged in memory (tiling, compression), as the
+  // platform names it: on Linux, a DRM format modifier. One of those the
+  // receiver offered for the format (the host's Welcome, the viewer's Hello).
+  uint64 layout = 4;
+  // One to four, in the layout's order (a compressed layout's metadata
+  // planes follow the pixels').
+  repeated GpuPlane planes = 5;
+}
+
+// Where a plane starts in its handle's memory, and its rows' pitch in bytes.
+message GpuPlane {
+  uint32 offset = 1;
+  uint32 stride = 2;
+}
+
+// A pixel format read from GPU memory, and the layouts it's read in (at most
+// 64; each format once in a list).
+message GpuFormat {
+  PixelFormat format = 1;
+  repeated uint64 layouts = 2;
+}

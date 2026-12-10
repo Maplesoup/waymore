@@ -17,7 +17,8 @@ use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int},
     net::SocketAddr,
-    sync::{Arc, mpsc},
+    os::fd::{AsRawFd, OwnedFd},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -32,8 +33,14 @@ use pw_viewer_sdk::{Presenter, RemoteWindow, Speaker, UiEvent, Viewer};
 pub struct PwViewer {
     ui: tokio::sync::mpsc::UnboundedSender<UiEvent>,
     events: mpsc::Receiver<Happened>,
-    /// Each window's latest picture handed to C: (width, height, pixels).
-    pictures: BTreeMap<WindowId, (u32, u32, Arc<Vec<u8>>)>,
+    /// Each window's latest picture handed to C: (width, height, pixels,
+    /// its frame).
+    pictures: BTreeMap<WindowId, Handed>,
+    /// Draft 38: the GPU buffers passed for each window, by slot, with their
+    /// planes' descriptors (Bound: PASSED_SLOTS a window, replaced or gone
+    /// as C is told); and each window's latest picture in one, with its frame.
+    gpu_buffers: BTreeMap<(WindowId, u32), (pw_proto::vp::GpuBuffer, Vec<OwnedFd>)>,
+    gpu_pictures: BTreeMap<WindowId, (PwViewerGpuPicture, u64)>,
     /// Each window's cursor picture handed to C, while it has one.
     cursors: BTreeMap<WindowId, pw_proto::common::CursorImage>,
     /// The microphone: its encoder, and samples short of a whole 10 ms
@@ -45,6 +52,9 @@ pub struct PwViewer {
     contents: Option<(u32, Vec<u8>)>,
 }
 
+/// A picture handed to C: width, height, pixels, and its frame.
+type Handed = (u32, u32, Arc<Vec<u8>>, u64);
+
 /// What the viewer's thread reports.
 enum Happened {
     Added { window: WindowId, width: u32, height: u32, title: String, app_id: String, system: bool },
@@ -52,7 +62,10 @@ enum Happened {
     Cursor(WindowId, pw_proto::common::Cursor),
     Removed(WindowId),
     Title(WindowId, String),
-    Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>> },
+    Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>>, seq: u64 },
+    GpuBuffer { window: WindowId, slot: u32, desc: pw_proto::vp::GpuBuffer, fds: Vec<OwnedFd> },
+    GpuBufferGone { window: WindowId, slot: u32 },
+    GpuPicture { window: WindowId, picture: PwViewerGpuPicture, seq: u64 },
     Announce { window: WindowId, text: String, assertive: bool },
     Microphone { on: bool, apps: Vec<String> },
     Status { window: WindowId, state: u32, progress: i32, message: String },
@@ -147,6 +160,73 @@ pub enum PwViewerEventKind {
     /// `state` (for the cursor); `progress` 100: the app finished with a
     /// drop of the device's (`on`: it took it), so finish the platform's.
     PwViewerEventDragStatus = 17,
+    /// A GPU buffer was passed for the window as slot `state` (draft 38;
+    /// only for `pw_viewer_connect_local_importing`): import it, from
+    /// `pw_viewer_gpu_buffer`. It replaces the slot's buffer before.
+    PwViewerEventGpuBuffer = 18,
+    /// The window's GPU buffer slot `state` is gone: drop what was imported
+    /// (its descriptors are closed now).
+    PwViewerEventGpuBufferGone = 19,
+    /// A new picture, in one of the window's GPU buffers: `width` x `height`
+    /// buffer pixels at `scale`. Get where with `pw_viewer_gpu_picture` when
+    /// showing it.
+    PwViewerEventGpuPicture = 20,
+}
+
+/// A pixel format and the layouts (DRM format modifiers) a presenter
+/// imports GPU buffers in (draft 38).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PwViewerGpuFormat {
+    /// A DRM fourcc: XRGB8888 or ARGB8888 (premultiplied); others are ignored.
+    pub fourcc: u32,
+    pub modifiers: *const u64,
+    pub modifier_count: usize,
+}
+
+/// A GPU buffer passed for a window (draft 38): `width` x `height` pixels
+/// of DRM format `fourcc` with `modifier`, in `planes` planes, each a
+/// dmabuf descriptor, an offset and a stride.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PwViewerGpuBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub planes: u32,
+    pub fds: [c_int; 4],
+    pub offsets: [u32; 4],
+    pub strides: [u32; 4],
+}
+
+/// Where a window's picture is in its GPU buffers (draft 38): buffer slot
+/// `slot`, its top-left pixel at (`x`, `y`) there, `width` x `height` buffer
+/// pixels at `scale`. Rows `damage_y` to `damage_y + damage_height` changed
+/// from the picture before (all of them when not known).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PwViewerGpuPicture {
+    pub slot: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub input_seq: u64,
+    pub damage_y: u32,
+    pub damage_height: u32,
+}
+
+/// DRM fourccs: XRGB8888 and ARGB8888 are BGRX and BGRA bytes in memory.
+const XR24: u32 = u32::from_le_bytes(*b"XR24");
+const AR24: u32 = u32::from_le_bytes(*b"AR24");
+
+fn fourcc(format: pw_proto::common::PixelFormat) -> u32 {
+    match format {
+        pw_proto::common::PixelFormat::Bgrx8888 => XR24,
+        pw_proto::common::PixelFormat::Bgra8888Premultiplied => AR24,
+    }
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
@@ -176,8 +256,13 @@ pub struct PwViewerEvent {
     pub urgency: u32,
 }
 
-/// Reports what the SDK's shell presents (on the viewer's thread).
-struct Reporter(mpsc::Sender<Happened>);
+/// The connection's GPU buffers waiting for the presenter (the current one's:
+/// it reconnects).
+type Arrivals = Arc<Mutex<Option<pw_vp_local::GpuArrivals>>>;
+
+/// Reports what the SDK's shell presents (on the viewer's thread), taking
+/// passed GPU buffers' descriptors from the connection for C.
+struct Reporter(mpsc::Sender<Happened>, Arrivals);
 
 impl Presenter for Reporter {
     fn window_added(&mut self, w: &RemoteWindow) {
@@ -195,17 +280,48 @@ impl Presenter for Reporter {
     }
 
     fn present(&mut self, w: &RemoteWindow) {
-        if let Some(p) = &w.picture {
-            let picture = Happened::Picture {
-                window: w.id,
+        let Some(p) = &w.picture else { return };
+        if let Some(g) = p.gpu {
+            let (damage_y, damage_height) = p.damage.map_or((0, p.height), |d| (d[1], d[3]));
+            let picture = PwViewerGpuPicture {
+                slot: g.slot,
+                x: g.x,
+                y: g.y,
                 width: p.width,
                 height: p.height,
                 scale: p.scale,
                 input_seq: p.input_seq,
-                pixels: p.pixels.clone(),
+                damage_y,
+                damage_height,
             };
-            let _ = self.0.send(picture);
+            let _ = self.0.send(Happened::GpuPicture { window: w.id, picture, seq: p.seq });
+            return;
         }
+        let picture = Happened::Picture {
+            window: w.id,
+            width: p.width,
+            height: p.height,
+            scale: p.scale,
+            input_seq: p.input_seq,
+            pixels: p.pixels.clone(),
+            seq: p.seq,
+        };
+        let _ = self.0.send(picture);
+    }
+
+    fn gpu_buffer(&mut self, w: &RemoteWindow, slot: u32) {
+        let Some(desc) = w.gpu_buffers.get(slot as usize).cloned().flatten() else { return };
+        let fds = self.1.lock().unwrap().as_ref().and_then(|a| a.take(w.id, slot));
+        match fds {
+            Some(fds) => {
+                let _ = self.0.send(Happened::GpuBuffer { window: w.id, slot, desc, fds });
+            }
+            None => tracing::warn!(window = w.id, slot, "a passed GPU buffer without its descriptors"),
+        }
+    }
+
+    fn gpu_buffer_gone(&mut self, window: WindowId, slot: u32) {
+        let _ = self.0.send(Happened::GpuBufferGone { window, slot });
     }
 
     fn accessibility_changed(&mut self, _: &RemoteWindow, _: &A11yUpdate) {}
@@ -431,25 +547,85 @@ pub unsafe extern "C" fn pw_viewer_connect_local(socket_path: *const c_char, nam
         return std::ptr::null_mut();
     };
     let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
-    start(name.unwrap_or("c-viewer").to_string(), proof, String::new(), Target::Local(path))
+    start(name.unwrap_or("c-viewer").to_string(), proof, String::new(), Target::Local(path, Vec::new()))
+}
+
+/// As `pw_viewer_connect_local`, for a presenter that imports GPU buffers
+/// (draft 38; a compositor): apps' GPU buffers in these `count` formats and
+/// layouts come as they are, never read back or copied, with
+/// `PwViewerEventGpuBuffer` and `PwViewerEventGpuPicture`. Such a presenter
+/// must say when it shows each picture, by getting it
+/// (`pw_viewer_gpu_picture`, `pw_viewer_picture`): until it does, the
+/// buffer it showed before stays the window's, and the app can't draw into it.
+///
+/// # Safety
+/// The strings are NUL-terminated (`socket_path` may be NULL); `formats`
+/// points to `count` formats, each with `modifier_count` modifiers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_connect_local_importing(
+    socket_path: *const c_char,
+    name: *const c_char,
+    formats: *const PwViewerGpuFormat,
+    count: usize,
+) -> *mut PwViewer {
+    // SAFETY: as documented.
+    let (path, name) = unsafe { (text(socket_path), text(name)) };
+    let Some(path) = path.map(std::path::PathBuf::from).or_else(pw_vp_local::default_path) else {
+        fail("no socket path, and no XDG_RUNTIME_DIR for the default");
+        return std::ptr::null_mut();
+    };
+    let formats: &[PwViewerGpuFormat] = if formats.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: as documented.
+        unsafe { std::slice::from_raw_parts(formats, count) }
+    };
+    let mut imports: Vec<pw_proto::vp::GpuFormat> = Vec::new();
+    for f in formats {
+        use pw_proto::common::PixelFormat;
+        let format = match f.fourcc {
+            XR24 => PixelFormat::Bgrx8888,
+            AR24 => PixelFormat::Bgra8888Premultiplied,
+            _ => continue,
+        };
+        let modifiers: &[u64] = if f.modifiers.is_null() || f.modifier_count == 0 {
+            &[]
+        } else {
+            // SAFETY: as documented.
+            unsafe { std::slice::from_raw_parts(f.modifiers, f.modifier_count) }
+        };
+        if imports.iter().any(|i| i.format == format) || modifiers.len() > pw_proto::ap::MAX_GPU_LAYOUTS {
+            fail("a format twice, or too many modifiers");
+            return std::ptr::null_mut();
+        }
+        imports.push(pw_proto::vp::GpuFormat { format, layouts: modifiers.to_vec() });
+    }
+    let proof = pw_quic::device::default_local_proof_path().map(|p| pw_quic::device::read_local_proof(&p)).unwrap_or_default();
+    start(name.unwrap_or("c-viewer").to_string(), proof, String::new(), Target::Local(path, imports))
 }
 
 /// Where a viewer attaches.
 enum Target {
-    Quic { addr: SocketAddr, cert: Vec<u8>, device: pw_quic::device::DeviceCert },
-    Local(std::path::PathBuf),
+    Quic {
+        addr: SocketAddr,
+        cert: Vec<u8>,
+        device: pw_quic::device::DeviceCert,
+    },
+    /// The socket, and the GPU buffers its presenter imports.
+    Local(std::path::PathBuf, Vec<pw_proto::vp::GpuFormat>),
 }
 
 /// A connected route, made in the viewer's runtime.
 enum Route {
     Quic(Arc<pw_quic::client::Client<pw_fec_rs::ReedSolomon>>, SocketAddr),
-    Local(std::path::PathBuf),
+    Local(std::path::PathBuf, Vec<pw_proto::vp::GpuFormat>, Arrivals),
 }
 
 /// Starts the viewer's thread, attaching (and reattaching) to `target`.
 fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwViewer {
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = mpsc::channel();
+    let arrivals = Arrivals::default();
     let spawned = std::thread::Builder::new().name("pw-viewer".into()).spawn(move || {
         let stopped = tx.clone();
         let result = (|| -> Result<(), String> {
@@ -463,7 +639,7 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
                         ),
                         addr,
                     ),
-                    Target::Local(path) => Route::Local(path),
+                    Target::Local(path, imports) => Route::Local(path, imports, arrivals.clone()),
                 });
                 let connect = move || {
                     let route = route.clone();
@@ -478,8 +654,10 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
                                     shared: None,
                                 })
                             }
-                            Route::Local(path) => {
-                                let host = pw_vp_local::connect(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+                            Route::Local(path, imports, arrivals) => {
+                                let mut host = pw_vp_local::connect(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+                                host.shared.import_gpu(imports.clone());
+                                *arrivals.lock().unwrap() = Some(host.gpu.clone());
                                 Ok(pw_viewer_shell::HostChannels {
                                     incoming: host.incoming,
                                     datagrams: host.datagrams,
@@ -494,7 +672,9 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
                 let mut viewer = Viewer::with_video(zstd, pw_codec_ffmpeg::FfmpegH264::default());
                 viewer.set_credentials(proof, code);
                 let speaker = MicReporter(tx.clone());
-                pw_viewer_shell::run_reconnecting(viewer, &name, connect, ui_rx, Reporter(tx), speaker).await.map_err(|e| e.to_string())
+                pw_viewer_shell::run_reconnecting(viewer, &name, connect, ui_rx, Reporter(tx, arrivals), speaker)
+                    .await
+                    .map_err(|e| e.to_string())
             })
         })();
         let _ = stopped.send(Happened::Stopped(result.err().unwrap_or_else(|| "disconnected".into())));
@@ -511,6 +691,8 @@ fn start(name: String, proof: Vec<u8>, code: String, target: Target) -> *mut PwV
         ui,
         events,
         pictures: BTreeMap::new(),
+        gpu_buffers: BTreeMap::new(),
+        gpu_pictures: BTreeMap::new(),
         cursors: BTreeMap::new(),
         mic,
         mic_pending: Vec::with_capacity(480),
@@ -596,6 +778,8 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                 }
                 Happened::Removed(window) => {
                     v.pictures.remove(&window);
+                    v.gpu_pictures.remove(&window);
+                    v.gpu_buffers.retain(|&(w, _), _| w != window);
                     v.cursors.remove(&window);
                     (e.kind, e.window) = (K::PwViewerEventWindowRemoved, window);
                 }
@@ -603,11 +787,26 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                     (e.kind, e.window) = (K::PwViewerEventTitle, window);
                     copy_into(&title, &mut e.title);
                 }
-                Happened::Picture { window, width, height, scale, input_seq, pixels } => {
+                Happened::Picture { window, width, height, scale, input_seq, pixels, seq } => {
                     // The previous picture goes back to the SDK (to change in place).
-                    v.pictures.insert(window, (width, height, pixels));
+                    v.pictures.insert(window, (width, height, pixels, seq));
+                    v.gpu_pictures.remove(&window);
                     (e.kind, e.window, e.width, e.height, e.scale, e.input_seq) =
                         (K::PwViewerEventPicture, window, width, height, scale, input_seq);
+                }
+                Happened::GpuBuffer { window, slot, desc, fds } => {
+                    v.gpu_buffers.insert((window, slot), (desc, fds));
+                    (e.kind, e.window, e.state) = (K::PwViewerEventGpuBuffer, window, slot);
+                }
+                Happened::GpuBufferGone { window, slot } => {
+                    v.gpu_buffers.remove(&(window, slot));
+                    (e.kind, e.window, e.state) = (K::PwViewerEventGpuBufferGone, window, slot);
+                }
+                Happened::GpuPicture { window, picture, seq } => {
+                    v.pictures.remove(&window);
+                    v.gpu_pictures.insert(window, (picture, seq));
+                    (e.kind, e.window, e.width, e.height, e.scale, e.input_seq) =
+                        (K::PwViewerEventGpuPicture, window, picture.width, picture.height, picture.scale, picture.input_seq);
                 }
                 Happened::Announce { window, text, assertive } => {
                     (e.kind, e.window, e.assertive) = (K::PwViewerEventAnnounce, window, assertive);
@@ -664,7 +863,8 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
 
 /// The window's latest picture: packed BGRX, `*width` x `*height` (stride
 /// `*width` * 4). The pixels stay valid until the window's next picture
-/// event, its removal or the viewer's end.
+/// event, its removal or the viewer's end. Getting it means showing it
+/// (draft 38: it ends a GPU buffer's use before it).
 ///
 /// # Safety
 /// `viewer` is from `pw_viewer_connect`; the out pointers point to writable
@@ -684,12 +884,62 @@ pub unsafe extern "C" fn pw_viewer_picture(
         return fail("null argument");
     };
     match v.pictures.get(&window) {
-        Some((w, h, p)) => {
+        Some((w, h, p, seq)) => {
             (*pixels, *width, *height) = (p.as_ptr(), *w, *h);
+            let _ = v.ui.send(UiEvent::Shown { window, seq: *seq });
             0
         }
         None => fail("no picture for that window yet"),
     }
+}
+
+/// Where the window's latest picture is in its GPU buffers (draft 38), into
+/// `out`. Get it when showing it: from then on the window shows it, and
+/// the app may draw into the buffer of the picture before.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect_local_importing`; `out` points to a
+/// writable `PwViewerGpuPicture`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_gpu_picture(viewer: *mut PwViewer, window: u64, out: *mut PwViewerGpuPicture) -> c_int {
+    // SAFETY: as documented.
+    let (Some(v), Some(out)) = (unsafe { viewer.as_ref() }, unsafe { out.as_mut() }) else { return fail("null argument") };
+    match v.gpu_pictures.get(&window) {
+        Some((picture, seq)) => {
+            *out = *picture;
+            let _ = v.ui.send(UiEvent::Shown { window, seq: *seq });
+            0
+        }
+        None => fail("no picture in a GPU buffer for that window"),
+    }
+}
+
+/// The window's GPU buffer `slot` (draft 38), into `out`. Its descriptors
+/// stay the SDK's, open until the slot's next `PwViewerEventGpuBuffer` or
+/// `PwViewerEventGpuBufferGone`, the window's removal or the viewer's end:
+/// import it before then (importing duplicates them).
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect_local_importing`; `out` points to a
+/// writable `PwViewerGpuBuffer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_gpu_buffer(viewer: *mut PwViewer, window: u64, slot: u32, out: *mut PwViewerGpuBuffer) -> c_int {
+    // SAFETY: as documented.
+    let (Some(v), Some(out)) = (unsafe { viewer.as_ref() }, unsafe { out.as_mut() }) else { return fail("null argument") };
+    let Some((desc, fds)) = v.gpu_buffers.get(&(window, slot)) else { return fail("no GPU buffer in that slot") };
+    let mut b = PwViewerGpuBuffer {
+        width: desc.width,
+        height: desc.height,
+        fourcc: fourcc(desc.format),
+        modifier: desc.layout,
+        planes: desc.planes.len() as u32,
+        ..Default::default()
+    };
+    for (i, (plane, fd)) in desc.planes.iter().zip(fds).enumerate().take(4) {
+        (b.fds[i], b.offsets[i], b.strides[i]) = (fd.as_raw_fd(), plane.offset, plane.stride);
+    }
+    *out = b;
+    0
 }
 
 /// The window's cursor picture: packed premultiplied BGRA, `*width` x

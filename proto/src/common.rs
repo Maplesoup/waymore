@@ -564,3 +564,78 @@ impl A11yAction {
         })
     }
 }
+
+/// The most planes a GPU buffer has.
+pub const MAX_GPU_PLANES: usize = 4;
+/// The most layouts offered for one GPU format.
+pub const MAX_GPU_LAYOUTS: usize = 64;
+
+/// An image in GPU memory (AP draft 11, VP draft 38): `width` x `height`
+/// pixels of `format`, arranged as `layout` says (on Linux, a DRM format
+/// modifier), one handle per plane beside the message carrying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub layout: u64,
+    /// 1 to [`MAX_GPU_PLANES`].
+    pub planes: Vec<GpuPlane>,
+}
+
+/// Where a GPU buffer's plane starts in its handle's memory, and its pitch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPlane {
+    pub offset: u32,
+    pub stride: u32,
+}
+
+/// A format read from GPU memory, in these layouts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuFormat {
+    pub format: PixelFormat,
+    /// At most [`MAX_GPU_LAYOUTS`].
+    pub layouts: Vec<u64>,
+}
+
+impl GpuBuffer {
+    /// 1 to MAX_DIMENSION pixels a side, a known format, 1 to MAX_GPU_PLANES planes.
+    pub(crate) fn from_wire(b: w::GpuBuffer) -> Result<Self, DecodeError> {
+        if !(1..=crate::MAX_DIMENSION).contains(&b.width) || !(1..=crate::MAX_DIMENSION).contains(&b.height) {
+            return Err(DecodeError::Invalid("GPU buffer size"));
+        }
+        if !(1..=MAX_GPU_PLANES).contains(&b.planes.len()) {
+            return Err(DecodeError::Invalid("GPU buffer planes"));
+        }
+        Ok(GpuBuffer {
+            width: b.width,
+            height: b.height,
+            format: PixelFormat::from_wire(b.format)?,
+            layout: b.layout,
+            planes: b.planes.into_iter().map(|p| GpuPlane { offset: p.offset, stride: p.stride }).collect(),
+        })
+    }
+
+    pub(crate) fn to_wire(&self) -> w::GpuBuffer {
+        w::GpuBuffer {
+            width: self.width,
+            height: self.height,
+            format: self.format.to_wire(),
+            layout: self.layout,
+            planes: self.planes.iter().map(|p| w::GpuPlane { offset: p.offset, stride: p.stride }).collect(),
+        }
+    }
+}
+
+impl GpuFormat {
+    pub(crate) fn from_wire(f: w::GpuFormat) -> Result<Self, DecodeError> {
+        if f.layouts.len() > MAX_GPU_LAYOUTS {
+            return Err(DecodeError::Invalid("GPU layouts"));
+        }
+        Ok(GpuFormat { format: PixelFormat::from_wire(f.format)?, layouts: f.layouts })
+    }
+
+    pub(crate) fn to_wire(&self) -> w::GpuFormat {
+        w::GpuFormat { format: self.format.to_wire(), layouts: self.layouts.clone() }
+    }
+}

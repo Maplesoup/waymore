@@ -558,10 +558,19 @@ fn draft_32_shared_pictures() {
 
 #[test]
 fn draft_38_passed_buffers() {
-    use vp::{Frame, HostMessage, PassedBuffers, PassedKind, RowRun, Update, ViewerMessage};
+    use crate::common::{GpuBuffer, GpuFormat, GpuPlane, PixelFormat};
+    use vp::{Frame, HostMessage, PassedAt, PassedBuffers, PassedKind, RowRun, Update, ViewerMessage};
     rt(HostMessage::PassedBuffer { window: 3, slot: 3, kind: PassedKind::Memory });
+    let gpu = GpuBuffer {
+        width: 64,
+        height: 32,
+        format: PixelFormat::Bgrx8888,
+        layout: 0x0100_0000_0000_0001,
+        planes: vec![GpuPlane { offset: 0, stride: 256 }, GpuPlane { offset: 8192, stride: 64 }],
+    };
+    rt(HostMessage::PassedBuffer { window: 3, slot: 0, kind: PassedKind::Gpu(gpu.clone()) });
     rt(HostMessage::PassedBufferGone { window: 3, slot: 1 });
-    rt(ViewerMessage::Hello {
+    let hello = |passed_buffers| ViewerMessage::Hello {
         version: crate::VERSION,
         name: "local".into(),
         tiles: None,
@@ -570,8 +579,24 @@ fn draft_38_passed_buffers() {
         code: String::new(),
         own_seat: false,
         shared_pictures: true,
-        passed_buffers: Some(PassedBuffers { memory: true }),
-    });
+        passed_buffers,
+    };
+    rt(hello(Some(PassedBuffers { memory: true, gpu: vec![] })));
+    let formats = vec![
+        GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 0x0100_0000_0000_0001] },
+        GpuFormat { format: PixelFormat::Bgra8888Premultiplied, layouts: vec![0] },
+    ];
+    let passed = PassedBuffers { memory: false, gpu: formats };
+    assert!(passed.imports(PixelFormat::Bgrx8888, 0x0100_0000_0000_0001));
+    assert!(!passed.imports(PixelFormat::Bgra8888Premultiplied, 0x0100_0000_0000_0001));
+    rt(hello(Some(passed)));
+    // A format twice, or too many layouts: refused.
+    let twice = vec![GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0] }; 2];
+    let many = vec![GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0; crate::ap::MAX_GPU_LAYOUTS + 1] }];
+    for gpu in [twice, many] {
+        let bad = hello(Some(PassedBuffers { memory: true, gpu }));
+        assert!(ViewerMessage::decode(Bytes::from(bad.encode())).is_err(), "{bad:?}");
+    }
     let frame = |update| Frame {
         window: 3,
         seq: 1,
@@ -583,23 +608,55 @@ fn draft_38_passed_buffers() {
         pts_us: 0,
         update,
     };
+    let memory = |offset, stride| PassedAt::Memory { offset, stride };
     let rows = vec![RowRun { first: 0, last: 2 }, RowRun { first: 5, last: 7 }];
-    rt(HostMessage::Frame(frame(Update::Passed { slot: 2, offset: 4096, stride: 64, rows })));
+    rt(HostMessage::Frame(frame(Update::Passed { slot: 2, at: memory(4096, 64), rows: rows.clone() })));
+    rt(HostMessage::Frame(frame(Update::Passed { slot: 1, at: PassedAt::Gpu { x: 16, y: 4 }, rows })));
+    let edge = crate::MAX_DIMENSION - 8;
+    rt(HostMessage::Frame(frame(Update::Passed { slot: 1, at: PassedAt::Gpu { x: edge, y: edge }, rows: vec![] })));
     // Rows out of order or past the picture, a slot that isn't one, rows
-    // narrower than the picture's, or a picture ending past 64 bits: refused.
+    // narrower than the picture's, a picture ending past 64 bits, or one
+    // past the largest GPU image: refused.
     for bad in [
-        Update::Passed { slot: 0, offset: 0, stride: 32, rows: vec![RowRun { first: 4, last: 5 }, RowRun { first: 2, last: 3 }] },
-        Update::Passed { slot: 0, offset: 0, stride: 32, rows: vec![RowRun { first: 0, last: 8 }] },
-        Update::Passed { slot: vp::PASSED_SLOTS, offset: 0, stride: 32, rows: vec![] },
-        Update::Passed { slot: 0, offset: 0, stride: 31, rows: vec![] },
-        Update::Passed { slot: 0, offset: u64::MAX - 100, stride: 32, rows: vec![] },
+        Update::Passed { slot: 0, at: memory(0, 32), rows: vec![RowRun { first: 4, last: 5 }, RowRun { first: 2, last: 3 }] },
+        Update::Passed { slot: 0, at: memory(0, 32), rows: vec![RowRun { first: 0, last: 8 }] },
+        Update::Passed { slot: vp::PASSED_SLOTS, at: memory(0, 32), rows: vec![] },
+        Update::Passed { slot: vp::PASSED_SLOTS, at: PassedAt::Gpu { x: 0, y: 0 }, rows: vec![] },
+        Update::Passed { slot: 0, at: memory(0, 31), rows: vec![] },
+        Update::Passed { slot: 0, at: memory(u64::MAX - 100, 32), rows: vec![] },
+        Update::Passed { slot: 0, at: PassedAt::Gpu { x: edge + 1, y: 0 }, rows: vec![] },
+        Update::Passed { slot: 0, at: PassedAt::Gpu { x: 0, y: edge + 1 }, rows: vec![] },
+        Update::Passed { slot: 0, at: PassedAt::Gpu { x: u32::MAX, y: 0 }, rows: vec![] },
     ] {
         assert!(HostMessage::decode(Bytes::from(HostMessage::Frame(frame(bad.clone())).encode())).is_err(), "{bad:?}");
     }
-    rt(HostMessage::Frame(frame(Update::Passed { slot: 0, offset: u64::MAX - 7 * 32 - 32, stride: 32, rows: vec![] })));
-    for bad in
-        [HostMessage::PassedBuffer { window: 3, slot: 4, kind: PassedKind::Memory }, HostMessage::PassedBufferGone { window: 3, slot: 4 }]
-    {
+    rt(HostMessage::Frame(frame(Update::Passed { slot: 0, at: memory(u64::MAX - 7 * 32 - 32, 32), rows: vec![] })));
+    // On the wire, a place in memory and in a GPU image at once: refused.
+    let wire = |offset, stride, x, y| {
+        let mut f = frame(Update::Passed { slot: 0, at: memory(0, 32), rows: vec![] }).to_wire();
+        f.update = Some(crate::wire::vp::v0::frame::Update::Passed(crate::wire::vp::v0::PassedPicture {
+            slot: 0,
+            offset,
+            stride,
+            x,
+            y,
+            rows: vec![],
+        }));
+        let msg = crate::wire::vp::v0::HostMessage { msg: Some(crate::wire::vp::v0::host_message::Msg::Frame(f)) };
+        HostMessage::decode(Bytes::from(prost::Message::encode_to_vec(&msg)))
+    };
+    assert!(wire(0, 32, 0, 0).is_ok());
+    assert!(wire(0, 0, 1, 1).is_ok());
+    for (offset, stride, x, y) in [(64, 0, 0, 0), (0, 32, 1, 0), (0, 32, 0, 1)] {
+        assert!(wire(offset, stride, x, y).is_err(), "{offset} {stride} {x} {y}");
+    }
+    let mut bad_gpu = gpu;
+    bad_gpu.planes.clear();
+    for bad in [
+        HostMessage::PassedBuffer { window: 3, slot: 4, kind: PassedKind::Memory },
+        HostMessage::PassedBufferGone { window: 3, slot: 4 },
+        HostMessage::PassedBuffer { window: 3, slot: 0, kind: PassedKind::Gpu(bad_gpu) },
+    ] {
         assert!(HostMessage::decode(Bytes::from(bad.encode())).is_err(), "{bad:?}");
     }
 }

@@ -453,6 +453,9 @@ message Hello {
 message PassedBuffers {
   // Shared memory, read with the offset and stride each frame gives.
   bool memory = 1;
+  // GPU buffers the viewer imports (shows without reading them back): per
+  // format, the layouts. Empty: none.
+  repeated common.v0.GpuFormat gpu = 2;
 }
 
 // Numbered by the viewer from 1 on each connection, in the order events
@@ -629,17 +632,24 @@ message SharedSlot {
 
 // Passed buffers (draft 38), for viewers on the host's machine whose Hello
 // asked for them and whose transport can carry them (never the network):
-// an app's own buffer, its handle beside this message, numbered by the host
+// an app's own buffer, its handles beside this message, numbered by the host
 // per window (at most four slots). Sent once per buffer, before the first
-// frame that names it; a slot named again replaces the buffer it had. The
-// viewer uses a slot's buffer from the frame naming it until it
-// acknowledges a later frame: only then may the app draw into it again.
+// frame that names it; a slot named again replaces the buffer it had.
+//
+// A memory buffer is read while the viewer handles the frame naming it: the
+// app may draw into it again once that frame is acknowledged. A GPU buffer
+// is shown as it is, so the viewer uses it until it acknowledges a later
+// frame of the window, and acknowledges each frame of a window showing one
+// only once it shows that frame instead.
 message PassedBuffer {
   uint64 window = 1;
   uint32 slot = 2;
   oneof kind {
-    // Shared memory: each frame gives where in it the picture is.
+    // Shared memory, one handle: each frame gives where in it the picture is.
     PassedMemory memory = 3;
+    // GPU memory, one handle per plane: one of the formats and layouts the
+    // viewer's Hello offered.
+    common.v0.GpuBuffer gpu = 4;
   }
 }
 
@@ -651,15 +661,19 @@ message PassedBufferGone {
   uint32 slot = 2;
 }
 
-// A frame's picture is in the passed buffer `slot` for the window: rows
-// `stride` bytes apart from `offset` bytes in, at the frame's size and
-// format. Only rows in `rows` (in order, not overlapping) differ from the
-// window's previous frame; after a new size, every row is listed.
+// A frame's picture is in the passed buffer `slot` for the window, at the
+// frame's size and format: in memory, rows `stride` bytes apart from
+// `offset` bytes in; in a GPU buffer, its top-left pixel at (`x`, `y`) in
+// the buffer's image, which holds the whole picture. Only rows in `rows` (in
+// order, not overlapping) differ from the window's previous frame; after a
+// new size, every row is listed.
 message PassedPicture {
   uint32 slot = 1;
   uint64 offset = 2;
   uint32 stride = 3;
   repeated RowRun rows = 4;
+  uint32 x = 5;
+  uint32 y = 6;
 }
 
 // A frame's picture: the whole of it, packed at the frame's size and format

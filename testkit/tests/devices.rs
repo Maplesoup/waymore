@@ -490,6 +490,76 @@ async fn passed_frames(
     Ok(passed)
 }
 
+/// A local viewer that imports GPU buffers in `formats` (draft 38).
+async fn local_viewer_importing(
+    run: &Path,
+    formats: Vec<pw_proto::ap::GpuFormat>,
+) -> Result<(pw_vp_local::LocalConnection, Viewer<pw_codec_zstd::Zstd>), String> {
+    let proof = pw_quic::device::read_local_proof(&run.join("local-proof"));
+    let mut host = pw_vp_local::connect(&run.join("viewer.sock")).await.map_err(|e| e.to_string())?;
+    host.shared.import_gpu(formats);
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    viewer.set_credentials(proof, String::new());
+    viewer.set_shared_slots(Some(Box::new(host.shared.clone())));
+    host.outgoing.send(viewer.hello("compositor")).unwrap();
+    Ok((host, viewer))
+}
+
+/// A presenter of passed GPU buffers, as a compositor is: the buffers it
+/// was given (as the app shared them, with their descriptors), by window
+/// and slot (Bound: PASSED_SLOTS a window, as the SDK says).
+type Imported = std::collections::BTreeMap<(u64, u32), pw_ap_socket::Held>;
+
+/// Handles the host's messages as a compositor would, until at least
+/// `frames` frames have come and none for `settle`: how many came. Each
+/// must be in a passed GPU buffer, which it takes and shows (draft 38).
+async fn gpu_frames(
+    host: &mut pw_vp_local::LocalConnection,
+    viewer: &mut Viewer<pw_codec_zstd::Zstd>,
+    imported: &mut Imported,
+    frames: usize,
+    settle: Duration,
+) -> Result<usize, String> {
+    let (started, mut changed, mut passed) = (std::time::Instant::now(), std::time::Instant::now(), 0);
+    while passed < frames || changed.elapsed() < settle {
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!("{passed} frames in GPU buffers in time"));
+        }
+        let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
+        if let pw_proto::vp::HostMessage::Frame(f) = &msg {
+            if !matches!(f.update, pw_proto::vp::Update::Passed { at: pw_proto::vp::PassedAt::Gpu { .. }, .. }) {
+                return Err(format!("frame {} wasn't in a GPU buffer: {:?}", f.seq, f.update));
+            }
+            passed += 1;
+            changed = std::time::Instant::now();
+        }
+        for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+            match effect {
+                Effect::Send(m) => {
+                    let _ = host.outgoing.send(m);
+                }
+                Effect::GpuBuffer { window, slot } => {
+                    let desc = viewer.window(window).and_then(|w| w.gpu_buffers[slot as usize].clone()).ok_or("no description")?;
+                    let fds = host.gpu.take(window, slot).ok_or("no descriptors")?;
+                    imported.insert((window, slot), pw_ap_socket::Held { desc, fds, imported: None });
+                }
+                Effect::GpuBufferGone { window, slot } => {
+                    imported.remove(&(window, slot));
+                }
+                // Shown at once: the buffer before it is the app's again.
+                Effect::Present(window) => {
+                    let seq = viewer.window(window).and_then(|w| w.picture.as_ref()).map_or(0, |p| p.seq);
+                    if let Some(m) = viewer.shown(window, seq) {
+                        let _ = host.outgoing.send(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(passed)
+}
+
 /// The host's copy counters (draft 38): into windows, into slots.
 async fn host_copies(host: &mut pw_vp_local::LocalConnection) -> Result<(u64, u64), String> {
     use pw_proto::vp::{ControlRequest, GetStats, HostMessage, ViewerMessage, control_reply, control_request};
@@ -642,6 +712,86 @@ fn an_sdl_apps_framebuffer_reaches_local_viewers_uncopied() {
         }
         let copies = host_copies(&mut host).await?;
         println!("devices: SDL's framebuffer, copied {copies:?}");
+        if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) }
+    });
+    drop(sdl);
+    drop(child);
+    if let Err(e) = outcome {
+        let log = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        panic!("{e}\nhost:\n{}\napp:\n{}{}", log("host.log"), log("app.out"), log("app.log"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stage 3's performance gate (VP draft 38; docs/design/zero-copy.md): on
+/// the local path, no CPU copy of frame data. SDL's checkers, drawn with its
+/// GLES renderer through the waymore driver, swap GBM buffers the host
+/// passes to a local viewer that imports them, as a compositor does; the
+/// viewer reads them back on the GPU only to check them. Clicks paint
+/// squares, and the host's copy counters stay at 0.
+#[test]
+fn an_sdl_apps_gpu_pictures_reach_a_compositor_uncopied() {
+    let app = root().join("target/sdl/checkers");
+    let Some(host) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-host")).find(|p| p.exists()) else {
+        return println!("devices: pw-host isn't built: skipped");
+    };
+    if !app.exists() {
+        return println!("devices: SDL with the waymore driver isn't built (backends/sdl/build.sh): skipped");
+    }
+    let mut gpu = match pw_ap_socket::Gpu::new() {
+        Ok(gpu) => gpu,
+        Err(e) => return println!("devices: no GPU to import with ({e}): skipped"),
+    };
+    let dir = std::env::temp_dir().join(format!("pwg{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (child, _) = real_host(&host, &dir);
+    let run = dir.join("run/post-wayland");
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_VIDEO_DRIVER", "waymore")
+        .env("POST_WAYLAND_SOCKET", run.join("host.sock"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("app.out")).unwrap())
+        .stderr(std::fs::File::create(dir.join("app.log")).unwrap());
+    let sdl = pw_testkit::process::Running::spawn(cmd).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let outcome: Result<(), String> = runtime.block_on(async {
+        let (mut host, mut viewer) = local_viewer_importing(&run, gpu.formats().to_vec()).await?;
+        let mut imported = Imported::new();
+        gpu_frames(&mut host, &mut viewer, &mut imported, 1, Duration::from_millis(500)).await?;
+        let window = viewer.windows().next().map(|w| w.id).ok_or("no window")?;
+        // A pixel of the picture, read back from the buffer it's in.
+        let mut pixel = |viewer: &Viewer<pw_codec_zstd::Zstd>, imported: &mut Imported, x: u32, y: u32| -> Result<[u8; 4], String> {
+            let p = viewer.window(window).and_then(|w| w.picture.clone()).ok_or("no picture")?;
+            let at = p.gpu.ok_or("not in a GPU buffer")?;
+            let held = imported.get_mut(&(window, at.slot)).ok_or("its buffer wasn't passed")?;
+            let mut px = [0u8; 4];
+            gpu.read(held, [at.x + x, at.y + y, 1, 1], &mut px)?;
+            Ok(px)
+        };
+        let squares = [(8.0, 8.0), (40.0, 8.0), (72.0, 8.0), (104.0, 8.0), (8.0, 40.0), (40.0, 40.0), (72.0, 40.0), (104.0, 40.0)];
+        for &(x, y) in &squares {
+            host.outgoing.send(viewer.input(window, InputEvent::PointerMotion { x, y })).unwrap();
+            host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();
+            host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: false })).unwrap();
+            gpu_frames(&mut host, &mut viewer, &mut imported, 1, Duration::from_millis(300)).await?;
+            let px = pixel(&viewer, &mut imported, x as u32, y as u32)?;
+            if px[..3] != [0x00, 0x00, 0xff] {
+                return Err(format!("no square at ({x}, {y}): {px:?}"));
+            }
+        }
+        // Every square still there, in the latest picture.
+        for &(x, y) in &squares {
+            let px = pixel(&viewer, &mut imported, x as u32, y as u32)?;
+            if px[..3] != [0x00, 0x00, 0xff] {
+                return Err(format!("the square at ({x}, {y}) went: {px:?}"));
+            }
+        }
+        let copies = host_copies(&mut host).await?;
+        println!("devices: SDL's GPU pictures, {} buffers passed, copied {copies:?}", imported.len());
         if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) }
     });
     drop(sdl);

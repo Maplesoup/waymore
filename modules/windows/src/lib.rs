@@ -225,6 +225,20 @@ pub trait SharedMemory {
         let _ = (offset, dst);
         Err(format!("nothing staged in slot {slot}"))
     }
+
+    /// A GPU buffer's format and layout (draft 38: whether viewers import
+    /// it). None if the app has no such GPU buffer.
+    fn gpu_layout(&self, app: AppId, buffer: BufferId) -> Option<(PixelFormat, u64)> {
+        let _ = (app, buffer);
+        None
+    }
+
+    /// A GPU buffer's description as the app shared it (draft 38: to pass
+    /// it to viewers). None if the app has no such GPU buffer.
+    fn gpu_buffer(&self, app: AppId, buffer: BufferId) -> Option<pw_proto::ap::GpuBuffer> {
+        let _ = (app, buffer);
+        None
+    }
 }
 
 /// For hosts and tests with no shared buffers: every read fails.

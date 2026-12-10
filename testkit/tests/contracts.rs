@@ -785,6 +785,113 @@ fn the_local_adapter_passes_apps_buffers() {
     wait_for(&sink, |e| matches!(e, Event::ViewerGone(v) if *v == viewer).then_some(()));
 }
 
+/// GPU buffers pass the same way (VP draft 38): the app adapter knows the
+/// buffer's format, layout and description, and hands out a descriptor per
+/// plane; the local socket sends them beside the `PassedBuffer`, in order,
+/// and the viewer's presenter takes them in the order buffers came.
+#[test]
+fn the_local_adapter_passes_apps_gpu_buffers() {
+    use pw_session::{
+        SharedMemory,
+        ports::{AppPort, ViewerPort},
+    };
+    use pw_viewer_sdk::SharedSlots;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = temp_dir("vp-local-gpu");
+    let sink = VecSink::default();
+    let (mut port, accept) = {
+        let _guard = runtime.enter();
+        pw_vp_local::listen(&dir.join("viewer.sock"), sink.clone()).unwrap()
+    };
+    runtime.spawn(accept);
+    let mut host = runtime.block_on(pw_vp_local::connect(&dir.join("viewer.sock"))).unwrap();
+    let formats = vec![ap::GpuFormat { format: pw_proto::common::PixelFormat::Bgrx8888, layouts: vec![7] }];
+    host.shared.import_gpu(formats.clone());
+    assert_eq!(host.shared.imports_gpu(), formats, "asked for in its Hello");
+    let viewer = wait_for(&sink, |e| if let Event::ViewerShares(v) = e { Some(*v) } else { None });
+    let app_sink = VecSink::default();
+    let (mut apps, accept_apps) = {
+        let _guard = runtime.enter();
+        pw_ap_socket::bind(&dir.join("host.sock"), app_sink.clone()).unwrap()
+    };
+    runtime.spawn(accept_apps);
+    let client = UnixStream::connect(dir.join("host.sock")).unwrap();
+    let app = wait_for(&app_sink, |e| if let Event::AppConnected(a) = e { Some(*a) } else { None });
+    // A two-plane GPU buffer, each plane's memory telling which it is (the
+    // adapter reads nothing off the GPU until a picture's needed).
+    let planes: Vec<pw_libap::SharedBuffer> = (0..2u8)
+        .map(|p| {
+            let b = pw_libap::SharedBuffer::new(16).unwrap();
+            b.write_at(0, &[p + 1; 16]).unwrap();
+            b
+        })
+        .collect();
+    let desc = ap::GpuBuffer {
+        width: 4,
+        height: 4,
+        format: pw_proto::common::PixelFormat::Bgrx8888,
+        layout: 7,
+        planes: vec![ap::GpuPlane { offset: 0, stride: 16 }, ap::GpuPlane { offset: 0, stride: 4 }],
+    };
+    let mut out = Vec::new();
+    ap::AppMessage::AddBuffer { buffer: 4, gpu: Some(desc.clone()) }.encode_delimited_into(&mut out);
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    let fds = [planes[0].fd(), planes[1].fd()];
+    control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(&client, &[std::io::IoSlice::new(&out)], &mut control, rustix::net::SendFlags::empty()).unwrap();
+    wait_for(&app_sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 4, .. }) if *a == app).then_some(()));
+    let memory = apps.shared_memory();
+    assert_eq!(memory.gpu_layout(app, 4), Some((pw_proto::common::PixelFormat::Bgrx8888, 7)));
+    assert_eq!(memory.gpu_buffer(app, 4), Some(desc.clone()));
+    assert_eq!((memory.gpu_layout(app, 9), memory.gpu_buffer(app, 9)), (None, None), "no such buffer");
+    // And a memory buffer, first passed as the slot the GPU buffer replaces.
+    let memory_buffer = pw_libap::SharedBuffer::new(16).unwrap();
+    out.clear();
+    ap::AppMessage::AddBuffer { buffer: 6, gpu: None }.encode_delimited_into(&mut out);
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    let fds = [memory_buffer.fd()];
+    control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(&client, &[std::io::IoSlice::new(&out)], &mut control, rustix::net::SendFlags::empty()).unwrap();
+    wait_for(&app_sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 6, .. }) if *a == app).then_some(()));
+    let in_memory = vp::HostMessage::PassedBuffer { window: 5, slot: 1, kind: vp::PassedKind::Memory };
+    port.pass_buffer(viewer, in_memory.clone(), apps.buffer_handle(app, 6).expect("a memory buffer's handle"));
+    assert_eq!(runtime.block_on(async { tokio::time::timeout(WAIT, host.incoming.recv()).await.unwrap().expect("open") }), in_memory);
+    assert!(host.shared.read_passed(5, 1, 0, &mut [0; 4]));
+    let mut handles: Vec<_> = (0..4).map(|_| apps.buffer_handle(app, 4).expect("a GPU buffer's handles")).collect();
+    apps.forget_buffer(app, 4);
+    drop(planes);
+    let msg = |slot| vp::HostMessage::PassedBuffer { window: 5, slot, kind: vp::PassedKind::Gpu(desc.clone()) };
+    let recv = |host: &mut pw_vp_local::LocalConnection| {
+        runtime.block_on(async { tokio::time::timeout(WAIT, host.incoming.recv()).await.unwrap().expect("open") })
+    };
+    let plane = |fd: &std::os::fd::OwnedFd| {
+        let mut b = [0u8; 4];
+        rustix::io::pread(fd, &mut b, 0).unwrap();
+        b
+    };
+    // Passed: the planes' descriptors come in order, for the presenter, after the
+    // app's own are gone; not memory to read.
+    port.pass_buffer(viewer, msg(1), handles.remove(0));
+    assert_eq!(recv(&mut host), msg(1));
+    assert!(!host.shared.read_passed(5, 1, 0, &mut [0; 4]), "not memory to read, nor the memory it replaced");
+    let fds = host.gpu.take(5, 1).expect("its descriptors");
+    assert_eq!(fds.iter().map(plane).collect::<Vec<_>>(), [[1; 4], [2; 4]]);
+    assert!(host.gpu.take(5, 1).is_none(), "taken once");
+    // Taken in the order they came: one the presenter skipped is dropped.
+    port.pass_buffer(viewer, msg(2), handles.remove(0));
+    port.pass_buffer(viewer, msg(3), handles.remove(0));
+    assert_eq!((recv(&mut host), recv(&mut host)), (msg(2), msg(3)));
+    assert_eq!(host.gpu.take(5, 3).map(|f| f.len()), Some(2));
+    assert!(host.gpu.take(5, 2).is_none(), "dropped");
+    // Fewer descriptors than planes close the viewer rather than send a buffer it can't import.
+    let mut short = handles.remove(0).0.downcast::<Vec<std::os::fd::OwnedFd>>().expect("a GPU buffer's are a list");
+    short.truncate(1);
+    port.pass_buffer(viewer, msg(0), pw_session::ports::Handle(short));
+    wait_for(&sink, |e| matches!(e, Event::ViewerGone(v) if *v == viewer).then_some(()));
+}
+
 /// AppPort: a buffer the app shared can be read until the session tells the
 /// adapter to forget it, and not after.
 #[test]

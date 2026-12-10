@@ -25,12 +25,14 @@
 //!   encoded and nothing is mapped. Slots go with their window or connection.
 //!
 //! - **Passed buffers** (VP draft 38): for a viewer that asks, an app's own
-//!   memory buffer goes to it as is: the session gives the app adapter's
-//!   duplicated descriptor ([`pw_session::ports::Handle`]) to this one,
-//!   which sends it beside the `PassedBuffer` message. The viewer reads the
-//!   rows a frame names with `pread`, so the host copies nothing.
-//!
-//! Not yet: GPU buffers passed through.
+//!   buffer goes to it as is: the session gives the app adapter's duplicated
+//!   descriptors ([`pw_session::ports::Handle`]: an `OwnedFd` for memory, a
+//!   `Vec<OwnedFd>` of a GPU buffer's planes) to this one, which sends them
+//!   beside the `PassedBuffer` message. The viewer reads the rows a frame
+//!   names from memory with `pread`, so the host copies nothing. A GPU
+//!   buffer's descriptors wait, in the order they came, for the viewer's
+//!   presenter to take them ([`GpuArrivals`]) as the SDK tells it of the
+//!   buffer; it imports them.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -59,7 +61,8 @@ pub const LOCAL_VIEWERS: u64 = pw_session::ports::SECOND_PORT;
 const TAG_MESSAGE: u8 = 0;
 const TAG_DATAGRAM: u8 = 1;
 const READ_SIZE: usize = 64 << 10;
-/// Descriptors one read may bring (a slot's memory each).
+/// Descriptors one read may bring (a slot's memory or a buffer's each, a
+/// GPU buffer's up to MAX_GPU_PLANES).
 const MAX_FDS_PER_READ: usize = 16;
 
 /// Where the host listens by default, and where viewers on its machine look:
@@ -78,8 +81,9 @@ pub fn device_key(uid: u32) -> [u8; 32] {
 
 enum Outgoing {
     Msg(vp::HostMessage),
-    /// A message with a descriptor beside it (a shared slot's memory).
-    WithFd(vp::HostMessage, OwnedFd),
+    /// A message with descriptors beside it (a shared slot's memory, a
+    /// passed buffer's; 1 to MAX_GPU_PLANES).
+    WithFds(vp::HostMessage, Vec<OwnedFd>),
     Datagram(vp::HostDatagram),
     Close,
 }
@@ -130,7 +134,7 @@ impl pw_session::ports::ViewerPort for LocalServer {
                 match memory {
                     Ok((mine, theirs)) => {
                         self.slots.lock().unwrap().insert((viewer, window, slot), mine);
-                        let _ = tx.send(Outgoing::WithFd(msg, theirs));
+                        let _ = tx.send(Outgoing::WithFds(msg, vec![theirs]));
                     }
                     Err(e) => {
                         tracing::warn!(viewer = viewer.0, error = %e, "no memory for a shared slot: closing the viewer");
@@ -150,15 +154,21 @@ impl pw_session::ports::ViewerPort for LocalServer {
 
     fn pass_buffer(&mut self, viewer: ViewerId, msg: vp::HostMessage, handle: pw_session::ports::Handle) {
         let Some(tx) = self.connections.lock().unwrap().get(&viewer).cloned() else { return };
-        match handle.0.downcast::<OwnedFd>() {
-            Ok(fd) => {
-                let _ = tx.send(Outgoing::WithFd(msg, *fd));
-            }
-            Err(_) => {
-                tracing::warn!(viewer = viewer.0, "a buffer's handle that isn't a descriptor: closing the viewer");
-                let _ = tx.send(Outgoing::Close);
-            }
+        // A memory buffer's descriptor, or a GPU buffer's, one a plane.
+        let fds = match handle.0.downcast::<OwnedFd>() {
+            Ok(fd) => vec![*fd],
+            Err(other) => other.downcast::<Vec<OwnedFd>>().map(|fds| *fds).unwrap_or_default(),
+        };
+        let wanted = match &msg {
+            vp::HostMessage::PassedBuffer { kind: vp::PassedKind::Gpu(g), .. } => g.planes.len(),
+            _ => 1,
+        };
+        if fds.len() != wanted {
+            tracing::warn!(viewer = viewer.0, got = fds.len(), wanted, "a buffer's handle that isn't its descriptors: closing the viewer");
+            let _ = tx.send(Outgoing::Close);
+            return;
         }
+        let _ = tx.send(Outgoing::WithFds(msg, fds));
     }
 
     fn share_picture(&mut self, viewer: ViewerId, window: vp::WindowId, slot: u32, pixels: &pw_frame::Pixels, rows: &[vp::RowRun]) {
@@ -253,16 +263,20 @@ async fn serve<S: EventSink>(stream: UnixStream, viewer: ViewerId, uid: u32, sin
                     out.push(TAG_MESSAGE);
                     m.encode_delimited_into(&mut out);
                 }
-                Outgoing::WithFd(m, fd) => {
+                Outgoing::WithFds(m, fds) => {
                     out.push(TAG_MESSAGE);
                     m.encode_delimited_into(&mut out);
-                    // The descriptor rides on the message's first bytes.
+                    // The descriptors ride on the message's first bytes.
                     let sent = write
                         .as_ref()
                         .async_io(Interest::WRITABLE, || {
-                            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(pw_proto::ap::MAX_GPU_PLANES))];
                             let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
-                            let fds = [fd.as_fd()];
+                            let mut borrowed = [None; pw_proto::ap::MAX_GPU_PLANES];
+                            for (b, fd) in borrowed.iter_mut().zip(&fds) {
+                                *b = Some(fd.as_fd());
+                            }
+                            let fds: Vec<_> = borrowed.into_iter().flatten().collect();
                             control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
                             Ok(rustix::net::sendmsg(write.as_ref(), &[IoSlice::new(&out)], &mut control, rustix::net::SendFlags::DONTWAIT)?)
                         })
@@ -343,13 +357,44 @@ impl Envelopes {
 }
 
 /// A viewer's connection to a local host: as the QUIC client's, its
-/// messages, datagrams and a sender for its own; and the memory of its
-/// shared pictures.
+/// messages, datagrams and a sender for its own; the memory of its shared
+/// pictures and passed buffers; and the GPU buffers passed to it, for its
+/// presenter.
 pub struct LocalConnection {
     pub incoming: mpsc::UnboundedReceiver<vp::HostMessage>,
     pub datagrams: mpsc::UnboundedReceiver<vp::HostDatagram>,
     pub outgoing: mpsc::UnboundedSender<vp::ViewerMessage>,
     pub shared: LocalSlots,
+    pub gpu: GpuArrivals,
+}
+
+/// GPU buffers passed to the viewer whose descriptors its presenter hasn't
+/// taken: more and the connection ends (the presenter isn't taking them).
+pub const MAX_GPU_ARRIVALS: usize = 64;
+
+/// A GPU buffer passed to the viewer: the window's slot, and its planes'
+/// descriptors.
+type GpuArrival = ((vp::WindowId, u32), Vec<OwnedFd>);
+
+/// GPU buffers' descriptors as they came, oldest first, for the viewer's
+/// presenter to take as the SDK tells it of each buffer (draft 38). They
+/// come before the message naming them reaches the SDK, and in its order.
+#[derive(Clone, Default)]
+pub struct GpuArrivals(Arc<Mutex<VecDeque<GpuArrival>>>);
+
+impl GpuArrivals {
+    /// The descriptors of the GPU buffer passed as `window`'s slot `slot`,
+    /// the oldest not taken. Those before it were never taken: dropped.
+    pub fn take(&self, window: vp::WindowId, slot: u32) -> Option<Vec<OwnedFd>> {
+        let mut queue = self.0.lock().unwrap();
+        while let Some((key, fds)) = queue.pop_front() {
+            if key == (window, slot) {
+                return Some(fds);
+            }
+            tracing::warn!(window = key.0, slot = key.1, "a passed GPU buffer the presenter didn't take");
+        }
+        None
+    }
 }
 
 /// Slots a viewer may hold in all: a host naming more is refused.
@@ -360,14 +405,26 @@ pub const MAX_VIEWER_PASSED: usize = vp::PASSED_SLOTS as usize * 1024;
 
 type Handles = Arc<Mutex<HashMap<(vp::WindowId, u32), OwnedFd>>>;
 
-/// The host's shared slots and passed buffers as they came (the viewer's
-/// `SharedSlots` port).
+/// The host's shared slots and passed memory buffers as they came (the
+/// viewer's `SharedSlots` port), and the GPU buffers its presenter imports.
 #[derive(Clone, Default)]
 pub struct LocalSlots {
     /// Bound: MAX_VIEWER_SLOTS; the connection ends past it.
     slots: Handles,
     /// Bound: MAX_VIEWER_PASSED; the connection ends past it.
     passed: Handles,
+    /// Bound: the formats a presenter imports, each once, MAX_GPU_LAYOUTS
+    /// layouts each (the composition root's, checked on the Hello's decode).
+    imports: Vec<pw_proto::ap::GpuFormat>,
+}
+
+impl LocalSlots {
+    /// Asks for GPU buffers in these formats and layouts, which the
+    /// viewer's presenter imports, taking each from the connection's
+    /// [`GpuArrivals`]. Before the viewer says hello.
+    pub fn import_gpu(&mut self, formats: Vec<pw_proto::ap::GpuFormat>) {
+        self.imports = formats;
+    }
 }
 
 /// Fills all of `out` from `offset` bytes into the memory, or false.
@@ -403,6 +460,10 @@ impl pw_viewer_sdk::SharedSlots for LocalSlots {
     fn read_passed(&mut self, window: vp::WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
         read_at(&self.passed, (window, slot), offset, out)
     }
+
+    fn imports_gpu(&self) -> Vec<pw_proto::ap::GpuFormat> {
+        self.imports.clone()
+    }
 }
 
 /// Connects to the host listening at `path` (in a tokio runtime).
@@ -424,6 +485,8 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
     });
     let shared = LocalSlots::default();
     let (slots, passed) = (shared.slots.clone(), shared.passed.clone());
+    let gpu = GpuArrivals::default();
+    let arrivals = gpu.0.clone();
     tokio::spawn(async move {
         let mut envelopes = Envelopes { buf: bytes::BytesMut::new(), max: vp::HostMessage::MAX_LEN.max(vp::HostDatagram::MAX_LEN) };
         let mut buf = vec![0u8; READ_SIZE];
@@ -480,8 +543,8 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
                             }
                             slots.insert((*window, *slot), fd);
                         }
-                        // An app's buffer (draft 38), likewise.
-                        if let vp::HostMessage::PassedBuffer { window, slot, .. } = &m {
+                        // An app's memory buffer (draft 38), likewise.
+                        if let vp::HostMessage::PassedBuffer { window, slot, kind: vp::PassedKind::Memory } = &m {
                             let mut passed = passed.lock().unwrap();
                             let Some(fd) = fds.pop_front() else {
                                 tracing::warn!("a passed buffer came without its handle");
@@ -492,6 +555,20 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
                                 return false;
                             }
                             passed.insert((*window, *slot), fd);
+                        }
+                        // A GPU buffer's, one a plane, for the presenter to take.
+                        if let vp::HostMessage::PassedBuffer { window, slot, kind: vp::PassedKind::Gpu(g) } = &m {
+                            passed.lock().unwrap().remove(&(*window, *slot));
+                            if fds.len() < g.planes.len() {
+                                tracing::warn!("a passed GPU buffer came without its handles");
+                                return false;
+                            }
+                            let mut arrivals = arrivals.lock().unwrap();
+                            if arrivals.len() >= MAX_GPU_ARRIVALS {
+                                tracing::warn!("the presenter isn't taking passed GPU buffers");
+                                return false;
+                            }
+                            arrivals.push_back(((*window, *slot), fds.drain(..g.planes.len()).collect()));
                         }
                         if let vp::HostMessage::PassedBufferGone { window, slot } = &m {
                             passed.lock().unwrap().remove(&(*window, *slot));
@@ -512,5 +589,5 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
             }
         }
     });
-    Ok(LocalConnection { incoming, datagrams, outgoing, shared })
+    Ok(LocalConnection { incoming, datagrams, outgoing, shared, gpu })
 }

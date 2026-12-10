@@ -78,10 +78,30 @@ typedef enum PwViewerEventKind {
   // `state` (for the cursor); `progress` 100: the app finished with a
   // drop of the device's (`on`: it took it), so finish the platform's.
   PwViewerEventDragStatus = 17,
+  // A GPU buffer was passed for the window as slot `state` (draft 38;
+  // only for `pw_viewer_connect_local_importing`): import it, from
+  // `pw_viewer_gpu_buffer`. It replaces the slot's buffer before.
+  PwViewerEventGpuBuffer = 18,
+  // The window's GPU buffer slot `state` is gone: drop what was imported
+  // (its descriptors are closed now).
+  PwViewerEventGpuBufferGone = 19,
+  // A new picture, in one of the window's GPU buffers: `width` x `height`
+  // buffer pixels at `scale`. Get where with `pw_viewer_gpu_picture` when
+  // showing it.
+  PwViewerEventGpuPicture = 20,
 } PwViewerEventKind;
 
 // A viewer attached to a host (opaque).
 typedef struct PwViewer PwViewer;
+
+// A pixel format and the layouts (DRM format modifiers) a presenter
+// imports GPU buffers in (draft 38).
+typedef struct PwViewerGpuFormat {
+  // A DRM fourcc: XRGB8888 or ARGB8888 (premultiplied); others are ignored.
+  uint32_t fourcc;
+  const uint64_t *modifiers;
+  uintptr_t modifier_count;
+} PwViewerGpuFormat;
 
 // An event. `title` is NUL-terminated, cut to fit.
 typedef struct PwViewerEvent {
@@ -107,6 +127,36 @@ typedef struct PwViewerEvent {
   int32_t progress;
   uint32_t urgency;
 } PwViewerEvent;
+
+// Where a window's picture is in its GPU buffers (draft 38): buffer slot
+// `slot`, its top-left pixel at (`x`, `y`) there, `width` x `height` buffer
+// pixels at `scale`. Rows `damage_y` to `damage_y + damage_height` changed
+// from the picture before (all of them when not known).
+typedef struct PwViewerGpuPicture {
+  uint32_t slot;
+  uint32_t x;
+  uint32_t y;
+  uint32_t width;
+  uint32_t height;
+  double scale;
+  uint64_t input_seq;
+  uint32_t damage_y;
+  uint32_t damage_height;
+} PwViewerGpuPicture;
+
+// A GPU buffer passed for a window (draft 38): `width` x `height` pixels
+// of DRM format `fourcc` with `modifier`, in `planes` planes, each a
+// dmabuf descriptor, an offset and a stride.
+typedef struct PwViewerGpuBuffer {
+  uint32_t width;
+  uint32_t height;
+  uint32_t fourcc;
+  uint64_t modifier;
+  uint32_t planes;
+  int fds[4];
+  uint32_t offsets[4];
+  uint32_t strides[4];
+} PwViewerGpuBuffer;
 
 #ifdef __cplusplus
 extern "C" {
@@ -156,6 +206,22 @@ struct PwViewer *pw_viewer_connect_with_code(const char *address,
 // The strings are NUL-terminated (`socket_path` may be NULL).
 struct PwViewer *pw_viewer_connect_local(const char *socket_path, const char *name);
 
+// As `pw_viewer_connect_local`, for a presenter that imports GPU buffers
+// (draft 38; a compositor): apps' GPU buffers in these `count` formats and
+// layouts come as they are, never read back or copied, with
+// `PwViewerEventGpuBuffer` and `PwViewerEventGpuPicture`. Such a presenter
+// must say when it shows each picture, by getting it
+// (`pw_viewer_gpu_picture`, `pw_viewer_picture`): until it does, the
+// buffer it showed before stays the window's, and the app can't draw into it.
+//
+// # Safety
+// The strings are NUL-terminated (`socket_path` may be NULL); `formats`
+// points to `count` formats, each with `modifier_count` modifiers.
+struct PwViewer *pw_viewer_connect_local_importing(const char *socket_path,
+                                                   const char *name,
+                                                   const struct PwViewerGpuFormat *formats,
+                                                   uintptr_t count);
+
 // Detaches and frees the viewer (its pictures with it).
 //
 // # Safety
@@ -171,7 +237,8 @@ int pw_viewer_next_event(struct PwViewer *viewer, struct PwViewerEvent *out, int
 
 // The window's latest picture: packed BGRX, `*width` x `*height` (stride
 // `*width` * 4). The pixels stay valid until the window's next picture
-// event, its removal or the viewer's end.
+// event, its removal or the viewer's end. Getting it means showing it
+// (draft 38: it ends a GPU buffer's use before it).
 //
 // # Safety
 // `viewer` is from `pw_viewer_connect`; the out pointers point to writable
@@ -181,6 +248,28 @@ int pw_viewer_picture(struct PwViewer *viewer,
                       const uint8_t **pixels,
                       uint32_t *width,
                       uint32_t *height);
+
+// Where the window's latest picture is in its GPU buffers (draft 38), into
+// `out`. Get it when showing it: from then on the window shows it, and
+// the app may draw into the buffer of the picture before.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect_local_importing`; `out` points to a
+// writable `PwViewerGpuPicture`.
+int pw_viewer_gpu_picture(struct PwViewer *viewer, uint64_t window, struct PwViewerGpuPicture *out);
+
+// The window's GPU buffer `slot` (draft 38), into `out`. Its descriptors
+// stay the SDK's, open until the slot's next `PwViewerEventGpuBuffer` or
+// `PwViewerEventGpuBufferGone`, the window's removal or the viewer's end:
+// import it before then (importing duplicates them).
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect_local_importing`; `out` points to a
+// writable `PwViewerGpuBuffer`.
+int pw_viewer_gpu_buffer(struct PwViewer *viewer,
+                         uint64_t window,
+                         uint32_t slot,
+                         struct PwViewerGpuBuffer *out);
 
 // The window's cursor picture: packed premultiplied BGRA, `*width` x
 // `*height` (stride `*width` * 4). The pixels stay valid until the window's

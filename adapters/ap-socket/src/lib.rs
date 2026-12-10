@@ -25,6 +25,9 @@ mod program;
 mod shared_file;
 
 pub use gpu::render_node;
+/// The GPU reader, also for local viewers' tests: a viewer taking passed GPU
+/// buffers (VP draft 38) can read them back with it.
+pub use gpu::{Gpu, Held};
 pub use shared_file::SharedFile;
 
 use std::{
@@ -189,18 +192,19 @@ impl AppPort for ApServer {
         self.buffers.lock().unwrap().remove(&(app, buffer));
     }
 
-    /// A memory buffer's descriptor, duplicated (draft 38; GPU buffers aren't passed yet).
+    /// The buffer's descriptors, duplicated (draft 38): a memory buffer's
+    /// as an `OwnedFd`, a GPU buffer's planes' as a `Vec<OwnedFd>`.
     fn buffer_handle(&mut self, app: AppId, buffer: ap::BufferId) -> Option<pw_session::ports::Handle> {
-        match self.buffers.lock().unwrap().get(&(app, buffer))? {
-            Buffer::Memory(file) => match file.duplicate() {
-                Ok(fd) => Some(pw_session::ports::Handle(Box::new(fd))),
-                Err(e) => {
-                    tracing::warn!(app = app.0, buffer, error = %e, "can't duplicate a buffer's descriptor");
-                    None
-                }
-            },
-            Buffer::Gpu(_) => None,
-        }
+        let duplicated = match self.buffers.lock().unwrap().get(&(app, buffer))? {
+            Buffer::Memory(file) => file.duplicate().map(|fd| pw_session::ports::Handle(Box::new(fd))),
+            Buffer::Gpu(held) => held
+                .fds
+                .iter()
+                .map(OwnedFd::try_clone)
+                .collect::<io::Result<Vec<OwnedFd>>>()
+                .map(|fds| pw_session::ports::Handle(Box::new(fds))),
+        };
+        duplicated.map_err(|e| tracing::warn!(app = app.0, buffer, error = %e, "can't duplicate a buffer's descriptors")).ok()
     }
 }
 
@@ -263,6 +267,20 @@ impl SharedMemory for SharedBuffers {
             return Err(format!("a {width}x{height} picture at ({x}, {y}) outside GPU buffer {buffer}'s {}x{}", d.width, d.height));
         }
         Ok(())
+    }
+
+    fn gpu_layout(&self, app: AppId, buffer: ap::BufferId) -> Option<(PixelFormat, u64)> {
+        match self.buffers.lock().unwrap().get(&(app, buffer))? {
+            Buffer::Gpu(held) => Some((held.desc.format, held.desc.layout)),
+            Buffer::Memory(_) => None,
+        }
+    }
+
+    fn gpu_buffer(&self, app: AppId, buffer: ap::BufferId) -> Option<ap::GpuBuffer> {
+        match self.buffers.lock().unwrap().get(&(app, buffer))? {
+            Buffer::Gpu(held) => Some(held.desc.clone()),
+            Buffer::Memory(_) => None,
+        }
     }
 
     fn read_staged(&mut self, slot: usize, offset: u64, dst: &mut [u8]) -> Result<(), String> {

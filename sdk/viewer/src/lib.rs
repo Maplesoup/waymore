@@ -139,6 +139,15 @@ pub struct RemoteWindow {
     pub text_prediction: Option<predict::TextOverlay>,
     pub scroll_prediction: Option<i64>,
     predict: Predictions,
+    /// The GPU buffers passed for it (draft 38), by slot, as the app
+    /// described them; the presenter imports each when told
+    /// ([`Presenter::gpu_buffer`]). Bound: PASSED_SLOTS, fixed.
+    pub gpu_buffers: [Option<vp::GpuBuffer>; vp::PASSED_SLOTS as usize],
+    /// The last frame acknowledged, and whether acknowledgements wait for
+    /// the presenter to show each frame (from a GPU frame until it shows a
+    /// later picture of its own: [`Viewer::shown`]).
+    acked: u64,
+    awaiting_shown: bool,
 }
 
 /// A window's predictors.
@@ -174,6 +183,9 @@ impl RemoteWindow {
             status: Default::default(),
             system: a.system,
             a11y_seq: 0,
+            gpu_buffers: Default::default(),
+            acked: 0,
+            awaiting_shown: false,
             focus_ahead: None,
             geometry_asked: Default::default(),
             geometry_scan: true,
@@ -263,6 +275,19 @@ pub struct Picture {
     /// height in picture pixels: rows a delta touched, the whole width);
     /// None: anything may have (a keyframe, video, a new size).
     pub damage: Option<[u32; 4]>,
+    /// Draft 38: the picture is in the window's passed GPU buffer, shown as
+    /// it is (`pixels` is then empty). Getting it means showing it: tell the
+    /// viewer with [`Viewer::shown`] once it's on screen.
+    pub gpu: Option<GpuPicture>,
+}
+
+/// Where a picture is in a passed GPU buffer (draft 38): the window's
+/// [`RemoteWindow::gpu_buffers`] slot, and its top-left pixel there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPicture {
+    pub slot: u32,
+    pub x: u32,
+    pub y: u32,
 }
 
 /// What the viewer must do after a host message.
@@ -276,6 +301,18 @@ pub enum Effect {
     TitleChanged(WindowId),
     /// The window has a new picture to show.
     Present(WindowId),
+    /// A GPU buffer was passed for the window as `slot` (draft 38), in
+    /// [`RemoteWindow::gpu_buffers`]: import it (its handles are the
+    /// transport's).
+    GpuBuffer {
+        window: WindowId,
+        slot: u32,
+    },
+    /// The window's GPU buffer `slot` is gone: drop what was imported.
+    GpuBufferGone {
+        window: WindowId,
+        slot: u32,
+    },
     /// The window's accessibility tree changed (already applied to
     /// [`RemoteWindow::a11y`]); `input_seq` is the last input it reflects.
     A11yChanged {
@@ -427,6 +464,10 @@ pub enum ViewerError {
     Video { window: WindowId, seq: u64, error: VideoError },
     #[error("the host went past this viewer's limit of {limit} {what}")]
     Limit { what: &'static str, limit: usize },
+    #[error("a GPU buffer for window {0} in a format or layout this viewer doesn't import")]
+    Unimported(WindowId),
+    #[error("frame {seq} of window {window} isn't within a GPU buffer passed for it")]
+    NotInGpuBuffer { window: WindowId, seq: u64 },
 }
 
 /// An app's notification, to show on this device (draft 23).
@@ -455,6 +496,11 @@ pub enum UiEvent {
     Input {
         window: WindowId,
         event: InputEvent,
+    },
+    /// The presenter shows frame `seq` of the window now ([`Viewer::shown`]).
+    Shown {
+        window: WindowId,
+        seq: u64,
     },
     /// The platform's window is now this logical size, in these states
     /// (draft 34; a presenter without states gives the default), at this
@@ -605,6 +651,12 @@ pub trait SharedSlots: Send {
         let _ = (window, slot, offset, out);
         false
     }
+    /// The GPU buffers the viewer's presenter imports (draft 38): per
+    /// format, the layouts. The presenter is told of each passed with
+    /// [`Presenter::gpu_buffer`] and shows pictures in them as they are.
+    fn imports_gpu(&self) -> Vec<vp::GpuFormat> {
+        Vec::new()
+    }
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -618,7 +670,18 @@ pub trait Presenter {
     fn window_removed(&mut self, id: WindowId);
     fn title_changed(&mut self, window: &RemoteWindow);
     /// The window has a new picture; a presenter slower than this shows only the newest.
+    /// A picture in a GPU buffer ([`Picture::gpu`]) is shown as it is; once
+    /// it's on screen, and each picture after it until one of the SDK's own
+    /// is, say so with [`UiEvent::Shown`].
     fn present(&mut self, window: &RemoteWindow);
+    /// A GPU buffer was passed for the window as `slot` (draft 38;
+    /// [`RemoteWindow::gpu_buffers`]): import it, taking its handles from
+    /// the transport. Only for presenters whose transport asks for GPU
+    /// buffers ([`SharedSlots::imports_gpu`]).
+    fn gpu_buffer(&mut self, _window: &RemoteWindow, _slot: u32) {}
+    /// The window's GPU buffer `slot` is gone: drop what was imported (a
+    /// window's go with it).
+    fn gpu_buffer_gone(&mut self, _window: WindowId, _slot: u32) {}
     /// The window's accessibility tree changed by `update` (valid: the core checked it).
     fn accessibility_changed(&mut self, window: &RemoteWindow, update: &A11yUpdate);
     /// The window's menu bar, text field, scroll areas, constraint or
@@ -990,7 +1053,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             code,
             own_seat: self.own_seat,
             shared_pictures: self.shared.is_some(),
-            passed_buffers: self.shared.as_ref().filter(|s| s.takes_passed()).map(|_| vp::PassedBuffers { memory: true }),
+            passed_buffers: self
+                .shared
+                .as_ref()
+                .filter(|s| s.takes_passed())
+                .map(|s| vp::PassedBuffers { memory: true, gpu: s.imports_gpu() }),
         }
     }
 
@@ -1054,6 +1121,24 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// Whether the platform can show a window now (minimized, another
     /// workspace, the screen locked): the host sends a window it can't show no
     /// frames (draft 13). Window 0: every window (the whole viewer).
+    /// The presenter shows frame `seq` of the window now (draft 38: needed
+    /// once it has shown a picture in a GPU buffer, whose app may draw into
+    /// it again only when the window shows a later one). The host is told,
+    /// unless it already was.
+    pub fn shown(&mut self, window: WindowId, seq: u64) -> Option<ViewerMessage> {
+        let w = self.windows.get_mut(&window)?;
+        let latest = w.picture.as_ref()?;
+        if seq <= w.acked || seq > latest.seq {
+            return None;
+        }
+        // Showing the latest, and it ours: frames are acknowledged as they come again.
+        if seq == latest.seq && latest.gpu.is_none() {
+            w.awaiting_shown = false;
+        }
+        w.acked = seq;
+        Some(ViewerMessage::FrameAck { window, seq })
+    }
+
     pub fn window_shown(&mut self, window: WindowId, shown: bool) -> ViewerMessage {
         match (window, shown) {
             (0, shown) => {
@@ -1132,8 +1217,31 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             // Its memory came with it, to the transport's SharedSlots.
             HostMessage::SharedSlot { .. } => {}
             // Apps' buffers passed through (draft 38): their handles came with
-            // these, to the transport's SharedSlots, and go with the latter.
-            HostMessage::PassedBuffer { .. } | HostMessage::PassedBufferGone { .. } => {}
+            // these, to the transport, and go with the latter. GPU buffers are
+            // the presenter's to import.
+            HostMessage::PassedBuffer { window, slot, kind } => {
+                let imports = self.shared.as_ref().map(|s| s.imports_gpu()).unwrap_or_default();
+                let Some(w) = self.windows.get_mut(&window) else { return Ok(()) };
+                let had = w.gpu_buffers[slot as usize].take().is_some();
+                match kind {
+                    vp::PassedKind::Gpu(g) => {
+                        if !imports.iter().any(|f| f.format == g.format && f.layouts.contains(&g.layout)) {
+                            return Err(ViewerError::Unimported(window));
+                        }
+                        w.gpu_buffers[slot as usize] = Some(g);
+                        out.push(Effect::GpuBuffer { window, slot });
+                    }
+                    vp::PassedKind::Memory if had => out.push(Effect::GpuBufferGone { window, slot }),
+                    vp::PassedKind::Memory => {}
+                }
+            }
+            HostMessage::PassedBufferGone { window, slot } => {
+                if let Some(w) = self.windows.get_mut(&window)
+                    && w.gpu_buffers[slot as usize].take().is_some()
+                {
+                    out.push(Effect::GpuBufferGone { window, slot });
+                }
+            }
             HostMessage::WindowAdded(added) => {
                 let window = added.window;
                 if !self.windows.contains_key(&window) && self.windows.len() >= self.limits.windows {
@@ -1704,6 +1812,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         let left_lossy = if lossless_frame { video.remove(&frame.window) } else { None };
         let decoders = video.values().filter(|v| v.decoder.is_some()).count();
         let prev = window.picture.take();
+        // A picture in a GPU buffer (draft 38) is the presenter's: frames
+        // after it have no picture of ours to change, so they come whole.
+        let prev_size = prev.as_ref().map(|p| (p.width, p.height));
+        let prev = prev.filter(|p| p.gpu.is_none());
+        let mut gpu = None;
         // How far the content scrolled (a delta's), for scroll prediction.
         let mut scrolled = None;
         // A delta's cached tiles to put in place, and new ones to keep.
@@ -1818,16 +1931,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 target
             }
             Update::Shared { slot, rows } => {
-                // Rows that changed, from the slot; the rest as the picture before.
+                // Rows that changed, from the slot; the rest as the picture
+                // before. With none of ours, all of it: the slot holds it whole.
                 let Some(slots) = shared.as_mut() else { return Err(err(FrameError::NoReference)) };
-                let mut target = match prev.filter(same_size) {
-                    Some(p) => pictures.writable(p.pixels),
+                let (mut target, rows) = match prev.filter(same_size) {
+                    Some(p) => (pictures.writable(p.pixels), rows),
                     None => {
                         let mut t = pictures.reuse(None);
                         let buf = Arc::get_mut(&mut t).expect("unshared");
                         buf.clear();
                         buf.resize(len, 0);
-                        t
+                        (t, vec![vp::RowRun { first: 0, last: height - 1 }])
                     }
                 };
                 let buf = Arc::get_mut(&mut target).expect("unshared");
@@ -1843,17 +1957,39 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 });
                 target
             }
-            Update::Passed { slot, offset, stride: src_stride, rows } => {
-                // Rows that changed, from the app's buffer; the rest as the picture before.
+            Update::Passed { slot, at: vp::PassedAt::Gpu { x, y }, rows } => {
+                // The presenter shows the app's GPU buffer as it is: nothing read.
+                // (Sizes and places are at most MAX_DIMENSION: no overflow.)
+                let fits = window.gpu_buffers[slot as usize]
+                    .as_ref()
+                    .is_some_and(|b| b.format == frame.format && x + width <= b.width && y + height <= b.height);
+                if !fits {
+                    return Err(ViewerError::NotInGpuBuffer { window: frame.window, seq: frame.seq });
+                }
+                gpu = Some(GpuPicture { slot, x, y });
+                if prev_size == Some((width, height)) {
+                    changed_rows = Some(match (rows.first(), rows.last()) {
+                        (Some(a), Some(b)) => (a.first, b.last),
+                        _ => (1, 0),
+                    });
+                }
+                let mut target = pictures.reuse(prev);
+                Arc::get_mut(&mut target).expect("unshared").clear();
+                target
+            }
+            Update::Passed { slot, at: vp::PassedAt::Memory { offset, stride: src_stride }, rows } => {
+                // Rows that changed, from the app's buffer; the rest as the
+                // picture before. With none of ours, all of it: the buffer
+                // holds it whole.
                 let Some(slots) = shared.as_mut() else { return Err(err(FrameError::NoReference)) };
-                let mut target = match prev.filter(same_size) {
-                    Some(p) => pictures.writable(p.pixels),
+                let (mut target, rows) = match prev.filter(same_size) {
+                    Some(p) => (pictures.writable(p.pixels), rows),
                     None => {
                         let mut t = pictures.reuse(None);
                         let buf = Arc::get_mut(&mut t).expect("unshared");
                         buf.clear();
                         buf.resize(len, 0);
-                        t
+                        (t, vec![vp::RowRun { first: 0, last: height - 1 }])
                     }
                 };
                 let buf = Arc::get_mut(&mut target).expect("unshared");
@@ -1923,11 +2059,19 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             let last = last.min(height.saturating_sub(1));
             [0, first.min(last), width, last.saturating_sub(first) + 1]
         });
-        window.picture = Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels, damage });
+        // A GPU buffer is the app's again once the window shows a later
+        // picture, so from a GPU frame on, frames are acknowledged as the
+        // presenter shows them, until it shows one of ours (Viewer::shown).
+        window.awaiting_shown |= gpu.is_some();
+        window.picture =
+            Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels, damage, gpu });
         window.predict.scroll.frame(frame.input_seq, scrolled);
         window.show_caret(measure.as_ref());
         window.predict(measure.as_ref());
-        out.push(Effect::Send(ViewerMessage::FrameAck { window: frame.window, seq: frame.seq }));
+        if !window.awaiting_shown {
+            window.acked = frame.seq;
+            out.push(Effect::Send(ViewerMessage::FrameAck { window: frame.window, seq: frame.seq }));
+        }
         out.push(Effect::Present(frame.window));
         Ok(())
     }
@@ -2133,22 +2277,141 @@ mod tests {
         v.set_shared_slots(Some(Box::new(Memory(memory.clone()))));
         assert!(matches!(v.hello("v"), ViewerMessage::Hello { passed_buffers: None, .. }), "not asked where buffers can't be read");
         v.set_shared_slots(Some(Box::new(Passing(Memory(memory.clone()), passed.clone()))));
-        assert!(matches!(v.hello("v"), ViewerMessage::Hello { passed_buffers: Some(vp::PassedBuffers { memory: true }), .. }));
+        assert!(
+            matches!(v.hello("v"), ViewerMessage::Hello { passed_buffers: Some(vp::PassedBuffers { memory: true, ref gpu }), .. } if gpu.is_empty())
+        );
         v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
         v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
         // The app's buffer: 8 bytes of something else, then rows of 1s and 2s 8 bytes apart.
         passed.lock().unwrap().insert((7, 3), [&[9u8; 8][..], &[1; 4], &[0; 4], &[2; 4]].concat());
         let all = vec![RowRun { first: 0, last: 1 }];
-        let out = v.handle(frame(1, Update::Passed { slot: 3, offset: 8, stride: 8, rows: all })).unwrap();
+        let memory = |offset, stride| vp::PassedAt::Memory { offset, stride };
+        let out = v.handle(frame(1, Update::Passed { slot: 3, at: memory(8, 8), rows: all })).unwrap();
         assert_eq!(out, [Effect::Send(ViewerMessage::FrameAck { window: 7, seq: 1 }), Effect::Present(7)]);
         assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().pixels[..], [[1; 4], [2; 4]].concat());
         // Only row 1 changed: row 0 stays, though the buffer's differs. Packed rows read in one go.
         passed.lock().unwrap().insert((7, 3), [[5; 4], [6; 4]].concat());
-        v.handle(frame(2, Update::Passed { slot: 3, offset: 0, stride: 4, rows: vec![RowRun { first: 1, last: 1 }] })).unwrap();
+        v.handle(frame(2, Update::Passed { slot: 3, at: memory(0, 4), rows: vec![RowRun { first: 1, last: 1 }] })).unwrap();
         let picture = v.window(7).unwrap().picture.clone().unwrap();
         assert_eq!((&picture.pixels[..], picture.damage), (&[[1; 4], [6; 4]].concat()[..], Some([0, 1, 1, 1])));
         // A buffer that isn't there, or too short, is an error.
-        assert!(v.handle(frame(3, Update::Passed { slot: 0, offset: 0, stride: 4, rows: vec![RowRun { first: 0, last: 0 }] })).is_err());
+        assert!(v.handle(frame(3, Update::Passed { slot: 0, at: memory(0, 4), rows: vec![RowRun { first: 0, last: 0 }] })).is_err());
+    }
+
+    /// Takes passed buffers, and imports GPU buffers of BGRX in layout 7.
+    struct Importing(Passing);
+
+    impl SharedSlots for Importing {
+        fn read(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+            self.0.read(window, slot, offset, out)
+        }
+
+        fn forget(&mut self, window: WindowId) {
+            self.0.forget(window)
+        }
+
+        fn takes_passed(&self) -> bool {
+            true
+        }
+
+        fn read_passed(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+            self.0.read_passed(window, slot, offset, out)
+        }
+
+        fn imports_gpu(&self) -> Vec<vp::GpuFormat> {
+            vec![vp::GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 7] }]
+        }
+    }
+
+    /// Draft 38: a picture in a passed GPU buffer is the presenter's to show
+    /// as it is; the app gets the buffer back once the window shows a later
+    /// picture, so frames are acknowledged as the presenter shows them until
+    /// it shows one of the SDK's own again.
+    #[test]
+    fn gpu_pictures_are_the_presenters_and_acknowledged_once_shown() {
+        let memory = std::sync::Arc::new(std::sync::Mutex::new((BTreeMap::new(), Vec::new())));
+        let passed = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let mut v = Viewer::new(Uncompressed);
+        v.set_shared_slots(Some(Box::new(Importing(Passing(Memory(memory.clone()), passed.clone())))));
+        let ViewerMessage::Hello { passed_buffers: Some(asked), .. } = v.hello("v") else { panic!() };
+        assert_eq!(asked.gpu, [vp::GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![0, 7] }]);
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
+        // An 8x4 buffer as slot 1: the presenter is told to import it.
+        let buffer = |layout| vp::GpuBuffer {
+            width: 8,
+            height: 4,
+            format: PixelFormat::Bgrx8888,
+            layout,
+            planes: vec![vp::GpuPlane { offset: 0, stride: 32 }],
+        };
+        let pass = |slot, kind| HostMessage::PassedBuffer { window: 7, slot, kind };
+        assert_eq!(v.handle(pass(1, vp::PassedKind::Gpu(buffer(7)))).unwrap(), [Effect::GpuBuffer { window: 7, slot: 1 }]);
+        assert_eq!(v.window(7).unwrap().gpu_buffers[1], Some(buffer(7)));
+        // Frames in it: presented, not acknowledged, nothing read.
+        let gpu = |x, y| vp::PassedAt::Gpu { x, y };
+        let all = vec![RowRun { first: 0, last: 1 }];
+        assert_eq!(v.handle(frame(1, Update::Passed { slot: 1, at: gpu(7, 2), rows: all.clone() })).unwrap(), [Effect::Present(7)]);
+        let picture = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!((picture.gpu, picture.pixels.len(), picture.damage), (Some(GpuPicture { slot: 1, x: 7, y: 2 }), 0, None));
+        assert_eq!(
+            v.handle(frame(2, Update::Passed { slot: 1, at: gpu(0, 0), rows: vec![RowRun { first: 1, last: 1 }] })).unwrap(),
+            [Effect::Present(7)]
+        );
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().damage, Some([0, 1, 1, 1]), "rows changed in the buffer");
+        // Shown: acknowledged, once, and never ahead of what came.
+        assert_eq!(v.shown(7, 1), Some(ViewerMessage::FrameAck { window: 7, seq: 1 }));
+        assert_eq!((v.shown(7, 1), v.shown(7, 3), v.shown(9, 1)), (None, None, None));
+        // A picture of the SDK's own after it is read whole, whatever rows the
+        // frame names, and acknowledged once shown; then frames are as before.
+        passed.lock().unwrap().insert((7, 3), [[1; 4], [2; 4]].concat());
+        let out = v
+            .handle(frame(
+                3,
+                Update::Passed { slot: 3, at: vp::PassedAt::Memory { offset: 0, stride: 4 }, rows: vec![RowRun { first: 1, last: 1 }] },
+            ))
+            .unwrap();
+        assert_eq!(out, [Effect::Present(7)]);
+        let picture = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!((picture.gpu, &picture.pixels[..], picture.damage), (None, &[[1; 4], [2; 4]].concat()[..], Some([0, 0, 1, 2])));
+        // Another in the GPU buffer, then one of ours: showing 3 isn't enough
+        // while 4 may be on screen yet.
+        let ours = |seq| frame(seq, Update::Passed { slot: 3, at: vp::PassedAt::Memory { offset: 0, stride: 4 }, rows: vec![] });
+        assert_eq!(v.handle(frame(4, Update::Passed { slot: 1, at: gpu(0, 0), rows: vec![] })).unwrap(), [Effect::Present(7)]);
+        assert_eq!(v.handle(ours(5)).unwrap(), [Effect::Present(7)]);
+        assert_eq!(v.shown(7, 3), Some(ViewerMessage::FrameAck { window: 7, seq: 3 }), "2 too");
+        assert_eq!(v.handle(ours(6)).unwrap(), [Effect::Present(7)], "4 may still be shown");
+        assert_eq!(v.shown(7, 6), Some(ViewerMessage::FrameAck { window: 7, seq: 6 }));
+        let out = v.handle(ours(7)).unwrap();
+        assert_eq!(out, [Effect::Send(ViewerMessage::FrameAck { window: 7, seq: 7 }), Effect::Present(7)]);
+        assert_eq!(v.shown(7, 7), None);
+        // Past the buffer, from a slot holding none, or in another format: refused.
+        for (slot, at, format) in [
+            (1, gpu(8, 0), PixelFormat::Bgrx8888),
+            (1, gpu(0, 3), PixelFormat::Bgrx8888),
+            (2, gpu(0, 0), PixelFormat::Bgrx8888),
+            (1, gpu(0, 0), PixelFormat::Bgra8888Premultiplied),
+        ] {
+            let mut v2 = Viewer::new(Uncompressed);
+            v2.set_shared_slots(Some(Box::new(Importing(Passing(Memory(memory.clone()), passed.clone())))));
+            v2.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+            v2.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
+            v2.handle(pass(1, vp::PassedKind::Gpu(buffer(7)))).unwrap();
+            let HostMessage::Frame(mut f) = frame(1, Update::Passed { slot, at, rows: vec![] }) else { unreachable!() };
+            f.format = format;
+            assert!(
+                matches!(v2.handle(HostMessage::Frame(f)), Err(ViewerError::NotInGpuBuffer { window: 7, seq: 1 })),
+                "{slot} {at:?} {format:?}"
+            );
+        }
+        // A buffer in a layout it doesn't import: refused.
+        assert!(matches!(v.handle(pass(2, vp::PassedKind::Gpu(buffer(9)))), Err(ViewerError::Unimported(7))));
+        // Gone, or replaced by memory: the presenter drops what it imported.
+        v.handle(pass(0, vp::PassedKind::Gpu(buffer(0)))).unwrap();
+        assert_eq!(v.handle(HostMessage::PassedBufferGone { window: 7, slot: 1 }).unwrap(), [Effect::GpuBufferGone { window: 7, slot: 1 }]);
+        assert_eq!(v.handle(HostMessage::PassedBufferGone { window: 7, slot: 1 }).unwrap(), []);
+        assert_eq!(v.handle(pass(0, vp::PassedKind::Memory)).unwrap(), [Effect::GpuBufferGone { window: 7, slot: 0 }]);
+        assert_eq!(v.handle(pass(0, vp::PassedKind::Memory)).unwrap(), []);
     }
 
     #[test]

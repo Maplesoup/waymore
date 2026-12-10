@@ -301,6 +301,16 @@ impl SharedMemory for Numbered {
         dst.fill(self.staged as u8);
         Ok(())
     }
+
+    /// Every buffer is also an 8x4 GPU buffer in layout 7.
+    fn gpu_layout(&self, _: AppId, _: ap::BufferId) -> Option<(PixelFormat, u64)> {
+        Some((PixelFormat::Bgrx8888, 7))
+    }
+
+    fn gpu_buffer(&self, _: AppId, _: ap::BufferId) -> Option<ap::GpuBuffer> {
+        let planes = vec![ap::GpuPlane { offset: 0, stride: 32 }];
+        Some(ap::GpuBuffer { width: 8, height: 4, format: PixelFormat::Bgrx8888, layout: 7, planes })
+    }
 }
 
 /// A 4x4 whole-buffer commit (draft 38) to window 1 from `buffer`, `damage` its rectangles.
@@ -3214,6 +3224,12 @@ mod passed_buffers {
     use super::*;
 
     fn attach_passing(s: &mut Session<Uncompressed, Numbered>, viewer: ViewerId) -> Vec<Effect> {
+        attach_importing(s, viewer, vec![])
+    }
+
+    /// A local viewer that takes memory buffers, and GPU buffers in these layouts.
+    fn attach_importing(s: &mut Session<Uncompressed, Numbered>, viewer: ViewerId, layouts: Vec<u64>) -> Vec<Effect> {
+        let gpu = if layouts.is_empty() { vec![] } else { vec![ap::GpuFormat { format: PixelFormat::Bgrx8888, layouts }] };
         s.handle(Event::ViewerConnected(viewer));
         s.handle(Event::ViewerShares(viewer));
         s.handle(Event::FromViewer(
@@ -3227,7 +3243,7 @@ mod passed_buffers {
                 code: String::new(),
                 own_seat: false,
                 shared_pictures: true,
-                passed_buffers: Some(vp::PassedBuffers { memory: true }),
+                passed_buffers: Some(vp::PassedBuffers { memory: true, gpu }),
             },
         ))
     }
@@ -3254,7 +3270,9 @@ mod passed_buffers {
         let frames = frames(out)
             .into_iter()
             .map(|f| match &f.update {
-                Update::Passed { slot, offset: 0, stride: 16, rows } => Some((*slot, rows.iter().map(|r| (r.first, r.last)).collect())),
+                Update::Passed { slot, at: vp::PassedAt::Memory { offset: 0, stride: 16 }, rows } => {
+                    Some((*slot, rows.iter().map(|r| (r.first, r.last)).collect()))
+                }
                 Update::Passed { .. } => panic!("{f:?}"),
                 _ => None,
             })
@@ -3340,16 +3358,140 @@ mod passed_buffers {
         assert_eq!(passed(&out).0, [(VIEWER, 0, 3)], "its new memory, passed again");
     }
 
+    /// A 4x4 whole-buffer commit to window 1 from GPU buffer `buffer` at (`x`, 0).
+    fn whole_gpu(buffer: ap::BufferId, x: u32, damage: Vec<Region>) -> AppMessage {
+        let AppMessage::Commit(mut c) = whole(buffer, damage) else { unreachable!() };
+        c.whole = Some(Source::Gpu { buffer, x, y: 0 });
+        AppMessage::Commit(c)
+    }
+
+    /// GPU buffers passed (slot, buffer), and each frame's (slot, x, rows) if passed from one.
+    type PassedGpu = (Vec<(u32, ap::BufferId)>, Vec<Option<(u32, u32, Vec<(u32, u32)>)>>);
+
+    fn passed_gpu(out: &[Effect]) -> PassedGpu {
+        let buffers = out
+            .iter()
+            .filter_map(|e| match e {
+                Effect::PassBuffer {
+                    viewer: VIEWER,
+                    app: APP,
+                    buffer,
+                    msg: V::PassedBuffer { window: 1, slot, kind: vp::PassedKind::Gpu(g) },
+                } => {
+                    assert_eq!((g.width, g.height, g.layout), (8, 4, 7), "the app's description");
+                    Some((*slot, *buffer))
+                }
+                Effect::PassBuffer { .. } => panic!("{e:?}"),
+                _ => None,
+            })
+            .collect();
+        let frames = frames(out)
+            .into_iter()
+            .map(|f| match &f.update {
+                Update::Passed { slot, at: vp::PassedAt::Gpu { x, y: 0 }, rows } => {
+                    Some((*slot, *x, rows.iter().map(|r| (r.first, r.last)).collect()))
+                }
+                Update::Passed { .. } => panic!("{f:?}"),
+                _ => None,
+            })
+            .collect();
+        (buffers, frames)
+    }
+
     #[test]
-    fn gpu_buffers_are_copied_for_now() {
+    fn gpu_buffers_are_copied_for_viewers_that_dont_import_them() {
+        for layouts in [vec![], vec![9]] {
+            let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+            app_with_window(&mut s);
+            attach_importing(&mut s, VIEWER, layouts);
+            let out = s.handle(Event::FromApp(APP, whole_gpu(6, 0, vec![])));
+            assert_eq!(passed(&out), (vec![], vec![None]), "a shared picture");
+            assert_eq!((copied(&out), s.windows().copied_bytes()), (1, 64));
+        }
+    }
+
+    /// Passed frames are followed by shared pictures, whole; a viewer
+    /// taking encoded frames would get deltas over a picture it never had.
+    #[test]
+    fn buffers_are_passed_only_to_viewers_taking_shared_pictures() {
         let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
         app_with_window(&mut s);
-        attach_passing(&mut s, VIEWER);
-        let AppMessage::Commit(mut c) = whole(6, vec![]) else { unreachable!() };
-        c.whole = Some(Source::Gpu { buffer: 6, x: 0, y: 0 });
-        let out = s.handle(Event::FromApp(APP, AppMessage::Commit(c)));
-        assert_eq!(passed(&out), (vec![], vec![None]), "a shared picture");
-        assert_eq!((copied(&out), s.windows().copied_bytes()), (1, 64));
+        s.handle(Event::ViewerConnected(VIEWER));
+        s.handle(Event::ViewerShares(VIEWER));
+        let passed_buffers =
+            Some(vp::PassedBuffers { memory: true, gpu: vec![ap::GpuFormat { format: PixelFormat::Bgrx8888, layouts: vec![7] }] });
+        s.handle(Event::FromViewer(
+            VIEWER,
+            ViewerMessage::Hello {
+                version: VERSION,
+                name: "local".into(),
+                tiles: None,
+                control: false,
+                proof: Vec::new(),
+                code: String::new(),
+                own_seat: false,
+                shared_pictures: false,
+                passed_buffers,
+            },
+        ));
+        for commit in [whole(1, vec![]), whole_gpu(2, 0, vec![])] {
+            let out = s.handle(Event::FromApp(APP, commit));
+            assert_eq!(passed(&out).0, []);
+            assert!(frames(&out).iter().all(|f| !matches!(f.update, Update::Passed { .. } | Update::Shared { .. })), "{out:?}");
+        }
+    }
+
+    /// A viewer shows a GPU buffer as it is, so the app gets it back only
+    /// once the viewer has read a later frame: one picture shown, one in flight.
+    #[test]
+    fn gpu_pictures_are_shown_as_they_are_until_a_later_frame_is_read() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_importing(&mut s, VIEWER, vec![3, 7]);
+        // Buffer 1, passed with the app's description as slot 0: every row.
+        let out = s.handle(Event::FromApp(APP, whole_gpu(1, 4, vec![])));
+        assert_eq!(passed_gpu(&out), (vec![(0, 1)], vec![Some((0, 4, vec![(0, 3)]))]));
+        assert_eq!((copied(&out), frame_dones(&out)), (0, 1));
+        assert_eq!(copied(&ack(&mut s, 1)), 0, "shown until a later frame is read");
+        // Buffer 2 goes too; 3 waits while 1 is shown and 2 in flight, and its FrameDone with it.
+        let out = s.handle(Event::FromApp(APP, whole_gpu(2, 0, vec![row(1)])));
+        assert_eq!(passed_gpu(&out), (vec![(1, 2)], vec![Some((1, 0, vec![(1, 1)]))]));
+        let out = s.handle(Event::FromApp(APP, whole_gpu(3, 0, vec![row(2)])));
+        assert_eq!((frames(&out).len(), frame_dones(&out), copied(&out)), (0, 0, 0), "{out:?}");
+        // The viewer shows 2: 1 is the app's again, and 3 goes.
+        let out = ack(&mut s, 2);
+        assert_eq!(copied(&out), 1);
+        assert_eq!(passed_gpu(&out), (vec![(2, 3)], vec![Some((2, 0, vec![(2, 2)]))]));
+        assert_eq!(frame_dones(&out), 1);
+        assert_eq!(s.windows().copied_bytes(), 0, "nothing copied");
+        // More buffers than slots: a slot is taken only from a buffer no longer shown.
+        assert_eq!(copied(&ack(&mut s, 3)), 1, "2 is the app's again");
+        let out = s.handle(Event::FromApp(APP, whole_gpu(4, 0, vec![])));
+        assert_eq!(passed_gpu(&out).0, [(3, 4)]);
+        assert_eq!(copied(&ack(&mut s, 4)), 1);
+        let out = s.handle(Event::FromApp(APP, whole_gpu(1, 0, vec![])));
+        assert_eq!(passed_gpu(&out), (vec![], vec![Some((0, 0, vec![(0, 3)]))]), "1 again, in its slot");
+        assert_eq!(copied(&ack(&mut s, 5)), 1, "4");
+        let out = s.handle(Event::FromApp(APP, whole_gpu(5, 0, vec![])));
+        assert_eq!(passed_gpu(&out).0, [(1, 5)], "not slot 0: 1 is shown");
+        // A viewer that doesn't import them attaches: pictures are copied in from
+        // then on, and the local viewer's next is whole; 5 is the app's again
+        // once it shows that, and 6, copied at once, with it.
+        assert_eq!(copied(&attach(&mut s, ViewerId(2))), 0);
+        let out = s.handle(Event::FromApp(APP, whole_gpu(6, 0, vec![row(0)])));
+        let shared: Vec<_> = out
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ToViewer(VIEWER, V::Frame(vp::Frame { seq, update: Update::Shared { rows, .. }, .. })) => {
+                    Some((*seq, rows.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shared, [(7, vec![vp::RowRun { first: 0, last: 3 }])], "every row");
+        assert_eq!(copied(&out), 0);
+        assert_eq!(copied(&ack(&mut s, 6)), 1, "1, but 5 is shown until frame 7 is");
+        assert_eq!(copied(&ack(&mut s, 7)), 2);
     }
 
     #[test]
@@ -3371,17 +3513,20 @@ mod passed_buffers {
     }
 
     proptest::proptest! {
-        /// Whatever an app commits (whole buffers from six in turn, reused
-        /// only once released, or regions), whenever a local viewer taking
-        /// buffers acknowledges and another viewer comes and goes: every
-        /// release names a buffer the local viewer no longer uses, in the
-        /// order committed, and the frames' rows are within the picture.
+        /// Whatever an app commits (whole pictures from ten in five memory
+        /// or GPU buffers, each reused only once released, or regions),
+        /// whenever a local viewer taking buffers acknowledges and another
+        /// viewer comes and goes: every release names a picture the local
+        /// viewer no longer uses, in the order committed, a slot changes
+        /// buffer only once the viewer is done with the one it held, and the
+        /// frames' rows are within the picture.
         #[test]
-        fn pictures_are_never_released_while_a_viewer_shows_them(ops in proptest::collection::vec(0u8..6, 1..60)) {
+        fn pictures_are_never_released_while_a_viewer_shows_them(gpu: bool, ops in proptest::collection::vec((0u8..6, 1u32..=10), 1..80)) {
             let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
             app_with_window(&mut s);
-            attach_passing(&mut s, VIEWER);
-            // Six pictures: buffers 1 to 3, each a pool of two, at offsets 0 and 64.
+            attach_importing(&mut s, VIEWER, if gpu { vec![7] } else { vec![] });
+            // Ten pictures: buffers 1 to 5 (more than a viewer's slots), each a
+            // pool of two, at offsets 0 and 64 (or GPU buffers, at x 0 and 4).
             let picture = |p: u32| (p.div_ceil(2), if p.is_multiple_of(2) { 64 } else { 0 });
             // The app's commits naming pictures, oldest first (None: regions).
             let mut in_flight: std::collections::VecDeque<Option<(ap::BufferId, u64)>> = Default::default();
@@ -3390,16 +3535,17 @@ mod passed_buffers {
             let mut named: BTreeMap<(ap::BufferId, u64), u64> = BTreeMap::new();
             let (mut sent, mut acked) = (0u64, 0u64);
             let mut other = false;
-            for op in ops {
+            for (op, choice) in ops {
                 let out = match op {
-                    // A whole picture that's free.
+                    // A whole picture that's free: the one chosen, else one the
+                    // viewer hasn't been sent, else any.
                     0 | 1 => {
                         let free = |p: &u32| !in_flight.contains(&Some(picture(*p)));
-                        let Some(p) = (1..=6).rev().find(|p| free(p) && (op == 0 || !named.contains_key(&picture(*p)))).or_else(|| (1..=6).find(free)) else { continue };
+                        let Some(p) = Some(choice).filter(|p| op == 0 && free(p)).or_else(|| (1..=10).rev().find(|p| free(p) && !named.contains_key(&picture(*p)))).or_else(|| (1..=10).find(free)) else { continue };
                         let (b, offset) = picture(p);
                         in_flight.push_back(Some((b, offset)));
                         let AppMessage::Commit(mut c) = whole(b, vec![row(op as u32)]) else { unreachable!() };
-                        c.whole = Some(Source::Shared { buffer: b, offset, stride: 16 });
+                        c.whole = Some(if gpu { Source::Gpu { buffer: b, x: offset as u32 / 16, y: 0 } } else { Source::Shared { buffer: b, offset, stride: 16 } });
                         s.handle(Event::FromApp(APP, AppMessage::Commit(c)))
                     }
                     // Regions from shared memory.
@@ -3422,7 +3568,8 @@ mod passed_buffers {
                     }
                     _ => continue,
                 };
-                let shown = |named: &BTreeMap<(ap::BufferId, u64), u64>, p| named.get(&p).is_some_and(|&n| n > acked);
+                // Memory is read with its frame; a GPU buffer is shown until a later frame is read.
+                let shown = |named: &BTreeMap<(ap::BufferId, u64), u64>, p| named.get(&p).is_some_and(|&n| n > acked || (gpu && n == acked));
                 for e in &out {
                     match e {
                         Effect::PassBuffer { viewer: VIEWER, buffer, msg: V::PassedBuffer { slot, .. }, .. } => {
@@ -3433,9 +3580,13 @@ mod passed_buffers {
                         }
                         Effect::ToViewer(VIEWER, V::Frame(f)) => {
                             sent = f.seq;
-                            if let Update::Passed { slot, offset, rows, .. } = &f.update {
+                            if let Update::Passed { slot, at, rows } = &f.update {
                                 proptest::prop_assert!(rows.iter().all(|r| r.last < f.height));
-                                named.insert((slots[*slot as usize].expect("a slot passed before its frame"), *offset), f.seq);
+                                let offset = match *at {
+                                    vp::PassedAt::Memory { offset, .. } => { proptest::prop_assert!(!gpu); offset }
+                                    vp::PassedAt::Gpu { x, .. } => { proptest::prop_assert!(gpu); u64::from(x) * 16 }
+                                };
+                                named.insert((slots[*slot as usize].expect("a slot passed before its frame"), offset), f.seq);
                             }
                         }
                         Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 }) => {
@@ -3489,7 +3640,7 @@ mod passed_buffers {
         assert_eq!(passed(&out).0, [(VIEWER, 0, 5)]);
         let out = s.handle(Event::FromApp(APP, at(64)));
         assert!(!out.iter().any(|e| matches!(e, Effect::PassBuffer { .. })), "the pool's slot kept");
-        assert!(frames(&out).iter().any(|f| matches!(f.update, Update::Passed { offset: 64, .. })));
+        assert!(frames(&out).iter().any(|f| matches!(f.update, Update::Passed { at: vp::PassedAt::Memory { offset: 64, .. }, .. })));
         assert_eq!(copied(&ack(&mut s, 1)), 1, "the first picture released, though the pool is still being read");
         s.handle(Event::FromApp(APP, at(0)));
         assert_eq!(copied(&ack(&mut s, 2)), 1, "then the second");

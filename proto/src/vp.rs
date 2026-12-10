@@ -13,6 +13,9 @@ use crate::{
     wire::vp::v0 as w,
 };
 
+// GPU buffers passed to viewers (draft 38) are described as apps share them.
+pub use crate::common::{GpuBuffer, GpuFormat, GpuPlane};
+
 /// The host's id for a window, the same for every viewer.
 pub type WindowId = u64;
 
@@ -350,17 +353,48 @@ pub enum HostMessage {
 }
 
 /// The apps' buffers a viewer can take (draft 38).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PassedBuffers {
     /// Shared memory.
     pub memory: bool,
+    /// GPU buffers it imports: per format (each once), the layouts.
+    pub gpu: Vec<common::GpuFormat>,
+}
+
+impl PassedBuffers {
+    /// Whether it imports GPU buffers of `format` in `layout`.
+    pub fn imports(&self, format: PixelFormat, layout: u64) -> bool {
+        self.gpu.iter().any(|f| f.format == format && f.layouts.contains(&layout))
+    }
+}
+
+impl PassedBuffers {
+    /// Each format once, each with at most MAX_GPU_LAYOUTS layouts.
+    fn from_wire(p: w::PassedBuffers) -> Result<Self, DecodeError> {
+        let gpu: Vec<common::GpuFormat> = p.gpu.into_iter().map(common::GpuFormat::from_wire).collect::<Result<_, _>>()?;
+        if gpu.iter().enumerate().any(|(i, f)| gpu[..i].iter().any(|g| g.format == f.format)) {
+            return Err(DecodeError::Invalid("passed GPU formats"));
+        }
+        Ok(PassedBuffers { memory: p.memory, gpu })
+    }
 }
 
 /// What a passed buffer is (draft 38).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PassedKind {
-    /// Shared memory; each frame says where the picture is in it.
+    /// Shared memory, one handle; each frame says where the picture is in it.
     Memory,
+    /// GPU memory, one handle per plane, shown as it is.
+    Gpu(common::GpuBuffer),
+}
+
+/// Where a passed frame's picture is in its buffer (draft 38).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassedAt {
+    /// In memory: rows `stride` bytes apart from `offset` bytes in.
+    Memory { offset: u64, stride: u32 },
+    /// In a GPU buffer: its top-left pixel at (`x`, `y`) in the image.
+    Gpu { x: u32, y: u32 },
 }
 
 /// Passed buffers a viewer has per window (draft 38).
@@ -654,12 +688,10 @@ pub enum Update {
         rows: Vec<RowRun>,
     },
     /// The picture is in the viewer's passed buffer `slot` for the window,
-    /// rows `stride` bytes apart from `offset`; only `rows` differ from the
-    /// previous frame (draft 38).
+    /// `at` there; only `rows` differ from the previous frame (draft 38).
     Passed {
         slot: u32,
-        offset: u64,
-        stride: u32,
+        at: PassedAt,
         rows: Vec<RowRun>,
     },
 }
@@ -775,7 +807,7 @@ impl Message for ViewerMessage {
                     code: h.pairing_code,
                     own_seat: h.own_seat,
                     shared_pictures: h.shared_pictures,
-                    passed_buffers: h.passed_buffers.map(|p| PassedBuffers { memory: p.memory }),
+                    passed_buffers: h.passed_buffers.map(PassedBuffers::from_wire).transpose()?,
                 }
             }
             Msg::Input(i) => {
@@ -872,7 +904,9 @@ impl ViewerMessage {
                     version: *version,
                     own_seat: *own_seat,
                     shared_pictures: *shared_pictures,
-                    passed_buffers: passed_buffers.map(|p| w::PassedBuffers { memory: p.memory }),
+                    passed_buffers: passed_buffers
+                        .as_ref()
+                        .map(|p| w::PassedBuffers { memory: p.memory, gpu: p.gpu.iter().map(common::GpuFormat::to_wire).collect() }),
                     name: name.clone(),
                     control_only: *control,
                     local_proof: proof.clone().into(),
@@ -1101,6 +1135,7 @@ impl Message for HostMessage {
                 }
                 let kind = match required(p.kind, "passed buffer kind")? {
                     w::passed_buffer::Kind::Memory(w::PassedMemory {}) => PassedKind::Memory,
+                    w::passed_buffer::Kind::Gpu(g) => PassedKind::Gpu(common::GpuBuffer::from_wire(g)?),
                 };
                 HostMessage::PassedBuffer { window: p.window, slot: p.slot, kind }
             }
@@ -1253,6 +1288,7 @@ impl HostMessage {
                 slot: *slot,
                 kind: Some(match kind {
                     PassedKind::Memory => w::passed_buffer::Kind::Memory(w::PassedMemory {}),
+                    PassedKind::Gpu(g) => w::passed_buffer::Kind::Gpu(g.to_wire()),
                 }),
             }),
             HostMessage::PassedBufferGone { window, slot } => Msg::PassedBufferGone(w::PassedBufferGone { window: *window, slot: *slot }),
@@ -1318,20 +1354,29 @@ impl Frame {
                     }
                     next = r.last + 1;
                 }
-                // Rows that fit the stride, and a picture whose end fits 64 bits.
-                let row = u64::from(f.width) * PixelFormat::from_wire(f.format)?.bytes_per_pixel() as u64;
-                let end = u64::from(p.stride)
-                    .checked_mul(u64::from(f.height.saturating_sub(1)))
-                    .and_then(|rows| rows.checked_add(p.offset)?.checked_add(row));
-                if p.slot >= PASSED_SLOTS || u64::from(p.stride) < row || end.is_none() {
+                // Stride 0: in a GPU buffer, within the largest image. Else in
+                // memory: rows that fit the stride, and a picture whose end
+                // fits 64 bits.
+                let at = if p.stride == 0 {
+                    let fits = |at: u32, len: u32| at.checked_add(len).is_some_and(|end| end <= crate::MAX_DIMENSION);
+                    if p.offset != 0 || !fits(p.x, f.width) || !fits(p.y, f.height) {
+                        return Err(DecodeError::Invalid("passed picture"));
+                    }
+                    PassedAt::Gpu { x: p.x, y: p.y }
+                } else {
+                    let row = u64::from(f.width) * PixelFormat::from_wire(f.format)?.bytes_per_pixel() as u64;
+                    let end = u64::from(p.stride)
+                        .checked_mul(u64::from(f.height.saturating_sub(1)))
+                        .and_then(|rows| rows.checked_add(p.offset)?.checked_add(row));
+                    if u64::from(p.stride) < row || end.is_none() || p.x != 0 || p.y != 0 {
+                        return Err(DecodeError::Invalid("passed picture"));
+                    }
+                    PassedAt::Memory { offset: p.offset, stride: p.stride }
+                };
+                if p.slot >= PASSED_SLOTS {
                     return Err(DecodeError::Invalid("passed picture"));
                 }
-                Update::Passed {
-                    slot: p.slot,
-                    offset: p.offset,
-                    stride: p.stride,
-                    rows: p.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect(),
-                }
+                Update::Passed { slot: p.slot, at, rows: p.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect() }
             }
         };
         Ok(Frame {
@@ -1347,7 +1392,7 @@ impl Frame {
         })
     }
 
-    fn to_wire(&self) -> w::Frame {
+    pub(crate) fn to_wire(&self) -> w::Frame {
         use w::frame::Update as U;
         let update = match &self.update {
             Update::Keyframe { compression, pixels } => {
@@ -1365,12 +1410,20 @@ impl Frame {
             Update::Shared { slot, rows } => {
                 U::Shared(w::SharedPicture { slot: *slot, rows: rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect() })
             }
-            Update::Passed { slot, offset, stride, rows } => U::Passed(w::PassedPicture {
-                slot: *slot,
-                offset: *offset,
-                stride: *stride,
-                rows: rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
-            }),
+            Update::Passed { slot, at, rows } => {
+                let (offset, stride, x, y) = match *at {
+                    PassedAt::Memory { offset, stride } => (offset, stride, 0, 0),
+                    PassedAt::Gpu { x, y } => (0, 0, x, y),
+                };
+                U::Passed(w::PassedPicture {
+                    slot: *slot,
+                    offset,
+                    stride,
+                    x,
+                    y,
+                    rows: rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
+                })
+            }
         };
         w::Frame {
             window: self.window,

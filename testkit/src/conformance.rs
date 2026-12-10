@@ -997,7 +997,7 @@ fn passed_buffers(h: &mut Harness) -> Verdict {
         code: String::new(),
         own_seat: false,
         shared_pictures: true,
-        passed_buffers: Some(vp::PassedBuffers { memory: true }),
+        passed_buffers: Some(vp::PassedBuffers { memory: true, gpu: vec![] }),
     };
     let local = ViewerId(2);
     h.event(Event::ViewerConnected(local));
@@ -1022,7 +1022,10 @@ fn passed_buffers(h: &mut Harness) -> Verdict {
     };
     let passed = |out: &[Effect]| {
         to_viewer(out, local).iter().find_map(|m| match m {
-            vp::HostMessage::Frame(vp::Frame { update: vp::Update::Passed { slot, offset: 0, stride: 16, .. }, .. }) => Some(*slot),
+            vp::HostMessage::Frame(vp::Frame {
+                update: vp::Update::Passed { slot, at: vp::PassedAt::Memory { offset: 0, stride: 16 }, .. },
+                ..
+            }) => Some(*slot),
             _ => None,
         })
     };

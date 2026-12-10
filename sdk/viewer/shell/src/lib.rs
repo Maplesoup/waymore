@@ -151,6 +151,8 @@ where
                         Effect::WindowRemoved(id) => presenter.window_removed(id),
                         Effect::TitleChanged(id) => if let Some(w) = viewer.window(id) { presenter.title_changed(w) },
                         Effect::Present(id) => if let Some(w) = viewer.window(id) { presenter.present(w) },
+                        Effect::GpuBuffer { window, slot } => if let Some(w) = viewer.window(window) { presenter.gpu_buffer(w, slot) },
+                        Effect::GpuBufferGone { window, slot } => presenter.gpu_buffer_gone(window, slot),
                                                 Effect::A11yChanged { window, update, .. } => if let Some(w) = viewer.window(window) { presenter.accessibility_changed(w, &update) },
                         Effect::AudioStarted(start) => speaker.stream_started(&start),
                         Effect::AudioEnded(stream) => speaker.stream_ended(stream),
@@ -273,6 +275,12 @@ where
                     viewer.platform_repeat(delay_ms, rate);
                     continue;
                 }
+                if let UiEvent::Shown { window, seq } = event {
+                    if let Some(msg) = viewer.shown(window, seq) {
+                        send(msg)?;
+                    }
+                    continue;
+                }
                 if let UiEvent::Microphone(data) = event {
                     if let Some(msg) = viewer.microphone(data) {
                         send(msg)?;
@@ -281,7 +289,7 @@ where
                 }
                 send(match event {
                     UiEvent::Microphone(_) | UiEvent::KeyRepeat { .. } => unreachable!("handled above"),
-                    UiEvent::Input { .. } => unreachable!("handled above"),
+                    UiEvent::Input { .. } | UiEvent::Shown { .. } => unreachable!("handled above"),
                     UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
                     UiEvent::Resize { window, width, height, scale, states } => viewer.resize_scaled(window, width, height, scale, states),
                     UiEvent::Close { window } => viewer.close(window),

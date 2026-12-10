@@ -284,8 +284,11 @@ struct Viewer<E> {
     /// pictures in its slots, not encoded.
     can_share: bool,
     shared: bool,
-    /// It takes apps' memory buffers passed through (draft 38; only where it can share).
-    passes: bool,
+    /// The apps' buffers it takes passed through (draft 38; only where it
+    /// takes shared pictures, which follow passed frames whole). Bound: the
+    /// formats it imports, each once (checked on decode), MAX_GPU_LAYOUTS
+    /// layouts each.
+    passes: vp::PassedBuffers,
 }
 
 /// A key or button a viewer holds down, or the keyboard it gave a window.
@@ -915,7 +918,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         seat: 0,
                         seat_name: String::new(),
                         can_share: false,
-                        passes: false,
+                        passes: vp::PassedBuffers::default(),
                         shared: false,
                         screen_reader: false,
                         audio_always: false,
@@ -1167,7 +1170,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     state.greeted = true;
                     // Shared pictures, and apps' buffers, only where the transport carries memory.
                     state.shared = shared_pictures && state.can_share;
-                    state.passes = passed_buffers.is_some_and(|p| p.memory) && state.can_share;
+                    // Apps' buffers too, where shared pictures follow them (a
+                    // picture the viewer may not have read whole needs a whole one).
+                    state.passes = passed_buffers.filter(|_| state.shared).unwrap_or_default();
                     // Another person: a seat of its own, while there's one free
                     // (past MAX_SEATS, or watching only, it shares seat 0).
                     let taken: Vec<u32> = self.viewers.values().map(|v| v.seat).filter(|&s| s != 0).collect();
@@ -1547,12 +1552,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         // Held pictures (draft 38) go to viewers as they are where all of them
         // take apps' buffers; else they're copied in, only for a viewer about
         // to be sent them.
-        let Self { windows, viewers, .. } = self;
-        windows.set_passed(|w| passed::passes_through(viewers, w));
+        let Self { windows, viewers, shared, .. } = self;
+        windows.set_passed(|w| passed::passes_through(viewers, shared, w));
         while let Some(id) = self.take_in_for_viewers() {
             self.take_in(id, out);
         }
-        let Self { windows, viewers, taken, compressor, scratch, video, mode, now, limits, .. } = self;
+        let Self { windows, viewers, taken, compressor, scratch, video, mode, now, limits, shared: memory, .. } = self;
         let now = *now;
         // Video encoders: idle ones let go, the rest counted against the limit.
         let mut video_encoders = 0;
@@ -1569,12 +1574,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let Some(window) = windows.get(id) else { continue };
                 if let Some(held) = window.held.as_ref().filter(|h| h.passed) {
                     // Draft 38: the app's own buffer, passed as it is; nothing copied.
-                    let ap::Source::Shared { buffer, offset, stride } = held.whole else { continue };
-                    // Fewer in flight than for copies: the app's buffers are what's
-                    // held. The picture waits, and its FrameDone with it, so an app
-                    // that waits for them slows to the viewer's pace; those it draws
-                    // meanwhile replace it, released uncopied.
-                    if held.commit <= vw.commit || vw.sent - vw.acked >= passed::PASSED_IN_FLIGHT {
+                    let (buffer, at, gpu) = match held.whole {
+                        ap::Source::Shared { buffer, offset, stride } => (buffer, vp::PassedAt::Memory { offset, stride }, false),
+                        ap::Source::Gpu { buffer, x, y } => (buffer, vp::PassedAt::Gpu { x, y }, true),
+                        ap::Source::Inline(_) => continue,
+                    };
+                    // Fewer pictures in use than copies in flight: the app's buffers
+                    // are what's held. The picture waits, and its FrameDone with it,
+                    // so an app that waits for them slows to the viewer's pace; those
+                    // it draws meanwhile replace it, released uncopied.
+                    if held.commit <= vw.commit || vw.showing.count(vw.acked) >= passed::PASSED_IN_FLIGHT {
                         continue;
                     }
                     // Its slot for the buffer, else a free one (empty, or one it's done with).
@@ -1583,8 +1592,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     });
                     let Some(slot) = slot else { continue };
                     if vw.passed[slot].buffer != Some(buffer) {
-                        vw.passed[slot].buffer = Some(buffer);
-                        let msg = vp::HostMessage::PassedBuffer { window: id, slot: slot as u32, kind: vp::PassedKind::Memory };
+                        let kind = if gpu {
+                            // Gone from the app's buffers: not passed (the app's
+                            // RemoveBuffer is on its way).
+                            let Some(desc) = memory.gpu_buffer(window.app, buffer) else { continue };
+                            vp::PassedKind::Gpu(desc)
+                        } else {
+                            vp::PassedKind::Memory
+                        };
+                        vw.passed[slot] = passed::PassedSlot { buffer: Some(buffer), named: 0, gpu };
+                        let msg = vp::HostMessage::PassedBuffer { window: id, slot: slot as u32, kind };
                         out.push(Effect::PassBuffer { viewer, app: window.app, buffer, msg });
                     }
                     let pw_windows::Meta { width, height, format, scale, input_serial, pts_us } = held.meta;
@@ -1603,7 +1620,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     vw.commit = held.commit;
                     vw.last = None;
                     vw.passed[slot].named = vw.sent;
-                    vw.showing.sent(vw.sent, held.commit);
+                    vw.showing.sent(vw.sent, held.commit, gpu);
                     out.push(Effect::ToViewer(
                         viewer,
                         vp::HostMessage::Frame(vp::Frame {
@@ -1615,7 +1632,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                             format,
                             input_seq: state.log.seq_at(input_serial),
                             pts_us,
-                            update: vp::Update::Passed { slot: slot as u32, offset, stride, rows },
+                            update: vp::Update::Passed { slot: slot as u32, at, rows },
                         }),
                     ));
                     let last_taken = taken.entry(id).or_default();
