@@ -46,7 +46,7 @@ int main(void) {
     paint(pixels, width, height, typed);
     pw_ap_commit(conn, window, width, height, 1.0, pixels, NULL, 0, serial);
     for (;;) {
-        PwApEvent e;
+        PwApEvent e = { .size = sizeof e };
         int got = pw_ap_next_event(conn, &e, -1);
         if (got < 0 || e.kind == PwApEventCloseRequested) {
             break;

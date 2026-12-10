@@ -206,7 +206,7 @@ impl EventLoop {
     fn dispatch<A: ApplicationHandler>(&self, app: &mut A, active: &Active, event: ApEvent) {
         let find = |window: u32| active.state.lock().unwrap().windows.get(&window).cloned();
         match event {
-            ApEvent::Configure { window, width, height, scale, states } => {
+            ApEvent::Configure { window, width, height, scale, states, .. } => {
                 let Some(w) = find(window) else { return };
                 *w.states.lock().unwrap() = states;
                 let scale = if scale > 0.0 { scale } else { 1.0 };
@@ -224,7 +224,7 @@ impl EventLoop {
                 app.window_event(active, w.id, WindowEvent::SurfaceResized(size));
                 w.redraw.store(true, Ordering::Release);
             }
-            ApEvent::CloseRequested { window } => {
+            ApEvent::CloseRequested { window, .. } => {
                 if let Some(w) = find(window) {
                     app.window_event(active, w.id, WindowEvent::CloseRequested);
                 }
@@ -248,30 +248,30 @@ impl EventLoop {
                     app.window_event(active, w.id, WindowEvent::ThemeChanged(new));
                 }
             }
-            ApEvent::A11yAction { window, action } => {
+            ApEvent::A11yAction { window, action, .. } => {
                 let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
                 if let Some(a11y) = a11y {
                     a11y.act(&action);
                 }
             }
-            ApEvent::A11yResync { window } => {
+            ApEvent::A11yResync { window, .. } => {
                 let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
                 if let Some(a11y) = a11y {
                     a11y.resync(&self.shared, window);
                 }
             }
-            ApEvent::A11yGeometryRequest { window, nodes } => {
+            ApEvent::A11yGeometryRequest { window, nodes, .. } => {
                 let a11y = self.shared.a11y.lock().unwrap().get(&window).cloned();
                 if let Some(a11y) = a11y {
                     a11y.want_geometry(&self.shared, window, &nodes);
                 }
             }
-            ApEvent::ClipboardOffered { selection, types } => self.shared.transfers.lock().unwrap().offered(selection, types),
-            ApEvent::ClipboardRequest { request, selection, mime } => {
+            ApEvent::ClipboardOffered { selection, types, .. } => self.shared.transfers.lock().unwrap().offered(selection, types),
+            ApEvent::ClipboardRequest { request, selection, mime, .. } => {
                 let transfers = self.shared.transfers.lock().unwrap();
                 transfers.answer(&mut self.shared.conn.lock().unwrap(), request, selection, &mime);
             }
-            ApEvent::ClipboardContents { request, data } => {
+            ApEvent::ClipboardContents { request, data, .. } => {
                 let got = {
                     let mut transfers = self.shared.transfers.lock().unwrap();
                     transfers.contents(&mut self.shared.conn.lock().unwrap(), request, data)
@@ -280,14 +280,14 @@ impl EventLoop {
                     app.window_event(active, window, event);
                 }
             }
-            ApEvent::DragEntered { window, x, y, types, actions } => {
+            ApEvent::DragEntered { window, x, y, types, actions, .. } => {
                 let Some(w) = find(window) else { return };
                 let (id, proposed_action) = self.shared.transfers.lock().unwrap().entered(window, w.id, types, actions);
                 let position = w.physical(x, y);
                 app.window_event(active, w.id, WindowEvent::DragEntered { id, position: Some(position) });
                 app.window_event(active, w.id, WindowEvent::DragPosition { id, position, proposed_action });
             }
-            ApEvent::DragMotion { window, x, y } => {
+            ApEvent::DragMotion { window, x, y, .. } => {
                 let Some(w) = find(window) else { return };
                 let moved = {
                     let mut transfers = self.shared.transfers.lock().unwrap();
@@ -297,7 +297,7 @@ impl EventLoop {
                     app.window_event(active, w.id, WindowEvent::DragPosition { id, position: w.physical(x, y), proposed_action });
                 }
             }
-            ApEvent::DragLeft { window } => {
+            ApEvent::DragLeft { window, .. } => {
                 let Some(w) = find(window) else { return };
                 if let Some(id) = self.shared.transfers.lock().unwrap().left(window) {
                     app.window_event(active, w.id, WindowEvent::DragLeft { id });
@@ -317,7 +317,7 @@ impl EventLoop {
                 let mut transfers = self.shared.transfers.lock().unwrap();
                 transfers.finish_if_done(&mut self.shared.conn.lock().unwrap());
             }
-            ApEvent::DragEnded { action } => {
+            ApEvent::DragEnded { action, .. } => {
                 let ended = self.shared.transfers.lock().unwrap().ended(action);
                 if let Some((window, event)) = ended {
                     app.window_event(active, window, event);

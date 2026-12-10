@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     int pictures = 0, typed = 0;
     double until = now() + seconds;
     while (now() < until) {
-        PwViewerEvent e;
+        PwViewerEvent e = { .size = sizeof e };
         int got = pw_viewer_next_event(viewer, &e, 100);
         if (got < 0) {
             printf("stopped: %s\n", e.title);

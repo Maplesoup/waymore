@@ -2,7 +2,8 @@
 name = "pw-libap"
 description = "libap: the library apps use to talk to the host (AP). Blocking, std only, with a C ABI (include/pw_ap.h)."
 edition.workspace = true
-version.workspace = true
+# libap 1 is frozen: 1.x only adds (docs/design/c-abi.md, cargo xtask check-abi).
+version = "1.0.0"
 publish.workspace = true
 license.workspace = true
 

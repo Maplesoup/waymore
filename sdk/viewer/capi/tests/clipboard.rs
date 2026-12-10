@@ -61,6 +61,7 @@ impl Ends {
         while started.elapsed() < Duration::from_secs(5) {
             // SAFETY: all-zero events are valid ones to fill.
             let (mut a, mut v): (PwApEvent, PwViewerEvent) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            (a.size, v.size) = (size_of::<PwApEvent>() as u32, size_of::<PwViewerEvent>() as u32);
             // SAFETY: live ends; the events are of their types.
             if unsafe { pw_ap_next_event(self.app, &mut a, 10) } == 1 {
                 if a.kind == A::PwApEventClipboardRequest {

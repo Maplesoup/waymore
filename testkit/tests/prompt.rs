@@ -54,7 +54,7 @@ fn the_prompt_shows_requests_and_its_answer_reaches_the_app() {
         let started = Instant::now();
         let mut asked_second = false;
         while started.elapsed() < WAIT {
-            if let Some(AppEvent::CapabilityResult { capability, granted }) = conn.wait_event(Duration::from_millis(100)) {
+            if let Some(AppEvent::CapabilityResult { capability, granted, .. }) = conn.wait_event(Duration::from_millis(100)) {
                 answers.send((capability, granted)).unwrap();
                 if !asked_second {
                     asked_second = true;
@@ -210,7 +210,7 @@ fn the_prompt_picks_the_window_a_capture_gets() {
                         conn.open_capture().unwrap();
                     }
                 }
-                Some(AppEvent::CaptureEnded { stream, reason }) => {
+                Some(AppEvent::CaptureEnded { stream, reason, .. }) => {
                     got.send(format!("ended {stream}: {reason}")).unwrap();
                     return;
                 }

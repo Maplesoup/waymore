@@ -3216,7 +3216,7 @@ version = "0.0.0"
 
 [[package]]
 name = "pw-libap"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "cbindgen",

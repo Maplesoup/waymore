@@ -43,6 +43,7 @@ fn wait_for(viewer: *mut pw_viewer_capi::PwViewer, kind: PwViewerEventKind) -> O
     while started.elapsed() < Duration::from_secs(5) {
         // SAFETY: an all-zero event is a valid one to fill (None, empty strings).
         let mut e: PwViewerEvent = unsafe { std::mem::zeroed() };
+        e.size = size_of::<PwViewerEvent>() as u32;
         // SAFETY: `viewer` is live; `e` is a PwViewerEvent.
         if unsafe { pw_viewer_next_event(viewer, &mut e, 100) } == 1 && e.kind == kind {
             return Some(e);
@@ -145,7 +146,7 @@ fn the_c_viewer_shows_apps_gpu_buffers_as_they_are() {
     let added = wait_for(viewer, PwViewerEventKind::PwViewerEventWindowAdded).expect("the window");
     // The buffer, to import: the app's description and its memory.
     let gpu_buffer = |slot: u32| {
-        let mut b = PwViewerGpuBuffer::default();
+        let mut b = PwViewerGpuBuffer { size: size_of::<PwViewerGpuBuffer>() as u32, ..Default::default() };
         // SAFETY: `viewer` is live; `b` is writable.
         assert_eq!(unsafe { pw_viewer_gpu_buffer(viewer, added.window, slot, &mut b) }, 0);
         let mut byte = [0u8];
@@ -163,7 +164,7 @@ fn the_c_viewer_shows_apps_gpu_buffers_as_they_are() {
         e.state
     };
     let show = || {
-        let mut p = PwViewerGpuPicture::default();
+        let mut p = PwViewerGpuPicture { size: size_of::<PwViewerGpuPicture>() as u32, ..Default::default() };
         // SAFETY: `viewer` is live; `p` is writable.
         assert_eq!(unsafe { pw_viewer_gpu_picture(viewer, added.window, &mut p) }, 0);
         p

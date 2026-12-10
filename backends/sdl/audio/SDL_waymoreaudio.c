@@ -97,6 +97,7 @@ static bool WAYMORE_WaitRecordingDevice(SDL_AudioDevice *device)
 {
     struct SDL_PrivateAudioData *h = device->hidden;
     while (!h->have && !SDL_GetAtomicInt(&device->shutdown)) {
+        h->event.size = sizeof h->event;
         const int got = pw_ap_next_event(h->conn, &h->event, WAYMORE_POLL_MS);
         if (got < 0) {
             return SDL_SetError("waymore: the host went away");

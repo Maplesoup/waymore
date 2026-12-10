@@ -11,7 +11,8 @@ Each header defines its ABI version, `PW_AP_ABI` and `PW_VIEWER_ABI`, both 1, an
 Beside each header is a baseline (`pw_ap.abi`, `pw_viewer.abi`): the ABI as last released. It lists the ABI version, each function's return and parameter types (parameter names don't count), each enum value, and each struct's fields. CI compares the current header with the baseline:
 
 - **Additions pass:** new functions, enum variants and types. They're listed in the output, and become part of the baseline at the next release.
-- **Breaks fail:** a function removed, or its parameter or return types changed; an enum variant removed or its value changed; a struct's fields changed in any way, since callers allocate the event structs (`pw_ap_next_event` fills one the app owns, so even a field appended changes its size); a type removed.
+- **Breaks fail:** a function removed, or its parameter or return types changed; an enum variant removed or its value changed; a struct's fields changed, since callers allocate them; a type removed.
+- **Structs that grow:** a struct whose first field is `uint32_t size` may gain fields at its end, and only there (see below).
 - **Unless planned:** a break passes if the header's ABI version is above the baseline's. The version going down fails.
 - **Recording a release:** `cargo xtask check-abi --update` rewrites the baselines from the headers.
 
@@ -23,7 +24,27 @@ Since 2026-12-09, `check-abi` also checks libap's Rust API (`xtask/src/semver.rs
 
 The first baseline is commit 1cf4efb (version 0.0.0, the last commit pushed). Renaming `Connection::create_window` fails the check (`inherent_method_missing`), and so does any other removal. Without cargo-semver-checks installed the check is skipped with a note, as Kani and cargo-deny are. Installing it: `cargo install --locked cargo-semver-checks`.
 
+## Structs that grow (2026-12-10)
+
+Callers allocate the structs the libraries fill (`PwApEvent`, `PwViewerEvent`, `PwViewerGpuPicture`, `PwViewerGpuBuffer`), so a field appended would change their size and break every app built before it. Each now starts with `uint32_t size`, as Win32's structs do:
+
+- **The caller** sets `size` to `sizeof` the struct before each call (`PwApEvent e = { .size = sizeof e };`).
+- **The library** refuses a size below the first release's (`-1`, and `pw_ap_last_error` says to set it), copies as much of its struct as the caller's holds, and sets `size` to the bytes it filled.
+- **Fields are only appended.** An app built against a newer header than the library it runs with gets the fields the library knows and keeps its own values in the rest (zero the struct first). An app built against an older header gets the fields it knows.
+- **Enums grow too.** Apps ignore event and input kinds they don't know; the headers say so at the top.
+
+Each library keeps its structs' first release sizes (`EVENT_V1_SIZE` in libap, `Grows::V1_SIZE` in the viewer SDK), and a test fails when a struct's size changes, so appending a field means keeping the first size and relaxing the test on purpose. The check (`check-abi`) passes fields appended to a struct starting with `uint32_t size`, and fails any other change to it: a field inserted, removed, retyped or the size moved. The input structs (`PwApRect`, `PwViewerGpuFormat`, passed in arrays) don't grow; a new one would be a new struct.
+
+## libap 1, frozen (2026-12-10)
+
+Stage 3's exit asks for libap v1 frozen. At the freeze:
+
+- **The C ABI** is ABI 1, recorded as released. The event struct gained its size. `pw_ap_announce`'s parameter is named `message`, and the functions and events missing docs got them.
+- **The Rust crate** is version 1.0.0, its baseline the freeze's commit, so cargo-semver-checks now fails anything a 1.x release can't do. `Event` and `Error` are non-exhaustive, and so is each event with fields. Each draft brings events, and drafts add fields to events (draft 29 the seat to input, draft 34 the states to configure). Without that, each of those would have been libap 2. Apps match with `_` and `..`. libap's conformance suite matches events by their fields now, since it can't build them. The bridge and the paint example matched every event, and have a `_` arm.
+- **The protocol's types** that libap re-exports (`InputEvent`, `Theme`, `Positioner` and the rest) are the schema's. They grow as it does, additively within a protocol version (`docs/design/schema-format.md`). They aren't marked non-exhaustive: the host, bridges and viewers match them exhaustively on purpose, so that a new message can't go unhandled (rule 1). libap's docs say to build them with `..Default::default()` and match their enums with `_`.
+- **The viewer SDK's C header** was recorded with libap's, since the check records both and its event structs gained sizes too. The SDK's Rust API isn't frozen.
+
 ## Not yet
 
 - **The viewer SDK's Rust crates.** Only libap's Rust API is checked. The SDK's Rust API (`pw-viewer-sdk`) keeps changing with the reference viewers; it joins when it is frozen.
-- **Event structs that can grow.** Adding a field to `PwApEvent` or `PwViewerEvent` is a break each time. A size field set by the caller (as Win32 does) or reserved space would let them grow without one. Decide this before ABI 1 is released.
+- **The schema's compatibility isn't checked.** `schema-format.md` says `buf breaking` checks that changes within a version are additive, from Stage 1's exit, but it isn't in CI (or installed). libap's re-exported protocol types rely on that rule, so a check is owed: `buf breaking` against the last release, or the same comparison of descriptor sets in `xtask`.

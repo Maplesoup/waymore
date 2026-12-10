@@ -35,6 +35,23 @@
 //! host cuts the samples into 10 ms packets for whichever viewer plays them.
 //! A picture can carry the same clock ([`Connection::present_at`]) so viewers
 //! keep sound and picture together.
+//!
+//! # Version 1
+//!
+//! libap 1 is frozen (docs/design/c-abi.md): later 1.x releases only add.
+//! `cargo xtask check-abi` holds this crate to it with cargo-semver-checks,
+//! and the C ABI (`include/pw_ap.h`) with its own check.
+//!
+//! - **Events and errors** are non-exhaustive: each protocol draft may
+//!   bring new events, and an event may gain fields. Match with a `_` arm
+//!   and with `..`.
+//! - **The protocol's types** re-exported here ([`InputEvent`], [`Theme`],
+//!   [`Positioner`] and the rest) are the schema's, and grow as it does:
+//!   within a protocol version changes are only additive
+//!   (docs/design/schema-format.md), so drafts add fields and variants.
+//!   Build them with `..Default::default()` where they have one, and match
+//!   their enums with a `_` arm. They're the protocol crate's, which this
+//!   crate's check doesn't see.
 
 use std::{
     fs::File,
@@ -83,7 +100,9 @@ pub fn startup_token() -> Option<String> {
 /// How long [`Connection::connect`] waits for the host's Welcome.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Why a call failed. More reasons may come in later versions.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("no host socket: set POST_WAYLAND_SOCKET or XDG_RUNTIME_DIR")]
     NoSocket,
@@ -106,10 +125,14 @@ fn truncate_title(title: &mut String) {
     }
 }
 
-/// Something the host told the app.
+/// Something the host told the app. Every protocol draft may bring more
+/// (ignore those you don't know, with a `_` arm), and an event may gain
+/// fields (match with `..`).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Event {
     /// A viewer resized the window: draw at this logical size and scale.
+    #[non_exhaustive]
     Configure {
         window: Window,
         width: u32,
@@ -119,117 +142,79 @@ pub enum Event {
         states: WindowStates,
     },
     /// The window's latest commit was taken: a good time to draw the next.
-    FrameDone {
-        window: Window,
-    },
+    #[non_exhaustive]
+    FrameDone { window: Window },
     /// Input for the window. Report the last serial applied in each commit.
     /// `seat`: whose (0 the session's own; else one [`Event::Seats`] named),
     /// each with its own focus and keys held.
-    Input {
-        window: Window,
-        serial: u64,
-        event: InputEvent,
-        seat: u32,
-    },
+    #[non_exhaustive]
+    Input { window: Window, serial: u64, event: InputEvent, seat: u32 },
     /// The seats besides seat 0: viewers that are other people, whose input
     /// comes as seats of their own. Whenever they change.
     Seats(Vec<Seat>),
     /// A viewer asked to close the window.
-    CloseRequested {
-        window: Window,
-    },
+    #[non_exhaustive]
+    CloseRequested { window: Window },
     /// The host copied the shared pixels of the window's oldest commit that
     /// named any; that memory may change again.
-    CommitCopied {
-        window: Window,
-    },
+    #[non_exhaustive]
+    CommitCopied { window: Window },
     /// A viewer's assistive technology asked a node of the window's
     /// accessibility tree to act.
-    A11yAction {
-        window: Window,
-        action: A11yAction,
-    },
+    #[non_exhaustive]
+    A11yAction { window: Window, action: A11yAction },
     /// The window's accessibility tree didn't hang together, or was past a
     /// limit (ap.proto), and the host dropped it: send it whole (an update
     /// with reset).
-    A11yResync {
-        window: Window,
-    },
+    #[non_exhaustive]
+    A11yResync { window: Window },
     /// A viewer's screen reader wants per-character geometry for these text
     /// runs: send it in a tree update, and keep it current while they last.
-    A11yGeometryRequest {
-        window: Window,
-        nodes: Vec<u64>,
-    },
+    #[non_exhaustive]
+    A11yGeometryRequest { window: Window, nodes: Vec<u64> },
     /// The next 10 ms of a microphone stream ([`Connection::open_microphone`]):
     /// 480 samples, f32 little-endian, mono at 48 kHz ([`mic_samples`] reads
     /// them), received at `pts_us` on the host's clock ([`now_us`]).
-    Microphone {
-        stream: MicStream,
-        pts_us: u64,
-        samples: bytes::Bytes,
-    },
+    #[non_exhaustive]
+    Microphone { stream: MicStream, pts_us: u64, samples: bytes::Bytes },
     /// A microphone stream ended: not granted, revoked, or the limit.
-    MicrophoneEnded {
-        stream: MicStream,
-        reason: String,
-    },
+    #[non_exhaustive]
+    MicrophoneEnded { stream: MicStream, reason: String },
     /// System clients only: an app wants to capture a window; offer the user
     /// `windows` and answer with [`Connection::capture_picked`].
-    CapturePick {
-        request: u32,
-        app_id: String,
-        windows: Vec<CaptureCandidate>,
-    },
+    #[non_exhaustive]
+    CapturePick { request: u32, app_id: String, windows: Vec<CaptureCandidate> },
     /// The capture ([`Connection::open_capture`]) is on: the window's title.
-    CaptureStarted {
-        stream: u32,
-        title: String,
-    },
+    #[non_exhaustive]
+    CaptureStarted { stream: u32, title: String },
     /// The captured window's picture: `width` x `height`, packed BGRX.
-    CaptureFrame {
-        stream: u32,
-        width: u32,
-        height: u32,
-        pixels: bytes::Bytes,
-    },
+    #[non_exhaustive]
+    CaptureFrame { stream: u32, width: u32, height: u32, pixels: bytes::Bytes },
     /// The capture is over (refused, not granted, the window gone, revoked).
-    CaptureEnded {
-        stream: u32,
-        reason: String,
-    },
+    #[non_exhaustive]
+    CaptureEnded { stream: u32, reason: String },
     /// The answer to [`Connection::host_control`], by its id.
     HostControlReply(control::ControlReply),
     /// A window's accessibility tree, whole or its change, while watching
     /// ([`Connection::watch_trees`]): the window's host id and its app's id.
     /// An empty tree (reset, root 0): the window went.
-    A11yTreeOf {
-        window: u64,
-        app_id: String,
-        update: A11yUpdate,
-    },
+    #[non_exhaustive]
+    A11yTreeOf { window: u64, app_id: String, update: A11yUpdate },
     /// Watching is over: not granted, or revoked.
-    A11yWatchEnded {
-        reason: String,
-    },
+    #[non_exhaustive]
+    A11yWatchEnded { reason: String },
     /// Your notification `id` is gone ([`Connection::notify`]): the user
     /// clicked it (`activated`) or dismissed it, you closed it, or it was
     /// never shown (`reason` says why: not granted, too many).
-    NotificationClosed {
-        id: u32,
-        activated: bool,
-        reason: String,
-    },
+    #[non_exhaustive]
+    NotificationClosed { id: u32, activated: bool, reason: String },
     /// Your global shortcut `id` was pressed ([`Connection::register_shortcut`]).
-    ShortcutActivated {
-        id: u32,
-    },
+    #[non_exhaustive]
+    ShortcutActivated { id: u32 },
     /// Global shortcut `id` isn't (or is no longer) registered: not granted,
     /// another app's, the limit, or revoked.
-    ShortcutRefused {
-        id: u32,
-        reason: String,
-    },
+    #[non_exhaustive]
+    ShortcutRefused { id: u32, reason: String },
     /// System clients only (a permission prompt the host runs): the
     /// capability requests waiting for the user, oldest first, after
     /// connecting and whenever they change. Answer with
@@ -242,81 +227,47 @@ pub enum Event {
     /// The driving viewer's keyboard layout (empty: unknown).
     KeyboardLayout(KeyboardLayout),
     /// Where the viewer put a popup, in its parent's logical pixels.
-    PopupConfigured {
-        window: Window,
-        geometry: LogicalRect,
-    },
-    MenuChosen {
-        window: Window,
-        menu: u32,
-        item: u32,
-    },
-    MenuClosed {
-        window: Window,
-        menu: u32,
-    },
-    PointerConstraintChanged {
-        window: Window,
-        active: bool,
-    },
+    #[non_exhaustive]
+    PopupConfigured { window: Window, geometry: LogicalRect },
+    #[non_exhaustive]
+    MenuChosen { window: Window, menu: u32, item: u32 },
+    #[non_exhaustive]
+    MenuClosed { window: Window, menu: u32 },
+    #[non_exhaustive]
+    PointerConstraintChanged { window: Window, active: bool },
     /// The session's selection changed: these types can be read.
-    ClipboardOffered {
-        selection: Selection,
-        types: Vec<String>,
-    },
+    #[non_exhaustive]
+    ClipboardOffered { selection: Selection, types: Vec<String> },
     /// The host's clipboard broker wants a type this app offered: answer
     /// with [`Connection::clipboard_data`].
-    ClipboardRequest {
-        request: u32,
-        selection: Selection,
-        mime: String,
-    },
+    #[non_exhaustive]
+    ClipboardRequest { request: u32, selection: Selection, mime: String },
     /// The answer to [`Connection::clipboard_read`] (None: no such type).
-    ClipboardContents {
-        request: u32,
-        data: Option<Vec<u8>>,
-    },
+    #[non_exhaustive]
+    ClipboardContents { request: u32, data: Option<Vec<u8>> },
     /// A drag is over the window (draft 33): its types and allowed actions
     /// (bits: copy 1, move 2, ask 4). Answer with
     /// [`Connection::drag_feedback`], here and at each [`Event::DragMotion`].
-    DragEntered {
-        window: Window,
-        x: f64,
-        y: f64,
-        types: Vec<String>,
-        actions: u32,
-    },
-    DragMotion {
-        window: Window,
-        x: f64,
-        y: f64,
-    },
-    DragLeft {
-        window: Window,
-    },
+    #[non_exhaustive]
+    DragEntered { window: Window, x: f64, y: f64, types: Vec<String>, actions: u32 },
+    #[non_exhaustive]
+    DragMotion { window: Window, x: f64, y: f64 },
+    #[non_exhaustive]
+    DragLeft { window: Window },
     /// Dropped here with this action: read the types wanted
     /// ([`Connection::clipboard_read`], selection drag), then
     /// [`Connection::finish_drop`].
-    Dropped {
-        window: Window,
-        x: f64,
-        y: f64,
-        action: u32,
-    },
+    #[non_exhaustive]
+    Dropped { window: Window, x: f64, y: f64, action: u32 },
     /// Your drag ended with this action (0: cancelled or not taken). After
     /// a move, delete what moved.
-    DragEnded {
-        action: u32,
-    },
+    #[non_exhaustive]
+    DragEnded { action: u32 },
     /// The answer to [`Connection::request_activation_token`].
-    ActivationToken {
-        request: u32,
-        token: Option<String>,
-    },
-    CapabilityResult {
-        capability: Capability,
-        granted: bool,
-    },
+    #[non_exhaustive]
+    ActivationToken { request: u32, token: Option<String> },
+    #[non_exhaustive]
+    CapabilityResult { capability: Capability, granted: bool },
     /// The host went away.
     Disconnected,
 }

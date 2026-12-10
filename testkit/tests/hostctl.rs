@@ -106,7 +106,7 @@ fn hostctl_lists_screenshots_and_resizes_windows() {
     while !granted && started.elapsed() < Duration::from_secs(5) {
         granted = matches!(
             app.wait_event(Duration::from_millis(100)),
-            Some(pw_libap::Event::CapabilityResult { capability: pw_libap::Capability::ScreenCapture, granted: true })
+            Some(pw_libap::Event::CapabilityResult { capability: pw_libap::Capability::ScreenCapture, granted: true, .. })
         );
     }
     assert!(granted, "the grant didn't reach the app");

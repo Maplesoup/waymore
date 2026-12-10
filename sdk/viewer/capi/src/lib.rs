@@ -190,6 +190,9 @@ pub struct PwViewerGpuFormat {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PwViewerGpuBuffer {
+    /// Set by the app: `sizeof(PwViewerGpuBuffer)`; by the SDK: how many
+    /// bytes it filled (fields are only added at the end).
+    pub size: u32,
     pub width: u32,
     pub height: u32,
     pub fourcc: u32,
@@ -207,6 +210,9 @@ pub struct PwViewerGpuBuffer {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PwViewerGpuPicture {
+    /// Set by the app: `sizeof(PwViewerGpuPicture)`; by the SDK: how many
+    /// bytes it filled (fields are only added at the end).
+    pub size: u32,
     pub slot: u32,
     pub x: u32,
     pub y: u32,
@@ -230,9 +236,17 @@ fn fourcc(format: pw_proto::common::PixelFormat) -> u32 {
 }
 
 /// An event. `title` is NUL-terminated, cut to fit.
+///
+/// Set `size` to `sizeof(PwViewerEvent)` before each `pw_viewer_next_event`,
+/// as in `PwViewerEvent e = { .size = sizeof e };`. Later versions only add
+/// fields at the end: an SDK older than the viewer's header fills what it
+/// knows and leaves the rest as it was, and says how much in `size`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PwViewerEvent {
+    /// Set by the viewer: `sizeof(PwViewerEvent)`. Set by the SDK: how many
+    /// bytes of it were filled.
+    pub size: u32,
     pub kind: PwViewerEventKind,
     pub window: u64,
     pub width: u32,
@@ -254,6 +268,61 @@ pub struct PwViewerEvent {
     pub state: u32,
     pub progress: i32,
     pub urgency: u32,
+}
+
+/// A struct the SDK fills that can grow: its first field is the size the
+/// caller set, and it gains fields only at its end.
+trait Grows: Copy {
+    /// Its size as first released: the least a caller's may have. It stays
+    /// as it is when fields are added.
+    const V1_SIZE: usize;
+    fn set_size(&mut self, n: u32);
+}
+
+impl Grows for PwViewerEvent {
+    const V1_SIZE: usize = 584;
+    fn set_size(&mut self, n: u32) {
+        self.size = n;
+    }
+}
+
+impl Grows for PwViewerGpuPicture {
+    const V1_SIZE: usize = 48;
+    fn set_size(&mut self, n: u32) {
+        self.size = n;
+    }
+}
+
+impl Grows for PwViewerGpuBuffer {
+    const V1_SIZE: usize = 80;
+    fn set_size(&mut self, n: u32) {
+        self.size = n;
+    }
+}
+
+/// How many bytes the caller's struct at `out` has room for (its `size`),
+/// or None if it's below the first release's.
+///
+/// # Safety
+/// `out` is non-null and points to at least a `size` field (first in every
+/// version).
+unsafe fn room<T: Grows>(out: *mut T) -> Option<usize> {
+    // SAFETY: as documented; the size is at offset 0 of each.
+    let room = unsafe { out.cast::<u32>().read() } as usize;
+    (room >= T::V1_SIZE).then_some(room)
+}
+
+/// Copies as much of `value` as the caller's struct holds, with its size
+/// saying how much that was.
+///
+/// # Safety
+/// `out` points to `room` writable bytes laid out as this `T`'s first
+/// `room` bytes.
+unsafe fn fill<T: Grows>(out: *mut T, mut value: T, room: usize) {
+    let n = room.min(std::mem::size_of::<T>());
+    value.set_size(n as u32);
+    // SAFETY: `n` is within both, which don't overlap (`value` is ours).
+    unsafe { std::ptr::copy_nonoverlapping(std::ptr::addr_of!(value).cast::<u8>(), out.cast::<u8>(), n) };
 }
 
 /// The connection's GPU buffers waiting for the presenter (the current one's:
@@ -284,6 +353,7 @@ impl Presenter for Reporter {
         if let Some(g) = p.gpu {
             let (damage_y, damage_height) = p.damage.map_or((0, p.height), |d| (d[1], d[3]));
             let picture = PwViewerGpuPicture {
+                size: 0,
                 slot: g.slot,
                 x: g.x,
                 y: g.y,
@@ -716,16 +786,23 @@ pub unsafe extern "C" fn pw_viewer_disconnect(viewer: *mut PwViewer) {
 /// 1 if one came, 0 on timeout, -1 once the viewer has stopped.
 ///
 /// # Safety
-/// `viewer` is from `pw_viewer_connect`; `out` points to a `PwViewerEvent`.
+/// `viewer` is from `pw_viewer_connect`; `out` points to a `PwViewerEvent`
+/// with its `size` set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut PwViewerEvent, timeout_ms: c_int) -> c_int {
+    if out.is_null() {
+        return fail("no event to fill");
+    }
+    // SAFETY: as documented, and `out` isn't null.
+    let Some(room) = (unsafe { room(out) }) else { return fail("set the event's size to sizeof(PwViewerEvent) first") };
     // SAFETY: as documented.
-    let (Some(v), Some(out)) = (unsafe { viewer.as_mut() }, unsafe { out.as_mut() }) else { return fail("no viewer or event") };
+    let Some(v) = (unsafe { viewer.as_mut() }) else { return fail("no viewer") };
     let next = match u64::try_from(timeout_ms) {
         Ok(ms) => v.events.recv_timeout(Duration::from_millis(ms)).map_err(|e| matches!(e, mpsc::RecvTimeoutError::Disconnected)),
         Err(_) => v.events.recv().map_err(|_| true),
     };
     let mut e = PwViewerEvent {
+        size: 0,
         kind: PwViewerEventKind::PwViewerEventNone,
         window: 0,
         width: 0,
@@ -857,7 +934,8 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
             if e.kind == K::PwViewerEventStopped { -1 } else { 1 }
         }
     };
-    *out = e;
+    // SAFETY: the caller's struct has `room` bytes, at least the first release's.
+    unsafe { fill(out, e, room) };
     got
 }
 
@@ -899,14 +977,20 @@ pub unsafe extern "C" fn pw_viewer_picture(
 ///
 /// # Safety
 /// `viewer` is from `pw_viewer_connect_local_importing`; `out` points to a
-/// writable `PwViewerGpuPicture`.
+/// writable `PwViewerGpuPicture` with its `size` set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_viewer_gpu_picture(viewer: *mut PwViewer, window: u64, out: *mut PwViewerGpuPicture) -> c_int {
     // SAFETY: as documented.
-    let (Some(v), Some(out)) = (unsafe { viewer.as_ref() }, unsafe { out.as_mut() }) else { return fail("null argument") };
+    let Some(v) = (unsafe { viewer.as_ref() }) else { return fail("null argument") };
+    if out.is_null() {
+        return fail("null argument");
+    }
+    // SAFETY: as documented, and `out` isn't null.
+    let Some(room) = (unsafe { room(out) }) else { return fail("set the picture's size to sizeof(PwViewerGpuPicture) first") };
     match v.gpu_pictures.get(&window) {
         Some((picture, seq)) => {
-            *out = *picture;
+            // SAFETY: the caller's struct has `room` bytes.
+            unsafe { fill(out, *picture, room) };
             let _ = v.ui.send(UiEvent::Shown { window, seq: *seq });
             0
         }
@@ -921,11 +1005,16 @@ pub unsafe extern "C" fn pw_viewer_gpu_picture(viewer: *mut PwViewer, window: u6
 ///
 /// # Safety
 /// `viewer` is from `pw_viewer_connect_local_importing`; `out` points to a
-/// writable `PwViewerGpuBuffer`.
+/// writable `PwViewerGpuBuffer` with its `size` set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_viewer_gpu_buffer(viewer: *mut PwViewer, window: u64, slot: u32, out: *mut PwViewerGpuBuffer) -> c_int {
     // SAFETY: as documented.
-    let (Some(v), Some(out)) = (unsafe { viewer.as_ref() }, unsafe { out.as_mut() }) else { return fail("null argument") };
+    let Some(v) = (unsafe { viewer.as_ref() }) else { return fail("null argument") };
+    if out.is_null() {
+        return fail("null argument");
+    }
+    // SAFETY: as documented, and `out` isn't null.
+    let Some(room) = (unsafe { room(out) }) else { return fail("set the buffer's size to sizeof(PwViewerGpuBuffer) first") };
     let Some((desc, fds)) = v.gpu_buffers.get(&(window, slot)) else { return fail("no GPU buffer in that slot") };
     let mut b = PwViewerGpuBuffer {
         width: desc.width,
@@ -938,7 +1027,8 @@ pub unsafe extern "C" fn pw_viewer_gpu_buffer(viewer: *mut PwViewer, window: u64
     for (i, (plane, fd)) in desc.planes.iter().zip(fds).enumerate().take(4) {
         (b.fds[i], b.offsets[i], b.strides[i]) = (fd.as_raw_fd(), plane.offset, plane.stride);
     }
-    *out = b;
+    // SAFETY: the caller's struct has `room` bytes.
+    unsafe { fill(out, b, room) };
     0
 }
 
@@ -1276,6 +1366,35 @@ pub unsafe extern "C" fn pw_viewer_close_window(viewer: *mut PwViewer, window: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The structs the SDK fills are as first released, their size first:
+    /// they grow only at their end, so their first releases' sizes stay.
+    #[test]
+    fn filled_structs_are_as_released_and_grow_only_at_their_end() {
+        fn check<T: Grows>() {
+            let name = std::any::type_name::<T>();
+            assert_eq!(std::mem::size_of::<T>(), T::V1_SIZE, "{name}: a field appended? Then keep V1_SIZE as it is and make this >=");
+        }
+        check::<PwViewerEvent>();
+        check::<PwViewerGpuPicture>();
+        check::<PwViewerGpuBuffer>();
+        assert_eq!(std::mem::offset_of!(PwViewerEvent, size), 0);
+        assert_eq!(std::mem::offset_of!(PwViewerGpuPicture, size), 0);
+        assert_eq!(std::mem::offset_of!(PwViewerGpuBuffer, size), 0);
+        // A struct smaller than the first release's is refused, and one
+        // larger (a newer header) is filled as far as this SDK knows.
+        let mut small = PwViewerGpuPicture { size: 8, ..Default::default() };
+        // SAFETY: a valid struct.
+        assert_eq!(unsafe { room(&mut small) }, None);
+        let mut bigger = [0xffu8; 64];
+        bigger[..4].copy_from_slice(&64u32.to_ne_bytes());
+        let out = bigger.as_mut_ptr().cast::<PwViewerGpuPicture>();
+        // SAFETY: 64 writable bytes, of which the struct's 48 are filled.
+        unsafe { fill(out, PwViewerGpuPicture { slot: 3, ..Default::default() }, room(out).unwrap()) };
+        assert_eq!(u32::from_ne_bytes(bigger[..4].try_into().unwrap()), 48);
+        assert_eq!(u32::from_ne_bytes(bigger[4..8].try_into().unwrap()), 3);
+        assert_eq!(bigger[48..], [0xff; 16], "the newer header's fields are left as they were");
+    }
 
     #[test]
     fn bad_arguments_are_errors_not_crashes() {

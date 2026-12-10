@@ -1,35 +1,71 @@
 # The C ABI as last released (cargo xtask check-abi --update rewrites it).
 abi 1
 fn pw_ap_abi_version uint32_t (void)
+fn pw_ap_activate_with_startup_token int (struct PwApConnection*, uint32_t)
+fn pw_ap_add_buffer uint32_t (struct PwApConnection*, int)
+fn pw_ap_add_gpu_buffer uint32_t (struct PwApConnection*, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, const int*, const uint32_t*, const uint32_t*)
 fn pw_ap_announce int (struct PwApConnection*, uint32_t, const char*, bool)
+fn pw_ap_clipboard_contents intptr_t (struct PwApConnection*, uint32_t, uint8_t*, uintptr_t)
+fn pw_ap_clipboard_data int (struct PwApConnection*, uint32_t, const uint8_t*, uintptr_t)
+fn pw_ap_clipboard_offer int (struct PwApConnection*, uint32_t, const char*, bool)
+fn pw_ap_clipboard_read int (struct PwApConnection*, uint32_t, uint32_t, const char*)
+fn pw_ap_close_audio int (struct PwApConnection*, uint32_t)
 fn pw_ap_close_microphone int (struct PwApConnection*, uint32_t)
 fn pw_ap_commit int (struct PwApConnection*, uint32_t, uint32_t, uint32_t, double, const uint8_t*, const struct PwApRect*, uintptr_t, uint64_t)
+fn pw_ap_commit_buffer int (struct PwApConnection*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, double, const struct PwApRect*, uintptr_t, uint64_t)
+fn pw_ap_commit_gpu int (struct PwApConnection*, uint32_t, uint32_t, uint32_t, uint32_t, double, const struct PwApRect*, uintptr_t, uint64_t)
 fn pw_ap_connect struct PwApConnection* (const char*)
+fn pw_ap_constrain_pointer int (struct PwApConnection*, uint32_t, uint32_t, double, double, double, double)
 fn pw_ap_create_window uint32_t (struct PwApConnection*, const char*, uint32_t, uint32_t)
 fn pw_ap_destroy_window int (struct PwApConnection*, uint32_t)
 fn pw_ap_disconnect void (struct PwApConnection*)
+fn pw_ap_drag_feedback int (struct PwApConnection*, uint32_t, const char*, uint32_t)
+fn pw_ap_finish_drop int (struct PwApConnection*, uint32_t, uint32_t)
+fn pw_ap_gpu_layouts int (struct PwApConnection*, uint32_t, uint64_t*, uintptr_t)
+fn pw_ap_inhibit_shortcuts int (struct PwApConnection*, uint32_t, bool)
 fn pw_ap_last_error const char* (void)
 fn pw_ap_next_event int (struct PwApConnection*, struct PwApEvent*, int)
+fn pw_ap_now_us uint64_t (void)
+fn pw_ap_open_audio uint32_t (struct PwApConnection*, uint32_t, uint32_t, uint32_t, const char*)
 fn pw_ap_open_microphone uint32_t (struct PwApConnection*)
+fn pw_ap_remove_buffer int (struct PwApConnection*, uint32_t)
 fn pw_ap_report_status int (struct PwApConnection*, uint32_t, const char*)
 fn pw_ap_request_capability int (struct PwApConnection*, uint32_t, const char*)
+fn pw_ap_request_window_state int (struct PwApConnection*, uint32_t, uint32_t, bool)
+fn pw_ap_ring_bell int (struct PwApConnection*, uint32_t)
 fn pw_ap_set_app_id int (struct PwApConnection*, uint32_t, const char*)
 fn pw_ap_set_caret int (struct PwApConnection*, uint32_t, double, double, double, double, uint64_t)
 fn pw_ap_set_cursor_image int (struct PwApConnection*, uint32_t, uint32_t, uint32_t, double, uint32_t, uint32_t, const uint8_t*)
 fn pw_ap_set_cursor_shape int (struct PwApConnection*, uint32_t, uint32_t)
 fn pw_ap_set_title int (struct PwApConnection*, uint32_t, const char*)
+fn pw_ap_start_drag int (struct PwApConnection*, uint32_t, const char*, uint32_t)
 fn pw_ap_version uint32_t (void)
+fn pw_ap_wake void (const struct PwApWaker*)
+fn pw_ap_waker struct PwApWaker* (struct PwApConnection*)
+fn pw_ap_waker_free void (struct PwApWaker*)
+fn pw_ap_write_audio int (struct PwApConnection*, uint32_t, uint64_t, const float*, uintptr_t)
 enum PwApEventKind PwApEventCapability = 7
+enum PwApEventKind PwApEventClipboardContents = 12
+enum PwApEventKind PwApEventClipboardOffered = 10
+enum PwApEventKind PwApEventClipboardRequest = 11
 enum PwApEventKind PwApEventCloseRequested = 4
+enum PwApEventKind PwApEventCommitCopied = 18
 enum PwApEventKind PwApEventConfigure = 1
 enum PwApEventKind PwApEventDisconnected = 5
+enum PwApEventKind PwApEventDragEnded = 17
+enum PwApEventKind PwApEventDragEntered = 13
+enum PwApEventKind PwApEventDragLeft = 15
+enum PwApEventKind PwApEventDragMotion = 14
+enum PwApEventKind PwApEventDropped = 16
 enum PwApEventKind PwApEventFrameDone = 2
 enum PwApEventKind PwApEventInput = 3
 enum PwApEventKind PwApEventMicrophone = 8
 enum PwApEventKind PwApEventMicrophoneEnded = 9
 enum PwApEventKind PwApEventNone = 0
 enum PwApEventKind PwApEventOther = 6
+enum PwApEventKind PwApEventPointerConstraint = 19
 enum PwApInputKind PwApInputKey = 5
+enum PwApInputKind PwApInputKeyboardFocus = 8
 enum PwApInputKind PwApInputNone = 0
 enum PwApInputKind PwApInputPointerButton = 3
 enum PwApInputKind PwApInputPointerLeave = 2
@@ -38,5 +74,6 @@ enum PwApInputKind PwApInputPointerRelative = 7
 enum PwApInputKind PwApInputScroll = 4
 enum PwApInputKind PwApInputText = 6
 opaque PwApConnection
-struct PwApEvent enum PwApEventKind kind; uint32_t window; uint32_t width; uint32_t height; double scale; uint64_t serial; enum PwApInputKind input; double x; double y; uint32_t button; bool pressed; uint32_t modifiers; char code[32]; char key[32]; char text[256]; uint32_t capability; bool granted; uint32_t stream; float samples[480]; uint32_t seat
+struct PwApEvent uint32_t size; enum PwApEventKind kind; uint32_t window; uint32_t width; uint32_t height; double scale; uint64_t serial; enum PwApInputKind input; double x; double y; uint32_t button; bool pressed; uint32_t modifiers; char code[32]; char key[32]; char text[256]; uint32_t capability; bool granted; uint32_t stream; float samples[480]; uint32_t seat
 struct PwApRect uint32_t x; uint32_t y; uint32_t width; uint32_t height
+opaque PwApWaker

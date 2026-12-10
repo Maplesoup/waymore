@@ -492,7 +492,7 @@ static void *WAYMORE_Read(SDL_VideoDevice *_this, Uint32 selection, const char *
     }
     const Uint64 deadline = SDL_GetTicks() + WAYMORE_PASTE_MS;
     while (SDL_GetTicks() < deadline) {
-        PwApEvent e;
+        PwApEvent e = { .size = sizeof e };
         const int got = pw_ap_next_event(conn, &e, 50);
         if (got < 0) {
             SDL_SendQuit();
@@ -819,7 +819,7 @@ static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
 
 static void WAYMORE_PumpEvents(SDL_VideoDevice *_this)
 {
-    PwApEvent e;
+    PwApEvent e = { .size = sizeof e };
     for (;;) {
         const int got = pw_ap_next_event(WAYMORE_Connection(_this), &e, 0);
         if (got < 0) {
@@ -839,7 +839,7 @@ static int WAYMORE_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
 {
     const Uint64 start = SDL_GetTicksNS();
     const int ms = timeoutNS < 0 ? -1 : (int)SDL_min((timeoutNS + 999999) / 1000000, SDL_MAX_SINT32);
-    PwApEvent e;
+    PwApEvent e = { .size = sizeof e };
     const int got = pw_ap_next_event(WAYMORE_Connection(_this), &e, ms);
     if (got < 0) {
         SDL_SendQuit();
@@ -1155,7 +1155,7 @@ static bool WAYMORE_StopTextInput(SDL_VideoDevice *_this, SDL_Window *window)
 // none came (or the host went away).
 static bool WAYMORE_WaitOne(SDL_VideoDevice *_this, int ms)
 {
-    PwApEvent e;
+    PwApEvent e = { .size = sizeof e };
     const int got = pw_ap_next_event(WAYMORE_Connection(_this), &e, ms);
     if (got < 0) {
         SDL_SendQuit();

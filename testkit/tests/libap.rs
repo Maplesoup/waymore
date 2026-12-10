@@ -293,6 +293,30 @@ fn calls(conn: &mut Connection, peer: &mut Peer) {
     assert!(peer.quiet(), "nothing more");
 }
 
+/// What an event should be.
+type Wanted = Box<dyn Fn(&Event) -> bool>;
+
+/// An event of this variant whose fields named are these values. Events'
+/// variants are non-exhaustive (fields may be added), so the suite matches
+/// them rather than building them; the values are taken first.
+macro_rules! event {
+    ($variant:ident { $($field:ident: $value:expr),* $(,)? }) => {{
+        let want = ($($value,)*);
+        Box::new(move |e: &Event| match e {
+            Event::$variant { $($field,)* .. } => want == ($($field.clone(),)*),
+            _ => false,
+        }) as Wanted
+    }};
+}
+
+/// This event exactly.
+macro_rules! is {
+    ($want:expr) => {{
+        let want = $want;
+        Box::new(move |e: &Event| *e == want) as Wanted
+    }};
+}
+
 /// Every message the host sends becomes the event it says.
 fn events(conn: &mut Connection, peer: &mut Peer) {
     let geometry = LogicalRect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
@@ -314,100 +338,101 @@ fn events(conn: &mut Connection, peer: &mut Peer) {
     let reply =
         control::ControlReply { id: 3, result: Some(control::control_reply::Result::Windows(control::WindowList { windows: vec![] })) };
     let pixels = Bytes::from(vec![9u8; 2 * 2 * 4]);
-    let pairs: Vec<(HostMessage, Event)> = vec![
+    let pairs: Vec<(HostMessage, Wanted)> = vec![
         (
             HostMessage::Configure { window: 1, width: 640, height: 480, scale: 1.5, states },
-            Event::Configure { window: 1, width: 640, height: 480, scale: 1.5, states },
+            event!(Configure { window: 1, width: 640, height: 480, scale: 1.5, states: states }),
         ),
-        (HostMessage::FrameDone { window: 2 }, Event::FrameDone { window: 2 }),
+        (HostMessage::FrameDone { window: 2 }, event!(FrameDone { window: 2 })),
         (
             HostMessage::Input { window: 3, serial: 4, event: InputEvent::PointerMotion { x: 5.0, y: 6.0 }, seat: 7 },
-            Event::Input { window: 3, serial: 4, event: InputEvent::PointerMotion { x: 5.0, y: 6.0 }, seat: 7 },
+            event!(Input { window: 3, serial: 4, event: InputEvent::PointerMotion { x: 5.0, y: 6.0 }, seat: 7 }),
         ),
-        (HostMessage::SeatsChanged(vec![Seat { id: 1, name: "Sam".into() }]), Event::Seats(vec![Seat { id: 1, name: "Sam".into() }])),
-        (HostMessage::CloseRequested { window: 8 }, Event::CloseRequested { window: 8 }),
-        (HostMessage::CommitCopied { window: 9 }, Event::CommitCopied { window: 9 }),
+        (HostMessage::SeatsChanged(vec![Seat { id: 1, name: "Sam".into() }]), is!(Event::Seats(vec![Seat { id: 1, name: "Sam".into() }]))),
+        (HostMessage::CloseRequested { window: 8 }, event!(CloseRequested { window: 8 })),
+        (HostMessage::CommitCopied { window: 9 }, event!(CommitCopied { window: 9 })),
         (
             HostMessage::A11yAction { window: 10, action: A11yAction::Focus { node: 11 } },
-            Event::A11yAction { window: 10, action: A11yAction::Focus { node: 11 } },
+            event!(A11yAction { window: 10, action: A11yAction::Focus { node: 11 } }),
         ),
-        (HostMessage::A11yResync { window: 12 }, Event::A11yResync { window: 12 }),
-        (HostMessage::Theme(Box::new(theme.clone())), Event::Theme(Box::new(theme))),
-        (HostMessage::AccessibilitySettings(settings), Event::AccessibilitySettings(settings)),
-        (HostMessage::KeyboardLayout(layout.clone()), Event::KeyboardLayout(layout)),
-        (HostMessage::PopupConfigured { window: 13, geometry }, Event::PopupConfigured { window: 13, geometry }),
-        (HostMessage::MenuChosen { window: 14, menu: 15, item: 16 }, Event::MenuChosen { window: 14, menu: 15, item: 16 }),
-        (HostMessage::MenuClosed { window: 17, menu: 18 }, Event::MenuClosed { window: 17, menu: 18 }),
-        (HostMessage::PointerConstraintChanged { window: 19, active: true }, Event::PointerConstraintChanged { window: 19, active: true }),
+        (HostMessage::A11yResync { window: 12 }, event!(A11yResync { window: 12 })),
+        (HostMessage::Theme(Box::new(theme.clone())), is!(Event::Theme(Box::new(theme)))),
+        (HostMessage::AccessibilitySettings(settings), is!(Event::AccessibilitySettings(settings))),
+        (HostMessage::KeyboardLayout(layout.clone()), is!(Event::KeyboardLayout(layout))),
+        (HostMessage::PopupConfigured { window: 13, geometry }, event!(PopupConfigured { window: 13, geometry: geometry })),
+        (HostMessage::MenuChosen { window: 14, menu: 15, item: 16 }, event!(MenuChosen { window: 14, menu: 15, item: 16 })),
+        (HostMessage::MenuClosed { window: 17, menu: 18 }, event!(MenuClosed { window: 17, menu: 18 })),
+        (HostMessage::PointerConstraintChanged { window: 19, active: true }, event!(PointerConstraintChanged { window: 19, active: true })),
         (
             HostMessage::ClipboardOffered { selection: Selection::Primary, types: vec!["text/plain".into()] },
-            Event::ClipboardOffered { selection: Selection::Primary, types: vec!["text/plain".into()] },
+            event!(ClipboardOffered { selection: Selection::Primary, types: vec!["text/plain".into()] }),
         ),
         (
             HostMessage::ClipboardRequest { request: 20, selection: Selection::Clipboard, mime: "text/html".into() },
-            Event::ClipboardRequest { request: 20, selection: Selection::Clipboard, mime: "text/html".into() },
+            event!(ClipboardRequest { request: 20, selection: Selection::Clipboard, mime: "text/html".into() }),
         ),
         (
             HostMessage::ClipboardContents { request: 21, data: Some(Bytes::from_static(b"hi")) },
-            Event::ClipboardContents { request: 21, data: Some(b"hi".to_vec()) },
+            event!(ClipboardContents { request: 21, data: Some(b"hi".to_vec()) }),
         ),
-        (HostMessage::ClipboardContents { request: 22, data: None }, Event::ClipboardContents { request: 22, data: None }),
+        (HostMessage::ClipboardContents { request: 22, data: None }, event!(ClipboardContents { request: 22, data: None })),
         (
             HostMessage::ActivationToken { request: 23, token: Some("t".into()) },
-            Event::ActivationToken { request: 23, token: Some("t".into()) },
+            event!(ActivationToken { request: 23, token: Some("t".into()) }),
         ),
         (
             HostMessage::CapabilityResult { capability: Capability::Notify, granted: true },
-            Event::CapabilityResult { capability: Capability::Notify, granted: true },
+            event!(CapabilityResult { capability: Capability::Notify, granted: true }),
         ),
         (
             HostMessage::A11yGeometryRequest { window: 24, nodes: vec![25, 26] },
-            Event::A11yGeometryRequest { window: 24, nodes: vec![25, 26] },
+            event!(A11yGeometryRequest { window: 24, nodes: vec![25, 26] }),
         ),
         (
             HostMessage::MicrophoneData { stream: 27, pts_us: 28, samples: samples.clone() },
-            Event::Microphone { stream: 27, pts_us: 28, samples },
+            event!(Microphone { stream: 27, pts_us: 28, samples: samples }),
         ),
         (
             HostMessage::MicrophoneEnded { stream: 29, reason: "revoked".into() },
-            Event::MicrophoneEnded { stream: 29, reason: "revoked".into() },
+            event!(MicrophoneEnded { stream: 29, reason: "revoked".into() }),
         ),
-        (HostMessage::CapabilitiesPending(vec![pending.clone()]), Event::CapabilitiesPending(vec![pending])),
-        (HostMessage::ShortcutActivated { id: 30 }, Event::ShortcutActivated { id: 30 }),
-        (HostMessage::ShortcutRefused { id: 31, reason: "taken".into() }, Event::ShortcutRefused { id: 31, reason: "taken".into() }),
+        (HostMessage::CapabilitiesPending(vec![pending.clone()]), is!(Event::CapabilitiesPending(vec![pending]))),
+        (HostMessage::ShortcutActivated { id: 30 }, event!(ShortcutActivated { id: 30 })),
+        (HostMessage::ShortcutRefused { id: 31, reason: "taken".into() }, event!(ShortcutRefused { id: 31, reason: "taken".into() })),
         (
             HostMessage::CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate.clone()] },
-            Event::CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate] },
+            event!(CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate] }),
         ),
-        (HostMessage::CaptureStarted { stream: 33, title: "Doc".into() }, Event::CaptureStarted { stream: 33, title: "Doc".into() }),
+        (HostMessage::CaptureStarted { stream: 33, title: "Doc".into() }, event!(CaptureStarted { stream: 33, title: "Doc".into() })),
         (
             HostMessage::CaptureFrame { stream: 34, width: 2, height: 2, pixels: pixels.clone() },
-            Event::CaptureFrame { stream: 34, width: 2, height: 2, pixels },
+            event!(CaptureFrame { stream: 34, width: 2, height: 2, pixels: pixels }),
         ),
-        (HostMessage::CaptureEnded { stream: 35, reason: "closed".into() }, Event::CaptureEnded { stream: 35, reason: "closed".into() }),
-        (HostMessage::HostControlReply(reply.clone()), Event::HostControlReply(reply)),
+        (HostMessage::CaptureEnded { stream: 35, reason: "closed".into() }, event!(CaptureEnded { stream: 35, reason: "closed".into() })),
+        (HostMessage::HostControlReply(reply.clone()), is!(Event::HostControlReply(reply))),
         (
             HostMessage::A11yTreeOf { window: 36, app_id: "org.example.Doc".into(), update: A11yUpdate::default() },
-            Event::A11yTreeOf { window: 36, app_id: "org.example.Doc".into(), update: A11yUpdate::default() },
+            event!(A11yTreeOf { window: 36, app_id: "org.example.Doc".into(), update: A11yUpdate::default() }),
         ),
-        (HostMessage::A11yWatchEnded { reason: "revoked".into() }, Event::A11yWatchEnded { reason: "revoked".into() }),
+        (HostMessage::A11yWatchEnded { reason: "revoked".into() }, event!(A11yWatchEnded { reason: "revoked".into() })),
         (
             HostMessage::NotificationClosed { id: 37, activated: true, reason: "clicked".into() },
-            Event::NotificationClosed { id: 37, activated: true, reason: "clicked".into() },
+            event!(NotificationClosed { id: 37, activated: true, reason: "clicked".into() }),
         ),
         (
             HostMessage::DragEntered { window: 38, x: 1.0, y: 2.0, types: vec!["text/plain".into()], actions: 3 },
-            Event::DragEntered { window: 38, x: 1.0, y: 2.0, types: vec!["text/plain".into()], actions: 3 },
+            event!(DragEntered { window: 38, x: 1.0, y: 2.0, types: vec!["text/plain".into()], actions: 3 }),
         ),
-        (HostMessage::DragMotion { window: 39, x: 3.0, y: 4.0 }, Event::DragMotion { window: 39, x: 3.0, y: 4.0 }),
-        (HostMessage::DragLeft { window: 40 }, Event::DragLeft { window: 40 }),
-        (HostMessage::Dropped { window: 41, x: 5.0, y: 6.0, action: 2 }, Event::Dropped { window: 41, x: 5.0, y: 6.0, action: 2 }),
-        (HostMessage::DragEnded { action: 1 }, Event::DragEnded { action: 1 }),
+        (HostMessage::DragMotion { window: 39, x: 3.0, y: 4.0 }, event!(DragMotion { window: 39, x: 3.0, y: 4.0 })),
+        (HostMessage::DragLeft { window: 40 }, event!(DragLeft { window: 40 })),
+        (HostMessage::Dropped { window: 41, x: 5.0, y: 6.0, action: 2 }, event!(Dropped { window: 41, x: 5.0, y: 6.0, action: 2 })),
+        (HostMessage::DragEnded { action: 1 }, event!(DragEnded { action: 1 })),
     ];
     for (msg, want) in pairs {
         let what = format!("{msg:?}");
         peer.send(msg);
-        assert_eq!(conn.wait_event(Duration::from_secs(5)), Some(want), "after {what}");
+        let got = conn.wait_event(Duration::from_secs(5));
+        assert!(got.as_ref().is_some_and(&want), "after {what}: {got:?}");
     }
     assert_eq!(conn.poll_event(), None, "nothing more");
 }
@@ -773,7 +798,7 @@ int main(void) {
     signal(SIGPIPE, SIG_DFL);
     struct PwApConnection *conn = pw_ap_connect("org.example.Gone");
     if (!conn) { puts("no connection"); return 2; }
-    struct PwApEvent event;
+    struct PwApEvent event = { .size = sizeof event };
     /* Wait for the host to go, then write. */
     while (pw_ap_next_event(conn, &event, 5000) > 0 && event.kind != PwApEventDisconnected) {}
     int failed = 0;

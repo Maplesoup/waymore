@@ -443,7 +443,7 @@ impl Prompt {
                 self.pending = pending;
                 self.show(new)?;
             }
-            Event::CapturePick { request, app_id, windows } => {
+            Event::CapturePick { request, app_id, windows, .. } => {
                 if self.picks.len() == PICKS {
                     self.picks.remove(0);
                 }

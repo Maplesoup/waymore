@@ -1502,7 +1502,7 @@ impl Bridge {
         };
         match event {
             // Popups are sized by their positioner (PopupConfigured), not configured.
-            ApEvent::Configure { window, width, height, scale, states } => match self.by_ap(&client, window).map(|w| &w.shell) {
+            ApEvent::Configure { window, width, height, scale, states, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
                 Some(Shell::Toplevel(t)) => {
                     // The scale first, so the configure that follows is drawn at it.
                     let t = t.clone();
@@ -1533,7 +1533,7 @@ impl Bridge {
                 }
                 _ => {}
             },
-            ApEvent::PopupConfigured { window, geometry } => {
+            ApEvent::PopupConfigured { window, geometry, .. } => {
                 let Some(Shell::Popup(popup)) = self.by_ap(&client, window).map(|w| &w.shell) else { return };
                 let rect = popup_rect(&geometry);
                 let changed = popup.with_pending_state(|s| std::mem::replace(&mut s.geometry, rect) != rect);
@@ -1543,7 +1543,7 @@ impl Bridge {
                 }
             }
             // The viewer locked (or let go of) the pointer: so does the constraint here.
-            ApEvent::PointerConstraintChanged { window, active } => {
+            ApEvent::PointerConstraintChanged { window, active, .. } => {
                 let Some(surface) = self.by_ap(&client, window).map(|w| w.surface().clone()) else { return };
                 let pointer = self.seat.get_pointer().expect("the seat has a pointer");
                 smithay::wayland::pointer_constraints::with_pointer_constraint(&surface, &pointer, |c| match c {
@@ -1552,35 +1552,35 @@ impl Bridge {
                     _ => {}
                 });
             }
-            ApEvent::FrameDone { window } => {
+            ApEvent::FrameDone { window, .. } => {
                 let Some(surface) = self.by_ap(&client, window).map(|w| w.surface().clone()) else { return };
                 self.send_frames(&surface);
             }
-            ApEvent::Input { window, serial, event, seat } => {
+            ApEvent::Input { window, serial, event, seat, .. } => {
                 let seat = self.seat_for(seat);
                 self.handle_input(&client, window, event, &seat);
                 if let Some(app) = self.apps.get_mut(&client) {
                     app.input_serial = serial;
                 }
             }
-            ApEvent::A11yAction { window, action } => {
+            ApEvent::A11yAction { window, action, .. } => {
                 if let Some(handle) = self.by_ap(&client, window).map(|w| w.handle) {
                     let _ = self.a11y.send(a11y::Request::Action { window: handle, action });
                 }
             }
-            ApEvent::A11yResync { window } => {
+            ApEvent::A11yResync { window, .. } => {
                 warn!(window, "the host dropped this window's accessibility tree; sending it whole");
                 if let Some(handle) = self.by_ap(&client, window).map(|w| w.handle) {
                     let _ = self.a11y.send(a11y::Request::Resync { window: handle });
                 }
             }
-            ApEvent::A11yGeometryRequest { window, nodes } => {
+            ApEvent::A11yGeometryRequest { window, nodes, .. } => {
                 if let Some(handle) = self.by_ap(&client, window).map(|w| w.handle) {
                     let _ = self.a11y.send(a11y::Request::Geometry { window: handle, nodes });
                 }
             }
             // For a popup: the viewer dismissed it (a click outside, Escape).
-            ApEvent::CloseRequested { window } => match self.by_ap(&client, window).map(|w| &w.shell) {
+            ApEvent::CloseRequested { window, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
                 Some(Shell::Toplevel(t)) => t.send_close(),
                 Some(Shell::Popup(p)) => p.send_popup_done(),
                 Some(Shell::X11(x, _)) => {
@@ -1588,7 +1588,7 @@ impl Bridge {
                 }
                 None => {}
             },
-            ApEvent::CommitCopied { window } => {
+            ApEvent::CommitCopied { window, .. } => {
                 let Some(app) = self.apps.get_mut(&client) else { return };
                 let Some(i) = app.in_flight.iter().position(|(w, _)| *w == window) else {
                     return warn!(window, "CommitCopied for no commit");
@@ -1610,15 +1610,15 @@ impl Bridge {
                 }
             }
             // Drags (draft 33; bridge/drag.rs).
-            ApEvent::DragEntered { window, x, y, types, actions } => self.drag_entered(&client, window, x, y, types, actions),
-            ApEvent::DragMotion { window, x, y } => self.drag_motion(&client, window, x, y),
-            ApEvent::DragLeft { window } => self.drag_left(&client, window),
+            ApEvent::DragEntered { window, x, y, types, actions, .. } => self.drag_entered(&client, window, x, y, types, actions),
+            ApEvent::DragMotion { window, x, y, .. } => self.drag_motion(&client, window, x, y),
+            ApEvent::DragLeft { window, .. } => self.drag_left(&client, window),
             ApEvent::Dropped { window, x, y, .. } => self.drag_dropped(&client, window, x, y),
-            ApEvent::DragEnded { action } => self.drag_ended(&client, action),
-            ApEvent::ClipboardRequest { request, selection: pw_libap::Selection::Drag, mime } => {
+            ApEvent::DragEnded { action, .. } => self.drag_ended(&client, action),
+            ApEvent::ClipboardRequest { request, selection: pw_libap::Selection::Drag, mime, .. } => {
                 self.read_drag_source(&client, request, mime)
             }
-            ApEvent::ClipboardContents { request, data } => self.drag_contents(request, data),
+            ApEvent::ClipboardContents { request, data, .. } => self.drag_contents(request, data),
             // The seat's selections and the theme (the settings portal) are
             // the bridge connection's (an app's connection reads only drags);
             // the rest isn't mapped to Wayland yet (xdg-activation).
@@ -1638,17 +1638,17 @@ impl Bridge {
             | ApEvent::A11yWatchEnded { .. }
             // The bridge's own connection hears of seats for all.
             | ApEvent::Seats(_) => {}
-            ApEvent::CapabilityResult { capability, granted } => self.capability_result(&client, capability, granted),
+            ApEvent::CapabilityResult { capability, granted, .. } => self.capability_result(&client, capability, granted),
             // A window shared through the portal: its pictures feed its source.
-            ApEvent::CaptureStarted { stream, title } => debug!(?client, stream, %title, "cast: the user picked a window to share"),
-            ApEvent::CaptureFrame { stream, width, height, pixels } => {
+            ApEvent::CaptureStarted { stream, title, .. } => debug!(?client, stream, %title, "cast: the user picked a window to share"),
+            ApEvent::CaptureFrame { stream, width, height, pixels, .. } => {
                 let found = self.sharing.iter_mut().find(|(_, s)| s.client == client && s.stream == Some(stream));
                 if let (Some((&n, s)), Some(daemon)) = (found, &self.audio) {
                     s.size = (width, height);
                     daemon.cast_frame(n, width, height, pixels);
                 }
             }
-            ApEvent::CaptureEnded { stream, reason } => {
+            ApEvent::CaptureEnded { stream, reason, .. } => {
                 let found = self.sharing.iter().find(|(_, s)| s.client == client && s.stream == Some(stream)).map(|(&n, _)| n);
                 if let Some(n) = found {
                     debug!(?client, stream, %reason, "cast: the capture ended");
@@ -1657,13 +1657,13 @@ impl Bridge {
                 }
             }
             // A portal session's shortcut pressed in the session: its app hears.
-            ApEvent::ShortcutActivated { id } => {
+            ApEvent::ShortcutActivated { id, .. } => {
                 let pressed = self.apps.get(&client).and_then(|a| a.shortcuts.iter().find(|s| s.ap_id == id));
                 if let (Some(s), Some(bus)) = (pressed, &self.bus) {
                     bus.tell(bus::ToBus::Activated { session: s.session.clone(), id: s.id.clone() });
                 }
             }
-            ApEvent::NotificationClosed { id, activated, reason } => {
+            ApEvent::NotificationClosed { id, activated, reason, .. } => {
                 if let Some(bus) = &self.bus {
                     let why = if reason.is_empty() { bus::DISMISSED } else { bus::CLOSED_BY_CALL };
                     bus.tell(bus::ToBus::Closed { id, activated, reason: why });
@@ -1671,14 +1671,17 @@ impl Bridge {
             }
             ApEvent::Microphone { pts_us, samples, .. } => self.microphone_heard(pts_us, &samples),
             ApEvent::MicrophoneEnded { reason, .. } => microphone_refused(&format!("{client:?}"), &reason),
+            // A later draft's events: libap's are non-exhaustive (v1). Look
+            // for new ones with each draft, as the arms above do.
+            _ => {}
         }
     }
 
     /// The bridge connection's events: the seat's selections, and the host going away.
     fn handle_bridge_event(&mut self, event: ApEvent) {
         match event {
-            ApEvent::ClipboardRequest { request, selection, mime } => self.read_client_selection(request, selection, mime),
-            ApEvent::ClipboardOffered { selection, types } => {
+            ApEvent::ClipboardRequest { request, selection, mime, .. } => self.read_client_selection(request, selection, mime),
+            ApEvent::ClipboardOffered { selection, types, .. } => {
                 let seat = self.seat.clone();
                 match (selection, types.is_empty()) {
                     (pw_libap::Selection::Clipboard, false) => set_data_device_selection(&self.display_handle, &seat, types, ()),
@@ -1689,7 +1692,7 @@ impl Bridge {
                     (pw_libap::Selection::Drag, _) => {}
                 }
             }
-            ApEvent::ClipboardContents { request, data } => match self.pastes.remove(&request) {
+            ApEvent::ClipboardContents { request, data, .. } => match self.pastes.remove(&request) {
                 Some(fd) => clipboard::write_in_background(fd, data),
                 None => debug!(request, "a paste's contents for no paste"),
             },

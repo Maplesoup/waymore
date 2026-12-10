@@ -2,18 +2,33 @@
 abi 1
 fn pw_viewer_abi_version uint32_t (void)
 fn pw_viewer_button int (struct PwViewer*, uint64_t, uint32_t, bool)
+fn pw_viewer_clipboard_contents intptr_t (struct PwViewer*, uint32_t, uint8_t*, uintptr_t)
+fn pw_viewer_clipboard_data int (struct PwViewer*, uint32_t, const uint8_t*, uintptr_t)
+fn pw_viewer_clipboard_offer int (struct PwViewer*, uint32_t, const char*)
+fn pw_viewer_clipboard_read int (struct PwViewer*, uint32_t, uint32_t, const char*)
 fn pw_viewer_close_window int (struct PwViewer*, uint64_t)
 fn pw_viewer_connect struct PwViewer* (const char*, const char*, const char*)
+fn pw_viewer_connect_local struct PwViewer* (const char*, const char*)
+fn pw_viewer_connect_local_importing struct PwViewer* (const char*, const char*, const struct PwViewerGpuFormat*, uintptr_t)
 fn pw_viewer_connect_with_code struct PwViewer* (const char*, const char*, const char*, const char*)
 fn pw_viewer_cursor_picture int (struct PwViewer*, uint64_t, const uint8_t**, uint32_t*, uint32_t*)
 fn pw_viewer_disconnect void (struct PwViewer*)
+fn pw_viewer_drag_done int (struct PwViewer*, uint32_t)
+fn pw_viewer_drag_leave int (struct PwViewer*, uint64_t)
+fn pw_viewer_drag_over int (struct PwViewer*, uint64_t, double, double, const char*, uint32_t)
+fn pw_viewer_drop int (struct PwViewer*, uint64_t, double, double, uint32_t)
+fn pw_viewer_gpu_buffer int (struct PwViewer*, uint64_t, uint32_t, struct PwViewerGpuBuffer*)
+fn pw_viewer_gpu_picture int (struct PwViewer*, uint64_t, struct PwViewerGpuPicture*)
 fn pw_viewer_key int (struct PwViewer*, uint64_t, const char*, const char*, bool, uint32_t)
+fn pw_viewer_key_repeat int (struct PwViewer*, uint32_t, uint32_t)
+fn pw_viewer_keyboard_focus int (struct PwViewer*, uint64_t, bool)
 fn pw_viewer_last_error const char* (void)
 fn pw_viewer_microphone int (struct PwViewer*, const float*, uintptr_t)
 fn pw_viewer_next_event int (struct PwViewer*, struct PwViewerEvent*, int)
 fn pw_viewer_picture int (struct PwViewer*, uint64_t, const uint8_t**, uint32_t*, uint32_t*)
 fn pw_viewer_pointer int (struct PwViewer*, uint64_t, double, double)
 fn pw_viewer_resize int (struct PwViewer*, uint64_t, uint32_t, uint32_t)
+fn pw_viewer_resize_scaled int (struct PwViewer*, uint64_t, uint32_t, uint32_t, double)
 fn pw_viewer_screen_reader int (struct PwViewer*, bool)
 fn pw_viewer_scroll int (struct PwViewer*, uint64_t, double, double)
 fn pw_viewer_text int (struct PwViewer*, uint64_t, const char*)
@@ -21,7 +36,15 @@ fn pw_viewer_version uint32_t (void)
 enum PwViewerEventKind PwViewerEventAlert = 11
 enum PwViewerEventKind PwViewerEventAnnounce = 5
 enum PwViewerEventKind PwViewerEventAppId = 7
+enum PwViewerEventKind PwViewerEventClipboardContents = 15
+enum PwViewerEventKind PwViewerEventClipboardOffered = 13
+enum PwViewerEventKind PwViewerEventClipboardRequest = 14
 enum PwViewerEventKind PwViewerEventCursor = 8
+enum PwViewerEventKind PwViewerEventDragStarted = 16
+enum PwViewerEventKind PwViewerEventDragStatus = 17
+enum PwViewerEventKind PwViewerEventGpuBuffer = 18
+enum PwViewerEventKind PwViewerEventGpuBufferGone = 19
+enum PwViewerEventKind PwViewerEventGpuPicture = 20
 enum PwViewerEventKind PwViewerEventInControl = 12
 enum PwViewerEventKind PwViewerEventMicrophone = 9
 enum PwViewerEventKind PwViewerEventNone = 0
@@ -32,4 +55,7 @@ enum PwViewerEventKind PwViewerEventTitle = 3
 enum PwViewerEventKind PwViewerEventWindowAdded = 1
 enum PwViewerEventKind PwViewerEventWindowRemoved = 2
 opaque PwViewer
-struct PwViewerEvent enum PwViewerEventKind kind; uint64_t window; uint32_t width; uint32_t height; double scale; uint64_t input_seq; bool system; bool assertive; char title[256]; char app_id[257]; uint32_t cursor_shape; uint32_t hotspot_x; uint32_t hotspot_y; bool on; uint32_t state; int32_t progress; uint32_t urgency
+struct PwViewerEvent uint32_t size; enum PwViewerEventKind kind; uint64_t window; uint32_t width; uint32_t height; double scale; uint64_t input_seq; bool system; bool assertive; char title[256]; char app_id[257]; uint32_t cursor_shape; uint32_t hotspot_x; uint32_t hotspot_y; bool on; uint32_t state; int32_t progress; uint32_t urgency
+struct PwViewerGpuBuffer uint32_t size; uint32_t width; uint32_t height; uint32_t fourcc; uint64_t modifier; uint32_t planes; int fds[4]; uint32_t offsets[4]; uint32_t strides[4]
+struct PwViewerGpuFormat uint32_t fourcc; const uint64_t*modifiers; uintptr_t modifier_count
+struct PwViewerGpuPicture uint32_t size; uint32_t slot; uint32_t x; uint32_t y; uint32_t width; uint32_t height; double scale; uint64_t input_seq; uint32_t damage_y; uint32_t damage_height

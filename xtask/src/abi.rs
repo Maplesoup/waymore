@@ -6,6 +6,9 @@
 //! - **Breaks fail:** a function removed or its signature changed, an enum
 //!   value changed or removed, a struct's fields changed (the caller
 //!   allocates them), or a type removed.
+//! - **Structs that grow:** a struct whose first field is `uint32_t size`
+//!   (the caller sets it to the struct's size, and the library fills only
+//!   that much) may gain fields at its end. Any other change is a break.
 //! - **Unless planned:** a break passes if the header's `PW_*_ABI` is above
 //!   the baseline's. Record the new baseline when releasing:
 //!   `cargo xtask check-abi --update`.
@@ -203,14 +206,23 @@ pub fn compare(old: &Abi, new: &Abi) -> (Vec<String>, Vec<String>) {
     }
     adds.extend(new.enums.keys().filter(|n| !old.enums.contains_key(*n)).map(|n| format!("enum {n}")));
     for (name, fields) in &old.structs {
-        match new.structs.get(name) {
-            None => breaks.push(format!("struct {name} removed")),
-            Some(f) if f != fields => breaks.push(format!("struct {name}'s fields changed (callers allocate it)")),
-            _ => {}
+        match (new.structs.get(name), fields) {
+            (None, _) => breaks.push(format!("struct {name} removed")),
+            (Some(f), _) if f == fields => {}
+            (Some(Some(f)), Some(old_fields)) if grows(old_fields) && f.starts_with(old_fields) => {
+                adds.extend(f[old_fields.len()..].iter().map(|field| format!("{name}.{field}")));
+            }
+            (Some(_), _) => breaks.push(format!("struct {name}'s fields changed (callers allocate it)")),
         }
     }
     adds.extend(new.structs.keys().filter(|n| !old.structs.contains_key(*n)).map(|n| format!("struct {n}")));
     (breaks, adds)
+}
+
+/// Whether a struct may grow at its end: its first field is the size the
+/// caller sets.
+fn grows(fields: &[String]) -> bool {
+    fields.first().is_some_and(|f| f == "uint32_t size")
 }
 
 /// The baseline's text: one line per promise, sorted.
@@ -362,6 +374,30 @@ mod tests {
         ] {
             assert_eq!(compare(&old, &abi(&broken)).0.len(), 1, "{broken}");
         }
+    }
+
+    /// A struct starting with the caller's size may gain fields at its end,
+    /// and only there; one without it may not change at all.
+    #[test]
+    fn structs_with_a_size_grow_at_their_end() {
+        let sized = HEADER.replace("  enum K kind;\n", "  uint32_t size;\n  enum K kind;\n");
+        let old = abi(&sized);
+        let appended = sized.replace("  const uint8_t *data;\n", "  const uint8_t *data;\n  uint32_t seat;\n");
+        let (breaks, adds) = compare(&old, &abi(&appended));
+        assert!(breaks.is_empty(), "{breaks:?}");
+        assert_eq!(adds, ["E.uint32_t seat"]);
+        for broken in [
+            sized.replace("  char code[32];\n", "  uint32_t seat;\n  char code[32];\n"),
+            sized.replace("  const uint8_t *data;\n", ""),
+            sized.replace("char code[32]", "char code[64]"),
+            sized.replace("  uint32_t size;\n", "  uint64_t size;\n"),
+        ] {
+            assert_eq!(compare(&old, &abi(&broken)).0.len(), 1, "{broken}");
+        }
+        // The size has to be the first field.
+        let late = HEADER.replace("  const uint8_t *data;\n", "  const uint8_t *data;\n  uint32_t size;\n");
+        let more = late.replace("  uint32_t size;\n", "  uint32_t size;\n  uint32_t seat;\n");
+        assert_eq!(compare(&abi(&late), &abi(&more)).0.len(), 1);
     }
 
     #[test]

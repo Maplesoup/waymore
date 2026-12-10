@@ -81,6 +81,7 @@ pub enum PwApEventKind {
     PwApEventDragEntered = 13,
     /// The drag moved to `x`, `y`.
     PwApEventDragMotion = 14,
+    /// The drag left the window without dropping.
     PwApEventDragLeft = 15,
     /// Dropped at `x`, `y` with action `button`: read the types wanted
     /// (`pw_ap_clipboard_read`, selection 2), then `pw_ap_finish_drop`.
@@ -121,9 +122,17 @@ pub enum PwApInputKind {
 }
 
 /// An event. Strings are NUL-terminated, cut to fit.
+///
+/// Set `size` to `sizeof(PwApEvent)` before each `pw_ap_next_event`, as in
+/// `PwApEvent e = { .size = sizeof e };`. Later versions only add fields at
+/// the end: a library older than the app's header fills what it knows and
+/// leaves the rest as it was, and says how much it filled in `size`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PwApEvent {
+    /// Set by the app: the struct's size, `sizeof(PwApEvent)`. Set by the
+    /// library: how many bytes of it were filled.
+    pub size: u32,
     pub kind: PwApEventKind,
     pub window: u32,
     pub width: u32,
@@ -154,6 +163,7 @@ pub struct PwApEvent {
 impl PwApEvent {
     fn empty() -> Self {
         PwApEvent {
+            size: 0,
             kind: PwApEventKind::PwApEventNone,
             window: 0,
             width: 0,
@@ -672,14 +682,14 @@ pub unsafe extern "C" fn pw_ap_remove_buffer(conn: *mut PwApConnection, buffer: 
     }
 }
 
-/// Has screen readers say `text` now (`assertive` interrupts).
+/// Has screen readers say `message` now (`assertive` interrupts).
 ///
 /// # Safety
-/// `conn` is from `pw_ap_connect`; `text` a NUL-terminated string.
+/// `conn` is from `pw_ap_connect`; `message` a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pw_ap_announce(conn: *mut PwApConnection, window: u32, text_: *const c_char, assertive: bool) -> c_int {
+pub unsafe extern "C" fn pw_ap_announce(conn: *mut PwApConnection, window: u32, message: *const c_char, assertive: bool) -> c_int {
     // SAFETY: as documented.
-    match (unsafe { connection(conn) }, unsafe { text(text_) }) {
+    match (unsafe { connection(conn) }, unsafe { text(message) }) {
         (Ok(c), Some(t)) => c.announce(window, t, assertive).map_or_else(fail, |()| 0),
         (Err(e), _) => e,
         (_, None) => fail("text isn't a UTF-8 string"),
@@ -903,6 +913,8 @@ pub unsafe extern "C" fn pw_ap_open_microphone(conn: *mut PwApConnection) -> u32
     })
 }
 
+/// Closes a microphone stream. 0, or -1 on failure.
+///
 /// # Safety
 /// `conn` is from `pw_ap_connect`.
 #[unsafe(no_mangle)]
@@ -917,18 +929,48 @@ pub unsafe extern "C" fn pw_ap_close_microphone(conn: *mut PwApConnection, strea
 /// disconnected.
 ///
 /// # Safety
-/// `conn` is from `pw_ap_connect`; `out` points to a `PwApEvent`.
+/// `conn` is from `pw_ap_connect`; `out` points to a `PwApEvent` with its
+/// `size` set.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pw_ap_next_event(conn: *mut PwApConnection, out: *mut PwApEvent, timeout_ms: c_int) -> c_int {
+    if out.is_null() {
+        return fail("no event to fill");
+    }
+    // SAFETY: `out` points to at least a `size` field, whatever the app's
+    // header (it's first in every version).
+    let room = unsafe { std::ptr::addr_of!((*out).size).read() } as usize;
+    if room < EVENT_V1_SIZE {
+        return fail("set the event's size to sizeof(PwApEvent) first");
+    }
     // SAFETY: as documented.
-    let (c, Some(out)) = (unsafe { conn.as_mut() }, unsafe { out.as_mut() }) else { return fail("no event to fill") };
-    let Some(c) = c else { return fail("no connection") };
-    let Some(event) = c.conn.wait(u64::try_from(timeout_ms).ok().map(Duration::from_millis)) else {
-        *out = PwApEvent::empty();
-        return 0;
-    };
-    *out = to_c(event, &mut c.contents);
-    if out.kind == PwApEventKind::PwApEventDisconnected { -1 } else { 1 }
+    let Some(c) = (unsafe { conn.as_mut() }) else { return fail("no connection") };
+    let got = c.conn.wait(u64::try_from(timeout_ms).ok().map(Duration::from_millis));
+    let came = got.is_some();
+    let event = got.map_or_else(PwApEvent::empty, |event| to_c(event, &mut c.contents));
+    // SAFETY: the app's struct has `room` bytes, at least `EVENT_V1_SIZE`.
+    unsafe { fill(out, event, room) };
+    match event.kind {
+        _ if !came => 0,
+        PwApEventKind::PwApEventDisconnected => -1,
+        _ => 1,
+    }
+}
+
+/// `PwApEvent`'s size as released in ABI 1: the least an app's may have.
+/// Fields are only added at the end, so this stays as it is when they are.
+pub(crate) const EVENT_V1_SIZE: usize = 2336;
+
+/// Copies as much of `event` as the app's struct holds (`room` bytes, its
+/// `size`), with `size` saying how much that was.
+///
+/// # Safety
+/// `out` points to `room` writable bytes laid out as a `PwApEvent` of the
+/// app's header, which is this one's first `room` bytes.
+unsafe fn fill(out: *mut PwApEvent, mut event: PwApEvent, room: usize) {
+    let n = room.min(std::mem::size_of::<PwApEvent>());
+    event.size = n as u32;
+    // SAFETY: `n` is within both, which don't overlap (`event` is ours).
+    unsafe { std::ptr::copy_nonoverlapping(std::ptr::addr_of!(event).cast::<u8>(), out.cast::<u8>(), n) };
 }
 
 /// Wakes a thread waiting for a connection's events (opaque; from
@@ -1193,6 +1235,30 @@ fn to_c(event: Event, contents: &mut Option<(u32, Vec<u8>)>) -> PwApEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ABI 1's event, as released: appending fields is how it grows, so its
+    /// first `EVENT_V1_SIZE` bytes stay as they are.
+    #[test]
+    fn the_event_is_abi_1s_and_grows_only_at_its_end() {
+        assert_eq!(std::mem::size_of::<PwApEvent>(), EVENT_V1_SIZE, "a field appended? Then keep EVENT_V1_SIZE as it is and make this >=");
+        assert_eq!(std::mem::offset_of!(PwApEvent, size), 0);
+        // An event without its size set is refused before anything is
+        // taken; one from a newer header is filled as far as this knows.
+        let mut unset = PwApEvent::empty();
+        // SAFETY: a valid event; a null connection.
+        assert_eq!(unsafe { pw_ap_next_event(std::ptr::null_mut(), &mut unset, 0) }, -1);
+        // SAFETY: the error is a NUL-terminated string.
+        assert!(unsafe { CStr::from_ptr(pw_ap_last_error()) }.to_string_lossy().contains("size"));
+        let mut bigger = [0xffu8; EVENT_V1_SIZE + 16];
+        let out = bigger.as_mut_ptr().cast::<PwApEvent>();
+        // SAFETY: room for the event and 16 bytes more.
+        unsafe { fill(out, PwApEvent { window: 7, ..PwApEvent::empty() }, EVENT_V1_SIZE + 16) };
+        assert_eq!(u32::from_ne_bytes(bigger[..4].try_into().unwrap()) as usize, EVENT_V1_SIZE);
+        assert_eq!(bigger[EVENT_V1_SIZE..], [0xff; 16], "the newer header's fields are left as they were");
+        // SAFETY: a whole event was written there (a byte array: read unaligned).
+        let read = unsafe { out.read_unaligned() };
+        assert_eq!(read.window, 7);
+    }
 
     fn to_c_(event: Event) -> PwApEvent {
         to_c(event, &mut None)

@@ -285,7 +285,7 @@ impl Server {
     /// Keeps what an event says: trees, grants.
     fn note(&mut self, e: &Event) {
         match e {
-            Event::A11yTreeOf { window, app_id, update } => {
+            Event::A11yTreeOf { window, app_id, update, .. } => {
                 if update.reset && update.nodes.is_empty() {
                     self.trees.remove(window);
                     return;
@@ -302,10 +302,10 @@ impl Server {
                 }
             }
             Event::A11yWatchEnded { .. } => (self.watching, self.trees) = (false, BTreeMap::new()),
-            Event::CapabilityResult { capability, granted: true } => {
+            Event::CapabilityResult { capability, granted: true, .. } => {
                 self.granted.insert(*capability as i32);
             }
-            Event::CapabilityResult { capability, granted: false } => {
+            Event::CapabilityResult { capability, granted: false, .. } => {
                 self.granted.remove(&(*capability as i32));
                 if *capability == Capability::AssistiveTechnology {
                     (self.watching, self.trees) = (false, BTreeMap::new());

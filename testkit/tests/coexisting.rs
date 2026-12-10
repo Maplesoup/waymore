@@ -912,7 +912,7 @@ fn on_sway_a_scripted_screen_reader_answers_the_permission_prompt() {
         conn.request_capability(Capability::Microphone, "to record a note").unwrap();
         let started = Instant::now();
         while started.elapsed() < GIVE_UP {
-            if let Some(pw_libap::Event::CapabilityResult { capability: Capability::Microphone, granted }) =
+            if let Some(pw_libap::Event::CapabilityResult { capability: Capability::Microphone, granted, .. }) =
                 conn.wait_event(Duration::from_millis(100))
             {
                 let _ = answer_tx.send(granted);
@@ -2781,7 +2781,7 @@ fn an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it() {
         loop {
             match conn.wait_event(Duration::from_millis(100)) {
                 Some(pw_libap::Event::NotificationClosed { id: 1, activated: true, .. }) => break,
-                Some(pw_libap::Event::NotificationClosed { id, activated, reason }) => {
+                Some(pw_libap::Event::NotificationClosed { id, activated, reason, .. }) => {
                     return Err(format!("closed otherwise: {id} {activated} {reason:?}"));
                 }
                 _ if started.elapsed() > GIVE_UP => return Err("the click didn't reach the app".into()),

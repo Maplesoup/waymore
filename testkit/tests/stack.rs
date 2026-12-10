@@ -361,7 +361,7 @@ fn a_global_shortcut_reaches_its_app_from_another_apps_window() {
         let started = std::time::Instant::now();
         while started.elapsed() < WAIT {
             match conn.wait_event(Duration::from_millis(100)) {
-                Some(AppEvent::ShortcutActivated { id }) => return Some(id),
+                Some(AppEvent::ShortcutActivated { id, .. }) => return Some(id),
                 Some(AppEvent::ShortcutRefused { reason, .. }) => panic!("refused: {reason}"),
                 _ => {}
             }

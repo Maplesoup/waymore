@@ -165,6 +165,8 @@ fn main() -> Result<(), pw_libap::Error> {
                     damage = Some(damage.map_or(r, |d| d.union(r)));
                 }
             }
+            // Events of drafts after this was written: ignored too.
+            _ => {}
         }
         if !waiting && let Some(r) = damage.take() {
             conn.commit(window, canvas.width, canvas.height, 1.0, &canvas.pixels, &[r], serial)?;

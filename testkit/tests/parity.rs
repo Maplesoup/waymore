@@ -394,7 +394,7 @@ fn an_assistive_app_reads_a_bridged_apps_tree() {
                         return Ok(());
                     }
                 }
-                Some(pw_libap::Event::A11yWatchEnded { reason }) => return Err(format!("not watching: {reason}")),
+                Some(pw_libap::Event::A11yWatchEnded { reason, .. }) => return Err(format!("not watching: {reason}")),
                 _ => {}
             }
         }
