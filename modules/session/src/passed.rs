@@ -31,17 +31,20 @@ pub(crate) struct Owe {
     more: u32,
 }
 
+/// Frames a viewer may have unacknowledged when it's sent a passed one:
+/// with the window's held picture, the whole-buffer commits owed then fit
+/// in HELD_BUFFERS, so an app that waits for FrameDone is never copied.
+pub(crate) const PASSED_IN_FLIGHT: u64 = HELD_BUFFERS as u64 - 1;
+
 /// Passed frames a viewer may be reading at once: those it hasn't
-/// acknowledged, at most MAX_UNACKED. (Fewer suffice while HELD_BUFFERS,
-/// which limits the commits that can be passed at once, is smaller; this
-/// holds without that.)
+/// acknowledged, at most PASSED_IN_FLIGHT.
 ///
 /// A viewer reads a passed memory buffer while it handles the frame naming
 /// it, copying the frame's rows into its own picture, and acknowledges the
 /// frame after; so the buffer is the app's again once that frame is
 /// acknowledged. (GPU buffers, which presenters will show as they are, will
 /// stay in use until a later frame is acknowledged.)
-pub(crate) const SHOWING: usize = MAX_UNACKED as usize;
+pub(crate) const SHOWING: usize = PASSED_IN_FLIGHT as usize;
 
 /// The last passed frames sent a viewer for a window, each with the commit
 /// it showed. Those after its latest acknowledgement are the ones it may be

@@ -1,9 +1,11 @@
 //! The compositor half: a headless Smithay compositor that never renders and
 //! never touches pixels. Each client buffer is shared with the host once (its
 //! shm pool's descriptor through libap, or a dmabuf's planes when the host
-//! reads GPU buffers: `gpu.rs`); each commit names the damaged
-//! rectangles of the window's picture in that buffer, cropped to the window
-//! geometry, and the host reads them from there with one copy. Popups are
+//! reads GPU buffers: `gpu.rs`); each commit shows the window's picture in
+//! that buffer whole, cropped to the window geometry, naming the damaged
+//! rectangles (AP draft 38). The host reads those from there with one copy
+//! when a viewer needs them, or passes the buffer to local viewers uncopied
+//! (VP draft 38). Popups are
 //! windows of their own (role popup, with their parent and xdg-positioner's
 //! rules as AP's positioner), so viewers show them as the desktop's popups,
 //! unclipped by their parent; where a viewer put one comes back as
@@ -1974,8 +1976,8 @@ impl Bridge {
         }
     }
 
-    /// Sends a window's picture: the rectangles in `changed` from its
-    /// buffer (all of it if the host lacks the picture at this size). Makes
+    /// Sends a window's picture: its buffer whole, `changed` the rectangles
+    /// damaged (all of it if the host lacks the picture at this size). Makes
     /// the AP window first if there isn't one yet.
     fn send_window(&mut self, index: usize, changed: Vec<Rect>) {
         let window = &self.windows[index];
@@ -1987,7 +1989,9 @@ impl Bridge {
         if rects.is_empty() {
             return;
         }
-        let regions: Vec<Region> = rects.iter().map(|&r| region(&shown, r)).collect();
+        let damage: Vec<pw_libap::Rect> =
+            rects.iter().map(|r| pw_libap::Rect { x: r.x, y: r.y, width: r.width, height: r.height }).collect();
+        let source = region(&shown, picture).source;
         let ap = match window.ap {
             Some(ap) => ap,
             None => match self.create(index, width, height) {
@@ -1998,7 +2002,7 @@ impl Bridge {
         };
         let (ratio, client) = (self.windows[index].ratio, self.windows[index].client.clone());
         let Some(app) = self.apps.get_mut(&client) else { return };
-        if let Err(e) = app.conn.commit_regions(ap, width, height, ratio, regions, app.input_serial) {
+        if let Err(e) = app.conn.commit_buffer(ap, width, height, ratio, source, &damage, app.input_serial) {
             return self.app_failed(&client, e);
         }
         if let Some(s) = app.shared.get_mut(&shown.id) {

@@ -1570,7 +1570,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if let Some(held) = window.held.as_ref().filter(|h| h.passed) {
                     // Draft 38: the app's own buffer, passed as it is; nothing copied.
                     let ap::Source::Shared { buffer, offset, stride } = held.whole else { continue };
-                    if held.commit <= vw.commit || vw.sent - vw.acked >= MAX_UNACKED {
+                    // Fewer in flight than for copies: the app's buffers are what's
+                    // held. The picture waits, and its FrameDone with it, so an app
+                    // that waits for them slows to the viewer's pace; those it draws
+                    // meanwhile replace it, released uncopied.
+                    if held.commit <= vw.commit || vw.sent - vw.acked >= passed::PASSED_IN_FLIGHT {
                         continue;
                     }
                     // Its slot for the buffer, else a free one (empty, or one it's done with).

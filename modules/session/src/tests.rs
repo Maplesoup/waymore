@@ -3302,15 +3302,17 @@ mod passed_buffers {
         let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
         app_with_window(&mut s);
         attach_passing(&mut s, VIEWER);
+        // An app that doesn't wait for FrameDone: passed while the viewer has room, then held.
+        let in_flight = crate::passed::PASSED_IN_FLIGHT as u32;
         for buffer in 1..=HELD_BUFFERS as u32 {
             let out = s.handle(Event::FromApp(APP, whole(buffer, vec![])));
-            assert_eq!((passed(&out).1.len(), copied(&out)), (1, 0));
+            assert_eq!((passed(&out).1.len(), copied(&out)), (usize::from(buffer <= in_flight), 0));
         }
         // One more while all are unreleased: copied at once, and released after them.
         let out = s.handle(Event::FromApp(APP, whole(9, vec![])));
         assert_eq!((copied(&out), s.windows().copied_bytes()), (0, 64));
         assert!(passed(&out).1.iter().all(Option::is_none), "the copy, as a shared picture");
-        assert_eq!(copied(&ack(&mut s, HELD_BUFFERS as u64 + 1)), HELD_BUFFERS + 1, "all of them, in order");
+        assert_eq!(copied(&ack(&mut s, u64::from(in_flight) + 1)), HELD_BUFFERS + 1, "all of them, in order");
         // A buffer removed while passed: the viewer lets it go.
         s.handle(Event::FromApp(APP, whole(3, vec![])));
         let out = s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 3 }));
@@ -3448,6 +3450,27 @@ mod passed_buffers {
                 }
             }
         }
+    }
+
+    /// A viewer behind holds back passed frames, and FrameDone with them:
+    /// an app that waits for FrameDone slows to it and is never copied.
+    #[test]
+    fn a_viewer_behind_paces_the_app_instead_of_copying() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        for buffer in 1..=crate::passed::PASSED_IN_FLIGHT as u32 {
+            let out = s.handle(Event::FromApp(APP, whole(buffer, vec![])));
+            assert_eq!((passed(&out).1.len(), frame_dones(&out)), (1, 1));
+        }
+        // The viewer hasn't read them: the next waits, held, and so does its FrameDone.
+        let out = s.handle(Event::FromApp(APP, whole(5, vec![row(1)])));
+        assert_eq!((frames(&out).len(), frame_dones(&out), copied(&out)), (0, 0, 0), "{out:?}");
+        // Once it reads the first, it's passed, with its FrameDone; nothing copied.
+        let out = ack(&mut s, 1);
+        assert_eq!((copied(&out), frame_dones(&out)), (1, 1));
+        assert_eq!(passed(&out).1, [Some((2, vec![(1, 1)]))], "the rows changed since the last it was sent");
+        assert_eq!((s.windows().copied_bytes(), s.copied_into_slots), (0, 0));
     }
 
     /// An app's buffer may be a pool: pictures at different offsets in it

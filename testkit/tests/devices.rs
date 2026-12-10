@@ -448,3 +448,92 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Zero copy through the bridge (AP and VP draft 38): foot, a Wayland app,
+/// draws into its own wl_shm buffers; the bridge commits them whole, and the
+/// real host passes them to a local viewer without copying a byte, frame
+/// after frame as it prints.
+#[test]
+fn a_bridged_apps_buffers_reach_a_local_viewer_uncopied() {
+    let built = |name: &str| ["debug", "release"].iter().map(|p| root().join("target").join(p).join(name)).find(|p| p.exists());
+    let (Some(host), Some(bridge)) = (built("pw-host"), built("pw-bridge-wayland")) else {
+        return println!("devices: pw-host or pw-bridge-wayland isn't built: skipped");
+    };
+    if !Command::new("sh").args(["-c", "command -v foot"]).output().is_ok_and(|o| o.status.success()) {
+        return println!("devices: foot isn't installed: skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwb{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (child, _) = real_host(&host, &dir);
+    let run = dir.join("run/post-wayland");
+    let Some(bus) = pw_testkit::bus::PrivateBus::start(&dir) else {
+        return println!("devices: no dbus-daemon: skipped");
+    };
+    let mut cmd = Command::new(&bridge);
+    bus.apply(&mut cmd);
+    cmd.env("XDG_RUNTIME_DIR", dir.join("run"))
+        .arg("--socket")
+        .arg(run.join("host.sock"))
+        .args(["--x11", "off", "--", "foot", "sh", "-c", "for i in $(seq 40); do echo line $i; sleep 0.03; done; sleep 60"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(dir.join("bridge.log")).unwrap());
+    let bridged = pw_testkit::process::Running::spawn(cmd).unwrap();
+    let proof = pw_quic::device::read_local_proof(&run.join("local-proof"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let outcome: Result<(), String> = runtime.block_on(async {
+        let mut host = pw_vp_local::connect(&run.join("viewer.sock")).await.map_err(|e| e.to_string())?;
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        viewer.set_credentials(proof, String::new());
+        viewer.set_shared_slots(Some(Box::new(host.shared.clone())));
+        host.outgoing.send(viewer.hello("local")).unwrap();
+        // Until the window has shown 40 lines' worth of frames and settled.
+        let (started, mut changed, mut passed) = (std::time::Instant::now(), std::time::Instant::now(), 0);
+        while passed < 10 || changed.elapsed() < Duration::from_millis(1500) {
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(format!("{passed} passed frames in time"));
+            }
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
+            if let pw_proto::vp::HostMessage::Frame(f) = &msg {
+                if !matches!(f.update, pw_proto::vp::Update::Passed { .. }) {
+                    return Err(format!("frame {} wasn't passed: {:?}", f.seq, f.update));
+                }
+                passed += 1;
+                changed = std::time::Instant::now();
+            }
+            for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                if let Effect::Send(m) = effect {
+                    let _ = host.outgoing.send(m);
+                }
+            }
+        }
+        let picture = viewer.windows().next().and_then(|w| w.picture.clone()).ok_or("no picture")?;
+        if picture.pixels.chunks(4).all(|p| p == &picture.pixels[..4]) {
+            return Err("the picture is blank".into());
+        }
+        use pw_proto::vp::{ControlRequest, GetStats, HostMessage, ViewerMessage, control_reply, control_request};
+        let ask = ControlRequest { id: 42, command: Some(control_request::Command::GetStats(GetStats {})) };
+        host.outgoing.send(ViewerMessage::Control(ask)).unwrap();
+        loop {
+            match tokio::time::timeout(WAIT, host.incoming.recv()).await {
+                Ok(Some(HostMessage::ControlReply(r))) if r.id == 42 => match r.result {
+                    Some(control_reply::Result::Stats(stats)) => {
+                        println!("devices: foot through the bridge, {passed} passed frames, copied {stats:?}");
+                        let copies = (stats.copied_into_windows, stats.copied_into_slots);
+                        break if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) };
+                    }
+                    other => break Err(format!("stats: {other:?}")),
+                },
+                Ok(Some(_)) => {}
+                _ => break Err("no stats in time".into()),
+            }
+        }
+    });
+    drop(bridged);
+    drop(child);
+    if let Err(e) = outcome {
+        let log = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        panic!("{e}\nhost:\n{}\nbridge:\n{}", log("host.log"), log("bridge.log"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
