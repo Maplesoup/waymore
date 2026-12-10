@@ -3275,27 +3275,26 @@ mod passed_buffers {
         let out = s.handle(Event::FromApp(APP, whole(5, vec![])));
         assert_eq!(passed(&out), (vec![(VIEWER, 0, 5)], vec![Some((0, vec![(0, 3)]))]));
         assert_eq!((copied(&out), frame_dones(&out)), (0, 1), "held while shown; the app may draw the next");
-        // The next, in buffer 6 as slot 1: only its damaged row. 5 is still shown.
+        // The next, in buffer 6 as slot 1: only its damaged row. 5 is still being read.
         let out = s.handle(Event::FromApp(APP, whole(6, vec![row(1)])));
         assert_eq!(passed(&out), (vec![(VIEWER, 1, 6)], vec![Some((1, vec![(1, 1)]))]));
         assert_eq!(copied(&out), 0);
-        assert_eq!(copied(&ack(&mut s, 1)), 0, "frame 1 acknowledged: still showing it");
-        assert_eq!(copied(&ack(&mut s, 2)), 1, "frame 2 acknowledged: done with 5");
-        // 5 again: its slot kept, no handle sent; 6 released once frame 3 is acknowledged.
+        assert_eq!(copied(&ack(&mut s, 1)), 1, "frame 1 acknowledged: the viewer has read 5");
+        assert_eq!(copied(&ack(&mut s, 2)), 0, "6 is the window's picture still");
+        // 5 again: its slot kept, no handle sent; 6 released now, read and replaced.
         let out = s.handle(Event::FromApp(APP, whole(5, vec![row(2)])));
         assert_eq!(passed(&out), (vec![], vec![Some((0, vec![(2, 2)]))]));
-        assert_eq!(copied(&out), 0);
-        assert_eq!(copied(&ack(&mut s, 3)), 1);
+        assert_eq!(copied(&out), 1);
         assert_eq!(s.windows().copied_bytes(), 0, "nothing copied into the window");
-        // A viewer that doesn't take buffers attaches: the picture is copied in for it,
-        // and the local viewer gets the copy too; 5 is released once it moves on.
+        // A viewer that doesn't take buffers attaches: the picture is copied in for
+        // it, and the local viewer gets the copy too; 5 is released once read.
         let out = attach(&mut s, ViewerId(2));
-        assert_eq!(frames(&out).len(), 1);
+        assert_eq!((frames(&out).len(), copied(&out)), (1, 0));
         assert_eq!(s.windows().copied_bytes(), 64);
         let out = s.handle(Event::FromApp(APP, whole(7, vec![row(3)])));
         assert!(passed(&out).1.iter().all(Option::is_none), "copied now: {out:?}");
         assert_eq!((copied(&out), s.windows().copied_bytes()), (0, 64 + 16), "7 copied at once, released after 5");
-        assert_eq!(copied(&ack(&mut s, 4)), 2, "the local viewer moved on from 5: 5, then 7");
+        assert_eq!(copied(&ack(&mut s, 3)), 2, "the local viewer has read 5: 5, then 7");
     }
 
     #[test]
@@ -3317,11 +3316,12 @@ mod passed_buffers {
         let out = s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 3 }));
         assert!(out.contains(&Effect::ToViewer(VIEWER, V::PassedBufferGone { window: 1, slot: 2 })), "{out:?}");
         assert_eq!(out.last(), Some(&Effect::ForgetBuffer(APP, 3)));
-        // The window destroyed: what it owes is released.
+        // The window destroyed: what it owes is released (3's commit, still
+        // perhaps shown, then 4 and 5).
         s.handle(Event::FromApp(APP, whole(4, vec![])));
         s.handle(Event::FromApp(APP, whole(5, vec![])));
         let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
-        assert_eq!(copied(&out), 2);
+        assert_eq!(copied(&out), 3);
     }
 
     #[test]
@@ -3375,24 +3375,30 @@ mod passed_buffers {
         /// release names a buffer the local viewer no longer uses, in the
         /// order committed, and the frames' rows are within the picture.
         #[test]
-        fn buffers_are_never_released_while_a_viewer_uses_them(ops in proptest::collection::vec(0u8..6, 1..60)) {
+        fn pictures_are_never_released_while_a_viewer_shows_them(ops in proptest::collection::vec(0u8..6, 1..60)) {
             let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
             app_with_window(&mut s);
             attach_passing(&mut s, VIEWER);
-            // The app's commits naming buffers, oldest first (None: regions).
-            let mut in_flight: std::collections::VecDeque<Option<ap::BufferId>> = Default::default();
-            // The local viewer: its slots' buffers, the last frame naming each buffer, frames sent and acknowledged.
+            // Six pictures: buffers 1 to 3, each a pool of two, at offsets 0 and 64.
+            let picture = |p: u32| (p.div_ceil(2), if p.is_multiple_of(2) { 64 } else { 0 });
+            // The app's commits naming pictures, oldest first (None: regions).
+            let mut in_flight: std::collections::VecDeque<Option<(ap::BufferId, u64)>> = Default::default();
+            // The local viewer: its slots' buffers, the last frame naming each picture, frames sent and acknowledged.
             let mut slots = [None; vp::PASSED_SLOTS as usize];
-            let mut named: BTreeMap<ap::BufferId, u64> = BTreeMap::new();
+            let mut named: BTreeMap<(ap::BufferId, u64), u64> = BTreeMap::new();
             let (mut sent, mut acked) = (0u64, 0u64);
             let mut other = false;
             for op in ops {
                 let out = match op {
-                    // A whole buffer that's free.
+                    // A whole picture that's free.
                     0 | 1 => {
-                        let Some(b) = (1..=6).rev().find(|b| !in_flight.contains(&Some(*b)) && (op == 0 || !named.contains_key(b))).or_else(|| (1..=6).find(|b| !in_flight.contains(&Some(*b)))) else { continue };
-                        in_flight.push_back(Some(b));
-                        s.handle(Event::FromApp(APP, whole(b, vec![row(op as u32)])))
+                        let free = |p: &u32| !in_flight.contains(&Some(picture(*p)));
+                        let Some(p) = (1..=6).rev().find(|p| free(p) && (op == 0 || !named.contains_key(&picture(*p)))).or_else(|| (1..=6).find(free)) else { continue };
+                        let (b, offset) = picture(p);
+                        in_flight.push_back(Some((b, offset)));
+                        let AppMessage::Commit(mut c) = whole(b, vec![row(op as u32)]) else { unreachable!() };
+                        c.whole = Some(Source::Shared { buffer: b, offset, stride: 16 });
+                        s.handle(Event::FromApp(APP, AppMessage::Commit(c)))
                     }
                     // Regions from shared memory.
                     2 => {
@@ -3414,27 +3420,27 @@ mod passed_buffers {
                     }
                     _ => continue,
                 };
+                let shown = |named: &BTreeMap<(ap::BufferId, u64), u64>, p| named.get(&p).is_some_and(|&n| n > acked);
                 for e in &out {
                     match e {
                         Effect::PassBuffer { viewer: VIEWER, buffer, msg: V::PassedBuffer { slot, .. }, .. } => {
-                            // A slot replaced only once the viewer is done with its buffer.
+                            // A slot replaced only once the viewer is done with every picture in its buffer.
                             if let Some(old) = slots[*slot as usize].replace(*buffer) {
-                                proptest::prop_assert!(named.get(&old).is_none_or(|&n| n < acked), "slot {} taken from buffer {} still shown", slot, old);
+                                proptest::prop_assert!(!shown(&named, (old, 0)) && !shown(&named, (old, 64)), "slot {} taken from buffer {} still shown", slot, old);
                             }
                         }
                         Effect::ToViewer(VIEWER, V::Frame(f)) => {
                             sent = f.seq;
-                            if let Update::Passed { slot, rows, .. } = &f.update {
+                            if let Update::Passed { slot, offset, rows, .. } = &f.update {
                                 proptest::prop_assert!(rows.iter().all(|r| r.last < f.height));
-                                named.insert(slots[*slot as usize].expect("a slot passed before its frame"), f.seq);
+                                named.insert((slots[*slot as usize].expect("a slot passed before its frame"), *offset), f.seq);
                             }
                         }
                         Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 }) => {
                             let released = in_flight.pop_front();
                             proptest::prop_assert!(released.is_some(), "a release for no commit");
-                            if let Some(Some(b)) = released {
-                                let used = named.get(&b).is_some_and(|&n| n >= acked);
-                                proptest::prop_assert!(!used, "buffer {} released while frame {:?} naming it is shown (acked {})", b, named.get(&b), acked);
+                            if let Some(Some(p)) = released {
+                                proptest::prop_assert!(!shown(&named, p), "picture {:?} released while frame {:?} showing it is shown (acked {})", p, named.get(&p), acked);
                             }
                         }
                         _ => {}
@@ -3442,6 +3448,28 @@ mod passed_buffers {
                 }
             }
         }
+    }
+
+    /// An app's buffer may be a pool: pictures at different offsets in it
+    /// are released by commit, each once the viewer has read it.
+    #[test]
+    fn pictures_in_one_pool_are_released_one_by_one() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        let at = |offset| {
+            let AppMessage::Commit(mut c) = whole(5, vec![]) else { unreachable!() };
+            c.whole = Some(Source::Shared { buffer: 5, offset, stride: 16 });
+            AppMessage::Commit(c)
+        };
+        let out = s.handle(Event::FromApp(APP, at(0)));
+        assert_eq!(passed(&out).0, [(VIEWER, 0, 5)]);
+        let out = s.handle(Event::FromApp(APP, at(64)));
+        assert!(!out.iter().any(|e| matches!(e, Effect::PassBuffer { .. })), "the pool's slot kept");
+        assert!(frames(&out).iter().any(|f| matches!(f.update, Update::Passed { offset: 64, .. })));
+        assert_eq!(copied(&ack(&mut s, 1)), 1, "the first picture released, though the pool is still being read");
+        s.handle(Event::FromApp(APP, at(0)));
+        assert_eq!(copied(&ack(&mut s, 2)), 1, "then the second");
     }
 
     #[test]

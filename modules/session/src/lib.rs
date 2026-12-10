@@ -316,6 +316,8 @@ struct ViewerWindow<E> {
     /// Bound: PASSED_SLOTS, fixed.
     /// Apps' buffers passed to the viewer for the window (draft 38).
     passed: [passed::PassedSlot; vp::PASSED_SLOTS as usize],
+    /// The passed frames it may still be showing, with their commits.
+    showing: passed::Showing,
 }
 
 /// A viewer's shared slot for a window: the picture it holds, the frame
@@ -338,6 +340,7 @@ impl<E> Default for ViewerWindow<E> {
             slots: Default::default(),
             last: None,
             passed: Default::default(),
+            showing: Default::default(),
         }
     }
 }
@@ -1596,6 +1599,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     vw.commit = held.commit;
                     vw.last = None;
                     vw.passed[slot].named = vw.sent;
+                    vw.showing.sent(vw.sent, held.commit);
                     out.push(Effect::ToViewer(
                         viewer,
                         vp::HostMessage::Frame(vp::Frame {

@@ -667,10 +667,11 @@ fn held_key_on_sway(config: &str, repeats: bool) {
     // (Long enough that a viewer starved for a while on a loaded machine
     // still repeats a few times.)
     let _ = sway.command("wtype").args(["-s", "800", "-P", "a", "-s", "3000", "-p", "a"]).output();
-    // What the hold typed, once the entry has caught up (unchanged for
-    // 500 ms); then whether anything runs on.
+    // What the hold typed, once the entry has caught up (unchanged for a
+    // second: a loaded machine can stall it for half of one); then whether
+    // anything runs on (a stuck repeat adds 25 a second).
     let (mut held, mut since, settling) = (longest(), Instant::now(), Instant::now());
-    while since.elapsed() < Duration::from_millis(500) && settling.elapsed() < Duration::from_secs(5) {
+    while since.elapsed() < Duration::from_secs(1) && settling.elapsed() < Duration::from_secs(8) {
         std::thread::sleep(Duration::from_millis(50));
         let now = longest();
         if now != held {

@@ -14,17 +14,58 @@ use super::*;
 /// taken in at once, so it's released with the commits before it.
 pub const HELD_BUFFERS: usize = 3;
 
+// Passed buffers never wait for a slot: the commits that can be passed at once fit.
+const _: () = assert!(HELD_BUFFERS < vp::PASSED_SLOTS as usize);
+
 /// A commit naming buffers that isn't released yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owe {
     /// The commit's number (`Window::commits`).
     commit: u64,
     /// A whole-buffer commit's buffer, released once the windows core no
-    /// longer holds it and no viewer uses it; None: copied, released at once
-    /// (after those before it).
+    /// longer holds it and no viewer may be showing it; None: copied,
+    /// released at once (after those before it). By commit, not buffer: an
+    /// app's buffer may be a pool holding several pictures.
     buffer: Option<ap::BufferId>,
     /// Copied commits after it, released with it.
     more: u32,
+}
+
+/// Passed frames a viewer may be reading at once: those it hasn't
+/// acknowledged, at most MAX_UNACKED. (Fewer suffice while HELD_BUFFERS,
+/// which limits the commits that can be passed at once, is smaller; this
+/// holds without that.)
+///
+/// A viewer reads a passed memory buffer while it handles the frame naming
+/// it, copying the frame's rows into its own picture, and acknowledges the
+/// frame after; so the buffer is the app's again once that frame is
+/// acknowledged. (GPU buffers, which presenters will show as they are, will
+/// stay in use until a later frame is acknowledged.)
+pub(crate) const SHOWING: usize = MAX_UNACKED as usize;
+
+/// The last passed frames sent a viewer for a window, each with the commit
+/// it showed. Those after its latest acknowledgement are the ones it may be
+/// reading; there are never more than SHOWING of them, so a ring of SHOWING
+/// holds them all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Showing {
+    /// Bound: SHOWING, fixed; the oldest is overwritten, never one still shown (see above).
+    frames: [(u64, u64); SHOWING],
+    next: usize,
+}
+
+impl Showing {
+    /// Frame `seq` showed commit `commit`.
+    pub(crate) fn sent(&mut self, seq: u64, commit: u64) {
+        self.frames[self.next] = (seq, commit);
+        self.next = (self.next + 1) % SHOWING;
+    }
+
+    /// The viewer, having acknowledged frame `acked`, may be reading commit `commit`'s picture.
+    pub(crate) fn shows(&self, commit: u64, acked: u64) -> bool {
+        // Empty entries name commit 0; commits are numbered from 1.
+        self.frames.iter().any(|&(seq, c)| seq > acked && c == commit)
+    }
 }
 
 /// A viewer's passed buffer for a window: the app's buffer it holds, and
@@ -36,10 +77,11 @@ pub(crate) struct PassedSlot {
 }
 
 impl PassedSlot {
-    /// The viewer may still be using its buffer: the frame naming it is at
-    /// or after the viewer's latest acknowledgement.
+    /// The viewer may still be reading its buffer: it hasn't acknowledged
+    /// the last frame naming it (an empty slot's is 0). With HELD_BUFFERS
+    /// below PASSED_SLOTS, a slot not in use is always there.
     pub(crate) fn in_use(&self, acked: u64) -> bool {
-        self.buffer.is_some() && self.named > 0 && self.named >= acked
+        self.named > acked
     }
 }
 
@@ -80,14 +122,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             return;
         };
         let held = window.held.as_ref().map(|h| h.commit);
-        let in_use = |buffer| {
-            viewers
-                .values()
-                .any(|v| v.windows.get(&id).is_some_and(|vw| vw.passed.iter().any(|s| s.buffer == Some(buffer) && s.in_use(vw.acked))))
-        };
+        let shown = |commit| viewers.values().any(|v| v.windows.get(&id).is_some_and(|vw| vw.showing.shows(commit, vw.acked)));
         let mut n = 0;
         while let Some(front) = queue.front() {
-            if front.buffer.is_some_and(|b| held == Some(front.commit) || in_use(b)) {
+            if front.buffer.is_some() && (held == Some(front.commit) || shown(front.commit)) {
                 break;
             }
             n += 1 + front.more;

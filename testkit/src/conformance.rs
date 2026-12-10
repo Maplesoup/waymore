@@ -380,10 +380,7 @@ pub fn cases() -> Vec<Case> {
             name: "window: shared pictures only where the transport carries memory, in slots reused once acknowledged",
             run: shared_pictures,
         },
-        Case {
-            name: "window: apps' buffers passed to local viewers that take them, released once they move on (draft 38)",
-            run: passed_buffers,
-        },
+        Case { name: "window: apps' buffers passed to local viewers that take them, released once read (draft 38)", run: passed_buffers },
         Case { name: "window: app ids and cursors, kept for viewers that attach later", run: app_ids_and_cursors },
         Case { name: "window: a popup's new placement rules, kept for viewers that attach later", run: popup_rules },
         Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
@@ -1036,20 +1033,22 @@ fn passed_buffers(h: &mut Harness) -> Verdict {
         })
     };
     let copied = |out: &[Effect]| to_app(out, app).iter().filter(|m| matches!(m, ap::HostMessage::CommitCopied { window: 1 })).count();
-    // The app's buffer, passed with its handle before the frame naming it; not released while shown.
+    // The app's buffer, passed with its handle before the frame naming it; not released while the window's picture.
     let out = whole(h, 5);
     let first = passed(&out).ok_or_else(|| format!("not passed: {out:?}"))?;
     check!(handed(&out, first), "the buffer's handle before its frame: {out:?}");
-    check!(copied(&out) == 0, "released while the viewer shows it: {out:?}");
-    // The next, in another slot; the first released once the viewer acknowledges a later frame.
+    let out = h.viewer_msg(local, vp::ViewerMessage::FrameAck { window: w, seq: 1 });
+    check!(copied(&out) == 0, "released while the window's picture: {out:?}");
+    // The next, in another slot; the first released once it's neither the picture nor being read.
     let out = whole(h, 6);
     check!(passed(&out).is_some_and(|s| s != first), "another slot for another buffer: {out:?}");
-    let out = h.viewer_msg(local, vp::ViewerMessage::FrameAck { window: w, seq: 1 });
-    check!(copied(&out) == 0, "released while still shown: {out:?}");
+    check!(copied(&out) == 1, "not released once read and replaced: {out:?}");
+    let out = whole(h, 5);
+    check!(copied(&out) == 0, "released while the viewer may be reading it: {out:?}");
     let out = h.viewer_msg(local, vp::ViewerMessage::FrameAck { window: w, seq: 2 });
-    check!(copied(&out) == 1, "not released once the viewer moved on: {out:?}");
+    check!(copied(&out) == 1, "not released once read: {out:?}");
     // Removed while passed: the viewer is told to let it go.
-    let out = h.app_msg(app, ap::AppMessage::RemoveBuffer { buffer: 6 });
+    let out = h.app_msg(app, ap::AppMessage::RemoveBuffer { buffer: 5 });
     check!(
         to_viewer(&out, local).iter().any(|m| matches!(m, vp::HostMessage::PassedBufferGone { window, .. } if *window == w)),
         "a removed buffer still passed: {out:?}"
@@ -1058,7 +1057,7 @@ fn passed_buffers(h: &mut Harness) -> Verdict {
     let remote = ViewerId(3);
     h.event(Event::ViewerConnected(remote));
     h.viewer_msg(remote, hello("remote"));
-    let out = whole(h, 5);
+    let out = whole(h, 6);
     check!(passed(&out).is_none(), "passed while a viewer can't take it: {out:?}");
     check!(to_viewer(&out, remote).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "the other viewer shown it: {out:?}");
     Ok(())
