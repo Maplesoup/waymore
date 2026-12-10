@@ -30,6 +30,10 @@ cargo xtask check-arch
 # The C ABIs against the last released ones: additions pass, breaks only
 # with the ABI version raised (lib/ap/include/pw_ap.abi, sdk/viewer/capi/include/pw_viewer.abi).
 cargo xtask check-abi
+# The schema against the last released one (proto/schema/baseline.json):
+# within a protocol version only additions, by buf's FILE rules. Skipped
+# with a note without buf.
+cargo xtask check-schema
 # The C ABIs: their headers compile as C11 and C++17 with every warning an
 # error, and the C examples build against the libraries (the headers are
 # checked current by the crates' tests).

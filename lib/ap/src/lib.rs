@@ -51,7 +51,8 @@
 //!   (docs/design/schema-format.md), so drafts add fields and variants.
 //!   Build them with `..Default::default()` where they have one, and match
 //!   their enums with a `_` arm. They're the protocol crate's, which this
-//!   crate's check doesn't see.
+//!   crate's check doesn't see; `cargo xtask check-schema` holds the schema
+//!   to additions.
 
 use std::{
     fs::File,

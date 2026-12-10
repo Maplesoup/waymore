@@ -26,6 +26,7 @@
 //!   The lint only asks for the statement; review judges it.
 
 mod abi;
+mod schema;
 mod semver;
 
 use std::{
@@ -118,8 +119,13 @@ fn main() -> ExitCode {
             let rust = semver::check(root, update);
             if c && rust { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
+        Some("check-schema") => {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the workspace root");
+            let update = std::env::args().nth(2).as_deref() == Some("--update");
+            if schema::check(root, update) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-arch | check-abi [--update]");
+            eprintln!("usage: cargo xtask check-arch | check-abi [--update] | check-schema [--update]");
             ExitCode::FAILURE
         }
     }

@@ -33,6 +33,10 @@ Measured with the slice 1 frame and input messages (`Frame` with a 3-zone, 5-run
 ## Rules for the schema
 
 - Field numbers are never reused; removed fields are `reserved`. Within a protocol version only additive changes are allowed, checked by `buf breaking` (from Stage 1 exit). A breaking change is a new version, so packages move together (`v0` to `v1`).
+
+  **The check (2026-12-10):** `cargo xtask check-schema`, in `scripts/ci.sh`. It was planned for Stage 1's exit but never added until libap's freeze, which relies on it. It runs `buf breaking` on `proto/schema` against `proto/schema/baseline.json`, buf's image of the schema as last released (descriptors without comments, pretty JSON so its diffs read), so it needs no git history. The rules are buf's strictest, `FILE` (`proto/schema/buf.yaml`): nothing removed, renamed, renumbered or retyped, and no type moved between files or packages, since that renames generated code. A deliberate break records the new image in the same commit (`--update`), so the break shows in review. Without buf the check is skipped with a note; GitHub's CI installs buf 1.76.0, pinned by checksum. Its test copies the schema and checks that a field added passes and a field removed, renumbered or retyped, or a message renamed, fails.
+
+  Run against a week of history it finds the two v0 drafts that broke: draft 27's theme (four fields removed, `dark` retyped as `color_scheme`) and draft 38's GPU types moved from `ap` to `common` (the wire unchanged, generated names not). The baseline was recorded after both.
 - `Hello` carries the protocol version; the host refuses a version it doesn't implement in full (rule 1: hosts implement 100% of the core).
 - Enums start with an `_UNSPECIFIED = 0` value, which decoding rejects where a value is required.
 - No file descriptors, paths or platform types (decision 7). Buffer sharing is a transport matter: libap and the local transport may pass handles beside messages, never in them.

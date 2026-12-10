@@ -16,6 +16,15 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
+      # buf, for the schema's compatibility check (cargo xtask check-schema),
+      # pinned by version and checksum.
+      - name: Install buf
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/buf" https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Linux-x86_64
+          echo "a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8  $RUNNER_TEMP/buf" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          install -m 755 "$RUNNER_TEMP/buf" "$HOME/.local/bin/buf"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: scripts/ci.sh
 
   kani:

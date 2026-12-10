@@ -1,0 +1,9 @@
+# buf's configuration for the schema: `cargo xtask check-schema` runs
+# `buf breaking` against the last released schema (breaking.baseline).
+# FILE is buf's strictest set: only additions within a protocol version
+# (docs/design/schema-format.md), and no type moved between files or
+# packages, which would change generated code's names.
+version: v2
+breaking:
+  use:
+    - FILE
