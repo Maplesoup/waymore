@@ -36,6 +36,19 @@ static void draw(SDL_Window *window)
     SDL_UpdateWindowSurface(window);
 }
 
+/* Paints a click's square and updates only it (the rest is unchanged). */
+static void paint_click(SDL_Window *window, int i)
+{
+    SDL_Surface *s = SDL_GetWindowSurface(window);
+    if (!s) {
+        fprintf(stderr, "no surface: %s\n", SDL_GetError());
+        return;
+    }
+    SDL_Rect r = { clicks[i][0] / SQUARE * SQUARE, clicks[i][1] / SQUARE * SQUARE, SQUARE, SQUARE };
+    SDL_FillSurfaceRect(s, &r, SDL_MapRGB(SDL_GetPixelFormatDetails(s->format), NULL, 0xff, 0x00, 0x00));
+    SDL_UpdateWindowSurfaceRects(window, &r, 1);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -75,8 +88,8 @@ int main(int argc, char **argv)
                 clicks[n_clicks][0] = (int)e.button.x;
                 clicks[n_clicks][1] = (int)e.button.y;
                 ++n_clicks;
+                paint_click(window, n_clicks - 1);
             }
-            draw(window);
             break;
         case SDL_EVENT_MOUSE_WHEEL:
             printf("wheel %g\n", e.wheel.y);

@@ -59,6 +59,18 @@
 #define WAYMORE_FRAME_WAIT_MS 100
 #endif
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+/* The software framebuffer's pictures in the memory shared with the host
+   (draft 38), the rectangles a picture keeps of what changed since it was
+   last written (more: all of it), and the commits the host may hold at once
+   (one per picture, and the oldest's released while those after it drain). */
+#define WAYMORE_FB_PICTURES 3
+#define WAYMORE_FB_STALE    16
+#define WAYMORE_FB_QUEUE    (WAYMORE_FB_PICTURES + 1)
+
 #define WAYMORE_DRIVER_NAME "waymore"
 #define WAYMORE_SURFACE     "SDL.internal.window.surface"
 // The bridge's and browsers' wheel notch, in logical pixels.
@@ -108,9 +120,50 @@ struct SDL_VideoData
 #endif
 };
 
+/* What changed in a framebuffer picture since it was last written: up to
+   WAYMORE_FB_STALE rectangles, or all of it (n < 0). */
+typedef struct
+{
+    SDL_Rect rects[WAYMORE_FB_STALE];
+    int n;
+} WAYMORE_Stale;
+
+/* A framebuffer commit the host hasn't released: its picture (generation
+   * WAYMORE_FB_PICTURES + index; -1 once released) and the inline commits
+   after it, released after it. */
+typedef struct
+{
+    int picture;
+    Uint32 more;
+} WAYMORE_Owed;
+
+/* The software framebuffer as the host sees it: a memfd of
+   WAYMORE_FB_PICTURES pictures of the surface's size, shared once; each
+   update is copied into a picture the host has released and committed
+   whole, so the host copies nothing (and local viewers are passed it). */
+typedef struct
+{
+    int fd;
+    Uint8 *map;
+    size_t picture_size;
+    int w, h;
+    Uint32 buffer;
+    /* The buffer before, removed after the first commit from this one. */
+    Uint32 retired;
+    int generation;
+    bool busy[WAYMORE_FB_PICTURES];
+    WAYMORE_Stale stale[WAYMORE_FB_PICTURES];
+    /* Bound: WAYMORE_FB_QUEUE (see above); full, an update goes inline. */
+    WAYMORE_Owed owed[WAYMORE_FB_QUEUE];
+    int n_owed;
+    /* Inline commits owed with no whole one before them. */
+    Uint32 leading;
+} WAYMORE_Framebuffer;
+
 struct SDL_WindowData
 {
     Uint32 id;
+    WAYMORE_Framebuffer fb;
     /* SDL grabs the mouse to the window (confined to it). */
     bool grabbed;
     /* The pointer constraint last asked for (0 none, 1 lock, 2 confine)
@@ -138,6 +191,162 @@ struct SDL_WindowData
 static PwApConnection *WAYMORE_Connection(SDL_VideoDevice *_this)
 {
     return _this->internal->conn;
+}
+
+/* The host released the oldest framebuffer commit (true), if one is owed. */
+static bool WAYMORE_FramebufferReleased(WAYMORE_Framebuffer *fb)
+{
+    if (fb->leading > 0) {
+        fb->leading -= 1;
+        return true;
+    }
+    if (fb->n_owed == 0) {
+        return false;
+    }
+    WAYMORE_Owed *front = &fb->owed[0];
+    if (front->picture >= 0) {
+        if (front->picture / WAYMORE_FB_PICTURES == fb->generation) {
+            fb->busy[front->picture % WAYMORE_FB_PICTURES] = false;
+        }
+        front->picture = -1;
+    } else if (front->more > 0) {
+        front->more -= 1;
+    }
+    if (front->picture < 0 && front->more == 0) {
+        SDL_memmove(fb->owed, fb->owed + 1, sizeof(fb->owed[0]) * (size_t)(fb->n_owed - 1));
+        fb->n_owed -= 1;
+    }
+    return true;
+}
+
+/* Lets the framebuffer's memory go (the host keeps what it holds, and
+   forgets the buffer once it has handled the commits before). Commits owed
+   stay counted; releases of the old pictures change nothing now. */
+static void WAYMORE_FramebufferFree(PwApConnection *conn, WAYMORE_Framebuffer *fb)
+{
+    if (fb->retired) {
+        pw_ap_remove_buffer(conn, fb->retired);
+        fb->retired = 0;
+    }
+    if (fb->buffer) {
+        pw_ap_remove_buffer(conn, fb->buffer);
+        fb->buffer = 0;
+    }
+    if (fb->map) {
+        munmap(fb->map, fb->picture_size * WAYMORE_FB_PICTURES);
+        fb->map = NULL;
+    }
+    if (fb->fd >= 0) {
+        close(fb->fd);
+    }
+    fb->fd = -1;
+    fb->w = fb->h = 0;
+    fb->generation += 1;
+    for (int i = 0; i < WAYMORE_FB_PICTURES; ++i) {
+        fb->busy[i] = false;
+        fb->stale[i].n = -1;
+    }
+}
+
+/* Shares memory for `w` x `h` pictures with the host; false if it can't
+   (updates then go inline). The old memory's buffer is removed once a
+   picture from the new one is committed, so the host never holds a picture
+   in a removed buffer (which it would have to copy). */
+static bool WAYMORE_FramebufferAllocate(PwApConnection *conn, WAYMORE_Framebuffer *fb, int w, int h)
+{
+    const Uint32 old = fb->buffer;
+    fb->buffer = 0;
+    WAYMORE_FramebufferFree(conn, fb);
+    fb->retired = old;
+    const size_t size = (size_t)w * (size_t)h * 4;
+    const int fd = memfd_create("waymore-framebuffer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) {
+        return false;
+    }
+    void *map = MAP_FAILED;
+    if (ftruncate(fd, (off_t)(size * WAYMORE_FB_PICTURES)) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL) == 0) {
+        map = mmap(NULL, size * WAYMORE_FB_PICTURES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    const Uint32 buffer = map == MAP_FAILED ? 0 : pw_ap_add_buffer(conn, fd);
+    if (buffer == 0) {
+        if (map != MAP_FAILED) {
+            munmap(map, size * WAYMORE_FB_PICTURES);
+        }
+        close(fd);
+        return false;
+    }
+    fb->fd = fd;
+    fb->map = (Uint8 *)map;
+    fb->picture_size = size;
+    fb->w = w;
+    fb->h = h;
+    fb->buffer = buffer;
+    return true;
+}
+
+/* Adds what changed to a picture's record of it. */
+static void WAYMORE_Stale_Add(WAYMORE_Stale *stale, const PwApRect *damage, size_t n)
+{
+    if (stale->n < 0) {
+        return;
+    }
+    if (n == 0 || stale->n + (int)n > WAYMORE_FB_STALE) {
+        stale->n = -1;
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        stale->rects[stale->n++] = (SDL_Rect){ (int)damage[i].x, (int)damage[i].y, (int)damage[i].width, (int)damage[i].height };
+    }
+}
+
+/* Commits the surface's pixels from a released picture (true), copying into
+   it what changed since it was last written; false if none is free. */
+static bool WAYMORE_FramebufferCommit(SDL_VideoDevice *_this, SDL_Window *window, SDL_Surface *surface, double scale,
+                                      const PwApRect *damage, size_t n)
+{
+    WAYMORE_Framebuffer *fb = &window->internal->fb;
+    PwApConnection *conn = WAYMORE_Connection(_this);
+    if ((fb->w != surface->w || fb->h != surface->h) && !WAYMORE_FramebufferAllocate(conn, fb, surface->w, surface->h)) {
+        return false;
+    }
+    for (int i = 0; i < WAYMORE_FB_PICTURES; ++i) {
+        WAYMORE_Stale_Add(&fb->stale[i], damage, n);
+    }
+    int free_picture = -1;
+    for (int i = 0; i < WAYMORE_FB_PICTURES && free_picture < 0; ++i) {
+        if (!fb->busy[i]) {
+            free_picture = i;
+        }
+    }
+    if (free_picture < 0 || fb->n_owed == WAYMORE_FB_QUEUE) {
+        return false;
+    }
+    Uint8 *picture = fb->map + fb->picture_size * (size_t)free_picture;
+    const size_t stride = (size_t)surface->w * 4;
+    WAYMORE_Stale *stale = &fb->stale[free_picture];
+    if (stale->n < 0) {
+        SDL_memcpy(picture, surface->pixels, fb->picture_size);
+    } else {
+        for (int i = 0; i < stale->n; ++i) {
+            const SDL_Rect r = stale->rects[i];
+            for (int y = r.y; y < r.y + r.h; ++y) {
+                const size_t at = (size_t)y * stride + (size_t)r.x * 4;
+                SDL_memcpy(picture + at, (const Uint8 *)surface->pixels + at, (size_t)r.w * 4);
+            }
+        }
+    }
+    stale->n = 0;
+    if (pw_ap_commit_buffer(conn, window->internal->id, fb->buffer, fb->picture_size * (size_t)free_picture, (Uint32)stride,
+                            (Uint32)surface->w, (Uint32)surface->h, scale, n ? damage : NULL, n, _this->internal->input_serial) != 0) {
+        return SDL_SetError("waymore: commit failed: %s", pw_ap_last_error());
+    }
+    fb->busy[free_picture] = true;
+    fb->owed[fb->n_owed++] = (WAYMORE_Owed){ fb->generation * WAYMORE_FB_PICTURES + free_picture, 0 };
+    if (fb->retired) {
+        pw_ap_remove_buffer(conn, fb->retired);
+        fb->retired = 0;
+    }
+    return true;
 }
 
 static SDL_Window *WAYMORE_FindWindow(SDL_VideoDevice *_this, Uint32 id)
@@ -554,6 +763,9 @@ static void WAYMORE_Dispatch(SDL_VideoDevice *_this, const PwApEvent *ev)
             }
             break;
         case PwApEventCommitCopied:
+            if (window && window->internal && WAYMORE_FramebufferReleased(&window->internal->fb)) {
+                break;
+            }
             // The host has the oldest GPU buffer's pixels: GBM may reuse it.
             if (window && window->internal && window->internal->n_in_flight > 0) {
                 SDL_WindowData *w = window->internal;
@@ -1236,6 +1448,7 @@ static bool WAYMORE_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL
     if (!data) {
         return false;
     }
+    data->fb.fd = -1;
     data->id = pw_ap_create_window(WAYMORE_Connection(_this), window->title ? window->title : "",
                                    (Uint32)SDL_max(window->floating.w, 1), (Uint32)SDL_max(window->floating.h, 1));
     if (data->id == 0) {
@@ -1284,6 +1497,7 @@ static void WAYMORE_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
 #ifdef SDL_VIDEO_OPENGL_EGL
         WAYMORE_GL_DestroySurface(_this, window);
 #endif
+        WAYMORE_FramebufferFree(WAYMORE_Connection(_this), &window->internal->fb);
         pw_ap_destroy_window(WAYMORE_Connection(_this), window->internal->id);
         SDL_free(window->internal);
         window->internal = NULL;
@@ -1335,15 +1549,28 @@ static bool WAYMORE_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *
     int lw, lh;
     SDL_GetWindowSize(window, &lw, &lh);
     const double scale = lw > 0 ? (double)surface->w / (double)lw : 1.0;
+    // From a picture in shared memory, whole (draft 38); else inline.
+    if (WAYMORE_FramebufferCommit(_this, window, surface, scale, damage, n)) {
+        return true;
+    }
     if (pw_ap_commit(WAYMORE_Connection(_this), window->internal->id, (Uint32)surface->w, (Uint32)surface->h, scale,
                      (const Uint8 *)surface->pixels, n ? damage : NULL, n, _this->internal->input_serial) != 0) {
         return SDL_SetError("waymore: commit failed: %s", pw_ap_last_error());
+    }
+    WAYMORE_Framebuffer *fb = &window->internal->fb;
+    if (fb->n_owed == 0) {
+        fb->leading += 1;
+    } else {
+        fb->owed[fb->n_owed - 1].more += 1;
     }
     return true;
 }
 
 static void WAYMORE_DestroyWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *window)
 {
+    if (window->internal) {
+        WAYMORE_FramebufferFree(WAYMORE_Connection(_this), &window->internal->fb);
+    }
     SDL_ClearProperty(SDL_GetWindowProperties(window), WAYMORE_SURFACE);
 }
 

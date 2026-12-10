@@ -449,6 +449,66 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A local viewer attached to the real host at `run`, taking apps' buffers.
+async fn local_viewer(run: &Path) -> Result<(pw_vp_local::LocalConnection, Viewer<pw_codec_zstd::Zstd>), String> {
+    let proof = pw_quic::device::read_local_proof(&run.join("local-proof"));
+    let host = pw_vp_local::connect(&run.join("viewer.sock")).await.map_err(|e| e.to_string())?;
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    viewer.set_credentials(proof, String::new());
+    viewer.set_shared_slots(Some(Box::new(host.shared.clone())));
+    host.outgoing.send(viewer.hello("local")).unwrap();
+    Ok((host, viewer))
+}
+
+/// Handles the host's messages until at least `frames` frames have come and
+/// none for `settle`: how many came. Each must be passed (draft 38).
+async fn passed_frames(
+    host: &mut pw_vp_local::LocalConnection,
+    viewer: &mut Viewer<pw_codec_zstd::Zstd>,
+    frames: usize,
+    settle: Duration,
+) -> Result<usize, String> {
+    let (started, mut changed, mut passed) = (std::time::Instant::now(), std::time::Instant::now(), 0);
+    while passed < frames || changed.elapsed() < settle {
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!("{passed} passed frames in time"));
+        }
+        let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
+        if let pw_proto::vp::HostMessage::Frame(f) = &msg {
+            if !matches!(f.update, pw_proto::vp::Update::Passed { .. }) {
+                return Err(format!("frame {} wasn't passed: {:?}", f.seq, f.update));
+            }
+            passed += 1;
+            changed = std::time::Instant::now();
+        }
+        for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+            if let Effect::Send(m) = effect {
+                let _ = host.outgoing.send(m);
+            }
+        }
+    }
+    Ok(passed)
+}
+
+/// The host's copy counters (draft 38): into windows, into slots.
+async fn host_copies(host: &mut pw_vp_local::LocalConnection) -> Result<(u64, u64), String> {
+    use pw_proto::vp::{ControlRequest, GetStats, HostMessage, ViewerMessage, control_reply, control_request};
+    let ask = ControlRequest { id: 42, command: Some(control_request::Command::GetStats(GetStats {})) };
+    host.outgoing.send(ViewerMessage::Control(ask)).unwrap();
+    loop {
+        match tokio::time::timeout(WAIT, host.incoming.recv()).await {
+            Ok(Some(HostMessage::ControlReply(r))) if r.id == 42 => {
+                return match r.result {
+                    Some(control_reply::Result::Stats(stats)) => Ok((stats.copied_into_windows, stats.copied_into_slots)),
+                    other => Err(format!("stats: {other:?}")),
+                };
+            }
+            Ok(Some(_)) => {}
+            _ => return Err("no stats in time".into()),
+        }
+    }
+}
+
 /// Zero copy through the bridge (AP and VP draft 38): foot, a Wayland app,
 /// draws into its own wl_shm buffers; the bridge commits them whole, and the
 /// real host passes them to a local viewer without copying a byte, frame
@@ -479,61 +539,116 @@ fn a_bridged_apps_buffers_reach_a_local_viewer_uncopied() {
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(dir.join("bridge.log")).unwrap());
     let bridged = pw_testkit::process::Running::spawn(cmd).unwrap();
-    let proof = pw_quic::device::read_local_proof(&run.join("local-proof"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let outcome: Result<(), String> = runtime.block_on(async {
-        let mut host = pw_vp_local::connect(&run.join("viewer.sock")).await.map_err(|e| e.to_string())?;
-        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
-        viewer.set_credentials(proof, String::new());
-        viewer.set_shared_slots(Some(Box::new(host.shared.clone())));
-        host.outgoing.send(viewer.hello("local")).unwrap();
+        let (mut host, mut viewer) = local_viewer(&run).await?;
         // Until the window has shown 40 lines' worth of frames and settled.
-        let (started, mut changed, mut passed) = (std::time::Instant::now(), std::time::Instant::now(), 0);
-        while passed < 10 || changed.elapsed() < Duration::from_millis(1500) {
-            if started.elapsed() > Duration::from_secs(30) {
-                return Err(format!("{passed} passed frames in time"));
-            }
-            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
-            if let pw_proto::vp::HostMessage::Frame(f) = &msg {
-                if !matches!(f.update, pw_proto::vp::Update::Passed { .. }) {
-                    return Err(format!("frame {} wasn't passed: {:?}", f.seq, f.update));
-                }
-                passed += 1;
-                changed = std::time::Instant::now();
-            }
-            for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
-                if let Effect::Send(m) = effect {
-                    let _ = host.outgoing.send(m);
-                }
-            }
-        }
+        let passed = passed_frames(&mut host, &mut viewer, 10, Duration::from_millis(1500)).await?;
         let picture = viewer.windows().next().and_then(|w| w.picture.clone()).ok_or("no picture")?;
         if picture.pixels.chunks(4).all(|p| p == &picture.pixels[..4]) {
             return Err("the picture is blank".into());
         }
-        use pw_proto::vp::{ControlRequest, GetStats, HostMessage, ViewerMessage, control_reply, control_request};
-        let ask = ControlRequest { id: 42, command: Some(control_request::Command::GetStats(GetStats {})) };
-        host.outgoing.send(ViewerMessage::Control(ask)).unwrap();
-        loop {
-            match tokio::time::timeout(WAIT, host.incoming.recv()).await {
-                Ok(Some(HostMessage::ControlReply(r))) if r.id == 42 => match r.result {
-                    Some(control_reply::Result::Stats(stats)) => {
-                        println!("devices: foot through the bridge, {passed} passed frames, copied {stats:?}");
-                        let copies = (stats.copied_into_windows, stats.copied_into_slots);
-                        break if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) };
-                    }
-                    other => break Err(format!("stats: {other:?}")),
-                },
-                Ok(Some(_)) => {}
-                _ => break Err("no stats in time".into()),
-            }
-        }
+        let copies = host_copies(&mut host).await?;
+        println!("devices: foot through the bridge, {passed} passed frames, copied {copies:?}");
+        if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) }
     });
     drop(bridged);
     drop(child);
     if let Err(e) = outcome {
         let log = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
         panic!("{e}\nhost:\n{}\nbridge:\n{}", log("host.log"), log("bridge.log"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zero copy from SDL's software framebuffer (draft 38): the waymore driver
+/// copies each update into a picture of memory shared with the host and
+/// commits it whole, so the host passes it to local viewers uncopied. (SDL
+/// uses the driver's framebuffer without a GPU, or with acceleration off as
+/// here; else it draws window surfaces with its GLES renderer, the GPU path.) A
+/// viewer attaching later reads the latest picture whole from the app's
+/// buffer: so every picture must hold what changed since it was last
+/// written, not just the update it was written for.
+#[test]
+fn an_sdl_apps_framebuffer_reaches_local_viewers_uncopied() {
+    let app = root().join("target/sdl/checkers");
+    let Some(host) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-host")).find(|p| p.exists()) else {
+        return println!("devices: pw-host isn't built: skipped");
+    };
+    if !app.exists() {
+        return println!("devices: SDL with the waymore driver isn't built (backends/sdl/build.sh): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pws{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (child, _) = real_host(&host, &dir);
+    let run = dir.join("run/post-wayland");
+    let mut cmd = Command::new(&app);
+    cmd.env("SDL_VIDEO_DRIVER", "waymore")
+        .env("SDL_FRAMEBUFFER_ACCELERATION", "0")
+        .env("POST_WAYLAND_SOCKET", run.join("host.sock"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("app.out")).unwrap())
+        .stderr(std::fs::File::create(dir.join("app.log")).unwrap());
+    let sdl = pw_testkit::process::Running::spawn(cmd).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let outcome: Result<(), String> = runtime.block_on(async {
+        let (mut host, mut viewer) = local_viewer(&run).await?;
+        passed_frames(&mut host, &mut viewer, 1, Duration::from_millis(500)).await?;
+        let window = viewer.windows().next().map(|w| w.id).ok_or("no window")?;
+        // Clicks paint 16 px squares, each updating only its square, each
+        // from the next picture in turn.
+        let red = |viewer: &Viewer<pw_codec_zstd::Zstd>, x: usize, y: usize| {
+            viewer.window(window).and_then(|w| w.picture.clone()).is_some_and(|p| {
+                let at = (y * p.width as usize + x) * 4;
+                p.pixels[at..at + 3] == [0x00, 0x00, 0xff]
+            })
+        };
+        let squares = [(8.0, 8.0), (40.0, 8.0), (72.0, 8.0), (104.0, 8.0), (8.0, 40.0)];
+        for &(x, y) in &squares {
+            host.outgoing.send(viewer.input(window, InputEvent::PointerMotion { x, y })).unwrap();
+            host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();
+            host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: false })).unwrap();
+            passed_frames(&mut host, &mut viewer, 1, Duration::from_millis(300)).await?;
+            if !red(&viewer, x as usize, y as usize) {
+                return Err(format!("no square at ({x}, {y})"));
+            }
+        }
+        // A viewer attaching now is passed the latest picture, every row of it.
+        let (mut late_host, mut late) = local_viewer(&run).await?;
+        passed_frames(&mut late_host, &mut late, 1, Duration::from_millis(500)).await?;
+        let mine = viewer.window(window).and_then(|w| w.picture.clone()).ok_or("no picture")?;
+        let theirs = late.windows().next().and_then(|w| w.picture.clone()).ok_or("no picture for the late viewer")?;
+        if theirs.pixels[..] != mine.pixels[..] {
+            return Err("the latest picture in the app's buffer isn't what the first viewer shows".into());
+        }
+        // Resized: SDL makes a new framebuffer, the driver pictures of the new
+        // size; the old ones are let go only once the host holds a new one.
+        // (The viewer attached last drives, so sizes windows.)
+        late_host.outgoing.send(late.resize(window, 192, 160)).unwrap();
+        let resized = |v: &Viewer<pw_codec_zstd::Zstd>| {
+            v.window(window).and_then(|w| w.picture.clone()).is_some_and(|p| (p.width, p.height) == (192, 160))
+        };
+        let started = std::time::Instant::now();
+        while !resized(&viewer) || !resized(&late) {
+            if started.elapsed() > WAIT {
+                return Err("not resized".into());
+            }
+            passed_frames(&mut host, &mut viewer, 0, Duration::from_millis(50)).await?;
+            passed_frames(&mut late_host, &mut late, 0, Duration::from_millis(50)).await?;
+        }
+        let copies = host_copies(&mut host).await?;
+        println!("devices: SDL's framebuffer, copied {copies:?}");
+        if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) }
+    });
+    drop(sdl);
+    drop(child);
+    if let Err(e) = outcome {
+        let log = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        panic!("{e}\nhost:\n{}\napp:\n{}{}", log("host.log"), log("app.out"), log("app.log"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
