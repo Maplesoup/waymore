@@ -697,6 +697,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     /// Runs a control-channel command (decision 15).
     /// Carries out a control request (from a viewer or a control client) and replies.
+    /// A window as it is, its held picture (draft 38) copied in first.
+    fn taken_in(&mut self, id: WindowId, out: &mut Vec<Effect>) -> Option<pw_windows::Window> {
+        self.take_in(id, out);
+        self.windows.get(id).cloned()
+    }
+
     pub(crate) fn control_request(&mut self, viewer: ViewerId, request: vp::ControlRequest, out: &mut Vec<Effect>) {
         let result = if self.viewers.get(&viewer).is_some_and(|v| v.view_only) {
             vp::control_reply::Result::Error("this device may only watch the session".into())
@@ -949,7 +955,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.broadcast_layout(out);
                 R::Ok(true)
             }
-            Command::Screenshot(c) => match window(self, c.window).and_then(|w| w.picture) {
+            Command::Screenshot(c) => match self.taken_in(c.window, out).and_then(|w| w.picture) {
                 Some(p) => R::Screenshot(vp::Screenshot {
                     width: p.pixels.width(),
                     height: p.pixels.height(),
@@ -958,7 +964,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }),
                 None => err("no such window, or nothing drawn yet"),
             },
-            Command::PickColor(c) => match window(self, c.window).and_then(|w| w.picture) {
+            Command::PickColor(c) => match self.taken_in(c.window, out).and_then(|w| w.picture) {
                 Some(p) if c.x < p.pixels.width() && c.y < p.pixels.height() => {
                     let px = &p.pixels.row(c.y as usize)[c.x as usize * 4..][..4];
                     let alpha = if p.format == PixelFormat::Bgra8888Premultiplied { px[3] } else { 0xff };

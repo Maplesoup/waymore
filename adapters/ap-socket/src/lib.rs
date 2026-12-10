@@ -234,6 +234,23 @@ impl SharedMemory for SharedBuffers {
         Ok(())
     }
 
+    fn check(&mut self, app: AppId, whole: &ap::Source, format: PixelFormat, width: u32, height: u32) -> Result<(), String> {
+        // A GPU buffer by its description: nothing read off the GPU until the picture's needed.
+        let &ap::Source::Gpu { buffer, x, y } = whole else {
+            return SharedMemory::check(&mut Unchecked(self), app, whole, format, width, height);
+        };
+        let buffers = self.buffers.lock().unwrap();
+        let Some(Buffer::Gpu(held)) = buffers.get(&(app, buffer)) else { return Err(format!("no GPU buffer {buffer}")) };
+        let d = &held.desc;
+        if d.format != format {
+            return Err(format!("GPU buffer {buffer} is {:?}, the commit {format:?}", d.format));
+        }
+        if x.checked_add(width).is_none_or(|r| r > d.width) || y.checked_add(height).is_none_or(|b| b > d.height) {
+            return Err(format!("a {width}x{height} picture at ({x}, {y}) outside GPU buffer {buffer}'s {}x{}", d.width, d.height));
+        }
+        Ok(())
+    }
+
     fn read_staged(&mut self, slot: usize, offset: u64, dst: &mut [u8]) -> Result<(), String> {
         let range = self.slots.get(slot).ok_or_else(|| format!("nothing staged in slot {slot}"))?;
         let start = usize::try_from(offset).ok().and_then(|o| range.start.checked_add(o)).ok_or("offset overflows")?;
@@ -241,6 +258,16 @@ impl SharedMemory for SharedBuffers {
             self.staged.get(start..start + dst.len()).filter(|_| start + dst.len() <= range.end).ok_or("read past a staged region")?;
         dst.copy_from_slice(src);
         Ok(())
+    }
+}
+
+/// [`SharedBuffers`] with the port's default checks (for shared memory: a
+/// read of the picture's last byte).
+struct Unchecked<'a>(&'a mut SharedBuffers);
+
+impl SharedMemory for Unchecked<'_> {
+    fn read(&mut self, app: AppId, buffer: ap::BufferId, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+        self.0.read(app, buffer, offset, dst)
     }
 }
 

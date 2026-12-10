@@ -186,8 +186,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     }
 
     fn capture_frame(&mut self, i: usize, out: &mut Vec<Effect>) {
+        if let Some(id) = self.captures.streams[i].window {
+            self.take_in(id, out);
+        }
         let now = self.now;
-        let c = &mut self.captures.streams[i];
+        let Some(c) = self.captures.streams.get_mut(i) else { return };
         let Some(p) = c.window.and_then(|w| self.windows.get(w)).and_then(|w| w.picture.as_ref()) else { return };
         (c.sent_at, c.pending) = (now, false);
         let frame = ap::HostMessage::CaptureFrame {

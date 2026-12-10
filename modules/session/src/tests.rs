@@ -29,7 +29,7 @@ fn full_commit(value: u8, input_serial: u64) -> AppMessage {
     })
 }
 
-fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>) {
+fn app_with_window<S: SharedMemory, A: AudioCodec>(s: &mut Session<Uncompressed, S, A>) {
     s.handle(Event::AppConnected(APP));
     let out = s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
     assert_eq!(out[0], Effect::ToApp(APP, ap::HostMessage::Welcome { version: VERSION, gpu_formats: vec![] }));
@@ -40,7 +40,7 @@ fn app_with_window<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, 
     ));
 }
 
-fn attach<A: AudioCodec>(s: &mut Session<Uncompressed, NoSharedMemory, A>, viewer: ViewerId) -> Vec<Effect> {
+fn attach<S: SharedMemory, A: AudioCodec>(s: &mut Session<Uncompressed, S, A>, viewer: ViewerId) -> Vec<Effect> {
     s.handle(Event::ViewerConnected(viewer));
     s.handle(Event::FromViewer(
         viewer,
@@ -277,6 +277,116 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
     assert_eq!(s.handle(Event::FromApp(APP, commit)), [Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 })]);
     assert_eq!(s.windows().get(1).unwrap().picture.as_ref().unwrap().pixels.row(0), &[1; 16]);
     assert_eq!(s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 5 })), [Effect::ForgetBuffer(APP, 5)]);
+}
+
+/// Shared memory whose every buffer's bytes are its number.
+struct Numbered;
+
+impl SharedMemory for Numbered {
+    fn read(&mut self, _: AppId, buffer: ap::BufferId, _: u64, dst: &mut [u8]) -> Result<(), String> {
+        dst.fill(buffer as u8);
+        Ok(())
+    }
+}
+
+/// A 4x4 whole-buffer commit (draft 38) to window 1 from `buffer`, `damage` its rectangles.
+fn whole(buffer: ap::BufferId, damage: Vec<Region>) -> AppMessage {
+    AppMessage::Commit(Commit {
+        whole: Some(Source::Shared { buffer, offset: 0, stride: 16 }),
+        regions: damage,
+        window: 1,
+        width: 4,
+        height: 4,
+        scale: 1.0,
+        format: PixelFormat::Bgrx8888,
+        input_serial: 0,
+        pts_us: 0,
+    })
+}
+
+/// How many commits to window 1 were released.
+fn copied(out: &[Effect]) -> usize {
+    out.iter().filter(|e| matches!(e, Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 }))).count()
+}
+
+/// Draft 38: a whole-buffer commit stays in the app's buffer until
+/// something reads the picture (a viewer about to be sent it, a colour
+/// pick, the buffer's removal); one replaced first is released uncopied,
+/// and the window's going releases what it held. A `CommitCopied` each.
+#[test]
+fn whole_buffer_commits_are_held_until_something_reads_them() {
+    let mut s = Session::with_shared_memory(Uncompressed, Numbered);
+    app_with_window(&mut s);
+    // No viewer: held, nothing copied; the next replaces it, released uncopied.
+    assert_eq!(copied(&s.handle(Event::FromApp(APP, whole(5, vec![])))), 0);
+    assert_eq!(copied(&s.handle(Event::FromApp(APP, whole(6, vec![])))), 1);
+    assert_eq!(s.windows().copied_bytes(), 0);
+    // A viewer attaching takes the newest in: its frame, and the release.
+    let out = attach(&mut s, VIEWER);
+    assert_eq!((frames(&out).len(), copied(&out)), (1, 1));
+    assert_eq!(s.windows().get(1).unwrap().picture.as_ref().unwrap().pixels.row(0), &[6; 16]);
+    assert_eq!(s.windows().copied_bytes(), 64);
+    // With a viewer that has room, each commit's taken in at once.
+    let row = Region { x: 0, y: 1, width: 4, height: 1, source: Source::Inline(Bytes::new()) };
+    let out = s.handle(Event::FromApp(APP, whole(7, vec![row.clone()])));
+    assert_eq!((frames(&out).len(), copied(&out)), (1, 1));
+    assert_eq!(s.windows().copied_bytes(), 64 + 16, "only the damage");
+    // Gone: a colour pick takes the held picture in.
+    s.handle(Event::ViewerGone(VIEWER));
+    s.handle(Event::FromApp(APP, whole(8, vec![row.clone()])));
+    let control = ViewerId(9);
+    s.handle(Event::ViewerConnected(control));
+    s.handle(Event::FromViewer(
+        control,
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: "hostctl".into(),
+            tiles: None,
+            control: true,
+            proof: Vec::new(),
+            code: String::new(),
+            own_seat: false,
+            shared_pictures: false,
+        },
+    ));
+    let pick =
+        vp::ControlRequest { id: 1, command: Some(vp::control_request::Command::PickColor(vp::PickColor { window: 1, x: 0, y: 1 })) };
+    let out = s.handle(Event::FromViewer(control, ViewerMessage::Control(pick)));
+    assert_eq!(copied(&out), 1);
+    assert!(
+        out.iter().any(
+            |e| matches!(e, Effect::ToViewer(_, V::ControlReply(r)) if r.result == Some(vp::control_reply::Result::Color(0x080808ff)))
+        )
+    );
+    // Its buffer removed: taken in, then released, before the buffer's forgotten.
+    s.handle(Event::FromApp(APP, whole(9, vec![row.clone()])));
+    let out = s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 9 }));
+    assert_eq!(out, [Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 }), Effect::ForgetBuffer(APP, 9)]);
+    assert_eq!(s.windows().get(1).unwrap().picture.as_ref().unwrap().pixels.row(1), &[9; 16]);
+    // Another buffer's removal leaves a held picture alone.
+    s.handle(Event::FromApp(APP, whole(10, vec![row])));
+    assert_eq!(s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 11 })), [Effect::ForgetBuffer(APP, 11)]);
+    // The window destroyed: released uncopied.
+    let before = s.windows().copied_bytes();
+    let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+    assert_eq!(copied(&out), 1);
+    assert_eq!(s.windows().copied_bytes(), before);
+}
+
+/// A held picture waits while its viewer has MAX_UNACKED frames unacknowledged.
+#[test]
+fn a_held_picture_waits_for_room_in_flight() {
+    let mut s = Session::with_shared_memory(Uncompressed, Numbered);
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    for buffer in 1..=MAX_UNACKED as u32 {
+        let out = s.handle(Event::FromApp(APP, whole(buffer, vec![])));
+        assert_eq!((frames(&out).len(), copied(&out)), (1, 1));
+    }
+    let out = s.handle(Event::FromApp(APP, whole(99, vec![])));
+    assert_eq!((frames(&out).len(), copied(&out)), (0, 0), "no room: held");
+    let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq: 1 }));
+    assert_eq!((frames(&out).len(), copied(&out)), (1, 1), "room: taken in");
 }
 
 #[test]
@@ -2931,7 +3041,7 @@ mod shared_pictures {
         })
     }
 
-    fn attach_local(s: &mut Session<Uncompressed>, shares: bool) {
+    fn attach_local<S: SharedMemory>(s: &mut Session<Uncompressed, S>, shares: bool) {
         s.handle(Event::ViewerConnected(VIEWER));
         if shares {
             s.handle(Event::ViewerShares(VIEWER));
@@ -3045,6 +3155,24 @@ mod shared_pictures {
         // Rows 20 and 21: 32 bytes into the picture; a fresh slot gets all 40 rows.
         s.handle(Event::FromApp(APP, commit(4, 40, 20, 2, 2)));
         assert_eq!(stats(&mut s), (672, 1280));
+    }
+
+    /// A held picture (draft 38) is taken in for a local viewer only once
+    /// one of its slots is free.
+    #[test]
+    fn a_held_picture_waits_for_a_free_slot() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered);
+        app_with_window(&mut s);
+        attach_local(&mut s, true);
+        for buffer in 1..=vp::SHARED_SLOTS {
+            let out = s.handle(Event::FromApp(APP, whole(buffer, vec![])));
+            assert_eq!((frames(&out).len(), copied(&out)), (1, 1));
+        }
+        let out = s.handle(Event::FromApp(APP, whole(9, vec![])));
+        assert_eq!((frames(&out).len(), copied(&out)), (0, 0), "every slot in use: held");
+        assert_eq!(s.windows().copied_bytes(), u64::from(vp::SHARED_SLOTS) * 64);
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq: 1 }));
+        assert_eq!((frames(&out).len(), copied(&out)), (1, 1), "a slot free: taken in");
     }
 
     #[test]

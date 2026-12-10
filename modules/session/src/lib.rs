@@ -963,8 +963,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 .map(|id| self.to_viewers_of(id, out, |_| vp::HostMessage::WindowTitle { window: id, title: title.clone() }))
                 .map_err(|e| e.to_string()),
             ap::AppMessage::Commit(commit) => match self.windows.commit(app, &mut self.shared, &commit) {
-                Ok(_) => {
-                    if commit.regions.iter().any(|r| matches!(r.source, ap::Source::Shared { .. } | ap::Source::Gpu { .. })) {
+                Ok(committed) => {
+                    for _ in 0..committed.released {
                         out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: commit.window }));
                     }
                     let changed = if self.captures.idle() {
@@ -989,6 +989,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             }
             ap::AppMessage::AddBuffer { .. } => Ok(()),
             ap::AppMessage::RemoveBuffer { buffer } => {
+                // A held picture in it is copied in first (draft 38).
+                let holding: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|w| w.app == app && w.held.as_ref().is_some_and(|h| h.whole.buffer() == Some(buffer)))
+                    .map(|w| w.id)
+                    .collect();
+                for id in holding {
+                    self.take_in(id, out);
+                }
                 out.push(Effect::ForgetBuffer(app, buffer));
                 Ok(())
             }
@@ -999,7 +1009,15 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::DestroyWindow { window } => self
                 .windows
                 .destroy(app, window)
-                .map(|ids| ids.into_iter().for_each(|id| self.window_removed(id, out)))
+                .map(|gone| {
+                    for w in gone {
+                        // A held picture's buffer is released uncopied.
+                        if w.held.is_some() {
+                            out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: w.local }));
+                        }
+                        self.window_removed(w.id, out);
+                    }
+                })
                 .map_err(|e| e.to_string()),
             ap::AppMessage::AudioOpen(open) => self.audio_open(app, open, out),
             ap::AppMessage::AudioData { stream, pts_us, samples } => self.audio_data(app, stream, pts_us, &samples, out),
@@ -1445,9 +1463,42 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         reset
     }
 
+    /// Copies a window's held picture into its model (draft 38), releasing
+    /// the app's buffer; an app whose buffer no longer holds it is closed.
+    pub(crate) fn take_in(&mut self, id: WindowId, out: &mut Vec<Effect>) {
+        let Some(w) = self.windows.get(id) else { return };
+        let (app, local) = (w.app, w.local);
+        match self.windows.take_in(&mut self.shared, id) {
+            Ok(true) => out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: local })),
+            Ok(false) => {}
+            Err(e) => self.close_app(app, e.to_string(), out),
+        }
+    }
+
+    /// Takes in the held pictures some viewer is about to be sent.
+    fn take_in_for_viewers(&mut self) -> Option<WindowId> {
+        let windows = &self.windows;
+        self.viewers.values().filter(|v| v.greeted && v.flow_open && !v.all_hidden).find_map(|state| {
+            state
+                .windows
+                .iter()
+                .find(|&(&id, vw)| {
+                    windows.holds(id)
+                        && !state.hidden.contains(&id)
+                        && vw.sent - vw.acked < MAX_UNACKED
+                        && (!state.shared || vw.slots.iter().any(|s| s.frame <= vw.acked))
+                })
+                .map(|(&id, _)| id)
+        })
+    }
+
     /// Sends each greeted viewer whatever frames it has room for: new
     /// pictures first, then the next band of any lossless refresh that's due.
     fn send_frames(&mut self, out: &mut Vec<Effect>) {
+        // Held pictures (draft 38) are copied in only for a viewer about to be sent them.
+        while let Some(id) = self.take_in_for_viewers() {
+            self.take_in(id, out);
+        }
         let Self { windows, viewers, taken, compressor, scratch, video, mode, now, limits, .. } = self;
         let now = *now;
         // Video encoders: idle ones let go, the rest counted against the limit.

@@ -752,8 +752,16 @@ fn the_socket_adapter_forgets_buffers_when_told() {
     let mut dst = [0u8; 8];
     shared.read(app, 1, 4, &mut dst).unwrap();
     assert_eq!(dst, [5; 8]);
+    // A whole buffer (draft 38) is checked to hold the picture.
+    let bgrx = pw_proto::common::PixelFormat::Bgrx8888;
+    let whole = |offset, stride| ap::Source::Shared { buffer: 1, offset, stride };
+    shared.check(app, &whole(0, 8), bgrx, 2, 2).expect("2x2 in 16 bytes");
+    shared.check(app, &whole(4, 8), bgrx, 1, 2).expect("1x2 from 4 bytes in");
+    assert!(shared.check(app, &whole(1, 8), bgrx, 2, 2).is_err(), "a byte past the end");
+    assert!(shared.check(app, &whole(0, 4), bgrx, 2, 2).is_err(), "rows overlapping");
     port.forget_buffer(app, 1);
     assert!(shared.read(app, 1, 0, &mut dst).is_err());
+    assert!(shared.check(app, &whole(0, 8), bgrx, 2, 2).is_err(), "forgotten");
 }
 
 /// AppPort: a GPU buffer takes one descriptor per plane, so the buffers after
@@ -800,6 +808,15 @@ fn the_socket_adapter_takes_a_descriptor_per_gpu_plane() {
     assert!(shared.read(app, 1, 0, &mut dst).is_err(), "a GPU buffer isn't read as memory");
     let staged = shared.stage_gpu(app, 1, pw_proto::common::PixelFormat::Bgrx8888, [0, 0, 1, 1], 0);
     assert!(staged.is_err(), "this host reads no GPU buffers");
+    // A whole GPU buffer (draft 38) is checked by its description, nothing read off the GPU.
+    let bgrx = pw_proto::common::PixelFormat::Bgrx8888;
+    let at = |buffer, x, y| ap::Source::Gpu { buffer, x, y };
+    shared.check(app, &at(1, 0, 0), bgrx, 2, 2).expect("its whole image");
+    shared.check(app, &at(1, 1, 1), bgrx, 1, 1).expect("a corner of it");
+    assert!(shared.check(app, &at(1, 1, 0), bgrx, 2, 2).is_err(), "past its right edge");
+    assert!(shared.check(app, &at(1, 0, 1), bgrx, 2, 2).is_err(), "past its foot");
+    assert!(shared.check(app, &at(1, 0, 0), pw_proto::common::PixelFormat::Bgra8888Premultiplied, 2, 2).is_err(), "another format");
+    assert!(shared.check(app, &at(2, 0, 0), bgrx, 2, 2).is_err(), "a memory buffer");
 }
 
 /// HostStore: what's stored is what the host finds at its next start,

@@ -389,6 +389,16 @@ pub enum Source {
     Gpu { buffer: BufferId, x: u32, y: u32 },
 }
 
+impl Source {
+    /// The shared or GPU buffer the pixels are in (none if inline).
+    pub fn buffer(&self) -> Option<BufferId> {
+        match *self {
+            Source::Inline(_) => None,
+            Source::Shared { buffer, .. } | Source::Gpu { buffer, .. } => Some(buffer),
+        }
+    }
+}
+
 /// Host -> app.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostMessage {

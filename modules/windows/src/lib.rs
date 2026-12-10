@@ -53,6 +53,9 @@ pub struct Window {
     pub width: u32,
     pub height: u32,
     pub picture: Option<Picture>,
+    /// A whole-buffer commit newer than `picture`, its pixels still in the
+    /// app's buffer (draft 38; [`Windows::take_in`]).
+    pub held: Option<Held>,
     pub role: WindowRole,
     /// The window it belongs to (0: none).
     pub parent: WindowId,
@@ -76,6 +79,61 @@ pub struct Window {
     pub scale: f64,
     /// The fullscreen and maximized states the app last asked for.
     pub wanted: WindowStates,
+}
+
+/// A commit's size, format and timing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Meta {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub scale: f64,
+    pub input_serial: u64,
+    pub pts_us: u64,
+}
+
+/// The damage rectangles a held picture keeps at most; past them, all of it
+/// is damaged (bounded state: one more is a whole copy, never a refusal).
+pub const HELD_DAMAGE: usize = 16;
+
+/// What changed since the picture in a window's model. Kept inline in the
+/// window (boxing the rectangles would allocate per commit).
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// Bound: HELD_DAMAGE rectangles `[x, y, width, height]`; another makes it [`Damage::All`].
+    Rects([[u32; 4]; HELD_DAMAGE], usize),
+    All,
+}
+
+impl Damage {
+    fn add(&mut self, rect: [u32; 4]) {
+        if let Damage::Rects(rects, n) = self {
+            if *n == HELD_DAMAGE {
+                *self = Damage::All;
+            } else {
+                rects[*n] = rect;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// A whole-buffer commit the host holds instead of copying (draft 38).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    /// The app's buffer: shared memory (offset and stride) or a GPU buffer's image (its position).
+    pub whole: Source,
+    pub meta: Meta,
+    pub damage: Damage,
+}
+
+/// What a commit did: its window, and how many commits naming buffers it
+/// released (a `CommitCopied` each, in order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub id: WindowId,
+    pub released: u32,
 }
 
 /// Why an app's request was refused (a protocol error by the app).
@@ -117,6 +175,34 @@ pub trait SharedMemory {
     fn stage_gpu(&mut self, app: AppId, buffer: BufferId, format: PixelFormat, rect: [u32; 4], slot: usize) -> Result<(), String> {
         let _ = (app, format, rect, slot);
         Err(format!("no GPU buffer {buffer}"))
+    }
+
+    /// Checks that a whole buffer (draft 38) holds a `width`×`height`
+    /// picture: shared memory from its offset, rows `stride` apart, or a GPU
+    /// buffer of `format` whose image has the rectangle at its position. By
+    /// default, shared memory by reading the picture's last byte, and GPU
+    /// buffers by staging its first pixel.
+    fn check(&mut self, app: AppId, whole: &Source, format: PixelFormat, width: u32, height: u32) -> Result<(), String> {
+        let bpp = format.bytes_per_pixel() as u64;
+        match *whole {
+            Source::Shared { buffer, offset, stride } => {
+                if u64::from(stride) < u64::from(width) * bpp {
+                    return Err(format!("stride {stride} for rows of {} bytes", u64::from(width) * bpp));
+                }
+                let last = u64::from(stride)
+                    .checked_mul(u64::from(height - 1))
+                    .and_then(|rows| rows.checked_add(offset)?.checked_add(u64::from(width) * bpp - 1))
+                    .ok_or("a whole buffer's offset past 64 bits")?;
+                self.read(app, buffer, last, &mut [0])
+            }
+            Source::Gpu { buffer, x, y } => {
+                let (Some(r), Some(b)) = (x.checked_add(width - 1), y.checked_add(height - 1)) else {
+                    return Err("a whole buffer's position past 32 bits".into());
+                };
+                self.stage_gpu(app, buffer, format, [r, b, 1, 1], 0)
+            }
+            Source::Inline(_) => Err("a whole buffer that's inline".into()),
+        }
     }
 
     /// Fills `dst` from `offset` bytes into staged region `slot`.
@@ -166,6 +252,9 @@ pub struct Windows {
     last_id: WindowId,
     /// Band buffers for every window's pictures.
     pool: BufferPool,
+    /// Bound: HELD_DAMAGE regions (one per damage rectangle), cleared before each use.
+    /// A held picture's regions, kept between commits.
+    regions: Vec<pw_proto::ap::Region>,
     /// Bytes of frame data copied into pictures from apps' commits (inline,
     /// shared memory or staged off the GPU), since the start: the host's
     /// CPU copies the zero-copy gate counts (docs/design/zero-copy.md).
@@ -214,6 +303,7 @@ impl Windows {
                 width,
                 height,
                 picture: None,
+                held: None,
                 role,
                 parent,
                 offset,
@@ -250,35 +340,119 @@ impl Windows {
         Ok(window.id)
     }
 
-    /// Applies a commit: regions in order over the previous picture, shared
-    /// pixels read through `shared`.
-    pub fn commit(&mut self, app: AppId, shared: &mut impl SharedMemory, commit: &Commit) -> Result<WindowId, WindowError> {
+    /// Takes an app's commit. One with regions is applied at once, in order
+    /// over the previous picture, shared pixels read through `shared` (and a
+    /// held picture copied in first). A whole-buffer commit (draft 38) is
+    /// only checked and held, its pixels left in the app's buffer until
+    /// something reads the picture ([`Windows::take_in`]); it replaces a held
+    /// one, which is released uncopied, its damage carried over. Returns the
+    /// window and how many commits naming buffers were released (the
+    /// `CommitCopied`s to send, in order).
+    pub fn commit(&mut self, app: AppId, shared: &mut impl SharedMemory, commit: &Commit) -> Result<Committed, WindowError> {
         let (w, h) = (commit.width, commit.height);
         if !valid_size(w, h) {
             return Err(WindowError::BadSize(w, h));
         }
-        let bpp = commit.format.bytes_per_pixel();
         let Some(&id) = self.index.get(&(app, commit.window)) else { return Err(WindowError::UnknownWindow(commit.window)) };
-        let fits = |p: &Picture| (p.pixels.width(), p.pixels.height()) == (w, h) && p.format == commit.format;
-        let continues = self.windows.get(&id).and_then(|w| w.picture.as_ref()).is_some_and(fits);
-        // A whole-buffer commit (draft 38) is all of the picture: where
-        // there's no previous one of its size, all of it is read, whatever
-        // the damage.
-        let all_of_it;
-        let regions: &[pw_proto::ap::Region] = match &commit.whole {
-            Some(whole) if !continues => {
-                all_of_it = Commit::whole_regions(whole, commit.format, w, h, std::iter::empty())
-                    .ok_or_else(|| WindowError::Shared("a whole buffer's offset past 64 bits".into()))?;
-                &all_of_it
-            }
-            _ => &commit.regions,
+        let meta = Meta {
+            width: w,
+            height: h,
+            format: commit.format,
+            scale: commit.scale,
+            input_serial: commit.input_serial,
+            pts_us: commit.pts_us,
         };
+        let Some(whole) = &commit.whole else {
+            let mut released = 0;
+            if self.take_in(shared, id)? {
+                released += 1;
+            }
+            self.apply(app, id, shared, meta, &commit.regions)?;
+            if commit.regions.iter().any(|r| matches!(r.source, Source::Shared { .. } | Source::Gpu { .. })) {
+                released += 1;
+            }
+            return Ok(Committed { id, released });
+        };
+        if commit.regions.iter().any(|r| !in_bounds(r.x, r.y, r.width, r.height, w, h)) {
+            return Err(WindowError::RegionOutOfBounds(w, h));
+        }
+        if matches!(whole, Source::Inline(_)) {
+            return Err(WindowError::Shared("a whole buffer that's inline".into()));
+        }
+        shared.check(app, whole, commit.format, w, h).map_err(WindowError::Shared)?;
+        let window = self.windows.get_mut(&id).expect("index and windows agree");
+        let old = window.held.take();
+        let released = u32::from(old.is_some());
+        // Damage since the picture in the model: the replaced one's too, unless the size changed.
+        let mut damage = match old {
+            Some(old) if (old.meta.width, old.meta.height, old.meta.format) == (w, h, commit.format) => old.damage,
+            Some(_) => Damage::All,
+            None => Damage::Rects([[0; 4]; HELD_DAMAGE], 0),
+        };
+        if commit.regions.is_empty() {
+            damage = Damage::All;
+        }
+        for r in &commit.regions {
+            damage.add([r.x, r.y, r.width, r.height]);
+        }
+        window.held = Some(Held { whole: whole.clone(), meta, damage });
+        Ok(Committed { id, released })
+    }
+
+    /// Copies the window's held picture, if any, into its model: the
+    /// damage since the model's picture, or all of it where the model's is
+    /// another size. True if there was one (its buffer is then released:
+    /// one `CommitCopied`). An error is the app's (its buffer no longer
+    /// holds the picture).
+    pub fn take_in(&mut self, shared: &mut impl SharedMemory, id: WindowId) -> Result<bool, WindowError> {
+        let Some(window) = self.windows.get_mut(&id) else { return Ok(false) };
+        let Some(held) = window.held.take() else { return Ok(false) };
+        let Meta { width: w, height: h, format, .. } = held.meta;
+        let fits = window.picture.as_ref().is_some_and(|p| (p.pixels.width(), p.pixels.height()) == (w, h) && p.format == format);
+        let mut regions = std::mem::take(&mut self.regions);
+        regions.clear();
+        let all = [[0, 0, w, h]];
+        let rects: &[[u32; 4]] = match &held.damage {
+            Damage::Rects(rects, n) if fits => &rects[..*n],
+            _ => &all,
+        };
+        for &[x, y, rw, rh] in rects {
+            let source = match held.whole {
+                Source::Shared { buffer, offset, stride } => Source::Shared {
+                    buffer,
+                    offset: offset + u64::from(y) * u64::from(stride) + u64::from(x) * format.bytes_per_pixel() as u64,
+                    stride,
+                },
+                Source::Gpu { buffer, x: bx, y: by } => Source::Gpu { buffer, x: bx + x, y: by + y },
+                Source::Inline(_) => unreachable!("refused when committed"),
+            };
+            regions.push(pw_proto::ap::Region { x, y, width: rw, height: rh, source });
+        }
+        let app = window.app;
+        let result = self.apply(app, id, shared, held.meta, &regions);
+        self.regions = regions;
+        result.map(|()| true)
+    }
+
+    /// Whether the window has a held picture not yet in its model.
+    pub fn holds(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|w| w.held.is_some())
+    }
+
+    /// Applies regions in order over the window's picture.
+    fn apply(
+        &mut self,
+        app: AppId,
+        id: WindowId,
+        shared: &mut impl SharedMemory,
+        meta: Meta,
+        regions: &[pw_proto::ap::Region],
+    ) -> Result<(), WindowError> {
+        let Meta { width: w, height: h, format, .. } = meta;
+        let bpp = format.bytes_per_pixel();
+        let fits = |p: &Picture| (p.pixels.width(), p.pixels.height()) == (w, h) && p.format == format;
         for r in regions {
-            if r.width == 0
-                || r.height == 0
-                || r.x.checked_add(r.width).is_none_or(|e| e > w)
-                || r.y.checked_add(r.height).is_none_or(|e| e > h)
-            {
+            if !in_bounds(r.x, r.y, r.width, r.height, w, h) {
                 return Err(WindowError::RegionOutOfBounds(w, h));
             }
             let row = r.width as usize * bpp;
@@ -303,7 +477,7 @@ impl Windows {
         let mut slots = 0;
         for r in regions {
             if let Source::Gpu { buffer, x, y } = r.source {
-                shared.stage_gpu(app, buffer, commit.format, [x, y, r.width, r.height], slots).map_err(WindowError::Shared)?;
+                shared.stage_gpu(app, buffer, format, [x, y, r.width, r.height], slots).map_err(WindowError::Shared)?;
                 slots += 1;
             }
         }
@@ -375,15 +549,9 @@ impl Windows {
         let pixels = Pixels::update_in(prev.map(|p| &p.pixels), w, h, &mut self.pool, change, fill)?;
         self.copied += regions.iter().map(|r| u64::from(r.width) * u64::from(r.height) * bpp as u64).sum::<u64>();
         let commit_count = window.picture.as_ref().map_or(0, |p| p.commit) + 1;
-        window.picture = Some(Picture {
-            pixels,
-            scale: commit.scale,
-            format: commit.format,
-            commit: commit_count,
-            input_serial: commit.input_serial,
-            pts_us: commit.pts_us,
-        });
-        Ok(id)
+        window.picture =
+            Some(Picture { pixels, scale: meta.scale, format, commit: commit_count, input_serial: meta.input_serial, pts_us: meta.pts_us });
+        Ok(())
     }
 
     /// Bytes of frame data copied into pictures from apps' commits so far.
@@ -402,8 +570,9 @@ impl Windows {
     }
 
     /// Destroys a window and the windows belonging to it (its dialogs and
-    /// popups go with it); returns their ids, children first.
-    pub fn destroy(&mut self, app: AppId, local: LocalWindow) -> Result<Vec<WindowId>, WindowError> {
+    /// popups go with it); returns them, children first (a held picture's
+    /// buffer then released uncopied).
+    pub fn destroy(&mut self, app: AppId, local: LocalWindow) -> Result<Vec<Window>, WindowError> {
         let id = *self.index.get(&(app, local)).ok_or(WindowError::UnknownWindow(local))?;
         let mut gone = Vec::new();
         let mut stack = vec![id];
@@ -412,12 +581,14 @@ impl Windows {
             stack.extend(self.windows.values().filter(|c| c.parent == w).map(|c| c.id));
         }
         gone.reverse();
+        let mut removed = Vec::with_capacity(gone.len());
         for w in &gone {
             if let Some(window) = self.windows.remove(w) {
                 self.index.remove(&(window.app, window.local));
+                removed.push(window);
             }
         }
-        Ok(gone)
+        Ok(removed)
     }
 
     /// Removes every window of an app that went away.
@@ -444,6 +615,10 @@ impl Windows {
         let id = self.index.get(&(app, local)).ok_or(WindowError::UnknownWindow(local))?;
         Ok(self.windows.get_mut(id).expect("index and windows agree"))
     }
+}
+
+fn in_bounds(x: u32, y: u32, width: u32, height: u32, w: u32, h: u32) -> bool {
+    width > 0 && height > 0 && x.checked_add(width).is_some_and(|e| e <= w) && y.checked_add(height).is_some_and(|e| e <= h)
 }
 
 fn valid_size(width: u32, height: u32) -> bool {
@@ -632,10 +807,12 @@ mod tests {
         assert!(matches!(windows.commit(APP, &mut shared, &commit(4, 40, vec![narrow])), Err(WindowError::Shared(_))));
     }
 
-    /// Draft 38: a whole-buffer commit's damage is read from the buffer; on
-    /// a window's first commit, or one changing its size, all of it is.
+    /// Draft 38: a whole-buffer commit is held, not copied, until taken in;
+    /// then its damage is read from the buffer, or all of it on a window's
+    /// first picture or a new size. One replaced before then is released
+    /// uncopied, its damage carried over.
     #[test]
-    fn whole_buffer_commits_read_their_damage_and_all_of_a_new_picture() {
+    fn whole_buffer_commits_are_held_until_taken_in() {
         let mut windows = Windows::default();
         let id = windows.create(APP, new(1, String::new(), 4, 40)).unwrap();
         // Rows hold their number; 32-byte stride from offset 64.
@@ -646,23 +823,58 @@ mod tests {
             let regions = Commit::whole_regions(&whole, PixelFormat::Bgrx8888, width, height, damage.iter().copied()).unwrap();
             Commit { whole: Some(whole.clone()), ..commit(width, height, regions) }
         };
-        // Damage of one pixel on the first commit: the whole picture is read anyway.
-        windows.commit(APP, &mut shared, &commit_whole(4, 40, &[[1, 1, 1, 1]])).unwrap();
+        let released = |c: Result<Committed, WindowError>| c.unwrap().released;
+        // Held: nothing copied, nothing released, no picture yet.
+        assert_eq!(released(windows.commit(APP, &mut shared, &commit_whole(4, 40, &[[1, 1, 1, 1]]))), 0);
+        assert_eq!((windows.copied_bytes(), windows.holds(id)), (0, true));
+        assert!(windows.get(id).unwrap().picture.is_none());
+        // Taken in: all of it, though one pixel was damaged.
+        assert!(windows.take_in(&mut shared, id).unwrap());
+        assert!(!windows.take_in(&mut shared, id).unwrap(), "once");
         let first = windows.get(id).unwrap().picture.clone().unwrap();
         assert_eq!((first.pixels.row(0), first.pixels.row(39)), (&[0; 16][..], &[39; 16][..]));
         assert_eq!(windows.copied_bytes(), 4 * 40 * 4);
-        // Then only the damage: row 20's change is read, row 30's (not damaged) isn't.
-        shared.0.get_mut(&7).unwrap()[64 + 20 * 32..64 + 20 * 32 + 16].fill(99);
-        shared.0.get_mut(&7).unwrap()[64 + 30 * 32..64 + 30 * 32 + 16].fill(98);
-        windows.commit(APP, &mut shared, &commit_whole(4, 40, &[[0, 20, 4, 1]])).unwrap();
+        // Two commits before it's needed: the first released uncopied, both damages read.
+        let buf = |shared: &mut Buffers, row: usize, v: u8| shared.0.get_mut(&7).unwrap()[64 + row * 32..][..16].fill(v);
+        buf(&mut shared, 20, 99);
+        assert_eq!(released(windows.commit(APP, &mut shared, &commit_whole(4, 40, &[[0, 20, 4, 1]]))), 0);
+        buf(&mut shared, 10, 97);
+        buf(&mut shared, 30, 98);
+        assert_eq!(released(windows.commit(APP, &mut shared, &commit_whole(4, 40, &[[0, 10, 4, 1]]))), 1);
+        assert_eq!(windows.copied_bytes(), 4 * 40 * 4, "the replaced one copied nothing");
+        assert!(windows.take_in(&mut shared, id).unwrap());
         let second = windows.get(id).unwrap().picture.clone().unwrap();
-        assert_eq!((second.pixels.row(20), second.pixels.row(30)), (&[99; 16][..], &[30; 16][..]));
-        assert_eq!(windows.copied_bytes(), 4 * 40 * 4 + 16);
-        assert!(second.pixels.shares_row(&first.pixels, 0));
+        assert_eq!((second.pixels.row(10), second.pixels.row(20), second.pixels.row(30)), (&[97; 16][..], &[99; 16][..], &[30; 16][..]));
+        assert_eq!(windows.copied_bytes(), 4 * 40 * 4 + 32);
+        assert!(second.pixels.shares_row(&first.pixels, 39));
+        // Past HELD_DAMAGE rectangles, all of it.
+        let many = [[0, 0, 1, 1]; HELD_DAMAGE + 1];
+        windows.commit(APP, &mut shared, &commit_whole(4, 40, &many)).unwrap();
+        windows.take_in(&mut shared, id).unwrap();
+        assert_eq!(windows.get(id).unwrap().picture.as_ref().unwrap().pixels.row(30), &[98; 16]);
+        assert_eq!(windows.copied_bytes(), 2 * 4 * 40 * 4 + 32);
+        // No damage: all of it.
+        buf(&mut shared, 35, 96);
+        windows.commit(APP, &mut shared, &Commit { regions: vec![], ..commit_whole(4, 40, &[]) }).unwrap();
+        windows.take_in(&mut shared, id).unwrap();
+        assert_eq!(windows.get(id).unwrap().picture.as_ref().unwrap().pixels.row(35), &[96; 16]);
+        // A commit with regions takes the held picture in first, then
+        // releases both (one names a buffer), in order.
+        windows.commit(APP, &mut shared, &commit_whole(4, 40, &[[0, 5, 4, 1]])).unwrap();
+        let part = Region { x: 0, y: 6, width: 4, height: 1, source: Source::Shared { buffer: 7, offset: 64 + 6 * 32, stride: 32 } };
+        assert_eq!(released(windows.commit(APP, &mut shared, &commit(4, 40, vec![part]))), 2);
+        assert!(!windows.holds(id));
         // A new size: all of it again, whatever the damage.
         windows.commit(APP, &mut shared, &commit_whole(4, 20, &[[0, 0, 1, 1]])).unwrap();
+        windows.take_in(&mut shared, id).unwrap();
         let third = windows.get(id).unwrap().picture.clone().unwrap();
         assert_eq!((third.pixels.height(), third.pixels.row(19)), (20, &[19; 16][..]));
+        // Checked when committed: a buffer too short for the picture, or damage outside it.
+        shared.0.get_mut(&7).unwrap().truncate(64 + 39 * 32 + 15);
+        assert!(matches!(windows.commit(APP, &mut shared, &commit_whole(4, 40, &[])), Err(WindowError::Shared(_))));
+        let mut outside = commit_whole(4, 20, &[]);
+        outside.regions = vec![Region { x: 2, y: 0, width: 4, height: 1, source: whole.clone() }];
+        assert_eq!(windows.commit(APP, &mut shared, &outside), Err(WindowError::RegionOutOfBounds(4, 20)));
     }
 
     #[test]
@@ -709,6 +921,83 @@ mod tests {
             }
             prop_assert_eq!(windows.get(id).unwrap().picture.as_ref().unwrap().pixels.to_packed(), reference);
         }
+
+        /// Draft 38: an app drawing into three buffers in turn, each changed
+        /// from its latest picture only where it says (and reused only once
+        /// released), whatever it commits and whenever the host takes the
+        /// picture in: the model then is the app's latest picture, and
+        /// releases come no faster than its commits naming buffers.
+        #[test]
+        fn held_pictures_taken_in_are_the_apps_latest(
+            ops in prop::collection::vec(
+                (prop::collection::vec((0u32..8, 0u32..8, 1u32..8, 1u32..8), 0..20), any::<u8>(), 0u8..4),
+                1..30,
+            )
+        ) {
+            let (w, h) = (8u32, 8u32);
+            let stride = w * 4;
+            let mut windows = Windows::default();
+            let id = windows.create(APP, new(1, String::new(), w, h)).unwrap();
+            let mut shared = Buffers(BTreeMap::from([(1, vec![0; 256]), (2, vec![0; 256]), (3, vec![0; 256])]));
+            let mut latest = vec![0u8; 256];
+            // Buffers not yet released, in commit order (0: an inline commit's place).
+            let mut in_flight: std::collections::VecDeque<BufferId> = Default::default();
+            let release = |in_flight: &mut std::collections::VecDeque<BufferId>, n: u32| -> Result<(), TestCaseError> {
+                for _ in 0..n {
+                    prop_assert!(in_flight.pop_front().is_some(), "a release for no commit");
+                }
+                Ok(())
+            };
+            for (damage, v, op) in ops {
+                let damage: Vec<[u32; 4]> = damage.into_iter().map(|(x, y, rw, rh)| [x, y, rw.min(w - x), rh.min(h - y)]).collect();
+                // What the app draws, for a commit.
+                for &[x, y, rw, rh] in damage.iter().filter(|_| op != 0) {
+                    for row in y..y + rh {
+                        latest[(row * stride + x * 4) as usize..][..(rw * 4) as usize].fill(v);
+                    }
+                }
+                match op {
+                    // The host reads the picture.
+                    0 => {
+                        let had = windows.holds(id);
+                        prop_assert_eq!(windows.take_in(&mut shared, id).unwrap(), had);
+                        release(&mut in_flight, u32::from(had))?;
+                        if let Some(p) = &windows.get(id).unwrap().picture {
+                            prop_assert_eq!(p.pixels.to_packed(), latest.clone());
+                        }
+                    }
+                    // An inline commit of the damage (all of it the first time).
+                    1 => {
+                        let first = windows.get(id).unwrap().picture.is_none() && !windows.holds(id);
+                        let rects = if first || damage.is_empty() { vec![[0, 0, w, h]] } else { damage };
+                        let regions = rects
+                            .iter()
+                            .map(|&[x, y, rw, rh]| {
+                                let px: Vec<u8> = (y..y + rh).flat_map(|row| latest[(row * stride + x * 4) as usize..][..(rw * 4) as usize].to_vec()).collect();
+                                Region { x, y, width: rw, height: rh, source: Source::Inline(Bytes::from(px)) }
+                            })
+                            .collect();
+                        let c = windows.commit(APP, &mut shared, &commit(w, h, regions)).unwrap();
+                        release(&mut in_flight, c.released)?;
+                        prop_assert_eq!(windows.get(id).unwrap().picture.as_ref().unwrap().pixels.to_packed(), latest.clone());
+                    }
+                    // A whole-buffer commit from a buffer that's free.
+                    _ => {
+                        let Some(buffer) = (1..=3).find(|b| !in_flight.contains(b)) else { continue };
+                        shared.0.insert(buffer, latest.clone());
+                        let whole = Source::Shared { buffer, offset: 0, stride };
+                        let regions = Commit::whole_regions(&whole, PixelFormat::Bgrx8888, w, h, damage.iter().copied()).unwrap();
+                        in_flight.push_back(buffer);
+                        let c = windows.commit(APP, &mut shared, &Commit { whole: Some(whole), ..commit(w, h, regions) }).unwrap();
+                        release(&mut in_flight, c.released)?;
+                    }
+                }
+            }
+            windows.take_in(&mut shared, id).unwrap();
+            if let Some(p) = &windows.get(id).unwrap().picture {
+                prop_assert_eq!(p.pixels.to_packed(), latest);
+            }
+        }
     }
 
     #[test]
@@ -730,7 +1019,7 @@ mod tests {
         assert_eq!(windows.create(APP, orphan), Err(WindowError::UnknownParent(3, 9)));
         let popup = NewWindow { window: 4, width: 4, height: 4, role: WindowRole::Popup, parent: 2, ..Default::default() };
         let p = windows.create(APP, popup).unwrap();
-        assert_eq!(windows.destroy(APP, 1).unwrap(), vec![p, d, main], "children first");
+        assert_eq!(windows.destroy(APP, 1).unwrap().iter().map(|w| w.id).collect::<Vec<_>>(), vec![p, d, main], "children first");
         assert_eq!(windows.iter().count(), 0);
     }
 }
