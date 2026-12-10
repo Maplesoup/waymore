@@ -421,6 +421,7 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
                         vp::Update::Refresh { .. } => "band",
                         // Never over the network: the session shares only where the transport says it can.
                         vp::Update::Shared { .. } => "shared",
+                        vp::Update::Passed { .. } => "passed",
                     };
                     let object = vp::HostMessage::Frame(frame).encode_sized(|len, encode| objects.write(len, |b| encode(b)));
                     let bytes = object.len();

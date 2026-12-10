@@ -46,10 +46,10 @@ Copies per frame: app to window model (as before), window model to slot (changed
 
 **Still to measure:** host and viewer CPU for a 4K window changing every frame, local shared against local encoded and against a Wayland compositor (the Stage 3 budget). That needs the bare-metal runner.
 
-**Later:** true zero copy, passing apps' own buffers and dmabufs through to the viewer, needs buffer release in AP (the viewer would hold the app's buffer).
+**Since (draft 38, 2026-12-10):** apps' own memory buffers are passed through to viewers that take them, so for an app making whole-buffer commits the host copies nothing on this path (`docs/design/zero-copy.md`). Shared pictures remain for commits with regions and for mixed viewers.
 
 ## Not yet
 
-- **Apps' buffers and GPU buffers aren't passed through.** Pictures are copied once into the slots (see above); dmabufs passing straight to the viewer, imported by its presenter, needs buffer release in AP.
+- **GPU buffers aren't passed through yet.** Apps' memory buffers are (draft 38); dmabufs passed straight to the viewer and imported by its presenter are zero copy's next slice (`docs/design/zero-copy.md`).
 - **Not measured against a Wayland compositor** (the Stage 3 budget), or with large, busy windows (4K video). That belongs with the shared-picture slice.
 

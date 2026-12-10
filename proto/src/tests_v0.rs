@@ -309,6 +309,7 @@ fn the_tile_cache_round_trips() {
         code: String::new(),
         own_seat: false,
         shared_pictures: false,
+        passed_buffers: None,
     });
     // Holding a slot it doesn't have is refused.
     use crate::wire::vp::v0 as w;
@@ -504,6 +505,7 @@ fn draft_29_seats() {
         code: String::new(),
         own_seat: true,
         shared_pictures: false,
+        passed_buffers: None,
     });
     rt(ap::HostMessage::Input { window: 1, serial: 2, event: InputEvent::PointerLeave, seat: 3 });
     rt(ap::HostMessage::SeatsChanged(vec![ap::Seat { id: 1, name: "guest".into() }, ap::Seat { id: 4, name: String::new() }]));
@@ -552,6 +554,54 @@ fn draft_32_shared_pictures() {
         assert!(HostMessage::decode(Bytes::from(HostMessage::Frame(frame(bad)).encode())).is_err());
     }
     assert!(HostMessage::decode(Bytes::from(HostMessage::SharedSlot { window: 3, slot: 0, size: 0 }.encode())).is_err(), "empty");
+}
+
+#[test]
+fn draft_38_passed_buffers() {
+    use vp::{Frame, HostMessage, PassedBuffers, PassedKind, RowRun, Update, ViewerMessage};
+    rt(HostMessage::PassedBuffer { window: 3, slot: 3, kind: PassedKind::Memory });
+    rt(HostMessage::PassedBufferGone { window: 3, slot: 1 });
+    rt(ViewerMessage::Hello {
+        version: crate::VERSION,
+        name: "local".into(),
+        tiles: None,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: true,
+        passed_buffers: Some(PassedBuffers { memory: true }),
+    });
+    let frame = |update| Frame {
+        window: 3,
+        seq: 1,
+        width: 8,
+        height: 8,
+        scale: 1.0,
+        format: crate::common::PixelFormat::Bgrx8888,
+        input_seq: 0,
+        pts_us: 0,
+        update,
+    };
+    let rows = vec![RowRun { first: 0, last: 2 }, RowRun { first: 5, last: 7 }];
+    rt(HostMessage::Frame(frame(Update::Passed { slot: 2, offset: 4096, stride: 64, rows })));
+    // Rows out of order or past the picture, a slot that isn't one, rows
+    // narrower than the picture's, or a picture ending past 64 bits: refused.
+    for bad in [
+        Update::Passed { slot: 0, offset: 0, stride: 32, rows: vec![RowRun { first: 4, last: 5 }, RowRun { first: 2, last: 3 }] },
+        Update::Passed { slot: 0, offset: 0, stride: 32, rows: vec![RowRun { first: 0, last: 8 }] },
+        Update::Passed { slot: vp::PASSED_SLOTS, offset: 0, stride: 32, rows: vec![] },
+        Update::Passed { slot: 0, offset: 0, stride: 31, rows: vec![] },
+        Update::Passed { slot: 0, offset: u64::MAX - 100, stride: 32, rows: vec![] },
+    ] {
+        assert!(HostMessage::decode(Bytes::from(HostMessage::Frame(frame(bad.clone())).encode())).is_err(), "{bad:?}");
+    }
+    rt(HostMessage::Frame(frame(Update::Passed { slot: 0, offset: u64::MAX - 7 * 32 - 32, stride: 32, rows: vec![] })));
+    for bad in
+        [HostMessage::PassedBuffer { window: 3, slot: 4, kind: PassedKind::Memory }, HostMessage::PassedBufferGone { window: 3, slot: 4 }]
+    {
+        assert!(HostMessage::decode(Bytes::from(bad.encode())).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

@@ -7,6 +7,11 @@ use pw_proto::{ap, vp};
 
 use crate::{AppId, Event, ViewerId};
 
+/// A buffer's handle as an adapter holds it (a descriptor, on Unix): from
+/// the app port to the viewer port when an app's buffer is passed through
+/// (draft 38). Opaque to the session and its shell.
+pub struct Handle(pub Box<dyn std::any::Any + Send>);
+
 /// Where adapters report events (implemented by the shell). Never blocks.
 pub trait EventSink: Send + Sync {
     fn push(&self, event: Event);
@@ -22,6 +27,13 @@ pub trait AppPort {
     /// every commit naming it). An adapter drops all of an app's handles when
     /// the app goes.
     fn forget_buffer(&mut self, app: AppId, buffer: ap::BufferId);
+    /// A handle of the app's buffer to pass to a viewer (draft 38): one
+    /// that lasts after the app removes the buffer. None if the adapter
+    /// can't (or there's no such buffer).
+    fn buffer_handle(&mut self, app: AppId, buffer: ap::BufferId) -> Option<Handle> {
+        let _ = (app, buffer);
+        None
+    }
 }
 
 /// Keeps the host's state that outlives it (implemented by a storage
@@ -59,6 +71,12 @@ pub trait ViewerPort {
     fn share_picture(&mut self, viewer: ViewerId, window: vp::WindowId, slot: u32, pixels: &pw_frame::Pixels, rows: &[vp::RowRun]) {
         let _ = (viewer, window, slot, pixels, rows);
     }
+    /// Sends `msg` (a `PassedBuffer`, draft 38) with an app's buffer's
+    /// handle beside it. Only transports that report `Event::ViewerShares`
+    /// are asked; others needn't implement it.
+    fn pass_buffer(&mut self, viewer: ViewerId, msg: vp::HostMessage, handle: Handle) {
+        let _ = (viewer, msg, handle);
+    }
 }
 
 /// Set in the numbers of viewers a second transport carries (the local
@@ -88,5 +106,9 @@ impl<A: ViewerPort, B: ViewerPort> ViewerPort for Joined<A, B> {
         } else {
             self.0.share_picture(viewer, window, slot, pixels, rows)
         }
+    }
+
+    fn pass_buffer(&mut self, viewer: ViewerId, msg: vp::HostMessage, handle: Handle) {
+        if viewer.0 & SECOND_PORT != 0 { self.1.pass_buffer(viewer, msg, handle) } else { self.0.pass_buffer(viewer, msg, handle) }
     }
 }

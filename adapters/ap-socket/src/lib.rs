@@ -188,6 +188,20 @@ impl AppPort for ApServer {
     fn forget_buffer(&mut self, app: AppId, buffer: ap::BufferId) {
         self.buffers.lock().unwrap().remove(&(app, buffer));
     }
+
+    /// A memory buffer's descriptor, duplicated (draft 38; GPU buffers aren't passed yet).
+    fn buffer_handle(&mut self, app: AppId, buffer: ap::BufferId) -> Option<pw_session::ports::Handle> {
+        match self.buffers.lock().unwrap().get(&(app, buffer))? {
+            Buffer::Memory(file) => match file.duplicate() {
+                Ok(fd) => Some(pw_session::ports::Handle(Box::new(fd))),
+                Err(e) => {
+                    tracing::warn!(app = app.0, buffer, error = %e, "can't duplicate a buffer's descriptor");
+                    None
+                }
+            },
+            Buffer::Gpu(_) => None,
+        }
+    }
 }
 
 /// Reads apps' shared buffers (the session's [`SharedMemory`] port).

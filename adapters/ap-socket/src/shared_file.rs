@@ -53,6 +53,11 @@ impl SharedFile {
         Self { file, map: None, sealed }
     }
 
+    /// Another descriptor of the same memory (to pass the buffer on).
+    pub fn duplicate(&self) -> io::Result<OwnedFd> {
+        Ok(OwnedFd::from(self.file.try_clone()?))
+    }
+
     /// Whether reads come from a mapping (the buffer is sealed against shrinking).
     pub fn is_mapped(&self) -> bool {
         self.sealed

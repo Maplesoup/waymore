@@ -24,8 +24,13 @@
 //!   and the viewer reads the rows a frame names with `pread`. Nothing is
 //!   encoded and nothing is mapped. Slots go with their window or connection.
 //!
-//! Not yet: apps' own buffers and GPU buffers passed through to the viewer
-//! (no copy at all), which needs buffer release in AP.
+//! - **Passed buffers** (VP draft 38): for a viewer that asks, an app's own
+//!   memory buffer goes to it as is: the session gives the app adapter's
+//!   duplicated descriptor ([`pw_session::ports::Handle`]) to this one,
+//!   which sends it beside the `PassedBuffer` message. The viewer reads the
+//!   rows a frame names with `pread`, so the host copies nothing.
+//!
+//! Not yet: GPU buffers passed through.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -139,6 +144,19 @@ impl pw_session::ports::ViewerPort for LocalServer {
             }
             msg => {
                 let _ = tx.send(Outgoing::Msg(msg));
+            }
+        }
+    }
+
+    fn pass_buffer(&mut self, viewer: ViewerId, msg: vp::HostMessage, handle: pw_session::ports::Handle) {
+        let Some(tx) = self.connections.lock().unwrap().get(&viewer).cloned() else { return };
+        match handle.0.downcast::<OwnedFd>() {
+            Ok(fd) => {
+                let _ = tx.send(Outgoing::WithFd(msg, *fd));
+            }
+            Err(_) => {
+                tracing::warn!(viewer = viewer.0, "a buffer's handle that isn't a descriptor: closing the viewer");
+                let _ = tx.send(Outgoing::Close);
             }
         }
     }
@@ -337,31 +355,53 @@ pub struct LocalConnection {
 /// Slots a viewer may hold in all: a host naming more is refused.
 pub const MAX_VIEWER_SLOTS: usize = 3 * 1024;
 
-/// The host's shared slots as they came (the viewer's `SharedSlots` port).
+/// Passed buffers a viewer may hold in all: a host passing more is refused.
+pub const MAX_VIEWER_PASSED: usize = vp::PASSED_SLOTS as usize * 1024;
+
+type Handles = Arc<Mutex<HashMap<(vp::WindowId, u32), OwnedFd>>>;
+
+/// The host's shared slots and passed buffers as they came (the viewer's
+/// `SharedSlots` port).
 #[derive(Clone, Default)]
 pub struct LocalSlots {
     /// Bound: MAX_VIEWER_SLOTS; the connection ends past it.
-    slots: Arc<Mutex<HashMap<(vp::WindowId, u32), OwnedFd>>>,
+    slots: Handles,
+    /// Bound: MAX_VIEWER_PASSED; the connection ends past it.
+    passed: Handles,
+}
+
+/// Fills all of `out` from `offset` bytes into the memory, or false.
+fn read_at(handles: &Handles, key: (vp::WindowId, u32), mut offset: u64, mut out: &mut [u8]) -> bool {
+    let handles = handles.lock().unwrap();
+    let Some(fd) = handles.get(&key) else { return false };
+    while !out.is_empty() {
+        match rustix::io::pread(fd, &mut *out, offset) {
+            Ok(n @ 1..) => {
+                out = &mut out[n..];
+                offset += n as u64;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 impl pw_viewer_sdk::SharedSlots for LocalSlots {
-    fn read(&mut self, window: vp::WindowId, slot: u32, mut offset: u64, mut out: &mut [u8]) -> bool {
-        let slots = self.slots.lock().unwrap();
-        let Some(fd) = slots.get(&(window, slot)) else { return false };
-        while !out.is_empty() {
-            match rustix::io::pread(fd, &mut *out, offset) {
-                Ok(n @ 1..) => {
-                    out = &mut out[n..];
-                    offset += n as u64;
-                }
-                _ => return false,
-            }
-        }
-        true
+    fn read(&mut self, window: vp::WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+        read_at(&self.slots, (window, slot), offset, out)
     }
 
     fn forget(&mut self, window: vp::WindowId) {
         self.slots.lock().unwrap().retain(|&(w, _), _| w != window);
+        self.passed.lock().unwrap().retain(|&(w, _), _| w != window);
+    }
+
+    fn takes_passed(&self) -> bool {
+        true
+    }
+
+    fn read_passed(&mut self, window: vp::WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+        read_at(&self.passed, (window, slot), offset, out)
     }
 }
 
@@ -383,7 +423,7 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
         }
     });
     let shared = LocalSlots::default();
-    let slots = shared.slots.clone();
+    let (slots, passed) = (shared.slots.clone(), shared.passed.clone());
     tokio::spawn(async move {
         let mut envelopes = Envelopes { buf: bytes::BytesMut::new(), max: vp::HostMessage::MAX_LEN.max(vp::HostDatagram::MAX_LEN) };
         let mut buf = vec![0u8; READ_SIZE];
@@ -439,6 +479,22 @@ pub async fn connect(path: &Path) -> io::Result<LocalConnection> {
                                 return false;
                             }
                             slots.insert((*window, *slot), fd);
+                        }
+                        // An app's buffer (draft 38), likewise.
+                        if let vp::HostMessage::PassedBuffer { window, slot, .. } = &m {
+                            let mut passed = passed.lock().unwrap();
+                            let Some(fd) = fds.pop_front() else {
+                                tracing::warn!("a passed buffer came without its handle");
+                                return false;
+                            };
+                            if passed.len() >= MAX_VIEWER_PASSED && !passed.contains_key(&(*window, *slot)) {
+                                tracing::warn!("the local host passed too many buffers");
+                                return false;
+                            }
+                            passed.insert((*window, *slot), fd);
+                        }
+                        if let vp::HostMessage::PassedBufferGone { window, slot } = &m {
+                            passed.lock().unwrap().remove(&(*window, *slot));
                         }
                         in_tx.send(m).is_ok()
                     }),

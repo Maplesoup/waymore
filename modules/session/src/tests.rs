@@ -53,6 +53,7 @@ fn attach<S: SharedMemory, A: AudioCodec>(s: &mut Session<Uncompressed, S, A>, v
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     ))
 }
@@ -279,12 +280,25 @@ fn shared_commits_are_acknowledged_and_removed_buffers_forgotten() {
     assert_eq!(s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 5 })), [Effect::ForgetBuffer(APP, 5)]);
 }
 
-/// Shared memory whose every buffer's bytes are its number.
-struct Numbered;
+/// Shared memory, and GPU buffers, whose every byte is the buffer's number.
+#[derive(Default)]
+struct Numbered {
+    staged: ap::BufferId,
+}
 
 impl SharedMemory for Numbered {
     fn read(&mut self, _: AppId, buffer: ap::BufferId, _: u64, dst: &mut [u8]) -> Result<(), String> {
         dst.fill(buffer as u8);
+        Ok(())
+    }
+
+    fn stage_gpu(&mut self, _: AppId, buffer: ap::BufferId, _: PixelFormat, _: [u32; 4], _: usize) -> Result<(), String> {
+        self.staged = buffer;
+        Ok(())
+    }
+
+    fn read_staged(&mut self, _: usize, _: u64, dst: &mut [u8]) -> Result<(), String> {
+        dst.fill(self.staged as u8);
         Ok(())
     }
 }
@@ -315,7 +329,7 @@ fn copied(out: &[Effect]) -> usize {
 /// and the window's going releases what it held. A `CommitCopied` each.
 #[test]
 fn whole_buffer_commits_are_held_until_something_reads_them() {
-    let mut s = Session::with_shared_memory(Uncompressed, Numbered);
+    let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
     app_with_window(&mut s);
     // No viewer: held, nothing copied; the next replaces it, released uncopied.
     assert_eq!(copied(&s.handle(Event::FromApp(APP, whole(5, vec![])))), 0);
@@ -347,6 +361,7 @@ fn whole_buffer_commits_are_held_until_something_reads_them() {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     ));
     let pick =
@@ -376,7 +391,7 @@ fn whole_buffer_commits_are_held_until_something_reads_them() {
 /// A held picture waits while its viewer has MAX_UNACKED frames unacknowledged.
 #[test]
 fn a_held_picture_waits_for_room_in_flight() {
-    let mut s = Session::with_shared_memory(Uncompressed, Numbered);
+    let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
     app_with_window(&mut s);
     attach(&mut s, VIEWER);
     for buffer in 1..=MAX_UNACKED as u32 {
@@ -704,6 +719,7 @@ mod v0 {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         };
         s.handle(Event::FromViewer(CTL, hello));
         let mint = |s: &mut Session<Uncompressed>, id, at| {
@@ -1004,6 +1020,7 @@ fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_au
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     ));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
@@ -1328,6 +1345,7 @@ fn control_clients_get_only_their_replies_and_never_drive() {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     ));
     assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
@@ -1480,6 +1498,7 @@ mod several_viewers {
                 code: String::new(),
                 own_seat: true,
                 shared_pictures: false,
+                passed_buffers: None,
             },
         ))
     }
@@ -1655,6 +1674,7 @@ mod devices {
             code: code.into(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         };
         s.handle(Event::FromViewer(viewer, hello))
     }
@@ -1815,6 +1835,7 @@ mod devices {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         };
         let out = s.handle(Event::FromViewer(DESK, hello_msg));
         assert_eq!(added(&out, DESK), Some(prompt), "the new driver is shown it");
@@ -3057,6 +3078,7 @@ mod shared_pictures {
                 code: String::new(),
                 own_seat: false,
                 shared_pictures: true,
+                passed_buffers: None,
             },
         ));
     }
@@ -3161,7 +3183,7 @@ mod shared_pictures {
     /// one of its slots is free.
     #[test]
     fn a_held_picture_waits_for_a_free_slot() {
-        let mut s = Session::with_shared_memory(Uncompressed, Numbered);
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
         app_with_window(&mut s);
         attach_local(&mut s, true);
         for buffer in 1..=vp::SHARED_SLOTS {
@@ -3184,6 +3206,252 @@ mod shared_pictures {
         assert!(slots_sent(&out).is_empty());
         assert!(!out.iter().any(|e| matches!(e, Effect::SharePicture { .. })));
         assert!(matches!(frames(&out)[0].update, Update::Keyframe { .. }));
+    }
+}
+
+/// Draft 38: apps' buffers passed through to local viewers.
+mod passed_buffers {
+    use super::*;
+
+    fn attach_passing(s: &mut Session<Uncompressed, Numbered>, viewer: ViewerId) -> Vec<Effect> {
+        s.handle(Event::ViewerConnected(viewer));
+        s.handle(Event::ViewerShares(viewer));
+        s.handle(Event::FromViewer(
+            viewer,
+            ViewerMessage::Hello {
+                version: VERSION,
+                name: "local".into(),
+                tiles: None,
+                control: false,
+                proof: Vec::new(),
+                code: String::new(),
+                own_seat: false,
+                shared_pictures: true,
+                passed_buffers: Some(vp::PassedBuffers { memory: true }),
+            },
+        ))
+    }
+
+    fn row(y: u32) -> Region {
+        Region { x: 0, y, width: 4, height: 1, source: Source::Inline(Bytes::new()) }
+    }
+
+    /// The buffers passed (viewer, slot, buffer), then each frame's (slot, rows) if passed.
+    /// Buffers passed (viewer, slot, buffer), and each frame's (slot, rows) if passed.
+    type Passed = (Vec<(ViewerId, u32, ap::BufferId)>, Vec<Option<(u32, Vec<(u32, u32)>)>>);
+
+    fn passed(out: &[Effect]) -> Passed {
+        let buffers = out
+            .iter()
+            .filter_map(|e| match e {
+                Effect::PassBuffer { viewer, app: APP, buffer, msg: V::PassedBuffer { window: 1, slot, kind: vp::PassedKind::Memory } } => {
+                    Some((*viewer, *slot, *buffer))
+                }
+                Effect::PassBuffer { .. } => panic!("{e:?}"),
+                _ => None,
+            })
+            .collect();
+        let frames = frames(out)
+            .into_iter()
+            .map(|f| match &f.update {
+                Update::Passed { slot, offset: 0, stride: 16, rows } => Some((*slot, rows.iter().map(|r| (r.first, r.last)).collect())),
+                Update::Passed { .. } => panic!("{f:?}"),
+                _ => None,
+            })
+            .collect();
+        (buffers, frames)
+    }
+
+    fn ack(s: &mut Session<Uncompressed, Numbered>, seq: u64) -> Vec<Effect> {
+        s.handle(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: 1, seq }))
+    }
+
+    #[test]
+    fn buffers_go_to_local_viewers_uncopied_and_are_released_once_they_move_on() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        // The first picture: buffer 5, passed as slot 0, every row.
+        let out = s.handle(Event::FromApp(APP, whole(5, vec![])));
+        assert_eq!(passed(&out), (vec![(VIEWER, 0, 5)], vec![Some((0, vec![(0, 3)]))]));
+        assert_eq!((copied(&out), frame_dones(&out)), (0, 1), "held while shown; the app may draw the next");
+        // The next, in buffer 6 as slot 1: only its damaged row. 5 is still shown.
+        let out = s.handle(Event::FromApp(APP, whole(6, vec![row(1)])));
+        assert_eq!(passed(&out), (vec![(VIEWER, 1, 6)], vec![Some((1, vec![(1, 1)]))]));
+        assert_eq!(copied(&out), 0);
+        assert_eq!(copied(&ack(&mut s, 1)), 0, "frame 1 acknowledged: still showing it");
+        assert_eq!(copied(&ack(&mut s, 2)), 1, "frame 2 acknowledged: done with 5");
+        // 5 again: its slot kept, no handle sent; 6 released once frame 3 is acknowledged.
+        let out = s.handle(Event::FromApp(APP, whole(5, vec![row(2)])));
+        assert_eq!(passed(&out), (vec![], vec![Some((0, vec![(2, 2)]))]));
+        assert_eq!(copied(&out), 0);
+        assert_eq!(copied(&ack(&mut s, 3)), 1);
+        assert_eq!(s.windows().copied_bytes(), 0, "nothing copied into the window");
+        // A viewer that doesn't take buffers attaches: the picture is copied in for it,
+        // and the local viewer gets the copy too; 5 is released once it moves on.
+        let out = attach(&mut s, ViewerId(2));
+        assert_eq!(frames(&out).len(), 1);
+        assert_eq!(s.windows().copied_bytes(), 64);
+        let out = s.handle(Event::FromApp(APP, whole(7, vec![row(3)])));
+        assert!(passed(&out).1.iter().all(Option::is_none), "copied now: {out:?}");
+        assert_eq!((copied(&out), s.windows().copied_bytes()), (0, 64 + 16), "7 copied at once, released after 5");
+        assert_eq!(copied(&ack(&mut s, 4)), 2, "the local viewer moved on from 5: 5, then 7");
+    }
+
+    #[test]
+    fn removed_buffers_are_withdrawn_and_held_buffers_bounded() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        for buffer in 1..=HELD_BUFFERS as u32 {
+            let out = s.handle(Event::FromApp(APP, whole(buffer, vec![])));
+            assert_eq!((passed(&out).1.len(), copied(&out)), (1, 0));
+        }
+        // One more while all are unreleased: copied at once, and released after them.
+        let out = s.handle(Event::FromApp(APP, whole(9, vec![])));
+        assert_eq!((copied(&out), s.windows().copied_bytes()), (0, 64));
+        assert!(passed(&out).1.iter().all(Option::is_none), "the copy, as a shared picture");
+        assert_eq!(copied(&ack(&mut s, HELD_BUFFERS as u64 + 1)), HELD_BUFFERS + 1, "all of them, in order");
+        // A buffer removed while passed: the viewer lets it go.
+        s.handle(Event::FromApp(APP, whole(3, vec![])));
+        let out = s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 3 }));
+        assert!(out.contains(&Effect::ToViewer(VIEWER, V::PassedBufferGone { window: 1, slot: 2 })), "{out:?}");
+        assert_eq!(out.last(), Some(&Effect::ForgetBuffer(APP, 3)));
+        // The window destroyed: what it owes is released.
+        s.handle(Event::FromApp(APP, whole(4, vec![])));
+        s.handle(Event::FromApp(APP, whole(5, vec![])));
+        let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+        assert_eq!(copied(&out), 2);
+    }
+
+    #[test]
+    fn a_buffer_removed_and_added_again_is_passed_again() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        s.handle(Event::FromApp(APP, whole(3, vec![])));
+        s.handle(Event::FromApp(APP, whole(4, vec![])));
+        ack(&mut s, 2);
+        s.handle(Event::FromApp(APP, AppMessage::RemoveBuffer { buffer: 3 }));
+        s.handle(Event::FromApp(APP, AppMessage::AddBuffer { buffer: 3, gpu: None }));
+        let out = s.handle(Event::FromApp(APP, whole(3, vec![])));
+        assert_eq!(passed(&out).0, [(VIEWER, 0, 3)], "its new memory, passed again");
+    }
+
+    #[test]
+    fn gpu_buffers_are_copied_for_now() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        let AppMessage::Commit(mut c) = whole(6, vec![]) else { unreachable!() };
+        c.whole = Some(Source::Gpu { buffer: 6, x: 0, y: 0 });
+        let out = s.handle(Event::FromApp(APP, AppMessage::Commit(c)));
+        assert_eq!(passed(&out), (vec![], vec![None]), "a shared picture");
+        assert_eq!((copied(&out), s.windows().copied_bytes()), (1, 64));
+    }
+
+    #[test]
+    fn copied_commits_ride_on_the_held_one_before_them() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        s.handle(Event::FromApp(APP, whole(1, vec![])));
+        // Commits with regions from shared memory while 1 is still shown: copied, owed behind it.
+        let part = Region { x: 0, y: 0, width: 4, height: 1, source: Source::Shared { buffer: 8, offset: 0, stride: 16 } };
+        for _ in 0..10 {
+            let AppMessage::Commit(mut c) = whole(8, vec![part.clone()]) else { unreachable!() };
+            c.whole = None;
+            assert_eq!(copied(&s.handle(Event::FromApp(APP, AppMessage::Commit(c)))), 0);
+        }
+        assert_eq!(s.owed[&1].len(), 1, "bounded: counted on the held one");
+        let out = s.handle(Event::FromApp(APP, AppMessage::DestroyWindow { window: 1 }));
+        assert_eq!(copied(&out), 11, "every one released with the window");
+    }
+
+    proptest::proptest! {
+        /// Whatever an app commits (whole buffers from six in turn, reused
+        /// only once released, or regions), whenever a local viewer taking
+        /// buffers acknowledges and another viewer comes and goes: every
+        /// release names a buffer the local viewer no longer uses, in the
+        /// order committed, and the frames' rows are within the picture.
+        #[test]
+        fn buffers_are_never_released_while_a_viewer_uses_them(ops in proptest::collection::vec(0u8..6, 1..60)) {
+            let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+            app_with_window(&mut s);
+            attach_passing(&mut s, VIEWER);
+            // The app's commits naming buffers, oldest first (None: regions).
+            let mut in_flight: std::collections::VecDeque<Option<ap::BufferId>> = Default::default();
+            // The local viewer: its slots' buffers, the last frame naming each buffer, frames sent and acknowledged.
+            let mut slots = [None; vp::PASSED_SLOTS as usize];
+            let mut named: BTreeMap<ap::BufferId, u64> = BTreeMap::new();
+            let (mut sent, mut acked) = (0u64, 0u64);
+            let mut other = false;
+            for op in ops {
+                let out = match op {
+                    // A whole buffer that's free.
+                    0 | 1 => {
+                        let Some(b) = (1..=6).rev().find(|b| !in_flight.contains(&Some(*b)) && (op == 0 || !named.contains_key(b))).or_else(|| (1..=6).find(|b| !in_flight.contains(&Some(*b)))) else { continue };
+                        in_flight.push_back(Some(b));
+                        s.handle(Event::FromApp(APP, whole(b, vec![row(op as u32)])))
+                    }
+                    // Regions from shared memory.
+                    2 => {
+                        let part = Region { x: 0, y: 1, width: 4, height: 1, source: Source::Shared { buffer: 8, offset: 0, stride: 16 } };
+                        let AppMessage::Commit(mut c) = whole(8, vec![part]) else { unreachable!() };
+                        c.whole = None;
+                        in_flight.push_back(None);
+                        s.handle(Event::FromApp(APP, AppMessage::Commit(c)))
+                    }
+                    // The local viewer acknowledges up to what's sent.
+                    3 | 4 if acked < sent => {
+                        acked = if op == 3 { acked + 1 } else { sent };
+                        ack(&mut s, acked)
+                    }
+                    // Another viewer, which doesn't take buffers, comes or goes.
+                    5 => {
+                        other = !other;
+                        if other { attach(&mut s, ViewerId(2)) } else { s.handle(Event::ViewerGone(ViewerId(2))) }
+                    }
+                    _ => continue,
+                };
+                for e in &out {
+                    match e {
+                        Effect::PassBuffer { viewer: VIEWER, buffer, msg: V::PassedBuffer { slot, .. }, .. } => {
+                            // A slot replaced only once the viewer is done with its buffer.
+                            if let Some(old) = slots[*slot as usize].replace(*buffer) {
+                                proptest::prop_assert!(named.get(&old).is_none_or(|&n| n < acked), "slot {} taken from buffer {} still shown", slot, old);
+                            }
+                        }
+                        Effect::ToViewer(VIEWER, V::Frame(f)) => {
+                            sent = f.seq;
+                            if let Update::Passed { slot, rows, .. } = &f.update {
+                                proptest::prop_assert!(rows.iter().all(|r| r.last < f.height));
+                                named.insert(slots[*slot as usize].expect("a slot passed before its frame"), f.seq);
+                            }
+                        }
+                        Effect::ToApp(APP, ap::HostMessage::CommitCopied { window: 1 }) => {
+                            let released = in_flight.pop_front();
+                            proptest::prop_assert!(released.is_some(), "a release for no commit");
+                            if let Some(Some(b)) = released {
+                                let used = named.get(&b).is_some_and(|&n| n >= acked);
+                                proptest::prop_assert!(!used, "buffer {} released while frame {:?} naming it is shown (acked {})", b, named.get(&b), acked);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_viewer_going_releases_what_it_was_passed() {
+        let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+        app_with_window(&mut s);
+        attach_passing(&mut s, VIEWER);
+        s.handle(Event::FromApp(APP, whole(1, vec![])));
+        s.handle(Event::FromApp(APP, whole(2, vec![])));
+        assert_eq!(copied(&s.handle(Event::ViewerGone(VIEWER))), 1, "1 released; 2 still held");
     }
 }
 
@@ -3373,6 +3641,7 @@ fn connections_that_never_say_hello_are_closed_in_time() {
         code: String::new(),
         own_seat: false,
         shared_pictures: false,
+        passed_buffers: None,
     };
     s.handle_at(Event::FromViewer(control, hello), 1_000_000);
     let closed = |out: &[Effect]| -> Vec<ViewerId> {

@@ -94,6 +94,13 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
                 Effect::StoreGrants(grants) => store.store_grants(&grants),
                 Effect::StoreRecords(theme, settings) => store.store_records(&theme, &settings),
                 Effect::SharePicture { viewer, window, slot, pixels, rows } => viewers.share_picture(viewer, window, slot, &pixels, &rows),
+                Effect::PassBuffer { viewer, app, buffer, msg } => match apps.buffer_handle(app, buffer) {
+                    Some(handle) => viewers.pass_buffer(viewer, msg, handle),
+                    None => {
+                        tracing::warn!(viewer = viewer.0, app = app.0, buffer, "no handle for a buffer to pass: closing the viewer");
+                        viewers.close(viewer, "an app's buffer couldn't be passed");
+                    }
+                },
             }
         }
     }

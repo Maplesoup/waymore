@@ -25,6 +25,7 @@ mod drag;
 mod in_control;
 mod microphone;
 mod notify;
+mod passed;
 pub mod ports;
 mod prompt;
 mod shortcuts;
@@ -33,6 +34,7 @@ mod watch;
 
 pub use capture::CAPTURES_PER_APP;
 pub use microphone::MIC_STREAMS_PER_APP;
+pub use passed::HELD_BUFFERS;
 pub use shortcuts::SHORTCUTS_PER_APP;
 
 use std::collections::BTreeMap;
@@ -144,6 +146,14 @@ pub enum Effect {
         slot: u32,
         pixels: Pixels,
         rows: Vec<vp::RowRun>,
+    },
+    /// Pass the app's buffer to the viewer with `msg` (a `PassedBuffer`,
+    /// draft 38): its handle, from the app's transport, goes beside it.
+    PassBuffer {
+        viewer: ViewerId,
+        app: AppId,
+        buffer: ap::BufferId,
+        msg: vp::HostMessage,
     },
 }
 
@@ -274,6 +284,8 @@ struct Viewer<E> {
     /// pictures in its slots, not encoded.
     can_share: bool,
     shared: bool,
+    /// It takes apps' memory buffers passed through (draft 38; only where it can share).
+    passes: bool,
 }
 
 /// A key or button a viewer holds down, or the keyboard it gave a window.
@@ -301,6 +313,9 @@ struct ViewerWindow<E> {
     /// Bound: SHARED_SLOTS, fixed.
     slots: [Slot; vp::SHARED_SLOTS as usize],
     last: Option<Pixels>,
+    /// Bound: PASSED_SLOTS, fixed.
+    /// Apps' buffers passed to the viewer for the window (draft 38).
+    passed: [passed::PassedSlot; vp::PASSED_SLOTS as usize],
 }
 
 /// A viewer's shared slot for a window: the picture it holds, the frame
@@ -315,7 +330,15 @@ struct Slot {
 
 impl<E> Default for ViewerWindow<E> {
     fn default() -> Self {
-        Self { encoder: WindowEncoder::default(), sent: 0, acked: 0, commit: 0, slots: Default::default(), last: None }
+        Self {
+            encoder: WindowEncoder::default(),
+            sent: 0,
+            acked: 0,
+            commit: 0,
+            slots: Default::default(),
+            last: None,
+            passed: Default::default(),
+        }
     }
 }
 
@@ -439,6 +462,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Bound: one per window: Limits::windows.
     /// Per window, the last commit an app was told was taken.
     taken: BTreeMap<WindowId, u64>,
+    /// Bound: one per window (Limits::windows), removed with it; each at most HELD_BUFFERS whole-buffer commits, copied ones counted on them.
+    /// Per window, the commits naming buffers not yet released (draft 38).
+    owed: BTreeMap<WindowId, std::collections::VecDeque<passed::Owe>>,
     /// Bound: one per window (Limits::windows), their bytes within Limits::a11y_bytes_per_app and a11y_bytes (see `a11y_update`).
     /// Per window, its accessibility tree, for viewers that attach later.
     trees: BTreeMap<WindowId, Tree>,
@@ -555,6 +581,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             apps: BTreeMap::new(),
             viewers: BTreeMap::new(),
             taken: BTreeMap::new(),
+            owed: BTreeMap::new(),
             trees: BTreeMap::new(),
             a11y: A11yBudget::default(),
             cursors: BTreeMap::new(),
@@ -617,6 +644,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             apps: self.apps,
             viewers: BTreeMap::new(),
             taken: self.taken,
+            owed: self.owed,
             trees: self.trees,
             a11y: self.a11y,
             cursors: self.cursors,
@@ -677,6 +705,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             apps: self.apps,
             viewers: self.viewers,
             taken: self.taken,
+            owed: self.owed,
             trees: self.trees,
             a11y: self.a11y,
             cursors: self.cursors,
@@ -883,6 +912,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         seat: 0,
                         seat_name: String::new(),
                         can_share: false,
+                        passes: false,
                         shared: false,
                         screen_reader: false,
                         audio_always: false,
@@ -964,9 +994,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 .map_err(|e| e.to_string()),
             ap::AppMessage::Commit(commit) => match self.windows.commit(app, &mut self.shared, &commit) {
                 Ok(committed) => {
-                    for _ in 0..committed.released {
-                        out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: commit.window }));
+                    let id = committed.id;
+                    let whole = commit.whole.as_ref().and_then(ap::Source::buffer);
+                    if whole.is_some() || commit.regions.iter().any(|r| r.source.buffer().is_some()) {
+                        let number = self.windows.get(id).map_or(0, |w| w.commits);
+                        if whole.is_some() && self.whole_owed(id) >= HELD_BUFFERS {
+                            // Past the bound: copied now, released with the commits before it.
+                            self.take_in(id, out);
+                            self.owe(id, number, None);
+                        } else {
+                            self.owe(id, number, whole);
+                        }
                     }
+                    self.release(id, out);
                     let changed = if self.captures.idle() {
                         None
                     } else {
@@ -999,6 +1039,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 for id in holding {
                     self.take_in(id, out);
                 }
+                // Viewers it was passed to let it go (draft 38).
+                self.unpass(app, buffer, out);
+                self.release_all(out);
                 out.push(Effect::ForgetBuffer(app, buffer));
                 Ok(())
             }
@@ -1011,8 +1054,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 .destroy(app, window)
                 .map(|gone| {
                     for w in gone {
-                        // A held picture's buffer is released uncopied.
-                        if w.held.is_some() {
+                        // What it owes is released uncopied.
+                        for _ in 0..self.forgive(w.id) {
                             out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: w.local }));
                         }
                         self.window_removed(w.id, out);
@@ -1117,10 +1160,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     state.control = true;
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
                 }
-                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, .. } => {
+                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, passed_buffers, .. } => {
                     state.greeted = true;
-                    // Shared pictures only where the transport carries memory.
+                    // Shared pictures, and apps' buffers, only where the transport carries memory.
                     state.shared = shared_pictures && state.can_share;
+                    state.passes = passed_buffers.is_some_and(|p| p.memory) && state.can_share;
                     // Another person: a seat of its own, while there's one free
                     // (past MAX_SEATS, or watching only, it shares seat 0).
                     let taken: Vec<u32> = self.viewers.values().map(|v| v.seat).filter(|&s| s != 0).collect();
@@ -1241,6 +1285,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     return self.close_viewer(viewer, format!("ack for frame {seq} of window {window}, which wasn't sent"), out);
                 }
                 vw.acked = vw.acked.max(seq);
+                // Buffers it has moved on from may be released (draft 38).
+                self.release(window, out);
                 self.pump(out);
             }
             vp::ViewerMessage::ResizeWindow { window, width, height, states, scale } => {
@@ -1467,9 +1513,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// the app's buffer; an app whose buffer no longer holds it is closed.
     pub(crate) fn take_in(&mut self, id: WindowId, out: &mut Vec<Effect>) {
         let Some(w) = self.windows.get(id) else { return };
-        let (app, local) = (w.app, w.local);
+        let app = w.app;
         match self.windows.take_in(&mut self.shared, id) {
-            Ok(true) => out.push(Effect::ToApp(app, ap::HostMessage::CommitCopied { window: local })),
+            Ok(true) => self.release(id, out),
             Ok(false) => {}
             Err(e) => self.close_app(app, e.to_string(), out),
         }
@@ -1483,7 +1529,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 .windows
                 .iter()
                 .find(|&(&id, vw)| {
-                    windows.holds(id)
+                    windows.get(id).and_then(|w| w.held.as_ref()).is_some_and(|h| !h.passed)
                         && !state.hidden.contains(&id)
                         && vw.sent - vw.acked < MAX_UNACKED
                         && (!state.shared || vw.slots.iter().any(|s| s.frame <= vw.acked))
@@ -1495,7 +1541,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Sends each greeted viewer whatever frames it has room for: new
     /// pictures first, then the next band of any lossless refresh that's due.
     fn send_frames(&mut self, out: &mut Vec<Effect>) {
-        // Held pictures (draft 38) are copied in only for a viewer about to be sent them.
+        // Held pictures (draft 38) go to viewers as they are where all of them
+        // take apps' buffers; else they're copied in, only for a viewer about
+        // to be sent them.
+        let Self { windows, viewers, .. } = self;
+        windows.set_passed(|w| passed::passes_through(viewers, w));
         while let Some(id) = self.take_in_for_viewers() {
             self.take_in(id, out);
         }
@@ -1514,6 +1564,59 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     continue;
                 }
                 let Some(window) = windows.get(id) else { continue };
+                if let Some(held) = window.held.as_ref().filter(|h| h.passed) {
+                    // Draft 38: the app's own buffer, passed as it is; nothing copied.
+                    let ap::Source::Shared { buffer, offset, stride } = held.whole else { continue };
+                    if held.commit <= vw.commit || vw.sent - vw.acked >= MAX_UNACKED {
+                        continue;
+                    }
+                    // Its slot for the buffer, else a free one (empty, or one it's done with).
+                    let slot = vw.passed.iter().position(|s| s.buffer == Some(buffer)).or_else(|| {
+                        vw.passed.iter().position(|s| s.buffer.is_none()).or_else(|| vw.passed.iter().position(|s| !s.in_use(vw.acked)))
+                    });
+                    let Some(slot) = slot else { continue };
+                    if vw.passed[slot].buffer != Some(buffer) {
+                        vw.passed[slot].buffer = Some(buffer);
+                        let msg = vp::HostMessage::PassedBuffer { window: id, slot: slot as u32, kind: vp::PassedKind::Memory };
+                        out.push(Effect::PassBuffer { viewer, app: window.app, buffer, msg });
+                    }
+                    let pw_windows::Meta { width, height, format, scale, input_serial, pts_us } = held.meta;
+                    // The rows changed since its previous frame, within the picture.
+                    let rows = match windows.rows_since(id, vw.commit) {
+                        Some(mut rows) => {
+                            rows.retain_mut(|r| {
+                                r.last = r.last.min(height - 1);
+                                r.first < height
+                            });
+                            rows
+                        }
+                        None => vec![vp::RowRun { first: 0, last: height - 1 }],
+                    };
+                    vw.sent += 1;
+                    vw.commit = held.commit;
+                    vw.last = None;
+                    vw.passed[slot].named = vw.sent;
+                    out.push(Effect::ToViewer(
+                        viewer,
+                        vp::HostMessage::Frame(vp::Frame {
+                            window: id,
+                            seq: vw.sent,
+                            width,
+                            height,
+                            scale,
+                            format,
+                            input_seq: state.log.seq_at(input_serial),
+                            pts_us,
+                            update: vp::Update::Passed { slot: slot as u32, offset, stride, rows },
+                        }),
+                    ));
+                    let last_taken = taken.entry(id).or_default();
+                    if *last_taken < held.commit {
+                        *last_taken = held.commit;
+                        out.push(Effect::ToApp(window.app, ap::HostMessage::FrameDone { window: window.local }));
+                    }
+                    continue;
+                }
                 let Some(picture) = &window.picture else { continue };
                 if state.shared {
                     // Shared pictures: into a slot the viewer is done with; nothing encoded.
@@ -1716,6 +1819,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             self.a11y_watched(id, &pw_proto::common::A11yUpdate { reset: true, ..Default::default() }, out);
         }
         self.taken.remove(&id);
+        self.owed.remove(&id);
         self.trees.remove(&id);
         self.a11y.remove(id);
         self.forget_cursor(id);
@@ -1861,6 +1965,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if had_seat {
             self.seats_changed(out);
         }
+        // Buffers passed to it are free (draft 38).
+        self.release_all(out);
         self.viewer_left(viewer, out);
         self.drag_party_changed(out);
         self.route_audio(out);

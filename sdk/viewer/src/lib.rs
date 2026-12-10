@@ -593,8 +593,18 @@ pub trait SharedSlots: Send {
     /// Fills `out` from slot `slot` of `window`, from byte `offset`; false if
     /// there's no such slot or it's too short.
     fn read(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool;
-    /// The window is gone: its slots may go.
+    /// The window is gone: its slots (and passed buffers) may go.
     fn forget(&mut self, window: WindowId);
+    /// Whether it also holds apps' buffers passed through (draft 38).
+    fn takes_passed(&self) -> bool {
+        false
+    }
+    /// Fills `out` from passed buffer `slot` of `window`, from byte
+    /// `offset`; false if there's no such buffer or it's too short.
+    fn read_passed(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+        let _ = (window, slot, offset, out);
+        false
+    }
 }
 
 /// Shows remote windows (implemented by a platform adapter: one native window
@@ -980,6 +990,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             code,
             own_seat: self.own_seat,
             shared_pictures: self.shared.is_some(),
+            passed_buffers: self.shared.as_ref().filter(|s| s.takes_passed()).map(|_| vp::PassedBuffers { memory: true }),
         }
     }
 
@@ -1120,6 +1131,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::Welcome { .. } => {}
             // Its memory came with it, to the transport's SharedSlots.
             HostMessage::SharedSlot { .. } => {}
+            // Apps' buffers passed through (draft 38): their handles came with
+            // these, to the transport's SharedSlots, and go with the latter.
+            HostMessage::PassedBuffer { .. } | HostMessage::PassedBufferGone { .. } => {}
             HostMessage::WindowAdded(added) => {
                 let window = added.window;
                 if !self.windows.contains_key(&window) && self.windows.len() >= self.limits.windows {
@@ -1685,7 +1699,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         // A lossless frame ends lossy mode: the window's video state (its
         // decoder, the picture kept for the refresh) goes, so decoders exist
         // only for windows lossy now.
-        let lossless_frame = matches!(frame.update, Update::Keyframe { .. } | Update::Delta(_) | Update::Shared { .. });
+        let lossless_frame =
+            matches!(frame.update, Update::Keyframe { .. } | Update::Delta(_) | Update::Shared { .. } | Update::Passed { .. });
         let left_lossy = if lossless_frame { video.remove(&frame.window) } else { None };
         let decoders = video.values().filter(|v| v.decoder.is_some()).count();
         let prev = window.picture.take();
@@ -1819,6 +1834,42 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 for r in &rows {
                     let bytes = r.first as usize * stride..(r.last as usize + 1) * stride;
                     if !slots.read(frame.window, slot, bytes.start as u64, &mut buf[bytes]) {
+                        return Err(err(FrameError::NoReference));
+                    }
+                }
+                changed_rows = Some(match (rows.first(), rows.last()) {
+                    (Some(a), Some(b)) => (a.first, b.last),
+                    _ => (1, 0),
+                });
+                target
+            }
+            Update::Passed { slot, offset, stride: src_stride, rows } => {
+                // Rows that changed, from the app's buffer; the rest as the picture before.
+                let Some(slots) = shared.as_mut() else { return Err(err(FrameError::NoReference)) };
+                let mut target = match prev.filter(same_size) {
+                    Some(p) => pictures.writable(p.pixels),
+                    None => {
+                        let mut t = pictures.reuse(None);
+                        let buf = Arc::get_mut(&mut t).expect("unshared");
+                        buf.clear();
+                        buf.resize(len, 0);
+                        t
+                    }
+                };
+                let buf = Arc::get_mut(&mut target).expect("unshared");
+                let at = |y: u32| offset + u64::from(y) * u64::from(src_stride);
+                for r in &rows {
+                    let ok = if src_stride as usize == stride {
+                        // Packed both sides: one read for the run.
+                        let bytes = r.first as usize * stride..(r.last as usize + 1) * stride;
+                        slots.read_passed(frame.window, slot, at(r.first), &mut buf[bytes])
+                    } else {
+                        (r.first..=r.last).all(|y| {
+                            let bytes = y as usize * stride..(y as usize + 1) * stride;
+                            slots.read_passed(frame.window, slot, at(y), &mut buf[bytes])
+                        })
+                    };
+                    if !ok {
                         return Err(err(FrameError::NoReference));
                     }
                 }
@@ -2047,6 +2098,57 @@ mod tests {
         assert!(v.handle(frame(3, Update::Shared { slot: 2, rows: vec![RowRun { first: 0, last: 0 }] })).is_err());
         v.handle(HostMessage::WindowRemoved { window: 7 }).unwrap();
         assert_eq!(memory.lock().unwrap().1, [7]);
+    }
+
+    /// Slots and passed buffers in plain memory (draft 38).
+    struct Passing(Memory, std::sync::Arc<std::sync::Mutex<Slots>>);
+
+    impl SharedSlots for Passing {
+        fn read(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+            self.0.read(window, slot, offset, out)
+        }
+
+        fn forget(&mut self, window: WindowId) {
+            self.0.forget(window)
+        }
+
+        fn takes_passed(&self) -> bool {
+            true
+        }
+
+        fn read_passed(&mut self, window: WindowId, slot: u32, offset: u64, out: &mut [u8]) -> bool {
+            let m = self.1.lock().unwrap();
+            let Some(mem) = m.get(&(window, slot)) else { return false };
+            let Some(src) = mem.get(offset as usize..offset as usize + out.len()) else { return false };
+            out.copy_from_slice(src);
+            true
+        }
+    }
+
+    #[test]
+    fn passed_pictures_copy_the_rows_that_changed_from_the_apps_buffer() {
+        let memory = std::sync::Arc::new(std::sync::Mutex::new((BTreeMap::new(), Vec::new())));
+        let passed = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let mut v = Viewer::new(Uncompressed);
+        v.set_shared_slots(Some(Box::new(Memory(memory.clone()))));
+        assert!(matches!(v.hello("v"), ViewerMessage::Hello { passed_buffers: None, .. }), "not asked where buffers can't be read");
+        v.set_shared_slots(Some(Box::new(Passing(Memory(memory.clone()), passed.clone()))));
+        assert!(matches!(v.hello("v"), ViewerMessage::Hello { passed_buffers: Some(vp::PassedBuffers { memory: true }), .. }));
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 1, height: 2, ..Default::default() })).unwrap();
+        // The app's buffer: 8 bytes of something else, then rows of 1s and 2s 8 bytes apart.
+        passed.lock().unwrap().insert((7, 3), [&[9u8; 8][..], &[1; 4], &[0; 4], &[2; 4]].concat());
+        let all = vec![RowRun { first: 0, last: 1 }];
+        let out = v.handle(frame(1, Update::Passed { slot: 3, offset: 8, stride: 8, rows: all })).unwrap();
+        assert_eq!(out, [Effect::Send(ViewerMessage::FrameAck { window: 7, seq: 1 }), Effect::Present(7)]);
+        assert_eq!(v.window(7).unwrap().picture.as_ref().unwrap().pixels[..], [[1; 4], [2; 4]].concat());
+        // Only row 1 changed: row 0 stays, though the buffer's differs. Packed rows read in one go.
+        passed.lock().unwrap().insert((7, 3), [[5; 4], [6; 4]].concat());
+        v.handle(frame(2, Update::Passed { slot: 3, offset: 0, stride: 4, rows: vec![RowRun { first: 1, last: 1 }] })).unwrap();
+        let picture = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!((&picture.pixels[..], picture.damage), (&[[1; 4], [6; 4]].concat()[..], Some([0, 1, 1, 1])));
+        // A buffer that isn't there, or too short, is an error.
+        assert!(v.handle(frame(3, Update::Passed { slot: 0, offset: 0, stride: 4, rows: vec![RowRun { first: 0, last: 0 }] })).is_err());
     }
 
     #[test]

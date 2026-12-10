@@ -40,6 +40,9 @@ pub enum ViewerMessage {
         own_seat: bool,
         /// Pictures as shared memory where the transport carries it (draft 32).
         shared_pictures: bool,
+        /// Apps' own buffers passed through where the transport carries them
+        /// (draft 38; None: none).
+        passed_buffers: Option<PassedBuffers>,
     },
     Input(Input),
     FrameAck {
@@ -332,7 +335,36 @@ pub enum HostMessage {
     Bell {
         window: WindowId,
     },
+    /// An app's buffer passed to this viewer as the window's slot `slot`,
+    /// its handle beside the message (draft 38).
+    PassedBuffer {
+        window: WindowId,
+        slot: u32,
+        kind: PassedKind,
+    },
+    /// The window's passed buffer `slot` is gone: its handle may go.
+    PassedBufferGone {
+        window: WindowId,
+        slot: u32,
+    },
 }
+
+/// The apps' buffers a viewer can take (draft 38).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassedBuffers {
+    /// Shared memory.
+    pub memory: bool,
+}
+
+/// What a passed buffer is (draft 38).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassedKind {
+    /// Shared memory; each frame says where the picture is in it.
+    Memory,
+}
+
+/// Passed buffers a viewer has per window (draft 38).
+pub const PASSED_SLOTS: u32 = 4;
 
 /// Shared slots a viewer has per window (draft 32).
 pub const SHARED_SLOTS: u32 = 3;
@@ -621,6 +653,15 @@ pub enum Update {
         slot: u32,
         rows: Vec<RowRun>,
     },
+    /// The picture is in the viewer's passed buffer `slot` for the window,
+    /// rows `stride` bytes apart from `offset`; only `rows` differ from the
+    /// previous frame (draft 38).
+    Passed {
+        slot: u32,
+        offset: u64,
+        stride: u32,
+        rows: Vec<RowRun>,
+    },
 }
 
 /// Where a lossy picture's rows sit: rows `first..first + len` form a ring
@@ -734,6 +775,7 @@ impl Message for ViewerMessage {
                     code: h.pairing_code,
                     own_seat: h.own_seat,
                     shared_pictures: h.shared_pictures,
+                    passed_buffers: h.passed_buffers.map(|p| PassedBuffers { memory: p.memory }),
                 }
             }
             Msg::Input(i) => {
@@ -825,19 +867,22 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name, tiles, control, proof, code, own_seat, shared_pictures } => Msg::Hello(w::Hello {
-                version: *version,
-                own_seat: *own_seat,
-                shared_pictures: *shared_pictures,
-                name: name.clone(),
-                control_only: *control,
-                local_proof: proof.clone().into(),
-                pairing_code: code.clone(),
-                tile_cache: tiles.as_ref().map(|t| w::TileCache {
-                    slots: t.slots,
-                    held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
-                }),
-            }),
+            ViewerMessage::Hello { version, name, tiles, control, proof, code, own_seat, shared_pictures, passed_buffers } => {
+                Msg::Hello(w::Hello {
+                    version: *version,
+                    own_seat: *own_seat,
+                    shared_pictures: *shared_pictures,
+                    passed_buffers: passed_buffers.map(|p| w::PassedBuffers { memory: p.memory }),
+                    name: name.clone(),
+                    control_only: *control,
+                    local_proof: proof.clone().into(),
+                    pairing_code: code.clone(),
+                    tile_cache: tiles.as_ref().map(|t| w::TileCache {
+                        slots: t.slots,
+                        held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
+                    }),
+                })
+            }
             ViewerMessage::Input(i) => Msg::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
             ViewerMessage::FrameAck { window, seq } => Msg::FrameAck(w::FrameAck { window: *window, seq: *seq }),
             ViewerMessage::ResizeWindow { window, width, height, states, scale } => Msg::ResizeWindow(w::ResizeWindow {
@@ -1050,6 +1095,21 @@ impl Message for HostMessage {
                 }
                 HostMessage::SharedSlot { window: s.window, slot: s.slot, size: s.size }
             }
+            Msg::PassedBuffer(p) => {
+                if p.slot >= PASSED_SLOTS {
+                    return Err(DecodeError::Invalid("passed buffer slot"));
+                }
+                let kind = match required(p.kind, "passed buffer kind")? {
+                    w::passed_buffer::Kind::Memory(w::PassedMemory {}) => PassedKind::Memory,
+                };
+                HostMessage::PassedBuffer { window: p.window, slot: p.slot, kind }
+            }
+            Msg::PassedBufferGone(g) => {
+                if g.slot >= PASSED_SLOTS {
+                    return Err(DecodeError::Invalid("passed buffer slot"));
+                }
+                HostMessage::PassedBufferGone { window: g.window, slot: g.slot }
+            }
             Msg::DragStarted(d) => HostMessage::DragStarted {
                 window: d.window,
                 types: records::clipboard_types(d.types)?,
@@ -1188,6 +1248,14 @@ impl HostMessage {
                 Msg::WindowStatus(w::WindowStatusChanged { window: *window, record: Some(record.clone()) })
             }
             HostMessage::SharedSlot { window, slot, size } => Msg::SharedSlot(w::SharedSlot { window: *window, slot: *slot, size: *size }),
+            HostMessage::PassedBuffer { window, slot, kind } => Msg::PassedBuffer(w::PassedBuffer {
+                window: *window,
+                slot: *slot,
+                kind: Some(match kind {
+                    PassedKind::Memory => w::passed_buffer::Kind::Memory(w::PassedMemory {}),
+                }),
+            }),
+            HostMessage::PassedBufferGone { window, slot } => Msg::PassedBufferGone(w::PassedBufferGone { window: *window, slot: *slot }),
             HostMessage::DragStarted { window, types, actions, icon } => {
                 Msg::DragStarted(w::DragStarted { window: *window, types: types.clone(), actions: *actions, icon: icon.clone() })
             }
@@ -1242,6 +1310,29 @@ impl Frame {
                 }
                 Update::Shared { slot: p.slot, rows: p.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect() }
             }
+            U::Passed(p) => {
+                let mut next = 0u32;
+                for r in &p.rows {
+                    if r.first < next || r.first > r.last || r.last >= f.height {
+                        return Err(DecodeError::Invalid("passed rows"));
+                    }
+                    next = r.last + 1;
+                }
+                // Rows that fit the stride, and a picture whose end fits 64 bits.
+                let row = u64::from(f.width) * PixelFormat::from_wire(f.format)?.bytes_per_pixel() as u64;
+                let end = u64::from(p.stride)
+                    .checked_mul(u64::from(f.height.saturating_sub(1)))
+                    .and_then(|rows| rows.checked_add(p.offset)?.checked_add(row));
+                if p.slot >= PASSED_SLOTS || u64::from(p.stride) < row || end.is_none() {
+                    return Err(DecodeError::Invalid("passed picture"));
+                }
+                Update::Passed {
+                    slot: p.slot,
+                    offset: p.offset,
+                    stride: p.stride,
+                    rows: p.rows.into_iter().map(|r| RowRun { first: r.first, last: r.last }).collect(),
+                }
+            }
         };
         Ok(Frame {
             window: f.window,
@@ -1274,6 +1365,12 @@ impl Frame {
             Update::Shared { slot, rows } => {
                 U::Shared(w::SharedPicture { slot: *slot, rows: rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect() })
             }
+            Update::Passed { slot, offset, stride, rows } => U::Passed(w::PassedPicture {
+                slot: *slot,
+                offset: *offset,
+                stride: *stride,
+                rows: rows.iter().map(|r| w::RowRun { first: r.first, last: r.last }).collect(),
+            }),
         };
         w::Frame {
             window: self.window,
@@ -1479,6 +1576,7 @@ mod tests {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         });
         round_trip(ViewerMessage::Hello {
             version: crate::VERSION,
@@ -1489,6 +1587,7 @@ mod tests {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {

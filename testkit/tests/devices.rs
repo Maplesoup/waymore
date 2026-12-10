@@ -346,7 +346,12 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
     std::thread::spawn(move || {
         let mut conn = Connection::connect_to(&app_socket, "org.waymore.LocalTest").unwrap();
         let window = conn.create_window("Local", 4, 4).unwrap();
-        conn.commit(window, 4, 4, 1.0, &[9; 64], &[], 0).unwrap();
+        // Its picture is a whole buffer (AP draft 38), which local viewers are passed as it is.
+        let buffer = pw_libap::SharedBuffer::new(64).unwrap();
+        buffer.write_at(0, &[9; 64]).unwrap();
+        let id = conn.add_buffer(buffer.fd()).unwrap();
+        let whole = pw_libap::Source::Shared { buffer: id, offset: 0, stride: 16 };
+        conn.commit_buffer(window, 4, 4, 1.0, whole, &[], 0).unwrap();
         loop {
             match conn.wait_event(Duration::from_millis(100)) {
                 Some(AppEvent::Input { event, .. }) => {
@@ -369,12 +374,12 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
                     Ok(None) => return Ok(false),
                     Ok(Some(m)) => m,
                 };
-                // A viewer that takes shared pictures gets nothing encoded (draft 32).
+                // A viewer that takes apps' buffers is passed them (draft 38): nothing copied or encoded.
                 if let pw_proto::vp::HostMessage::Frame(f) = &msg
-                    && matches!(viewer.hello(""), pw_proto::vp::ViewerMessage::Hello { shared_pictures: true, .. })
-                    && !matches!(f.update, pw_proto::vp::Update::Shared { .. })
+                    && matches!(viewer.hello(""), pw_proto::vp::ViewerMessage::Hello { passed_buffers: Some(_), .. })
+                    && !matches!(f.update, pw_proto::vp::Update::Passed { .. })
                 {
-                    return Err(format!("a viewer taking shared pictures got {:?}", f.update));
+                    return Err(format!("a viewer taking apps' buffers got {:?}", f.update));
                 }
                 for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
                     match effect {
@@ -399,7 +404,7 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
         let mut host = pw_vp_local::connect(&socket).await.map_err(|e| e.to_string())?;
         let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
         viewer.set_credentials(proof, String::new());
-        // With shared pictures: the app's 9s, from the slot.
+        // Taking apps' buffers: the app's 9s, from its own buffer.
         viewer.set_shared_slots(Some(Box::new(host.shared.clone())));
         host.outgoing.send(viewer.hello("local")).unwrap();
         if !shown(&mut host, &mut viewer).await? {
@@ -407,7 +412,7 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
         }
         let picture = viewer.windows().next().and_then(|w| w.picture.clone()).ok_or("no picture")?;
         if picture.pixels[..] != [9; 64] {
-            return Err(format!("the shared picture is {:?}", &picture.pixels[..]));
+            return Err(format!("the passed picture is {:?}", &picture.pixels[..]));
         }
         let window = viewer.windows().next().map(|w| w.id).ok_or("no window")?;
         host.outgoing.send(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true })).unwrap();
@@ -416,8 +421,8 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
             Ok(InputEvent::PointerButton { pressed: true, .. }) => {}
             other => return Err(format!("the click didn't reach the app: {other:?}")),
         }
-        // The host's counters (draft 38): today's local path copies the
-        // picture twice, into the window and into the viewer's slot
+        // The host's counters (draft 38): the picture went from the app's
+        // buffer to the viewer without the host copying it
         // (docs/design/zero-copy.md).
         use pw_proto::vp::{ControlRequest, GetStats, HostMessage, ViewerMessage, control_reply, control_request};
         let ask = ControlRequest { id: 41, command: Some(control_request::Command::GetStats(GetStats {})) };
@@ -428,7 +433,7 @@ fn a_viewer_on_the_hosts_machine_attaches_over_the_local_socket() {
                     Some(control_reply::Result::Stats(stats)) => {
                         println!("devices: the local path copied {stats:?}");
                         let copies = (stats.copied_into_windows, stats.copied_into_slots);
-                        break if copies == (64, 64) { Ok(()) } else { Err(format!("copied {copies:?}, not (64, 64)")) };
+                        break if copies == (0, 0) { Ok(()) } else { Err(format!("copied {copies:?}, not (0, 0)")) };
                     }
                     other => break Err(format!("stats: {other:?}")),
                 },

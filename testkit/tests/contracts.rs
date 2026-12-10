@@ -480,6 +480,7 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         })
         .unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
@@ -519,6 +520,7 @@ fn early_data_beyond_the_hello_waits_for_the_handshake() {
         code: String::new(),
         own_seat: false,
         shared_pictures: false,
+        passed_buffers: None,
     };
     // Events so far, kept (wait_for drops what it passes over).
     let mut events = Vec::new();
@@ -718,6 +720,69 @@ fn the_local_adapter_shares_pictures_as_memory() {
     assert!(!host.shared.read(5, 0, 0, &mut [0; 8]), "nor in a slot never sent");
     host.shared.forget(5);
     assert!(!host.shared.read(5, 1, 0, &mut [0; 8]), "a window forgotten has no slots");
+}
+
+/// The local socket passes apps' buffers (VP draft 38): the handle the app
+/// adapter gives comes beside the `PassedBuffer` message, the viewer reads
+/// the app's memory through it (even after the app's own descriptor is
+/// gone), and `PassedBufferGone` lets it go.
+#[test]
+fn the_local_adapter_passes_apps_buffers() {
+    use pw_session::ports::{AppPort, Handle, ViewerPort};
+    use pw_viewer_sdk::SharedSlots;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = temp_dir("vp-local-passed");
+    let sink = VecSink::default();
+    let (mut port, accept) = {
+        let _guard = runtime.enter();
+        pw_vp_local::listen(&dir.join("viewer.sock"), sink.clone()).unwrap()
+    };
+    runtime.spawn(accept);
+    let mut host = runtime.block_on(pw_vp_local::connect(&dir.join("viewer.sock"))).unwrap();
+    let viewer = wait_for(&sink, |e| if let Event::ViewerShares(v) = e { Some(*v) } else { None });
+    // An app shares a buffer with the app adapter, which hands out its handle.
+    let app_sink = VecSink::default();
+    let (mut apps, accept_apps) = {
+        let _guard = runtime.enter();
+        pw_ap_socket::bind(&dir.join("host.sock"), app_sink.clone()).unwrap()
+    };
+    runtime.spawn(accept_apps);
+    let client = UnixStream::connect(dir.join("host.sock")).unwrap();
+    let app = wait_for(&app_sink, |e| if let Event::AppConnected(a) = e { Some(*a) } else { None });
+    let buffer = pw_libap::SharedBuffer::new(32).unwrap();
+    buffer.write_at(0, &(0..32).collect::<Vec<u8>>()).unwrap();
+    let mut out = Vec::new();
+    ap::AppMessage::AddBuffer { buffer: 4, gpu: None }.encode_delimited_into(&mut out);
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    let fds = [buffer.fd()];
+    control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+    rustix::net::sendmsg(&client, &[std::io::IoSlice::new(&out)], &mut control, rustix::net::SendFlags::empty()).unwrap();
+    wait_for(&app_sink, |e| matches!(e, Event::FromApp(a, ap::AppMessage::AddBuffer { buffer: 4, .. }) if *a == app).then_some(()));
+    assert!(apps.buffer_handle(app, 9).is_none(), "no such buffer");
+    let handle = apps.buffer_handle(app, 4).expect("a memory buffer's handle");
+    apps.forget_buffer(app, 4);
+    drop(buffer);
+    // Passed to the viewer, which reads the app's memory.
+    port.pass_buffer(viewer, vp::HostMessage::PassedBuffer { window: 5, slot: 2, kind: vp::PassedKind::Memory }, handle);
+    port.send(viewer, vp::HostMessage::WindowTitle { window: 5, title: "after".into() });
+    let recv = |host: &mut pw_vp_local::LocalConnection, runtime: &tokio::runtime::Runtime| {
+        runtime.block_on(async { tokio::time::timeout(WAIT, host.incoming.recv()).await.unwrap().expect("open") })
+    };
+    assert_eq!(recv(&mut host, &runtime), vp::HostMessage::PassedBuffer { window: 5, slot: 2, kind: vp::PassedKind::Memory });
+    assert!(host.shared.takes_passed());
+    let mut got = [0u8; 8];
+    assert!(host.shared.read_passed(5, 2, 20, &mut got), "the app's memory, through the handle that came");
+    assert_eq!(got, [20, 21, 22, 23, 24, 25, 26, 27]);
+    assert!(!host.shared.read_passed(5, 2, 28, &mut got), "nothing past its end");
+    assert!(!host.shared.read_passed(5, 1, 0, &mut got), "nor in a slot never passed");
+    assert!(matches!(recv(&mut host, &runtime), vp::HostMessage::WindowTitle { .. }));
+    port.send(viewer, vp::HostMessage::PassedBufferGone { window: 5, slot: 2 });
+    assert_eq!(recv(&mut host, &runtime), vp::HostMessage::PassedBufferGone { window: 5, slot: 2 });
+    assert!(!host.shared.read_passed(5, 2, 0, &mut got), "gone");
+    // A handle that isn't a descriptor closes the viewer rather than sending a frame it can't read.
+    port.pass_buffer(viewer, vp::HostMessage::PassedBuffer { window: 5, slot: 0, kind: vp::PassedKind::Memory }, Handle(Box::new(7u32)));
+    wait_for(&sink, |e| matches!(e, Event::ViewerGone(v) if *v == viewer).then_some(()));
 }
 
 /// AppPort: a buffer the app shared can be read until the session tells the

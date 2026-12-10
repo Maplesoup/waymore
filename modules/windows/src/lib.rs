@@ -79,7 +79,17 @@ pub struct Window {
     pub scale: f64,
     /// The fullscreen and maximized states the app last asked for.
     pub wanted: WindowStates,
+    /// The app's commits to it so far: each commit's number.
+    pub commits: u64,
+    /// Bound: ROW_HISTORY, fixed (a ring by commit number).
+    /// The rows each of the last commits changed: (commit, first, last).
+    history: [(u64, u32, u32); ROW_HISTORY],
 }
+
+/// Commits whose changed rows a window remembers (draft 38's passed
+/// frames list the rows changed since a viewer's previous frame; past
+/// these, every row).
+pub const ROW_HISTORY: usize = 8;
 
 /// A commit's size, format and timing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +135,11 @@ pub struct Held {
     /// The app's buffer: shared memory (offset and stride) or a GPU buffer's image (its position).
     pub whole: Source,
     pub meta: Meta,
+    /// The commit's number (see [`Window::commits`]).
+    pub commit: u64,
+    /// The session passes it to viewers as it is (draft 38), so it isn't
+    /// taken in for them.
+    pub passed: bool,
     pub damage: Damage,
 }
 
@@ -317,6 +332,8 @@ impl Windows {
                 states: WindowStates::default(),
                 scale: 1.0,
                 wanted: WindowStates::default(),
+                commits: 0,
+                history: [(0, 0, 0); ROW_HISTORY],
             },
         );
         Ok(id)
@@ -362,12 +379,13 @@ impl Windows {
             input_serial: commit.input_serial,
             pts_us: commit.pts_us,
         };
+        let number = self.number(id, w, h, commit.whole.is_some() && commit.regions.is_empty(), &commit.regions);
         let Some(whole) = &commit.whole else {
             let mut released = 0;
             if self.take_in(shared, id)? {
                 released += 1;
             }
-            self.apply(app, id, shared, meta, &commit.regions)?;
+            self.apply(app, id, shared, meta, number, &commit.regions)?;
             if commit.regions.iter().any(|r| matches!(r.source, Source::Shared { .. } | Source::Gpu { .. })) {
                 released += 1;
             }
@@ -395,7 +413,7 @@ impl Windows {
         for r in &commit.regions {
             damage.add([r.x, r.y, r.width, r.height]);
         }
-        window.held = Some(Held { whole: whole.clone(), meta, damage });
+        window.held = Some(Held { whole: whole.clone(), meta, commit: number, damage, passed: false });
         Ok(Committed { id, released })
     }
 
@@ -429,9 +447,69 @@ impl Windows {
             regions.push(pw_proto::ap::Region { x, y, width: rw, height: rh, source });
         }
         let app = window.app;
-        let result = self.apply(app, id, shared, held.meta, &regions);
+        let result = self.apply(app, id, shared, held.meta, held.commit, &regions);
         self.regions = regions;
         result.map(|()| true)
+    }
+
+    /// Numbers a commit to the window and remembers the rows it changes:
+    /// all of them for a new size or a commit that says all (`all`).
+    fn number(&mut self, id: WindowId, w: u32, h: u32, all: bool, regions: &[pw_proto::ap::Region]) -> u64 {
+        let window = self.windows.get_mut(&id).expect("index and windows agree");
+        let size = |p: &Meta| (p.width, p.height);
+        let before = window.held.as_ref().map(|h| size(&h.meta)).or(window.picture.as_ref().map(|p| (p.pixels.width(), p.pixels.height())));
+        window.commits += 1;
+        let number = window.commits;
+        let (mut first, mut last) = (u32::MAX, 0);
+        for r in regions {
+            first = first.min(r.y);
+            last = last.max(r.y.saturating_add(r.height).saturating_sub(1));
+        }
+        if all || before != Some((w, h)) || first > last {
+            (first, last) = (0, h - 1);
+        }
+        window.history[(number % ROW_HISTORY as u64) as usize] = (number, first, last.min(h - 1));
+        number
+    }
+
+    /// The rows of the window's picture changed by commits after commit
+    /// `since`, in order and merged; None if those aren't all remembered
+    /// (or `since` is 0), when every row should be taken as changed.
+    pub fn rows_since(&self, id: WindowId, since: u64) -> Option<Vec<pw_proto::vp::RowRun>> {
+        let window = self.windows.get(&id)?;
+        if since == 0 || since > window.commits || window.commits - since > ROW_HISTORY as u64 {
+            return None;
+        }
+        let mut spans = [(0u32, 0u32); ROW_HISTORY];
+        let mut n = 0;
+        for c in since + 1..=window.commits {
+            let (at, first, last) = window.history[(c % ROW_HISTORY as u64) as usize];
+            if at != c {
+                return None;
+            }
+            spans[n] = (first, last);
+            n += 1;
+        }
+        spans[..n].sort_unstable();
+        let mut rows: Vec<pw_proto::vp::RowRun> = Vec::with_capacity(n);
+        for &(first, last) in &spans[..n] {
+            match rows.last_mut() {
+                Some(r) if first <= r.last.saturating_add(1) => r.last = r.last.max(last),
+                _ => rows.push(pw_proto::vp::RowRun { first, last }),
+            }
+        }
+        Some(rows)
+    }
+
+    /// Decides for each held picture whether it's passed to viewers as it
+    /// is (draft 38): `passed(window)`.
+    pub fn set_passed(&mut self, mut passed: impl FnMut(&Window) -> bool) {
+        for window in self.windows.values_mut() {
+            let p = window.held.is_some() && passed(window);
+            if let Some(held) = &mut window.held {
+                held.passed = p;
+            }
+        }
     }
 
     /// Whether the window has a held picture not yet in its model.
@@ -446,6 +524,7 @@ impl Windows {
         id: WindowId,
         shared: &mut impl SharedMemory,
         meta: Meta,
+        number: u64,
         regions: &[pw_proto::ap::Region],
     ) -> Result<(), WindowError> {
         let Meta { width: w, height: h, format, .. } = meta;
@@ -548,9 +627,8 @@ impl Windows {
         };
         let pixels = Pixels::update_in(prev.map(|p| &p.pixels), w, h, &mut self.pool, change, fill)?;
         self.copied += regions.iter().map(|r| u64::from(r.width) * u64::from(r.height) * bpp as u64).sum::<u64>();
-        let commit_count = window.picture.as_ref().map_or(0, |p| p.commit) + 1;
         window.picture =
-            Some(Picture { pixels, scale: meta.scale, format, commit: commit_count, input_serial: meta.input_serial, pts_us: meta.pts_us });
+            Some(Picture { pixels, scale: meta.scale, format, commit: number, input_serial: meta.input_serial, pts_us: meta.pts_us });
         Ok(())
     }
 
@@ -684,7 +762,7 @@ mod tests {
         let first = windows.get(id).unwrap().picture.clone().unwrap();
         windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(1, 20, 2, 1, 7)])).unwrap();
         let second = windows.get(id).unwrap().picture.clone().unwrap();
-        assert_eq!(second.commit, 2);
+        assert!(second.commit > first.commit, "numbered in order");
         assert_eq!(second.pixels.row(20), &[1, 1, 1, 1, 7, 7, 7, 7, 7, 7, 7, 7, 1, 1, 1, 1]);
         assert!(second.pixels.shares_row(&first.pixels, 0), "untouched bands are shared");
         assert!(!second.pixels.shares_row(&first.pixels, 20));
@@ -875,6 +953,39 @@ mod tests {
         let mut outside = commit_whole(4, 20, &[]);
         outside.regions = vec![Region { x: 2, y: 0, width: 4, height: 1, source: whole.clone() }];
         assert_eq!(windows.commit(APP, &mut shared, &outside), Err(WindowError::RegionOutOfBounds(4, 20)));
+    }
+
+    /// Draft 38's passed frames: the rows changed since a commit, merged;
+    /// all of them across a new size; unknown past ROW_HISTORY commits.
+    #[test]
+    fn rows_changed_since_a_commit_are_remembered() {
+        use pw_proto::vp::RowRun;
+        let mut windows = Windows::default();
+        let id = windows.create(APP, new(1, String::new(), 4, 40)).unwrap();
+        let rows = |v: &[(u32, u32)]| Some(v.iter().map(|&(first, last)| RowRun { first, last }).collect::<Vec<_>>());
+        windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(0, 0, 4, 40, 0)])).unwrap();
+        assert_eq!(windows.rows_since(id, 0), None, "a viewer with nothing: all of it");
+        windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(1, 10, 1, 2, 1), region(0, 30, 4, 1, 1)])).unwrap();
+        assert_eq!(windows.rows_since(id, 1), rows(&[(10, 30)]), "a commit's span");
+        assert_eq!(windows.rows_since(id, 2), rows(&[]), "nothing since the latest");
+        windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(0, 5, 4, 2, 2)])).unwrap();
+        windows.commit(APP, &mut NoSharedMemory, &commit(4, 40, vec![region(0, 7, 4, 1, 2)])).unwrap();
+        assert_eq!(windows.rows_since(id, 2), rows(&[(5, 7)]), "adjacent spans merged");
+        assert_eq!(windows.rows_since(id, 1), rows(&[(5, 7), (10, 30)]), "apart ones kept apart, in order");
+        // A new size: every row of it, whatever the damage says.
+        let whole = Source::Shared { buffer: 7, offset: 0, stride: 16 };
+        let regions = Commit::whole_regions(&whole, PixelFormat::Bgrx8888, 4, 20, std::iter::once([0, 3, 4, 1])).unwrap();
+        let mut shared = Buffers(BTreeMap::from([(7, vec![3; 4 * 20 * 4])]));
+        windows.commit(APP, &mut shared, &Commit { whole: Some(whole), ..commit(4, 20, regions) }).unwrap();
+        windows.commit(APP, &mut shared, &commit(4, 20, vec![region(0, 2, 4, 1, 3)])).unwrap();
+        assert_eq!(windows.rows_since(id, 4), rows(&[(0, 19)]));
+        assert_eq!(windows.rows_since(id, 5), rows(&[(2, 2)]));
+        // Older than the history: unknown.
+        for _ in 0..ROW_HISTORY {
+            windows.commit(APP, &mut NoSharedMemory, &commit(4, 20, vec![region(0, 1, 4, 1, 4)])).unwrap();
+        }
+        assert_eq!(windows.rows_since(id, 6), rows(&[(1, 1)]), "{ROW_HISTORY} commits ago: still known");
+        assert_eq!(windows.rows_since(id, 5), None, "one more: not");
     }
 
     #[test]

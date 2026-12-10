@@ -170,7 +170,7 @@ impl Harness {
         for e in &out {
             match e {
                 Effect::ToApp(_, m) => self.record("ap.HostMessage", &m.encode()),
-                Effect::ToViewer(_, m) => self.record("vp.HostMessage", &m.encode()),
+                Effect::ToViewer(_, m) | Effect::PassBuffer { msg: m, .. } => self.record("vp.HostMessage", &m.encode()),
                 Effect::DatagramToViewer(_, d) => {
                     let mut buf = Vec::new();
                     d.encode_into(&mut buf);
@@ -241,6 +241,7 @@ impl Harness {
                 code: String::new(),
                 own_seat: false,
                 shared_pictures: false,
+                passed_buffers: None,
             },
         );
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
@@ -262,6 +263,7 @@ impl Harness {
                 code: String::new(),
                 own_seat: false,
                 shared_pictures: false,
+                passed_buffers: None,
             },
         );
         (viewer, out)
@@ -378,6 +380,10 @@ pub fn cases() -> Vec<Case> {
             name: "window: shared pictures only where the transport carries memory, in slots reused once acknowledged",
             run: shared_pictures,
         },
+        Case {
+            name: "window: apps' buffers passed to local viewers that take them, released once they move on (draft 38)",
+            run: passed_buffers,
+        },
         Case { name: "window: app ids and cursors, kept for viewers that attach later", run: app_ids_and_cursors },
         Case { name: "window: a popup's new placement rules, kept for viewers that attach later", run: popup_rules },
         Case { name: "input: applied once, in order, whether by stream or datagram", run: input_once },
@@ -466,6 +472,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     );
     check!(
@@ -483,6 +490,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     );
     check!(closed_viewer(&out, late), "a second hello accepted");
@@ -499,6 +507,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             code: String::new(),
             own_seat: false,
             shared_pictures: false,
+            passed_buffers: None,
         },
     );
     check!(closed_viewer(&out, wrong), "a future draft accepted");
@@ -663,6 +672,7 @@ fn whole_buffers(h: &mut Harness) -> Verdict {
         code: String::new(),
         own_seat: false,
         shared_pictures: false,
+        passed_buffers: None,
     };
     h.viewer_msg(control, hello);
     let ask = |h: &mut Harness, command| {
@@ -778,6 +788,7 @@ fn control_clients(h: &mut Harness) -> Verdict {
         code: String::new(),
         own_seat: false,
         shared_pictures: false,
+        passed_buffers: None,
     };
     let out = h.viewer_msg(control, hello);
     check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
@@ -941,6 +952,7 @@ fn shared_pictures(h: &mut Harness) -> Verdict {
         code: String::new(),
         own_seat: false,
         shared_pictures: true,
+        passed_buffers: None,
     };
     // Asked for over a transport that can't carry memory: encoded frames.
     let remote = ViewerId(1);
@@ -974,6 +986,81 @@ fn shared_pictures(h: &mut Harness) -> Verdict {
         to_viewer(&out, remote).iter().all(|m| !matches!(m, vp::HostMessage::Frame(vp::Frame { update: vp::Update::Shared { .. }, .. }))),
         "nothing shared with a viewer whose transport can't carry it"
     );
+    Ok(())
+}
+
+fn passed_buffers(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let hello = |name: &str| vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: name.into(),
+        tiles: None,
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: true,
+        passed_buffers: Some(vp::PassedBuffers { memory: true }),
+    };
+    let local = ViewerId(2);
+    h.event(Event::ViewerConnected(local));
+    h.event(Event::ViewerShares(local));
+    h.viewer_msg(local, hello("local"));
+    let out = h.app_msg(app, ap::AppMessage::CreateWindow(ap::NewWindow { window: 1, width: 4, height: 4, ..Default::default() }));
+    let Some(w) = to_viewer(&out, local).iter().find_map(|m| if let vp::HostMessage::WindowAdded(a) = m { Some(a.window) } else { None })
+    else {
+        return Err(format!("no window: {out:?}"));
+    };
+    for b in [5, 6] {
+        h.buffers.0.borrow_mut().insert((app, b), vec![b as u8; 64]);
+    }
+    let whole = |h: &mut Harness, buffer| {
+        let source = ap::Source::Shared { buffer, offset: 0, stride: 16 };
+        let mut c = commit(1, 0, 0);
+        if let ap::AppMessage::Commit(c) = &mut c {
+            c.regions = ap::Commit::whole_regions(&source, PixelFormat::Bgrx8888, 4, 4, std::iter::empty()).expect("in range");
+            c.whole = Some(source);
+        }
+        h.app_msg(app, c)
+    };
+    let passed = |out: &[Effect]| {
+        to_viewer(out, local).iter().find_map(|m| match m {
+            vp::HostMessage::Frame(vp::Frame { update: vp::Update::Passed { slot, offset: 0, stride: 16, .. }, .. }) => Some(*slot),
+            _ => None,
+        })
+    };
+    let handed = |out: &[Effect], slot| {
+        out.iter().any(|e| {
+            matches!(e, Effect::PassBuffer { viewer, app: a, msg: vp::HostMessage::PassedBuffer { window, slot: s, kind: vp::PassedKind::Memory }, .. }
+                if *viewer == local && *a == app && *window == w && *s == slot)
+        })
+    };
+    let copied = |out: &[Effect]| to_app(out, app).iter().filter(|m| matches!(m, ap::HostMessage::CommitCopied { window: 1 })).count();
+    // The app's buffer, passed with its handle before the frame naming it; not released while shown.
+    let out = whole(h, 5);
+    let first = passed(&out).ok_or_else(|| format!("not passed: {out:?}"))?;
+    check!(handed(&out, first), "the buffer's handle before its frame: {out:?}");
+    check!(copied(&out) == 0, "released while the viewer shows it: {out:?}");
+    // The next, in another slot; the first released once the viewer acknowledges a later frame.
+    let out = whole(h, 6);
+    check!(passed(&out).is_some_and(|s| s != first), "another slot for another buffer: {out:?}");
+    let out = h.viewer_msg(local, vp::ViewerMessage::FrameAck { window: w, seq: 1 });
+    check!(copied(&out) == 0, "released while still shown: {out:?}");
+    let out = h.viewer_msg(local, vp::ViewerMessage::FrameAck { window: w, seq: 2 });
+    check!(copied(&out) == 1, "not released once the viewer moved on: {out:?}");
+    // Removed while passed: the viewer is told to let it go.
+    let out = h.app_msg(app, ap::AppMessage::RemoveBuffer { buffer: 6 });
+    check!(
+        to_viewer(&out, local).iter().any(|m| matches!(m, vp::HostMessage::PassedBufferGone { window, .. } if *window == w)),
+        "a removed buffer still passed: {out:?}"
+    );
+    // A viewer that can't take buffers attaches: copied from then on, for both.
+    let remote = ViewerId(3);
+    h.event(Event::ViewerConnected(remote));
+    h.viewer_msg(remote, hello("remote"));
+    let out = whole(h, 5);
+    check!(passed(&out).is_none(), "passed while a viewer can't take it: {out:?}");
+    check!(to_viewer(&out, remote).iter().any(|m| matches!(m, vp::HostMessage::Frame(_))), "the other viewer shown it: {out:?}");
     Ok(())
 }
 
@@ -1662,6 +1749,7 @@ fn seats(h: &mut Harness) -> Verdict {
         code: String::new(),
         own_seat: true,
         shared_pictures: false,
+        passed_buffers: None,
     };
     let out = h.viewer_msg(guest, hello);
     let seats = vec![ap::Seat { id: 1, name: "guest".into() }];

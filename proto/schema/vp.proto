@@ -444,6 +444,15 @@ message Hello {
   // Draft 32: send pictures as shared memory where the transport can carry
   // it (the local socket), rather than encoded.
   bool shared_pictures = 8;
+  // Draft 38: apps' own buffers passed through where the transport can
+  // carry them (the local socket), so the host copies nothing. Absent: none.
+  PassedBuffers passed_buffers = 9;
+}
+
+// The apps' buffers a viewer can take (draft 38).
+message PassedBuffers {
+  // Shared memory, read with the offset and stride each frame gives.
+  bool memory = 1;
 }
 
 // Numbered by the viewer from 1 on each connection, in the order events
@@ -543,6 +552,8 @@ message HostMessage {
     DragStatus drag_status = 37;
     WindowStateRequested window_state_requested = 38;
     Bell bell = 39;
+    PassedBuffer passed_buffer = 40;
+    PassedBufferGone passed_buffer_gone = 41;
   }
 }
 
@@ -614,6 +625,41 @@ message SharedSlot {
   uint32 slot = 2;
   // At least this many bytes.
   uint64 size = 3;
+}
+
+// Passed buffers (draft 38), for viewers on the host's machine whose Hello
+// asked for them and whose transport can carry them (never the network):
+// an app's own buffer, its handle beside this message, numbered by the host
+// per window (at most four slots). Sent once per buffer, before the first
+// frame that names it; a slot named again replaces the buffer it had. The
+// viewer uses a slot's buffer from the frame naming it until it
+// acknowledges a later frame: only then may the app draw into it again.
+message PassedBuffer {
+  uint64 window = 1;
+  uint32 slot = 2;
+  oneof kind {
+    // Shared memory: each frame gives where in it the picture is.
+    PassedMemory memory = 3;
+  }
+}
+
+message PassedMemory {}
+
+// The app removed the buffer, or it's no longer passed: its handle may go.
+message PassedBufferGone {
+  uint64 window = 1;
+  uint32 slot = 2;
+}
+
+// A frame's picture is in the passed buffer `slot` for the window: rows
+// `stride` bytes apart from `offset` bytes in, at the frame's size and
+// format. Only rows in `rows` (in order, not overlapping) differ from the
+// window's previous frame; after a new size, every row is listed.
+message PassedPicture {
+  uint32 slot = 1;
+  uint64 offset = 2;
+  uint32 stride = 3;
+  repeated RowRun rows = 4;
 }
 
 // A frame's picture: the whole of it, packed at the frame's size and format
@@ -975,6 +1021,8 @@ message Frame {
     // Draft 32: the picture is in this viewer's shared memory (a local
     // viewer that asked for it; never over the network).
     SharedPicture shared = 13;
+    // Draft 38: the picture is in an app's buffer passed to this viewer.
+    PassedPicture passed = 14;
   }
 }
 
