@@ -20,6 +20,8 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = [
     "console", "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d",
+    "ClipboardEvent",
+    "DataTransfer",
     "ImageData", "CssStyleDeclaration", "DomTokenList", "Event", "EventTarget", "KeyboardEvent", "MouseEvent",
     "PointerEvent", "WheelEvent", "FocusEvent", "ReadableStream", "ReadableStreamDefaultReader", "WritableStream",
     "WritableStreamDefaultWriter", "Location", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly",

@@ -2,7 +2,7 @@
 // page shows (the picture, the accessibility mirror) to the test's server,
 // then clicks and types in the first window through the DOM, as a person
 // would, and presses the mirrored button, as a screen reader would; then
-// what the page's audio played.
+// what the page's audio played, what it wrote to the clipboard, and a paste.
 async function report(what) {
   await fetch("/report", { method: "POST", body: JSON.stringify(what) });
 }
@@ -20,6 +20,15 @@ export function capture() {
   }
   addEventListener("error", (e) => send("error", [e.message, `${e.filename}:${e.lineno}`]));
   addEventListener("unhandledrejection", (e) => send("error", ["unhandled", e.reason]));
+  // What the page writes to the browser's clipboard, recorded (and still written).
+  globalThis.waymoreClipboardWrites = [];
+  if (navigator.clipboard) {
+    const write = navigator.clipboard.writeText.bind(navigator.clipboard);
+    navigator.clipboard.writeText = (text) => {
+      globalThis.waymoreClipboardWrites.push(text);
+      return write(text);
+    };
+  }
   const status = document.getElementById("status");
   new MutationObserver(() => send("status", [status.textContent])).observe(status, { childList: true, characterData: true, subtree: true });
 }
@@ -76,4 +85,20 @@ export async function run() {
     await new Promise((r) => setTimeout(r, 50));
   }
   await report({ step: "audio", ...(globalThis.waymoreSpeakerStats ?? {}) });
+  // The app copied after the screen reader's press: its text, written.
+  const copied = performance.now() + 20000;
+  while (globalThis.waymoreClipboardWrites.length === 0 && performance.now() < copied) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await report({ step: "clipboard", written: globalThis.waymoreClipboardWrites });
+  // Paste as the browser does it: Ctrl+V, then its paste event with the
+  // device's text.
+  canvas.focus();
+  const ctrl = { code: "KeyV", key: "v", ctrlKey: true, bubbles: true, cancelable: true };
+  canvas.dispatchEvent(new KeyboardEvent("keydown", ctrl));
+  const data = new DataTransfer();
+  data.setData("text/plain", "from the browser");
+  canvas.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  canvas.dispatchEvent(new KeyboardEvent("keyup", ctrl));
+  await report({ step: "pasted" });
 }

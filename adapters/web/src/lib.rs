@@ -5,6 +5,7 @@
 //! the composition root gives the viewer shell.
 
 pub mod aria;
+pub mod clipboard;
 pub mod device;
 pub mod screen;
 pub mod speaker;

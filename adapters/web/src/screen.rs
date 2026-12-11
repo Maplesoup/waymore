@@ -4,10 +4,10 @@
 //! as the protocol has it (decision 23: `KeyboardEvent.code` and `.key` are
 //! already W3C's).
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use pw_proto::{
-    common::{A11yAction, A11yNode, A11yUpdate, InputEvent, WindowStates},
+    common::{A11yAction, A11yNode, A11yUpdate, InputEvent, Selection, WindowStates},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
@@ -23,7 +23,10 @@ const FIRST: (i32, i32) = (24, 24);
 
 type Listener = Closure<dyn FnMut(web_sys::Event)>;
 
-use crate::aria::{Aria, aria};
+use crate::{
+    aria::{Aria, aria},
+    clipboard::{Clipboard, OFFERED},
+};
 
 /// A mirrored node's element id: unique in the page.
 fn mirror_id(window: WindowId, node: u64) -> String {
@@ -64,6 +67,37 @@ pub struct Screen {
     next: (i32, i32),
     /// Live regions for apps' announcements: polite, assertive.
     live: [HtmlElement; 2],
+    clipboard: Rc<RefCell<Clipboard>>,
+    /// The page's own listeners (its focus), kept alive with it.
+    _page: Vec<Listener>,
+}
+
+/// Sends the input a paste shortcut held back, if it still is.
+fn release_held(clipboard: &RefCell<Clipboard>, ui: &mpsc::UnboundedSender<UiEvent>) {
+    let held = clipboard.borrow_mut().held.take();
+    if let Some((window, events)) = held {
+        for event in events {
+            let _ = ui.send(UiEvent::Input { window, event });
+        }
+    }
+}
+
+/// Offers the device's text to the session, if it's new.
+fn offer_device_text(clipboard: &RefCell<Clipboard>, ui: &mpsc::UnboundedSender<UiEvent>, text: String) {
+    if clipboard.borrow_mut().device_text(text) {
+        let types = OFFERED.iter().map(|t| t.to_string()).collect();
+        let _ = ui.send(UiEvent::ClipboardOffer { selection: Selection::Clipboard, types });
+    }
+}
+
+/// Writes the session's text to the device; kept to write on focus if the
+/// page isn't focused.
+fn write_device(clipboard: Rc<RefCell<Clipboard>>, text: String) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if wasm_bindgen_futures::JsFuture::from(crate::clipboard::clipboard_write(&text)).await.is_err() {
+            clipboard.borrow_mut().unwritten = Some(text);
+        }
+    });
 }
 
 fn element<T: JsCast>(document: &Document, tag: &str) -> T {
@@ -86,7 +120,26 @@ impl Screen {
             let _ = root.after_with_node_1(&region);
             region
         });
-        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live })
+        // On the page's focus: the session's text it couldn't write, and the
+        // device's text where reading it is already allowed.
+        let clipboard = Rc::new(RefCell::new(Clipboard::default()));
+        let mut page = Vec::new();
+        let window: web_sys::EventTarget = web_sys::window().ok_or("no window")?.unchecked_into();
+        let (shared, sender) = (clipboard.clone(), ui.clone());
+        listen(&window, "focus", &mut page, move |_| {
+            let unwritten = shared.borrow_mut().unwritten.take();
+            if let Some(text) = unwritten {
+                write_device(shared.clone(), text);
+            }
+            let (shared, sender) = (shared.clone(), sender.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let read = wasm_bindgen_futures::JsFuture::from(crate::clipboard::clipboard_read_if_allowed()).await;
+                if let Some(text) = read.ok().and_then(|t| t.as_string()) {
+                    offer_device_text(&shared, &sender, text);
+                }
+            });
+        });
+        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live, clipboard, _page: page })
     }
 
     /// Where a new window goes: beside its parent if it has one, else the
@@ -195,16 +248,42 @@ impl Presenter for Screen {
         listen(target, "contextmenu", &mut listeners, |e| e.prevent_default());
         for (name, pressed) in [("keydown", true), ("keyup", false)] {
             let send = input.clone();
+            let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
             listen(target, name, &mut listeners, move |e| {
                 let e: web_sys::KeyboardEvent = e.unchecked_into();
-                e.prevent_default();
                 let modifiers = pw_viewer_sdk::keys::modifiers(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key());
                 let text = if pressed { typed(&e) } else { None };
-                for event in pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref()) {
+                let events = pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref());
+                let paste = pressed && crate::clipboard::is_paste(&e.code(), e.ctrl_key(), e.shift_key(), e.alt_key(), e.meta_key());
+                if paste {
+                    // Held for the paste event the browser fires next (its
+                    // default action), which offers the device's text first;
+                    // sent anyway if none comes.
+                    release_held(&clipboard, &ui);
+                    clipboard.borrow_mut().held = Some((id, events));
+                    let (clipboard, ui) = (clipboard.clone(), ui.clone());
+                    wasm_bindgen_futures::spawn_local(async move {
+                        crate::sleep_ms(0).await;
+                        release_held(&clipboard, &ui);
+                    });
+                    return;
+                }
+                e.prevent_default();
+                release_held(&clipboard, &ui);
+                for event in events {
                     send(event);
                 }
             });
         }
+        let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
+        listen(target, "paste", &mut listeners, move |e| {
+            e.prevent_default();
+            let e: web_sys::ClipboardEvent = e.unchecked_into();
+            if let Some(text) = e.clipboard_data().and_then(|d| d.get_data("text/plain").ok()) {
+                offer_device_text(&clipboard, &ui, text);
+            }
+            release_held(&clipboard, &ui);
+        });
         for (name, focused) in [("focus", true), ("blur", false)] {
             let send = input.clone();
             listen(target, name, &mut listeners, move |_| send(InputEvent::KeyboardFocus { focused }));
@@ -419,6 +498,26 @@ impl Presenter for Screen {
                 let _ = panel.canvas.set_attribute("aria-activedescendant", &mirror_id(window.id, focus));
             }
             _ => {}
+        }
+    }
+
+    fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
+        let read = self.clipboard.borrow_mut().session_offered(selection, types);
+        if let Some((request, mime)) = read {
+            let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime });
+        }
+    }
+
+    fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
+        let data = self.clipboard.borrow().answer(selection, mime).map(|t| bytes::Bytes::copy_from_slice(t.as_bytes()));
+        let _ = self.ui.send(UiEvent::ClipboardData { request, data });
+        true
+    }
+
+    fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
+        let text = self.clipboard.borrow_mut().session_text(request, data);
+        if let Some(text) = text {
+            write_device(self.clipboard.clone(), text);
         }
     }
 

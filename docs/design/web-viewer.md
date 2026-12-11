@@ -200,10 +200,38 @@ there yet: audio's sync with pictures, which the native stack test holds
 (`testkit/tests/stack.rs`); a constant error in the time a block is heard
 moves the whole stream and the tone still plays.
 
+## Clipboard
+
+A page can't offer the device's clipboard lazily or watch it change
+without a permission prompt, so the clipboard goes both ways as the web
+allows (`adapters/web/src/clipboard.rs`, pure, and the screen):
+
+- The session's clipboard, when it has text, is read at once and written to
+  the device's with `navigator.clipboard.writeText`: now if the page has
+  focus, else when it next has.
+- The device's comes with pasting: Ctrl+V (Cmd+V, matched by the key's
+  position as shortcuts are; Shift+Insert) in a window is held back for the
+  browser's `paste` event, which brings the device's text without asking;
+  the text is offered to the session, then the shortcut goes on, so the app
+  pastes it. Where the person already allowed reading the clipboard, the
+  page also reads it on focus (it never asks).
+- The same text isn't offered back and forth: the page remembers the text
+  the device and the session last shared.
+- Text only (4 MiB at most); browsers have no primary selection. Images,
+  rich text and files are left for later.
+- The offer goes on the control stream and keys also as datagrams, so if
+  the offer's packet is lost the shortcut can reach the app first and it
+  pastes what the session had before; pasting again pastes the new text.
+
+The headless-Chromium test has the app copy (the page writes its text to
+the browser's clipboard, Chromium's own in headless mode, never the
+desktop's) and the page paste through Ctrl+V and a paste event (the app
+hears the offer before the shortcut and reads the browser's text).
+
 ## Status
 
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
-accessibility mirror and audio (above). Next: the clipboard, the microphone,
+accessibility mirror, audio and the clipboard's text (above). Next: the microphone,
 lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
 and pairing links (`hostctl pair --web`).

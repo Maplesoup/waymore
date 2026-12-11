@@ -4,7 +4,7 @@
 //! window with its pixels exactly and its accessibility tree mirrored for
 //! screen readers, and a click and a key made through the DOM, and a screen
 //! reader's press of a mirrored button, reach the app; and the app's audio
-//! plays (to Chromium's fake device). Needs the page built (`scripts/web.sh`) and Chromium;
+//! plays (to Chromium's fake device); and the clipboard goes both ways. Needs the page built (`scripts/web.sh`) and Chromium;
 //! skipped otherwise. Chromium gets a home, profile and cache of its own in a
 //! temporary directory: nothing here touches the user's.
 
@@ -18,7 +18,7 @@ use std::{
 };
 
 use pw_libap::{Connection, Event as AppEvent, InputEvent};
-use pw_proto::common::{A11yAction, A11yNode, A11yUpdate};
+use pw_proto::common::{A11yAction, A11yNode, A11yUpdate, Selection};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -97,6 +97,17 @@ fn serve(dir: PathBuf, reports: mpsc::Sender<serde_json::Value>) -> u16 {
         }
     });
     port
+}
+
+/// What the app heard, in order.
+#[derive(Debug)]
+enum Heard {
+    Input(InputEvent),
+    Action(A11yAction),
+    /// The device offered its clipboard (these types).
+    Offered(Vec<String>),
+    /// The device's clipboard, as the app read it.
+    Pasted(Vec<u8>),
 }
 
 /// The test's directory, removed when dropped (if the test fails too).
@@ -196,10 +207,22 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
             }
             match conn.wait_event(Duration::from_millis(10)) {
                 Some(AppEvent::Input { event, .. }) => {
-                    let _ = inputs.send(Ok(event));
+                    let _ = inputs.send(Heard::Input(event));
                 }
                 Some(AppEvent::A11yAction { action, .. }) => {
-                    let _ = inputs.send(Err(action));
+                    // After the screen reader's press, the app copies.
+                    if action == (A11yAction::Click { node: 2 }) {
+                        conn.clipboard_offer(Selection::Clipboard, vec!["text/plain;charset=utf-8".into()], false).unwrap();
+                    }
+                    let _ = inputs.send(Heard::Action(action));
+                }
+                Some(AppEvent::ClipboardRequest { request, .. }) => conn.clipboard_data(request, Some(b"from the app".to_vec())).unwrap(),
+                Some(AppEvent::ClipboardOffered { selection: Selection::Clipboard, types, .. }) => {
+                    conn.clipboard_read(7, Selection::Clipboard, "text/plain;charset=utf-8").unwrap();
+                    let _ = inputs.send(Heard::Offered(types));
+                }
+                Some(AppEvent::ClipboardContents { request: 7, data, .. }) => {
+                    let _ = inputs.send(Heard::Pasted(data.unwrap_or_default()));
                 }
                 Some(AppEvent::Disconnected) => return,
                 _ => {}
@@ -255,6 +278,9 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
             .env("PULSE_SERVER", "unix:/nonexistent")
             .env("PIPEWIRE_RUNTIME_DIR", &run)
             .env("ALSA_CONFIG_PATH", &no_alsa)
+            // Its clipboard its own (headless), and no desktop to reach.
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
             .arg(format!("--user-data-dir={}", dir.join("profile").display()))
             .arg(&url)
             .env("HOME", &home)
@@ -293,17 +319,17 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     let until = Instant::now() + WAIT;
     while !(clicked && keyed && typed) && Instant::now() < until {
         match got_input.recv_timeout(Duration::from_millis(200)) {
-            Ok(Ok(InputEvent::PointerButton { button: 0, pressed: true })) => clicked = true,
-            Ok(Ok(InputEvent::Key(k))) if k.code == "KeyA" && k.key == "a" && k.pressed => keyed = true,
-            Ok(Ok(InputEvent::Text(pw_proto::common::TextEdit::Commit { text, .. }))) if text == "a" => typed = true,
-            Ok(Err(action)) => actions.push(action),
+            Ok(Heard::Input(InputEvent::PointerButton { button: 0, pressed: true })) => clicked = true,
+            Ok(Heard::Input(InputEvent::Key(k))) if k.code == "KeyA" && k.key == "a" && k.pressed => keyed = true,
+            Ok(Heard::Input(InputEvent::Text(pw_proto::common::TextEdit::Commit { text, .. }))) if text == "a" => typed = true,
+            Ok(Heard::Action(action)) => actions.push(action),
             _ => {}
         }
     }
     // The screen reader pressed the mirrored button: the app's own action.
     let until = Instant::now() + WAIT;
     while !actions.contains(&A11yAction::Click { node: 2 }) && Instant::now() < until {
-        if let Ok(Err(action)) = got_input.recv_timeout(Duration::from_millis(200)) {
+        if let Ok(Heard::Action(action)) = got_input.recv_timeout(Duration::from_millis(200)) {
             actions.push(action);
         }
     }
@@ -318,6 +344,27 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     let hz = crossings / (audible / 48_000.0);
     assert!((420.0..460.0).contains(&hz), "the tone played at 440 Hz, not {hz:.0}: {audio}");
     assert!((0.3..1.0).contains(&audio["peak"].as_f64().unwrap_or(0.0)), "at its level (0.5): {audio}");
+    // The app copied: the page wrote its text to the browser's clipboard.
+    let copied = next("clipboard");
+    println!("web_page: {copied}");
+    assert_eq!(copied["written"], serde_json::json!(["from the app"]), "the session's clipboard reached the device's");
+    // The page pasted (Ctrl+V and the browser's paste event): the device's
+    // text reached the app before the shortcut did, so the app pastes it.
+    next("pasted");
+    let mut heard = Vec::new();
+    let until = Instant::now() + WAIT;
+    while !heard.iter().any(|h| matches!(h, Heard::Pasted(_))) && Instant::now() < until {
+        if let Ok(h) = got_input.recv_timeout(Duration::from_millis(200)) {
+            heard.push(h);
+        }
+    }
+    let at = |f: &dyn Fn(&Heard) -> bool| heard.iter().position(f);
+    let offered = at(&|h| matches!(h, Heard::Offered(t) if t.iter().any(|t| t.starts_with("text/plain"))));
+    let shortcut = at(
+        &|h| matches!(h, Heard::Input(InputEvent::Key(k)) if k.code == "KeyV" && k.pressed && k.modifiers.contains(pw_proto::common::Modifiers::CONTROL)),
+    );
+    assert!(offered.is_some() && offered < shortcut, "the device's text offered before Ctrl+V: {heard:?}");
+    assert!(heard.iter().any(|h| matches!(h, Heard::Pasted(d) if d == b"from the browser")), "the app read the device's text: {heard:?}");
     assert!(clicked, "the click reached the app");
     assert!(keyed, "the A key reached the app");
     assert!(typed, "the A key's text reached the app");
