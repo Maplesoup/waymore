@@ -6,6 +6,23 @@ async function report(what) {
   await fetch("/report", { method: "POST", body: JSON.stringify(what) });
 }
 
+// The page's console and errors, to the test, which prints them if it fails.
+export function capture() {
+  const send = (level, args) =>
+    fetch("/report", { method: "POST", body: JSON.stringify({ step: "log", level, text: args.map(String).join(" ") }) });
+  for (const level of ["log", "info", "warn", "error"]) {
+    const original = console[level].bind(console);
+    console[level] = (...args) => {
+      original(...args);
+      send(level, args);
+    };
+  }
+  addEventListener("error", (e) => send("error", [e.message, `${e.filename}:${e.lineno}`]));
+  addEventListener("unhandledrejection", (e) => send("error", ["unhandled", e.reason]));
+  const status = document.getElementById("status");
+  new MutationObserver(() => send("status", [status.textContent])).observe(status, { childList: true, characterData: true, subtree: true });
+}
+
 function firstCanvas() {
   return document.querySelector("#root .window canvas");
 }

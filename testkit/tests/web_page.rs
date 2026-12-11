@@ -74,7 +74,10 @@ fn serve(dir: PathBuf, reports: mpsc::Sender<serde_json::Value>) -> u16 {
                 }
                 let name = path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
                 let name = if name.is_empty() { "index.html" } else { name };
-                let file = (!name.contains('/') && !name.contains("..")).then(|| std::fs::read(dir.join(name)).ok()).flatten();
+                // Files under the page's directory (wasm-bindgen's snippets are in
+                // subdirectories), never above it.
+                let inside = name.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+                let file = inside.then(|| std::fs::read(dir.join(name)).ok()).flatten();
                 let Some(body) = file else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;
@@ -95,6 +98,15 @@ fn serve(dir: PathBuf, reports: mpsc::Sender<serde_json::Value>) -> u16 {
     port
 }
 
+/// The test's directory, removed when dropped (if the test fails too).
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Chromium, killed when dropped.
 struct Browser(std::process::Child);
 
@@ -112,6 +124,8 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     let dir = std::env::temp_dir().join(format!("pwwebpage{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // Dropped last: after Chromium, which writes its profile until killed.
+    let _scratch = Scratch(dir.clone());
     let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
     // A host that admits only paired devices, and a code for the browser.
     let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
@@ -172,21 +186,54 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest", hash.trim());
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
+    let log = dir.join("chromium.log");
+    // The page's reports in order; its console lines are kept, printed as
+    // they come and again if a step never arrives.
+    let mut said = Vec::new();
+    let mut next = |step: &str| -> serde_json::Value {
+        let until = Instant::now() + WAIT;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match report.recv_timeout(left) {
+                Ok(value) if value["step"] == "log" => {
+                    println!("web_page: page {}: {}", value["level"], value["text"]);
+                    said.push(format!("{}: {}", value["level"], value["text"]));
+                }
+                Ok(value) => {
+                    assert_eq!(value["step"], step, "the page's steps in order: {value}");
+                    return value;
+                }
+                Err(e) => panic!("the page's {step} step ({e}); the page said:\n{}", said.join("\n")),
+            }
+        }
+    };
+    // Its own session bus, so it never reaches the desktop's (portals,
+    // keyrings, screensavers).
+    let Some(bus) = pw_testkit::bus::PrivateBus::start(&dir) else {
+        return println!("web_page: no dbus-daemon: skipped");
+    };
+    let run = dir.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let mut chromium = Command::new(chromium);
+    bus.apply(&mut chromium);
     let _browser = Browser(
-        Command::new(chromium)
+        chromium
             .args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-gpu"])
+            // The page's console, in Chromium's log, for when it fails.
+            .args(["--enable-logging=stderr", "--log-level=0", "--password-store=basic"])
             .arg(format!("--user-data-dir={}", dir.join("profile").display()))
             .arg(&url)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_RUNTIME_DIR", &run)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
     );
     // The window, as the canvas shows it: the app's BGRX as RGBA.
-    let shown = report.recv_timeout(WAIT).expect("the page showed a window in time");
+    let shown = next("shown");
     println!("web_page: {shown}");
     assert_eq!(shown["step"], "shown");
     assert_eq!(shown["title"], "In a browser");
@@ -195,7 +242,7 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     assert_eq!(shown["first"], serde_json::json!([0x80, 0, 0, 255]));
     assert_eq!(shown["last"], serde_json::json!([0x80, 31, 47, 255]));
     // The accessibility tree, mirrored into the canvas for screen readers.
-    let tree = report.recv_timeout(WAIT).expect("the page reported its accessibility mirror");
+    let tree = next("a11y");
     println!("web_page: {tree}");
     assert_eq!(tree["step"], "a11y");
     assert_eq!(
@@ -232,5 +279,4 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     assert!(typed, "the A key's text reached the app");
     drop(_browser);
     drop(runtime);
-    let _ = std::fs::remove_dir_all(&dir);
 }

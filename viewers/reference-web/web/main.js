@@ -12,10 +12,10 @@ const hash = params.get("hash");
 if (!host || !hash) {
   status.textContent = "Open this page from a link that names the host (#host=…&hash=…).";
 } else {
+  const selftest = params.has("selftest") ? await import("./selftest.js") : null;
+  selftest?.capture();
   await init();
-  if (params.has("selftest")) {
-    import("./selftest.js").then((m) => m.run());
-  }
+  selftest?.run();
   status.textContent = `Attaching to ${host}…`;
   start(host, hash, params.get("name") ?? navigator.userAgent.split(" ").pop(), params.get("code") ?? "")
     .then(() => (status.textContent = "Closed."))

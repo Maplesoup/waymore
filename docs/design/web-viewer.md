@@ -133,8 +133,12 @@ secure context.
   from `localhost`: it pairs its own WebCrypto key with a one-time code in
   its link, shows an app's window with its pixels exactly, and a click and a
   key made through the DOM reach the app (`web/selftest.js`, loaded only
-  with `#selftest`, reports to the test's server). Skipped without the page
-  built or Chromium.
+  with `#selftest`, reports to the test's server, with the page's console,
+  which the test prints if a step never comes). Chromium runs on a private
+  session bus and profile, never the desktop's. The whole run takes about
+  0.3 s. CI builds the page (`scripts/web.sh`) when Rust's wasm32 target and
+  wasm-bindgen-cli are installed; the test skips without the page built or
+  Chromium.
 
 ## Accessibility
 
