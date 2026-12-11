@@ -79,12 +79,20 @@ device, which the session refuses unless pairing is off.
 
 ## The page
 
-Rust compiled to WebAssembly (`viewers/reference-web`), on the public viewer
-SDK as every reference viewer is:
+Rust compiled to WebAssembly (`viewers/reference-web`, built into
+`target/web` by `scripts/web.sh`), on the public viewer SDK as every
+reference viewer is:
 
-- The SDK core (`pw-viewer-sdk`) runs unchanged; frames sent as datagrams are
-  rebuilt by `pw-transport`'s `FrameReceiver`, as in the native client.
-- Lossless pictures are decompressed by a pure-Rust zstd decoder (ruzstd);
+- The SDK core (`pw-viewer-sdk`) runs unchanged, and so does the viewer
+  shell's work for each event (`pw_viewer_shell::Dispatch`): its runner is
+  generic over a `Runtime` (a clock, timers, where to decode) and uses only
+  tokio's channels and `select!`, which need no tokio runtime, so the page
+  runs it on the browser's event loop with the browser's timers. Frames sent
+  as datagrams are rebuilt by `pw-transport`'s `FrameReceiver`, as in the
+  native client (`adapters/web`, `transport`).
+- Keys are mapped as every viewer maps them (`pw_viewer_sdk::keys`).
+- Lossless pictures are decompressed by a pure-Rust zstd decoder (ruzstd,
+  `adapters/codec-ruzstd`);
   lossy windows' H.264 by WebCodecs' `VideoDecoder`; audio's Opus by
   WebCodecs' `AudioDecoder`, played through an AudioWorklet.
 - Each remote window is a panel in the page with chrome the viewer draws
@@ -121,5 +129,17 @@ secure context.
   signed proof, gets a window's picture and sends input that reaches the app;
   bad proofs (wrong host hash, stale time, replayed signature, wrong path) are
   refused (`testkit/tests/web.rs`).
-- The page itself in headless Chromium, served from `localhost`, reporting
-  what it shows back to the test.
+- The page itself in headless Chromium (`testkit/tests/web_page.rs`), served
+  from `localhost`: it pairs its own WebCrypto key with a one-time code in
+  its link, shows an app's window with its pixels exactly, and a click and a
+  key made through the DOM reach the app (`web/selftest.js`, loaded only
+  with `#selftest`, reports to the test's server). Skipped without the page
+  built or Chromium.
+
+## Status
+
+Built: the transport, the device proof, the page's windows (pictures,
+chrome, moving and resizing), pointer, wheel and keys. Next: the
+accessibility tree's mirror into the DOM, then audio, the clipboard,
+lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
+and pairing links (`hostctl pair --web`).

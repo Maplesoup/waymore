@@ -1,0 +1,23 @@
+[package]
+name = "pw-viewer-web"
+description = "The reference web viewer: a page that attaches to a session from a browser, nothing installed (docs/design/web-viewer.md). Composition root, WebAssembly."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pw-viewer-sdk.workspace = true
+pw-codec-ruzstd.workspace = true
+pw-fec-rs.workspace = true
+pw-web.workspace = true
+pw-viewer-shell.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
+[lints]
+workspace = true

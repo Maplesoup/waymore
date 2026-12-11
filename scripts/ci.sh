@@ -26,6 +26,14 @@ if command -v cmake >/dev/null && command -v cc >/dev/null; then
 else
     echo "ci: no cmake or C compiler, skipping the SDL driver" >&2
 fi
+# The web viewer's page (testkit/tests/web_page.rs runs it in headless
+# Chromium): needs Rust's wasm32 target and wasm-bindgen-cli.
+if [ -d "$(rustc --print sysroot)/lib/rustlib/wasm32-unknown-unknown" ] \
+    && { command -v wasm-bindgen >/dev/null || [ -x "$HOME/.cargo/bin/wasm-bindgen" ]; }; then
+    scripts/web.sh >/dev/null
+else
+    echo "ci: no wasm32 target or wasm-bindgen-cli, skipping the web viewer's page (scripts/web.sh)" >&2
+fi
 cargo test --workspace --locked
 cargo xtask check-arch
 # The C ABIs against the last released ones: additions pass, breaks only

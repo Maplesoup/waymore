@@ -22,7 +22,7 @@ pw-codec-ffmpeg.workspace = true
 pw-audio.workspace = true
 pw-audio-cpal.workspace = true
 pw-viewer-sdk.workspace = true
-pw-viewer-shell.workspace = true
+pw-viewer-shell = { workspace = true, features = ["runtime"] }
 pw-desktop-window.workspace = true
 tokio.workspace = true
 tracing.workspace = true

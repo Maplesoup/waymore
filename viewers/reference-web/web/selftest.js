@@ -1,0 +1,43 @@
+// For testkit/tests/web_page.rs, loaded only with #selftest: reports what the
+// page shows to the test's server, then clicks and types in the first window
+// through the DOM, as a person would.
+async function report(what) {
+  await fetch("/report", { method: "POST", body: JSON.stringify(what) });
+}
+
+function firstCanvas() {
+  return document.querySelector("#root .window canvas");
+}
+
+export async function run() {
+  // Wait for a window with its picture drawn (its last pixel opaque).
+  let canvas;
+  for (;;) {
+    canvas = firstCanvas();
+    if (canvas && canvas.width > 1) {
+      const last = canvas.getContext("2d").getImageData(canvas.width - 1, canvas.height - 1, 1, 1).data;
+      if (last[3] === 255) break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const context = canvas.getContext("2d");
+  const pixel = (x, y) => Array.from(context.getImageData(x, y, 1, 1).data);
+  const panel = canvas.closest(".window");
+  await report({
+    step: "shown",
+    title: panel.querySelector("header span").textContent,
+    label: canvas.getAttribute("aria-label"),
+    width: canvas.width,
+    height: canvas.height,
+    first: pixel(0, 0),
+    last: pixel(canvas.width - 1, canvas.height - 1),
+  });
+  const rect = canvas.getBoundingClientRect();
+  const at = { clientX: rect.left + 5, clientY: rect.top + 6, bubbles: true, pointerId: 1, button: 0 };
+  canvas.dispatchEvent(new PointerEvent("pointerdown", at));
+  canvas.dispatchEvent(new PointerEvent("pointerup", at));
+  for (const type of ["keydown", "keyup"]) {
+    canvas.dispatchEvent(new KeyboardEvent(type, { code: "KeyA", key: "a", bubbles: true }));
+  }
+  await report({ step: "input" });
+}

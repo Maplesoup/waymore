@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>waymore</title>
+<style>
+  :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+  body { margin: 0; height: 100vh; overflow: hidden; background: Canvas; color: CanvasText; }
+  #status { position: fixed; bottom: 0; left: 0; right: 0; padding: 4px 8px; font-size: 12px; opacity: 0.7; }
+  #root { position: absolute; inset: 0; }
+  .window { position: absolute; display: flex; flex-direction: column; border: 1px solid GrayText;
+            border-radius: 6px; overflow: hidden; resize: both; background: Canvas;
+            box-shadow: 0 4px 16px rgb(0 0 0 / 0.25); }
+  .window > header { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 10px;
+                     cursor: move; user-select: none; background: ButtonFace; color: ButtonText; }
+  .window > header > span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .window > header > button { border: none; background: none; font-size: 16px; cursor: pointer; color: inherit; }
+  .window > canvas { display: block; flex: 1; min-width: 0; min-height: 0; outline: none; }
+  .window > canvas:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+</style>
+</head>
+<body>
+<main id="root" aria-label="Remote windows"></main>
+<p id="status" role="status" aria-live="polite">Connecting…</p>
+<script type="module" src="main.js"></script>
+</body>
+</html>

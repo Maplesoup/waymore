@@ -1,0 +1,18 @@
+[package]
+name = "pw-codec-ruzstd"
+description = "Adapter: zstd frame payloads decompressed in pure Rust (ruzstd), for viewers where C zstd won't build (the browser's WebAssembly)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-frame.workspace = true
+pw-proto.workspace = true
+ruzstd.workspace = true
+
+[dev-dependencies]
+zstd.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "pw-web"
+description = "Adapters for the browser's viewer: VP over the browser's WebTransport, windows as DOM panels with canvases, input from DOM events, the device key in WebCrypto. WebAssembly."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-proto.workspace = true
+pw-transport.workspace = true
+pw-viewer-sdk.workspace = true
+pw-frame.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = [
+    "console", "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d",
+    "ImageData", "CssStyleDeclaration", "DomTokenList", "Event", "EventTarget", "KeyboardEvent", "MouseEvent",
+    "PointerEvent", "WheelEvent", "FocusEvent", "ReadableStream", "ReadableStreamDefaultReader", "WritableStream",
+    "WritableStreamDefaultWriter", "Location", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly",
+    "Node", "Text",
+] }
+
+[lints]
+workspace = true

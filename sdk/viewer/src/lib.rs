@@ -24,6 +24,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub mod aids;
 pub mod desktop;
+pub mod keys;
 pub mod magnify;
 pub mod osk;
 pub mod place;

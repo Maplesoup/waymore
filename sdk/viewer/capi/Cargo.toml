@@ -14,7 +14,7 @@ pw-codec-opus.workspace = true
 pw-audio.workspace = true
 bytes.workspace = true
 pw-viewer-sdk.workspace = true
-pw-viewer-shell.workspace = true
+pw-viewer-shell = { workspace = true, features = ["runtime"] }
 pw-proto.workspace = true
 pw-quic.workspace = true
 pw-vp-local.workspace = true

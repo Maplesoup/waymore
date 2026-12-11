@@ -1,0 +1,72 @@
+//! The reference web viewer's composition root (docs/design/web-viewer.md):
+//! the viewer SDK's core with a pure-Rust zstd, attached over the browser's
+//! WebTransport as this browser's device, its windows panels in the page.
+//! Built to WebAssembly by `scripts/web.sh`; `web/` is the page around it.
+
+use wasm_bindgen::prelude::*;
+
+/// Attaches to the host at `host` (`address:port`) whose certificate for
+/// browsers has the SHA-256 `cert_hash` (hex), as `name`, putting windows in
+/// the element `#root`, and stays attached. `code`, if not empty, is a
+/// one-time code that pairs this browser's device key with the host.
+#[wasm_bindgen]
+pub async fn start(host: String, cert_hash: String, name: String, code: String) -> Result<(), JsValue> {
+    let hash = unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?;
+    let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let screen = pw_web::screen::Screen::new("root", ui)?;
+    let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_ruzstd::Ruzstd::default());
+    viewer.set_credentials(Vec::new(), code);
+    let connect = || {
+        let host = host.clone();
+        async move {
+            let path = pw_web::device::proof_path(&hash, pw_web::unix_ms()).await?;
+            let host = pw_web::transport::connect(&format!("https://{host}{path}"), &hash, pw_fec_rs::ReedSolomon::default()).await?;
+            pw_web::log("attached");
+            // The shell's channels; the closer goes with the last of them,
+            // detaching when the shell is done with the connection.
+            let (outgoing, closer) = (host.outgoing, host.closer);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _closer = closer;
+                while let Some(msg) = rx.recv().await {
+                    if outgoing.send(msg).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok::<_, String>(pw_viewer_shell::HostChannels {
+                incoming: host.incoming,
+                datagrams: host.datagrams,
+                outgoing: tx,
+                shared: None,
+            })
+        }
+    };
+    pw_viewer_shell::run_reconnecting_on(&Browser, viewer, &name, connect, ui_rx, screen, pw_viewer_sdk::NoSpeaker)
+        .await
+        .map_err(|e| JsValue::from(e.to_string()))
+}
+
+/// The browser's clock and timers, for the viewer shell.
+struct Browser;
+
+impl pw_viewer_shell::Runtime for Browser {
+    fn now_ms(&self) -> u64 {
+        pw_web::now_us() / 1000
+    }
+
+    fn sleep_ms(&self, ms: u64) -> impl Future<Output = ()> {
+        pw_web::sleep_ms(ms.min(u64::from(u32::MAX)) as u32)
+    }
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0; 32];
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}

@@ -24,6 +24,9 @@ members = [
     "modules/session/shell",
     "adapters/ap-socket",
     "adapters/quic",
+    "adapters/codec-ruzstd",
+    "adapters/web",
+    "viewers/reference-web",
     "adapters/codec-zstd",
     "adapters/codec-opus",
     "adapters/fec-rs",
@@ -78,6 +81,7 @@ protox = "0.10"
 quinn = "0.11"
 quinn-proto = "0.11"
 rcgen = "0.14"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 ring = "0.17"
 rustix = { version = "1.1", features = ["net", "fs", "mm", "process", "std", "termios", "time"] }
 serde_json = "1"
@@ -97,6 +101,12 @@ winit = "0.30"
 wtransport = { version = "0.7", default-features = false, features = ["ring", "quinn"] }
 xcursor = "0.3"
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
+# The browser's viewer (adapters/web, viewers/reference-web): wasm-bindgen
+# must match the wasm-bindgen CLI that builds the page exactly.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.14"
 
@@ -121,6 +131,8 @@ pw-device-file = { path = "adapters/device-file" }
 pw-quic = { path = "adapters/quic" }
 pw-vp-local = { path = "adapters/vp-local" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
+pw-codec-ruzstd = { path = "adapters/codec-ruzstd" }
+pw-web = { path = "adapters/web" }
 pw-codec-opus = { path = "adapters/codec-opus" }
 pw-fec-rs = { path = "adapters/fec-rs" }
 pw-codec-ffmpeg = { path = "adapters/codec-ffmpeg" }
@@ -129,7 +141,7 @@ pw-desktop-window = { path = "adapters/desktop-window" }
 pw-libap = { path = "lib/ap" }
 pw-cast = { path = "lib/cast" }
 pw-viewer-sdk = { path = "sdk/viewer" }
-pw-viewer-shell = { path = "sdk/viewer/shell" }
+pw-viewer-shell = { path = "sdk/viewer/shell", default-features = false }
 pw-testkit = { path = "testkit" }
 
 [workspace.lints.rust]
