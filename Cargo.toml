@@ -12,6 +12,7 @@ members = [
     "crates/audio",
     "crates/status",
     "bridges/wayland",
+    "bridges/portal",
     "modules/windows",
     "modules/input",
     "modules/encode",
@@ -32,6 +33,7 @@ members = [
     "adapters/device-file",
     "adapters/vp-local",
     "lib/ap",
+    "lib/cast",
     "sdk/viewer",
     "sdk/viewer/shell",
     "sdk/viewer/capi",
@@ -121,6 +123,7 @@ pw-codec-ffmpeg = { path = "adapters/codec-ffmpeg" }
 pw-audio-cpal = { path = "adapters/audio-cpal" }
 pw-desktop-window = { path = "adapters/desktop-window" }
 pw-libap = { path = "lib/ap" }
+pw-cast = { path = "lib/cast" }
 pw-viewer-sdk = { path = "sdk/viewer" }
 pw-viewer-shell = { path = "sdk/viewer/shell" }
 pw-testkit = { path = "testkit" }

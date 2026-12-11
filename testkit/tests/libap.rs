@@ -240,9 +240,12 @@ fn calls(conn: &mut Connection, peer: &mut Peer) {
     );
     let list = control::ControlRequest { id: 3, command: Some(control::control_request::Command::ListWindows(control::ListWindows {})) };
     sends!(peer, conn.host_control(list.clone()), AppMessage::HostControl(r) if r == list);
-    let capture = sends!(peer, conn.open_capture(), AppMessage::CaptureOpen { .. });
+    let capture = sends!(peer, conn.open_capture(), AppMessage::CaptureOpen { desktop: false, .. });
     sends!(peer, conn.close_capture(capture), AppMessage::CaptureClose { stream } if stream == capture);
-    sends!(peer, conn.capture_picked(5, 99), AppMessage::CapturePicked { request: 5, window: 99 });
+    let either = sends!(peer, conn.open_capture_or_desktop(), AppMessage::CaptureOpen { desktop: true, stream } if stream != capture);
+    sends!(peer, conn.close_capture(either), AppMessage::CaptureClose { stream } if stream == either);
+    sends!(peer, conn.capture_picked(5, 99), AppMessage::CapturePicked { request: 5, window: 99, desktop: false });
+    sends!(peer, conn.capture_picked_desktop(6), AppMessage::CapturePicked { request: 6, window: 0, desktop: true });
     sends!(peer, conn.decide_capability("org.example.Rec", Capability::Microphone, true),
         AppMessage::DecideCapability { app_id, capability: Capability::Microphone, granted: true, .. } if app_id == "org.example.Rec");
     let scope = GrantScope { apps: vec!["org.example.Tool".into()], ..Default::default() };
@@ -400,15 +403,18 @@ fn events(conn: &mut Connection, peer: &mut Peer) {
         (HostMessage::ShortcutActivated { id: 30 }, event!(ShortcutActivated { id: 30 })),
         (HostMessage::ShortcutRefused { id: 31, reason: "taken".into() }, event!(ShortcutRefused { id: 31, reason: "taken".into() })),
         (
-            HostMessage::CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate.clone()] },
-            event!(CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate] }),
+            HostMessage::CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate.clone()], desktop: true },
+            event!(CapturePick { request: 32, app_id: "org.example.Rec".into(), windows: vec![candidate], desktop: true }),
         ),
         (HostMessage::CaptureStarted { stream: 33, title: "Doc".into() }, event!(CaptureStarted { stream: 33, title: "Doc".into() })),
         (
             HostMessage::CaptureFrame { stream: 34, width: 2, height: 2, pixels: pixels.clone() },
             event!(CaptureFrame { stream: 34, width: 2, height: 2, pixels: pixels }),
         ),
-        (HostMessage::CaptureEnded { stream: 35, reason: "closed".into() }, event!(CaptureEnded { stream: 35, reason: "closed".into() })),
+        (
+            HostMessage::CaptureEnded { stream: 35, reason: "closed".into(), desktop: true },
+            event!(CaptureEnded { stream: 35, reason: "closed".into(), desktop: true }),
+        ),
         (HostMessage::HostControlReply(reply.clone()), is!(Event::HostControlReply(reply))),
         (
             HostMessage::A11yTreeOf { window: 36, app_id: "org.example.Doc".into(), update: A11yUpdate::default() },

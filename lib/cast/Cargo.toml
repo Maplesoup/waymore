@@ -1,0 +1,15 @@
+[package]
+name = "pw-cast"
+description = "A PipeWire video source fed with a host window's pictures (packed BGRX), for the processes that share host windows with legacy apps: the Wayland bridge (in its own PipeWire) and the portal backend (in the desktop's)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+pipewire = { version = "0.10", features = ["v0_3_49"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

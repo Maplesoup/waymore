@@ -2355,10 +2355,10 @@ mod capture {
     #[test]
     fn the_user_picks_a_window_and_its_pictures_reach_the_app_at_most_15_a_second() {
         let mut s = session();
-        let out = s.handle_at(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1 }), 1_000_000);
+        let out = s.handle_at(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1, desktop: false }), 1_000_000);
         let (request, windows) = pick(&out).expect("the prompt asked to pick");
         assert_eq!(windows, [1], "the session's window (not the prompt's)");
-        let out = s.handle_at(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1 }), 1_010_000);
+        let out = s.handle_at(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1, desktop: false }), 1_010_000);
         assert!(out.contains(&Effect::ToApp(CALLER, ap::HostMessage::CaptureStarted { stream: 1, title: "T".into() })));
         assert_eq!(frames(&out), [(4, 4, 7)], "the first frame at once");
         // A new picture 10 ms later waits; the wake sends it when due.
@@ -2376,17 +2376,17 @@ mod capture {
     fn refusals_not_granted_and_only_the_prompt_picks() {
         let mut s = session();
         // Not granted: ended at once, no pick.
-        let out = s.handle(Event::FromApp(APP, AppMessage::CaptureOpen { stream: 1 }));
+        let out = s.handle(Event::FromApp(APP, AppMessage::CaptureOpen { stream: 1, desktop: false }));
         assert!(matches!(&out[..], [Effect::ToApp(APP, ap::HostMessage::CaptureEnded { stream: 1, .. })]), "{out:?}");
         // The user doesn't share.
-        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 2 }));
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 2, desktop: false }));
         let (request, _) = pick(&out).unwrap();
-        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 0 }));
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 0, desktop: false }));
         assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: 2, .. }))), "{out:?}");
         // An app that isn't the host's own can't pick.
-        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 3 }));
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 3, desktop: false }));
         let (request, _) = pick(&out).unwrap();
-        let out = s.handle(Event::FromApp(CALLER, AppMessage::CapturePicked { request, window: 1 }));
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CapturePicked { request, window: 1, desktop: false }));
         assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(CALLER, _))), "{out:?}");
     }
 
@@ -2396,12 +2396,12 @@ mod capture {
         app_with_window(&mut s);
         s.handle(Event::AppConnected(CALLER));
         s.handle(Event::FromApp(CALLER, AppMessage::Hello { version: VERSION, app_id: "caller".into() }));
-        s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1 }));
+        s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1, desktop: false }));
         // The prompt comes later: it hears the pick waiting.
         s.handle(Event::SystemAppConnected(PROMPT));
         let out = s.handle(Event::FromApp(PROMPT, AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() }));
         let (request, _) = pick(&out).expect("the waiting pick");
-        s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1 }));
+        s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1, desktop: false }));
         attach(&mut s, VIEWER);
         let revoke = vp::ControlRequest {
             id: 1,
@@ -2414,6 +2414,74 @@ mod capture {
         };
         let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::Control(revoke)));
         assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: 1, .. }))), "{out:?}");
+    }
+    /// Draft 39: an app that can capture from the desktop (a portal backend)
+    /// has the prompt offer it; picking it ends the capture with `desktop`.
+    /// A pick that didn't offer it, answered with it, is not sharing.
+    #[test]
+    fn a_pick_may_end_on_the_desktop_only_when_it_offered_it() {
+        let offered = |out: &[Effect]| {
+            out.iter().find_map(|e| match e {
+                Effect::ToApp(PROMPT, ap::HostMessage::CapturePick { desktop, .. }) => Some(*desktop),
+                _ => None,
+            })
+        };
+        let ended = |out: &[Effect], stream: u32| {
+            out.iter().find_map(|e| match e {
+                Effect::ToApp(CALLER, ap::HostMessage::CaptureEnded { stream: s, desktop, .. }) if *s == stream => Some(*desktop),
+                _ => None,
+            })
+        };
+        let mut s = session();
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 1, desktop: true }));
+        assert_eq!(offered(&out), Some(true));
+        let (request, _) = pick(&out).unwrap();
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 0, desktop: true }));
+        assert_eq!(ended(&out, 1), Some(true), "{out:?}");
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureStarted { .. }))));
+        // Not offered: the desktop is no answer, even with a window named.
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 2, desktop: false }));
+        assert_eq!(offered(&out), Some(false));
+        let (request, _) = pick(&out).unwrap();
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1, desktop: true }));
+        assert_eq!(ended(&out, 2), Some(false), "{out:?}");
+        // Offered, and a window picked after all: it's captured.
+        let out = s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 3, desktop: true }));
+        let (request, _) = pick(&out).unwrap();
+        let out = s.handle(Event::FromApp(PROMPT, AppMessage::CapturePicked { request, window: 1, desktop: false }));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(CALLER, ap::HostMessage::CaptureStarted { stream: 3, .. }))), "{out:?}");
+        // A prompt that comes later hears the offer with the waiting pick.
+        s.handle(Event::FromApp(CALLER, AppMessage::CaptureOpen { stream: 4, desktop: true }));
+        s.handle(Event::SystemAppConnected(AppId(9)));
+        let out = s.handle(Event::FromApp(AppId(9), AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() }));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(AppId(9), ap::HostMessage::CapturePick { desktop: true, .. }))), "{out:?}");
+    }
+}
+
+mod app_drafts {
+    use super::*;
+
+    /// Since libap froze at draft 38, the host takes apps speaking any draft
+    /// from then to its own, and welcomes each with the draft it spoke.
+    #[test]
+    fn apps_from_the_frozen_draft_to_the_hosts_are_welcomed_with_their_own() {
+        let mut s = session();
+        for (i, version) in [pw_proto::OLDEST_APP_VERSION, VERSION].into_iter().enumerate() {
+            let app = AppId(10 + i as u64);
+            s.handle(Event::AppConnected(app));
+            let out = s.handle(Event::FromApp(app, AppMessage::Hello { version, app_id: "org.example.App".into() }));
+            assert!(
+                out.iter()
+                    .any(|e| matches!(e, Effect::ToApp(a, ap::HostMessage::Welcome { version: v, .. }) if *a == app && *v == version)),
+                "{out:?}"
+            );
+        }
+        for (i, version) in [pw_proto::OLDEST_APP_VERSION - 1, VERSION + 1].into_iter().enumerate() {
+            let app = AppId(20 + i as u64);
+            s.handle(Event::AppConnected(app));
+            let out = s.handle(Event::FromApp(app, AppMessage::Hello { version, app_id: "org.example.App".into() }));
+            assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(a, _) if *a == app)), "draft {version}: {out:?}");
+        }
     }
 }
 

@@ -49,7 +49,7 @@ pub use pw_identity::{Device, DeviceKey, Identity, Role};
 use pw_input::{InputLog, Reorder};
 pub use pw_permissions::{Capability, Grant, GrantScope, Permissions};
 use pw_proto::{
-    VERSION, ap,
+    OLDEST_APP_VERSION, VERSION, ap,
     vp::{self, WindowId},
 };
 pub use pw_windows::{AppId, NoSharedMemory, SharedMemory, WindowLimits};
@@ -970,17 +970,19 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let Some(state) = self.apps.get_mut(&app) else { return };
         if !state.greeted {
             match msg {
-                ap::AppMessage::Hello { version: VERSION, app_id } => {
+                ap::AppMessage::Hello { version, app_id } if (OLDEST_APP_VERSION..=VERSION).contains(&version) => {
                     state.greeted = true;
                     state.app_id = app_id;
-                    out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version: VERSION, gpu_formats: self.gpu_formats.clone() }));
+                    out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version, gpu_formats: self.gpu_formats.clone() }));
                     self.app_greeted(app, out);
                     if self.apps.get(&app).is_some_and(|a| a.system) {
                         self.prompt_update(Some(app), out);
                         self.capture_picks_to(app, out);
                     }
                 }
-                ap::AppMessage::Hello { version, .. } => self.close_app(app, format!("protocol draft {version} isn't {VERSION}"), out),
+                ap::AppMessage::Hello { version, .. } => {
+                    self.close_app(app, format!("protocol draft {version} isn't one of {OLDEST_APP_VERSION} to {VERSION}"), out)
+                }
                 _ => self.close_app(app, "the first message must be Hello".into(), out),
             }
             return;
@@ -1078,7 +1080,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.register_shortcut(app, id, code, modifiers, out);
                 Ok(())
             }
-            ap::AppMessage::CaptureOpen { stream } => self.capture_open(app, stream, out),
+            ap::AppMessage::CaptureOpen { stream, desktop } => self.capture_open(app, stream, desktop, out),
             ap::AppMessage::Notify { id, summary, body, urgency } => {
                 self.notify(app, id, summary, body, urgency, out);
                 Ok(())
@@ -1110,7 +1112,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.capture_close(app, stream);
                 Ok(())
             }
-            ap::AppMessage::CapturePicked { request, window } => self.capture_picked(app, request, window, out),
+            ap::AppMessage::CapturePicked { request, window, desktop } => self.capture_picked(app, request, window, desktop, out),
             ap::AppMessage::UnregisterShortcut { id } => {
                 self.unregister_shortcut(app, id);
                 Ok(())

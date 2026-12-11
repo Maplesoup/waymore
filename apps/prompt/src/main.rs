@@ -159,6 +159,24 @@ struct Pick {
     request: u32,
     app_id: String,
     windows: Vec<CaptureCandidate>,
+    /// A last row, "Something on the desktop", for an app that can capture
+    /// there (a portal backend serving apps outside the host; draft 39).
+    desktop: bool,
+}
+
+/// The desktop's row: the desktop's own picker follows.
+const DESKTOP_ROW: &str = "Something on the desktop (the desktop's own picker)";
+
+impl Pick {
+    /// The rows offered: each window, then the desktop's if it's offered.
+    fn rows(&self) -> impl Iterator<Item = String> + '_ {
+        let windows = self.windows.iter().map(|w| format!("{} ({})", w.title, w.app_id));
+        windows.chain(self.desktop.then(|| DESKTOP_ROW.to_string()))
+    }
+
+    fn count(&self) -> usize {
+        self.windows.len() + usize::from(self.desktop)
+    }
 }
 
 struct Prompt {
@@ -294,19 +312,18 @@ impl Prompt {
                 w
             }
         };
-        self.selected = self.selected.min(p.windows.len().saturating_sub(1));
+        self.selected = self.selected.min(p.count().saturating_sub(1));
         let question = format!("{} wants to capture a window", p.app_id);
         self.conn.set_title(window, &format!("Share a window? {question}"))?;
         let mut c = Canvas::new_sized(PICK_H);
         let font = self.bold.as_ref().or(self.regular.as_ref());
         c.text(font, 18.0, MARGIN, MARGIN + 18, &question, TEXT);
-        let hint = if p.windows.is_empty() { "There's no window to share." } else { "Pick one to share:" };
+        let hint = if p.count() == 0 { "There's no window to share." } else { "Pick one to share:" };
         c.text(self.regular.as_ref(), 14.0, MARGIN, MARGIN + 38, hint, MUTED);
         let first = self.selected.saturating_sub(ROWS - 1);
-        for (i, w) in p.windows.iter().enumerate().skip(first).take(ROWS) {
+        for (i, label) in p.rows().enumerate().skip(first).take(ROWS) {
             let (x, y, rw, rh) = row(i - first);
             c.fill(x, y, rw, rh, if i == self.selected { ALLOW } else { BUTTON });
-            let label = format!("{}  ({})", w.title, w.app_id);
             c.text(self.regular.as_ref(), 14.0, x + 8, y + 18, &label, TEXT);
         }
         for (i, (label, color)) in [("Don't share", BUTTON), ("Share", ALLOW)].into_iter().enumerate() {
@@ -324,7 +341,8 @@ impl Prompt {
     }
 
     /// The picker for screen readers: a dialog with a list of the windows
-    /// (each pressable to share it) and the two buttons.
+    /// (each pressable to share it), the desktop's row if offered, and the
+    /// two buttons.
     fn pick_tree(&self, p: &Pick, question: &str, first: usize) -> A11yUpdate {
         let node = |id, role: &str, label: &str, bounds: [f64; 4], states, actions, children: Vec<u64>| A11yNodeChange {
             id,
@@ -340,7 +358,7 @@ impl Prompt {
         };
         let rect = |(x, y, w, h): (i32, i32, i32, i32)| [f64::from(x), f64::from(y), f64::from(w), f64::from(h)];
         let press = A11yNode::CAN_FOCUS | A11yNode::CAN_CLICK;
-        let rows: Vec<u64> = (0..p.windows.len() as u64).map(|i| ROW_NODE + i).collect();
+        let rows: Vec<u64> = (0..p.count() as u64).map(|i| ROW_NODE + i).collect();
         let mut nodes = vec![
             node(
                 DIALOG,
@@ -353,7 +371,7 @@ impl Prompt {
             ),
             node(LIST, "List", "Windows", [20.0, 64.0, f64::from(W) - 40.0, f64::from(ROW_H) * ROWS as f64], 0, 0, rows),
         ];
-        for (i, w) in p.windows.iter().enumerate() {
+        for (i, label) in p.rows().enumerate() {
             let shown = i >= first && i < first + ROWS;
             let bounds = if shown { rect(row(i - first)) } else { [0.0; 4] };
             let mut states = A11yNode::FOCUSABLE;
@@ -363,24 +381,30 @@ impl Prompt {
             if !shown {
                 states |= A11yNode::OFFSCREEN;
             }
-            nodes.push(node(ROW_NODE + i as u64, "ListItem", &format!("{} ({})", w.title, w.app_id), bounds, states, press, vec![]));
+            nodes.push(node(ROW_NODE + i as u64, "ListItem", &label, bounds, states, press, vec![]));
         }
         let [deny, share] = buttons_at(PICK_H);
         nodes.push(node(DENY, "Button", "Don't share", rect(deny), A11yNode::FOCUSABLE, press, vec![]));
         nodes.push(node(GRANT, "Button", "Share", rect(share), A11yNode::FOCUSABLE, press, vec![]));
-        let focus = if p.windows.is_empty() { DENY } else { ROW_NODE + self.selected as u64 };
+        let focus = if p.count() == 0 { DENY } else { ROW_NODE + self.selected as u64 };
         A11yUpdate { nodes, root: DIALOG, focus, reset: true, ..Default::default() }
     }
 
-    /// Answers the oldest pick: the window chosen, or none.
+    /// Answers the oldest pick: the row chosen (a window, or the desktop's
+    /// last), or none.
     fn pick(&mut self, share: Option<usize>) -> Result<(), pw_libap::Error> {
         if self.picks.is_empty() {
             return Ok(());
         }
         let p = self.picks.remove(0);
-        let window = share.and_then(|i| p.windows.get(i)).map_or(0, |w| w.window);
-        tracing::info!(app = %p.app_id, window, "capture picked");
-        self.conn.capture_picked(p.request, window)?;
+        if p.desktop && share == Some(p.windows.len()) {
+            tracing::info!(app = %p.app_id, "capture picked: the desktop");
+            self.conn.capture_picked_desktop(p.request)?;
+        } else {
+            let window = share.and_then(|i| p.windows.get(i)).map_or(0, |w| w.window);
+            tracing::info!(app = %p.app_id, window, "capture picked");
+            self.conn.capture_picked(p.request, window)?;
+        }
         self.selected = 0;
         self.show(!self.picks.is_empty())
     }
@@ -443,17 +467,17 @@ impl Prompt {
                 self.pending = pending;
                 self.show(new)?;
             }
-            Event::CapturePick { request, app_id, windows, .. } => {
+            Event::CapturePick { request, app_id, windows, desktop, .. } => {
                 if self.picks.len() == PICKS {
                     self.picks.remove(0);
                 }
-                self.picks.push(Pick { request, app_id, windows });
+                self.picks.push(Pick { request, app_id, windows, desktop });
                 let first = self.picks.len() == 1;
                 self.show(first && self.pending.is_empty())?;
             }
             Event::Input { serial, event, .. } if self.picking() => {
                 self.serial = serial;
-                let count = self.picks[0].windows.len();
+                let count = self.picks[0].count();
                 match event {
                     InputEvent::PointerMotion { x, y } => self.pointer = (x, y),
                     InputEvent::PointerButton { button: 0, pressed: true } => {

@@ -8,7 +8,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # The binaries the end-to-end tests drive, first (golden images,
 # coexisting, hostctl, devices, remote, chaos) (a stale one speaks an older protocol draft).
-cargo build --locked -p pw-bridge-wayland -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-probe
+cargo build --locked -p pw-bridge-wayland -p pw-portal -p pw-viewer-linux -p pw-hostctl -p pw-hostrun -p pw-host -p pw-prompt -p pw-mcp -p pw-probe
 # The winit backend's test app (testkit/tests/toolkits.rs).
 cargo build --locked -p pw-winit --example checkers --example transfer --example a11y
 cargo build --locked -p pw-winit-twin

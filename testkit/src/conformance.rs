@@ -1553,7 +1553,7 @@ fn screen_capture(h: &mut Harness) -> Verdict {
     let prompt = AppId(9);
     h.event(Event::SystemAppConnected(prompt));
     h.app_msg(prompt, ap::AppMessage::Hello { version: VERSION, app_id: "host.prompt".into() });
-    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 1 });
+    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 1, desktop: false });
     check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureEnded { stream: 1, .. })), "refused without the grant");
     let grant = vp::ControlRequest {
         id: 1,
@@ -1565,16 +1565,28 @@ fn screen_capture(h: &mut Harness) -> Verdict {
         })),
     };
     h.viewer_msg(v, vp::ViewerMessage::Control(grant));
-    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 2 });
+    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 2, desktop: false });
     let request = to_app(&out, prompt).iter().find_map(|m| match m {
         ap::HostMessage::CapturePick { request, windows, .. } if windows.iter().any(|c| c.window == w) => Some(*request),
         _ => None,
     });
     let request = request.ok_or_else(|| format!("the prompt was asked to pick, offering the window: {out:?}"))?;
-    let out = h.app_msg(prompt, ap::AppMessage::CapturePicked { request, window: w });
+    let out = h.app_msg(prompt, ap::AppMessage::CapturePicked { request, window: w, desktop: false });
     check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureStarted { stream: 2, .. })), "started: {out:?}");
     check!(to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureFrame { stream: 2, .. })), "a frame: {out:?}");
     check!(h.app_msg(caller, ap::AppMessage::CaptureClose { stream: 2 }).is_empty(), "closed quietly");
+    // Draft 39: offered the desktop, the user picks it, and the capture ends there.
+    let out = h.app_msg(caller, ap::AppMessage::CaptureOpen { stream: 3, desktop: true });
+    let request = to_app(&out, prompt).iter().find_map(|m| match m {
+        ap::HostMessage::CapturePick { request, desktop: true, .. } => Some(*request),
+        _ => None,
+    });
+    let request = request.ok_or_else(|| format!("the prompt was asked to pick, offering the desktop: {out:?}"))?;
+    let out = h.app_msg(prompt, ap::AppMessage::CapturePicked { request, window: 0, desktop: true });
+    check!(
+        to_app(&out, caller).iter().any(|m| matches!(m, ap::HostMessage::CaptureEnded { stream: 3, desktop: true, .. })),
+        "ended for the desktop: {out:?}"
+    );
     Ok(())
 }
 

@@ -321,7 +321,7 @@ struct Graph {
     /// Bound: STREAMS, by node. Apps' recording streams.
     records: HashMap<u32, Record>,
     /// Bound: cast::CASTS (another fails). Shared windows' sources, by the bridge's number.
-    casts: HashMap<u32, crate::cast::Cast>,
+    casts: HashMap<u32, pw_cast::Source>,
     /// Bound: STREAMS (another isn't linked). Apps' video streams, by node.
     readers: HashMap<u32, crate::cast::Reader>,
 }
@@ -697,7 +697,7 @@ fn cast(graph: &mut Graph, core: &pw::core::CoreRc, out: &Sender<Output>, msg: c
                 let _ = out.send(Output::CastFailed { cast });
                 return;
             }
-            match crate::cast::Cast::new(core, cast, width, height) {
+            match crate::cast::source(core, cast, width, height) {
                 Ok(mut c) => {
                     c.frame(width, height, pixels);
                     graph.casts.insert(cast, c);

@@ -326,8 +326,14 @@ message UnregisterShortcut {
 // then CaptureStarted, and CaptureFrame whenever the window's picture
 // changes, at most 15 a second, until CaptureClose, the window goes, the
 // user refuses, or the grant is revoked (CaptureEnded).
+//
+// `desktop` (draft 39): the app can also capture from the desktop the
+// session is shown on, as a portal backend for apps outside the host can,
+// so the prompt offers that too. If the user picks it, the capture ends
+// with CaptureEnded's `desktop` and the app asks the desktop.
 message CaptureOpen {
   uint32 stream = 1;
+  bool desktop = 2;
 }
 
 message CaptureClose {
@@ -335,10 +341,13 @@ message CaptureClose {
 }
 
 // A system client's answer to CapturePick: the window the user picked, or
-// 0 if they didn't share. Only system clients may send it.
+// 0 if they didn't share. Only system clients may send it. `desktop`
+// (draft 39): the user picked something on the desktop instead, which only
+// a pick offering it may be answered with (else it's not sharing).
 message CapturePicked {
   uint32 request = 1;
   uint64 window = 2;
+  bool desktop = 3;
 }
 
 // --- The control channel for apps (decisions 8 and 15; draft 21) ---
@@ -673,10 +682,14 @@ message HostControlReply {
 // To system clients (draft 20): an app wants to capture a window; offer the
 // user these (the session's windows, the newest first) and answer with
 // CapturePicked. A request not answered stays open; a newer one may follow.
+//
+// `desktop` (draft 39): also offer "something on the desktop", for an app
+// that can capture there (CaptureOpen's `desktop`).
 message CapturePick {
   uint32 request = 1;
   string app_id = 2;
   repeated CaptureCandidate windows = 3;
+  bool desktop = 4;
 }
 
 message CaptureCandidate {
@@ -700,9 +713,12 @@ message CaptureFrame {
 }
 
 // The capture is over: refused, not granted, the window gone, revoked.
+// `desktop` (draft 39): the user picked something on the desktop, so the
+// app captures there (its own way: a portal backend asks the desktop's).
 message CaptureEnded {
   uint32 stream = 1;
   string reason = 2;
+  bool desktop = 3;
 }
 
 // The app's global shortcut `id` was pressed (draft 19).

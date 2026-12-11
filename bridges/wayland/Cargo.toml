@@ -18,6 +18,7 @@ pw-keymap.workspace = true
 pw-status.workspace = true
 pw-a11y.workspace = true
 pw-libap.workspace = true
+pw-cast.workspace = true
 pw-proto.workspace = true
 atspi.workspace = true
 tokio.workspace = true

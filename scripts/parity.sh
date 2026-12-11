@@ -35,6 +35,7 @@ workflows=(
     "global hotkeys (outside the session)|-|-|the viewer doesn't register the session's shortcuts on its own desktop, so they work only while a session window has the keys"
     "screen sharing (native apps, a window)|prompt|the_prompt_picks_the_window_a_capture_gets|"
     "screen sharing (bridged apps: Zoom, Slack, OBS)|parity|a_bridged_app_shares_a_window_through_the_screencast_portal|"
+    "screen sharing and screenshots (apps outside the session)|portal|apps_outside_the_host_share_its_windows_or_the_desktops_through_the_desktops_portal|"
     "notifications (native apps)|coexisting|an_apps_notification_shows_on_the_desktop_and_a_click_reaches_it|"
     "notifications (bridged apps)|coexisting|a_bridged_apps_notification_reaches_the_device_and_a_click_comes_back|"
     "window status (native apps)|coexisting|a_window_waiting_on_the_user_is_told_on_the_desktop|"

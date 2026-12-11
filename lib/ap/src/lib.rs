@@ -182,9 +182,11 @@ pub enum Event {
     #[non_exhaustive]
     MicrophoneEnded { stream: MicStream, reason: String },
     /// System clients only: an app wants to capture a window; offer the user
-    /// `windows` and answer with [`Connection::capture_picked`].
+    /// `windows` and answer with [`Connection::capture_picked`]. `desktop`
+    /// (draft 39): also offer something on the desktop, answered with
+    /// [`Connection::capture_picked_desktop`].
     #[non_exhaustive]
-    CapturePick { request: u32, app_id: String, windows: Vec<CaptureCandidate> },
+    CapturePick { request: u32, app_id: String, windows: Vec<CaptureCandidate>, desktop: bool },
     /// The capture ([`Connection::open_capture`]) is on: the window's title.
     #[non_exhaustive]
     CaptureStarted { stream: u32, title: String },
@@ -192,8 +194,11 @@ pub enum Event {
     #[non_exhaustive]
     CaptureFrame { stream: u32, width: u32, height: u32, pixels: bytes::Bytes },
     /// The capture is over (refused, not granted, the window gone, revoked).
+    /// `desktop` (draft 39): the user picked something on the desktop, for a
+    /// capture opened with [`Connection::open_capture_or_desktop`]; capture
+    /// it the desktop's way.
     #[non_exhaustive]
-    CaptureEnded { stream: u32, reason: String },
+    CaptureEnded { stream: u32, reason: String, desktop: bool },
     /// The answer to [`Connection::host_control`], by its id.
     HostControlReply(control::ControlReply),
     /// A window's accessibility tree, whole or its change, while watching
@@ -661,9 +666,22 @@ impl Connection {
     /// second), until [`Event::CaptureEnded`]. Needs
     /// [`Capability::ScreenCapture`]. At most 4 at once.
     pub fn open_capture(&mut self) -> Result<u32, Error> {
+        self.capture(false)
+    }
+
+    /// As [`Connection::open_capture`], for an app that can also capture
+    /// from the desktop the session is shown on (a portal backend serving
+    /// apps outside the host; draft 39): the prompt offers that too, and if
+    /// the user picks it the capture ends with [`Event::CaptureEnded`]'s
+    /// `desktop`.
+    pub fn open_capture_or_desktop(&mut self) -> Result<u32, Error> {
+        self.capture(true)
+    }
+
+    fn capture(&mut self, desktop: bool) -> Result<u32, Error> {
         self.last_capture += 1;
         let stream = self.last_capture;
-        self.send(&AppMessage::CaptureOpen { stream })?;
+        self.send(&AppMessage::CaptureOpen { stream, desktop })?;
         Ok(stream)
     }
 
@@ -674,7 +692,13 @@ impl Connection {
     /// System clients only: the window the user picked for
     /// [`Event::CapturePick`] `request`, or 0 if they didn't share.
     pub fn capture_picked(&mut self, request: u32, window: u64) -> Result<(), Error> {
-        self.send(&AppMessage::CapturePicked { request, window })
+        self.send(&AppMessage::CapturePicked { request, window, desktop: false })
+    }
+
+    /// System clients only: the user picked something on the desktop for
+    /// [`Event::CapturePick`] `request`, which offered it (draft 39).
+    pub fn capture_picked_desktop(&mut self, request: u32) -> Result<(), Error> {
+        self.send(&AppMessage::CapturePicked { request, window: 0, desktop: true })
     }
 
     /// The user's decision on a capability request ([`Event::CapabilitiesPending`]):
@@ -1141,14 +1165,16 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::MicrophoneEnded { stream, reason } => Event::MicrophoneEnded { stream, reason },
                 ap::HostMessage::CapabilitiesPending(pending) => Event::CapabilitiesPending(pending),
                 ap::HostMessage::ShortcutActivated { id } => Event::ShortcutActivated { id },
-                ap::HostMessage::CapturePick { request, app_id, windows } => Event::CapturePick { request, app_id, windows },
+                ap::HostMessage::CapturePick { request, app_id, windows, desktop } => {
+                    Event::CapturePick { request, app_id, windows, desktop }
+                }
                 ap::HostMessage::HostControlReply(reply) => Event::HostControlReply(reply),
                 ap::HostMessage::A11yTreeOf { window, app_id, update } => Event::A11yTreeOf { window, app_id, update },
                 ap::HostMessage::A11yWatchEnded { reason } => Event::A11yWatchEnded { reason },
                 ap::HostMessage::NotificationClosed { id, activated, reason } => Event::NotificationClosed { id, activated, reason },
                 ap::HostMessage::CaptureStarted { stream, title } => Event::CaptureStarted { stream, title },
                 ap::HostMessage::CaptureFrame { stream, width, height, pixels } => Event::CaptureFrame { stream, width, height, pixels },
-                ap::HostMessage::CaptureEnded { stream, reason } => Event::CaptureEnded { stream, reason },
+                ap::HostMessage::CaptureEnded { stream, reason, desktop } => Event::CaptureEnded { stream, reason, desktop },
                 ap::HostMessage::ShortcutRefused { id, reason } => Event::ShortcutRefused { id, reason },
                 ap::HostMessage::DragEntered { window, x, y, types, actions } => Event::DragEntered { window, x, y, types, actions },
                 ap::HostMessage::DragMotion { window, x, y } => Event::DragMotion { window, x, y },

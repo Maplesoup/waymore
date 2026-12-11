@@ -3093,6 +3093,7 @@ dependencies = [
  "futures-util",
  "pipewire",
  "pw-a11y",
+ "pw-cast",
  "pw-keymap",
  "pw-libap",
  "pw-proto",
@@ -3104,6 +3105,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zbus",
+]
+
+[[package]]
+name = "pw-cast"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "pipewire",
+ "tracing",
 ]
 
 [[package]]
@@ -3307,6 +3317,24 @@ name = "pw-permissions"
 version = "0.0.0"
 dependencies = [
  "pw-proto",
+]
+
+[[package]]
+name = "pw-portal"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "futures-util",
+ "pipewire",
+ "png",
+ "pw-cast",
+ "pw-libap",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]

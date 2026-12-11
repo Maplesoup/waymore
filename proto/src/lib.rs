@@ -67,8 +67,16 @@ use bytes::{Buf, Bytes, BytesMut};
 /// and flashed by viewers); draft 37 keyboard focus (the desktop's focus on
 /// a viewer's window reaches its app, as input); draft 38 zero copy (apps'
 /// whole-buffer commits, the host's copy counters, and apps' memory and GPU
-/// buffers passed to local viewers that take them).
-pub const VERSION: u32 = 38;
+/// buffers passed to local viewers that take them); draft 39 captures that
+/// may end on the desktop instead (the prompt offers "something on the
+/// desktop" to a portal backend serving apps outside the host).
+pub const VERSION: u32 = 39;
+
+/// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
+/// Drafts since are additions an app opts into, so the host takes an app
+/// speaking any draft from this to [`VERSION`] and welcomes it with the
+/// draft it spoke. Viewers still speak [`VERSION`] exactly.
+pub const OLDEST_APP_VERSION: u32 = 38;
 
 /// The largest width or height of any window buffer or frame, in pixels: a
 /// limit of the protocol, enforced where frames are decoded and where apps'

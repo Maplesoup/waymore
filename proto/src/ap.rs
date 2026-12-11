@@ -132,17 +132,22 @@ pub enum AppMessage {
         window: u64,
         action: A11yAction,
     },
-    /// Asks to capture a window the user picks (draft 20; needs screen capture).
+    /// Asks to capture a window the user picks (draft 20; needs screen
+    /// capture); `desktop` (draft 39): the prompt also offers something on
+    /// the desktop, which the app captures itself.
     CaptureOpen {
         stream: u32,
+        desktop: bool,
     },
     CaptureClose {
         stream: u32,
     },
-    /// The window the user picked for a capture (0: none; system clients only).
+    /// The window the user picked for a capture (0: none; system clients
+    /// only), or `desktop`: something on the desktop (draft 39).
     CapturePicked {
         request: u32,
         window: u64,
+        desktop: bool,
     },
     /// The user's decision on a capability request (draft 18; system clients only).
     DecideCapability {
@@ -486,6 +491,8 @@ pub enum HostMessage {
         request: u32,
         app_id: String,
         windows: Vec<CaptureCandidate>,
+        /// Also offer something on the desktop (draft 39).
+        desktop: bool,
     },
     CaptureStarted {
         stream: u32,
@@ -501,6 +508,9 @@ pub enum HostMessage {
     CaptureEnded {
         stream: u32,
         reason: String,
+        /// The user picked something on the desktop: the app captures
+        /// there itself (draft 39).
+        desktop: bool,
     },
     /// The answer to a HostControl (draft 21).
     HostControlReply(crate::vp::ControlReply),
@@ -771,9 +781,9 @@ impl Message for AppMessage {
                 AppMessage::SetWindowStatus { window: s.window, record }
             }
             Msg::A11yActOn(a) => AppMessage::A11yActOn { window: a.window, action: A11yAction::from_wire(a.action)? },
-            Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream },
+            Msg::CaptureOpen(c) => AppMessage::CaptureOpen { stream: c.stream, desktop: c.desktop },
             Msg::CaptureClose(c) => AppMessage::CaptureClose { stream: c.stream },
-            Msg::CapturePicked(p) => AppMessage::CapturePicked { request: p.request, window: p.window },
+            Msg::CapturePicked(p) => AppMessage::CapturePicked { request: p.request, window: p.window, desktop: p.desktop },
             Msg::DecideCapability(d) => AppMessage::DecideCapability {
                 app_id: records::name(d.app_id, "app id")?,
                 capability: Capability::try_from(d.capability)
@@ -970,9 +980,11 @@ impl AppMessage {
                 Msg::SetWindowStatus(w::SetWindowStatus { window: *window, record: Some(record.clone()) })
             }
             AppMessage::A11yActOn { window, action } => Msg::A11yActOn(w::A11yActOn { window: *window, action: Some(action.to_wire()) }),
-            AppMessage::CaptureOpen { stream } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream }),
+            AppMessage::CaptureOpen { stream, desktop } => Msg::CaptureOpen(w::CaptureOpen { stream: *stream, desktop: *desktop }),
             AppMessage::CaptureClose { stream } => Msg::CaptureClose(w::CaptureClose { stream: *stream }),
-            AppMessage::CapturePicked { request, window } => Msg::CapturePicked(w::CapturePicked { request: *request, window: *window }),
+            AppMessage::CapturePicked { request, window, desktop } => {
+                Msg::CapturePicked(w::CapturePicked { request: *request, window: *window, desktop: *desktop })
+            }
             AppMessage::DecideCapability { app_id, capability, granted, scope } => Msg::DecideCapability(w::DecideCapability {
                 app_id: app_id.clone(),
                 capability: *capability as i32,
@@ -1130,7 +1142,7 @@ impl Message for HostMessage {
                         })
                     })
                     .collect::<Result<_, DecodeError>>()?;
-                HostMessage::CapturePick { request: p.request, app_id: records::name(p.app_id, "app id")?, windows }
+                HostMessage::CapturePick { request: p.request, app_id: records::name(p.app_id, "app id")?, windows, desktop: p.desktop }
             }
             Msg::CaptureStarted(c) => HostMessage::CaptureStarted { stream: c.stream, title: records::title(c.title)? },
             Msg::HostControlReply(r) => {
@@ -1156,7 +1168,9 @@ impl Message for HostMessage {
                 }
                 HostMessage::CaptureFrame { stream: f.stream, width: f.width, height: f.height, pixels: f.pixels }
             }
-            Msg::CaptureEnded(e) => HostMessage::CaptureEnded { stream: e.stream, reason: records::name(e.reason, "capture end reason")? },
+            Msg::CaptureEnded(e) => {
+                HostMessage::CaptureEnded { stream: e.stream, reason: records::name(e.reason, "capture end reason")?, desktop: e.desktop }
+            }
             Msg::ShortcutRefused(r) => HostMessage::ShortcutRefused { id: r.id, reason: records::name(r.reason, "refusal reason")? },
             Msg::CapabilitiesPending(c) => {
                 if c.pending.len() > MAX_PENDING {
@@ -1275,9 +1289,10 @@ impl HostMessage {
                 Msg::MicrophoneData(w::MicrophoneData { stream: *stream, pts_us: *pts_us, samples: samples.clone() })
             }
             HostMessage::ShortcutActivated { id } => Msg::ShortcutActivated(w::ShortcutActivated { id: *id }),
-            HostMessage::CapturePick { request, app_id, windows } => Msg::CapturePick(w::CapturePick {
+            HostMessage::CapturePick { request, app_id, windows, desktop } => Msg::CapturePick(w::CapturePick {
                 request: *request,
                 app_id: app_id.clone(),
+                desktop: *desktop,
                 windows: windows
                     .iter()
                     .map(|c| w::CaptureCandidate { window: c.window, title: c.title.clone(), app_id: c.app_id.clone() })
@@ -1297,7 +1312,9 @@ impl HostMessage {
             HostMessage::CaptureFrame { stream, width, height, pixels } => {
                 Msg::CaptureFrame(w::CaptureFrame { stream: *stream, width: *width, height: *height, pixels: pixels.clone() })
             }
-            HostMessage::CaptureEnded { stream, reason } => Msg::CaptureEnded(w::CaptureEnded { stream: *stream, reason: reason.clone() }),
+            HostMessage::CaptureEnded { stream, reason, desktop } => {
+                Msg::CaptureEnded(w::CaptureEnded { stream: *stream, reason: reason.clone(), desktop: *desktop })
+            }
             HostMessage::ShortcutRefused { id, reason } => Msg::ShortcutRefused(w::ShortcutRefused { id: *id, reason: reason.clone() }),
             HostMessage::CapabilitiesPending(pending) => Msg::CapabilitiesPending(w::CapabilitiesPending {
                 pending: pending
@@ -1407,9 +1424,10 @@ mod tests {
             },
             AppMessage::RegisterShortcut { id: 1, code: "KeyK".into(), modifiers: 6, description: "Push to talk".into() },
             AppMessage::UnregisterShortcut { id: 1 },
-            AppMessage::CaptureOpen { stream: 1 },
+            AppMessage::CaptureOpen { stream: 1, desktop: true },
             AppMessage::CaptureClose { stream: 1 },
-            AppMessage::CapturePicked { request: 2, window: 9 },
+            AppMessage::CapturePicked { request: 2, window: 9, desktop: false },
+            AppMessage::CapturePicked { request: 3, window: 0, desktop: true },
             AppMessage::A11yWatch { on: true },
             AppMessage::Notify { id: 1, summary: "Build done".into(), body: "42 tests passed".into(), urgency: 1 },
             AppMessage::CloseNotification { id: 1 },
@@ -1454,10 +1472,11 @@ mod tests {
             request: 2,
             app_id: "org.example.Call".into(),
             windows: vec![CaptureCandidate { window: 9, title: "Notes".into(), app_id: "org.example.Notes".into() }],
+            desktop: true,
         };
         let started = HostMessage::CaptureStarted { stream: 1, title: "Notes".into() };
         let frame = HostMessage::CaptureFrame { stream: 1, width: 1, height: 1, pixels: Bytes::from_static(&[1, 2, 3, 0]) };
-        let over = HostMessage::CaptureEnded { stream: 1, reason: "closed".into() };
+        let over = HostMessage::CaptureEnded { stream: 1, reason: "closed".into(), desktop: false };
         let reply =
             HostMessage::HostControlReply(crate::vp::ControlReply { id: 3, result: Some(crate::vp::control_reply::Result::Ok(true)) });
         let tree = HostMessage::A11yTreeOf {

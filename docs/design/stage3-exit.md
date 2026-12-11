@@ -7,9 +7,8 @@
 - Native beats or matches bridged on every metric, for SDL and for winit.
 - libap v1 is frozen.
 
-Three build items aren't done, and the plan should decide whether they are carried:
+Two build items aren't done, and the plan should decide whether they are carried:
 - **The Hyprland plugin prototype.** It needs a Hyprland to load into. Headless Hyprland doesn't run here, and the developer's own desktop is off limits to tests.
-- **Hardening the guest viewer and the portal backend for migration step 2.** The desktop-facing portal (`xdg-desktop-portal-<ours>`, for apps outside the host) isn't built. The bridge's own portals serve apps inside it.
 - **A first-party terminal or demo app.** The prompt and the MCP server are first-party; the project's choice is to adopt terminals, not build one.
 
 One gate needs a person: Orca, listened to.
@@ -56,7 +55,7 @@ One gate needs a person: Orca, listened to.
 | Accessibility via AccessKit, published with `publish_a11y` | Built (`pw_winit::a11y::Adapter`, accesskit_winit's API) |
 | Two or three first-party native apps | Partly built. There are two: the permission prompt (`apps/prompt`), which has windows, and the MCP server (`apps/mcp`), which drives apps through their trees. No terminal: the project adopts terminals and their standards rather than building one. The libap, SDL and winit test apps dogfood the API's other parts. |
 | Local VP transport, no encoding | Built (`adapters/vp-local`: shared pictures, draft 32; apps' own buffers passed to importing viewers, draft 38; C: `pw_viewer_connect_local_importing`) |
-| Guest viewer and portal backend hardened for migration step 2 | Not done. The guest viewer is Stage 2's faithful one (`docs/design/coexisting.md`). The portal backend for apps outside the host, `xdg-desktop-portal-<ours>`, isn't built. |
+| Guest viewer and portal backend hardened for migration step 2 | Built since the review (2026-12-11). The portal backend for apps outside the host, `xdg-desktop-portal-waymore` (`bridges/portal`, AP draft 39), offers the session's windows in the host's prompt and hands "something on the desktop" to the desktop's own backend (`docs/design/portal-backend.md`). The guest viewer is Stage 2's faithful one (`docs/design/coexisting.md`). |
 | Hyprland plugin prototype | Not done. Blocked on a Hyprland to test in. Its foundations are built: zero copy through the C viewer SDK, which is the route the plan names for C++ compositors. |
 | Audio in libap, with SDL and winit audio backends | Built. SDL's audio driver; for winit, which has no audio, pw-cpal, a cpal host (`backends/cpal`). Both play to the driving viewer and record its microphone (`docs/design/audio.md`, "Native apps' audio"). |
 | Accessibility lint for every first-party app | Built (`pw_a11y::lint`, run on the prompt's windows in its tests) |
