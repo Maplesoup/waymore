@@ -7,9 +7,12 @@ use pw_arena::Arena;
 use pw_proto::{Deframer, Message, vp};
 use pw_transport::{ErasureCoder, FrameReceiver, TICK_US};
 use quinn::rustls::{RootCertStore, pki_types::CertificateDer};
-use tokio::{io::AsyncReadExt, sync::mpsc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
 
-use crate::{QuicError, SERVER_NAME, trust::Trust};
+use crate::{QuicError, SERVER_NAME, VpConnection, trust::Trust};
 
 /// A connected host: send viewer messages, receive host messages. The
 /// receiver closes when the connection does. Frames arrive in order per
@@ -67,8 +70,29 @@ impl<E: ErasureCoder + Send + 'static> Client<E> {
             Ok((conn, _accepted)) => (conn, true),
             Err(connecting) => (connecting.await?, false),
         };
-        start(endpoint, conn, early, (self.new_coder)()).await
+        start(Box::new(endpoint), conn, early, (self.new_coder)()).await
     }
+}
+
+/// Connects to the host at `addr` as a browser does (VP over WebTransport,
+/// docs/design/web-viewer.md): pinning the host's certificate for browsers
+/// by its hash `cert_hash`, and proving `key` in the request. For tests and
+/// native tools; the web viewer does the same in the page.
+pub async fn connect_web<E: ErasureCoder + Send + 'static>(
+    addr: SocketAddr,
+    cert_hash: [u8; 32],
+    key: Option<&crate::web::BrowserKey>,
+    new_coder: fn() -> E,
+) -> Result<HostConnection, QuicError> {
+    let config = wtransport::ClientConfig::builder()
+        .with_bind_default()
+        .with_server_certificate_hashes([wtransport::tls::Sha256Digest::new(cert_hash)])
+        .build();
+    let endpoint = wtransport::Endpoint::client(config)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let path = key.map_or_else(|| crate::web::PATH.to_string(), |key| key.prove(&cert_hash, now).path());
+    let conn = endpoint.connect(format!("https://{addr}{path}")).await.map_err(crate::wt)?;
+    start(Box::new(endpoint), conn, false, new_coder()).await
 }
 
 /// The device's side of the handshake: trusting the host `trust` names,
@@ -97,6 +121,7 @@ pub fn config(trust: &Trust, device: Option<&crate::device::DeviceCert>) -> Resu
     };
     // 0-RTT reattach (quinn's default does the same).
     tls.enable_early_data = true;
+    tls.alpn_protocols = vec![crate::ALPN_VP.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(crate::transport());
@@ -134,22 +159,22 @@ enum FramesIn {
 }
 
 /// Runs a connection's tasks; `coder` rebuilds frames sent as datagrams.
-async fn start<E: ErasureCoder + Send + 'static>(
-    endpoint: quinn::Endpoint,
-    conn: quinn::Connection,
+async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
+    endpoint: Box<dyn std::any::Any + Send>,
+    conn: C,
     early: bool,
     coder: E,
 ) -> Result<HostConnection, QuicError> {
     let (mut control, recv) = conn.open_bi().await?;
     let feedback = conn.open_uni().await?;
-    let closer = conn.clone();
+    let closer = conn.quic().clone();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<vp::ViewerMessage>();
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (frames_tx, frames_rx) = mpsc::unbounded_channel();
     let epoch = tokio::time::Instant::now();
 
     // Writes; holds the endpoint so it lives as long as the connection.
-    let repeater = crate::Repeater::new(conn.clone());
+    let repeater = crate::Repeater::new(Arc::new(conn.clone()));
     let once = conn.clone();
     tokio::spawn(async move {
         let _endpoint = endpoint;
@@ -174,7 +199,7 @@ async fn start<E: ErasureCoder + Send + 'static>(
                 break;
             }
         }
-        let _ = control.finish();
+        let _ = control.shutdown().await;
     });
     tokio::spawn(frames(coder, frames_rx, in_tx.clone(), feedback, epoch));
     tokio::spawn(read_stream(recv, in_tx.clone(), frames_tx.clone()));
@@ -182,7 +207,7 @@ async fn start<E: ErasureCoder + Send + 'static>(
     let datagrams = conn.clone();
     let symbols = frames_tx.clone();
     tokio::spawn(async move {
-        while let Ok(bytes) = datagrams.read_datagram().await {
+        while let Some(bytes) = datagrams.read_datagram().await {
             let len = bytes.len();
             match vp::HostDatagram::decode(bytes) {
                 Ok(vp::HostDatagram::Symbol(s)) => {
@@ -208,11 +233,11 @@ async fn start<E: ErasureCoder + Send + 'static>(
 
 /// Rebuilds frames sent as datagrams, puts every window's frames in order
 /// however they came, and tells the host how they arrived.
-async fn frames<E: ErasureCoder>(
+async fn frames<E: ErasureCoder, W: tokio::io::AsyncWrite + Unpin>(
     coder: E,
     mut rx: mpsc::UnboundedReceiver<FramesIn>,
     tx: mpsc::UnboundedSender<vp::HostMessage>,
-    mut feedback: quinn::SendStream,
+    mut feedback: W,
     epoch: tokio::time::Instant,
 ) {
     let mut receiver = FrameReceiver::<E, vp::Frame>::new(coder);
@@ -284,7 +309,11 @@ async fn frames<E: ErasureCoder>(
 }
 
 /// Reads a stream: frames go to the frames task, other messages straight on.
-async fn read_stream(mut recv: quinn::RecvStream, tx: mpsc::UnboundedSender<vp::HostMessage>, frames: mpsc::UnboundedSender<FramesIn>) {
+async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut recv: R,
+    tx: mpsc::UnboundedSender<vp::HostMessage>,
+    frames: mpsc::UnboundedSender<FramesIn>,
+) {
     let mut deframer = Deframer::for_message::<vp::HostMessage>();
     // When the message being read started arriving.
     let mut started: Option<std::time::Instant> = None;

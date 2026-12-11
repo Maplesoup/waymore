@@ -60,7 +60,7 @@ Glossary: AP = app protocol (apps to host, Unix socket). VP = viewer protocol (v
   - `enable_early_data = true` (`:99`).
 - **Cipher suites and groups:** not set by us, so ring's defaults apply. TLS 1.3 suites: AES-256-GCM-SHA384, AES-128-GCM-SHA256, ChaCha20-Poly1305-SHA256. Key exchange: X25519, P-256, P-384 (rustls 0.23.46 `src/crypto/ring/mod.rs:35,72-77,180-181`). No hybrid post-quantum group: rustls offers X25519MLKEM768 only with the aws-lc-rs provider.
 - **Signature schemes:** ring's `SUPPORTED_SIG_ALGS`, through both custom verifiers (`adapters/quic/src/trust.rs:299-304`, `adapters/quic/src/device.rs:574-579`). Both refuse TLS 1.2 signatures (`trust.rs:283-291`, `device.rs:558-566`).
-- **ALPN:** none. Neither config sets `alpn_protocols` (no match for `alpn` anywhere in `adapters/`, `sdk/`, `viewers/`, `host/`, `tools/`).
+- **ALPN:** none when this packet was written (W8). Since 2026-12-11 native viewers offer `waymore-vp` and the host lists `waymore-vp` and `h3` (section 2.14).
 - **Server name:** every host's certificate says `host.post-wayland.invalid` (`adapters/quic/src/lib.rs:23`). The client always connects with that name (`client.rs:65`).
 - **Transport parameters:** 10 s idle timeout, 2 s keep-alive (`adapters/quic/src/lib.rs:57-74`). QUIC address validation and NEW_TOKEN use quinn's defaults. quinn's token key is 64 bytes from `rand::rng()`, through HKDF-SHA256, per process (quinn-proto at the pinned rev, `quinn-proto/src/config/mod.rs:396-409`).
 - **Framing:** one bidirectional stream carries every VP message except frames. Frames, input copies, audio and the microphone also go as QUIC DATAGRAM frames (`adapters/quic/src/server.rs:89-101,318-327`, `adapters/quic/src/client.rs:154-176`). Input is sent three times: at once, then at +8 ms and +24 ms (`adapters/quic/src/lib.rs:108,110-158`).
@@ -177,6 +177,15 @@ Trust: SSH authenticates the remote machine and the user. The certificate and pr
 - **`pw_testkit::fuzz::handshake`** (`testkit/src/fuzz.rs:71-75`) fuzzes admission in the session core: a device key or none, and any first message. Nothing may be admitted without the proof or the pending code. It runs as `fuzz/fuzz_targets/handshake.rs` and in `testkit/tests/fuzz_smoke.rs`.
 - **Not covered:** 0-RTT and resumption are not exercised by the TLS fuzzer as far as we can tell (it runs fresh handshakes), and migration isn't either.
 
+### 2.14 Browsers: VP over WebTransport (`adapters/quic/src/web.rs`, 2026-12-11)
+
+Stage 4's web viewer; the design is in `docs/design/web-viewer.md`. New mechanisms to review:
+
+- **Routing.** The same endpoint and port; the TLS config offers ALPNs `waymore-vp` and `h3`. An `h3` connection is handed to wtransport 0.7.2 (WebTransport over HTTP/3, on the connection quinn accepted). Browsers do no 0-RTT here: their session starts after the handshake.
+- **The host's certificate for browsers.** Browsers pin by hash only certificates valid at most 14 days. The host issues one from its own key (the same ECDSA P-256 key as its long-lived certificate), valid from an hour before to 13 days after issue, and issues it again in the certificate resolver when fewer than 4 days are left. The resolver picks it when the ClientHello offers `h3`, and the host's long-lived certificate otherwise. Its SHA-256 is written in hex to `web-cert-hash` beside `host-cert.der`. The host still sends a CertificateRequest to browsers (one TLS config for both ALPNs); they present none.
+- **A browser's device proof.** No client certificates over WebTransport, so the CONNECT request's path carries `/vp?k=<65-byte P-256 point>&t=<ms since epoch>&s=<64-byte r‖s>`, hex. The signature is ECDSA P-256 with SHA-256 over `"waymore web device v1\0" ‖ SHA-256(host certificate for browsers) ‖ t (u64 big-endian)`, by a WebCrypto key the page makes non-extractable. The host accepts the current or the previous certificate hash, a time within 120 s of its clock, a signature that verifies (ring, `ECDSA_P256_SHA256_FIXED`), and one it hasn't seen among the last 1,024. The device key is SHA-256 of the 65-byte point. Without a valid proof, the browser connects as an unknown device, which the session refuses unless pairing is off. After that, admission, pairing codes and roles are as in 2.4 and 2.5.
+- **Tests:** `adapters/quic/src/web.rs` (proofs refused for replay, another certificate, time and a swapped key; the replay memory's bound; the certificate's validity and reissue) and `testkit/tests/web.rs` (end to end, with a paired browser key, none, an unpaired one and a wrong pinned hash).
+
 ## 3. Known weaknesses and suspicions
 
 Each item is a suspicion for you to confirm or dismiss. They were written against the code before any fixes. Since then (2026-12-09) we have fixed five and corrected the docs for two more. The line numbers below are the originals; the fixes are listed here so you can review them too:
@@ -187,7 +196,8 @@ Each item is a suspicion for you to confirm or dismiss. They were written agains
 - **W7, fixed.** A connection that hasn't said Hello within 10 s is closed (`HELLO_WITHIN_US`, `modules/session/src/lib.rs`, `close_silent`, with a wake at the deadline). Viewers and control clients that said Hello are kept. Session test included.
 - **W9, docs corrected.** `docs/design/local-vp.md` now says that after the first pairing, later local connections are admitted by the kernel's uid alone. That is the stated same-user trust; the code is unchanged.
 - **W10, docs corrected.** The comments and help text now describe the kept host key and what `--devices off` admits.
-- **Unchanged:** W3, W4, W6, W8, W11 to W16. W6 is the intended trade (guessing voids codes: pairing can be blocked, not broken).
+- **W8, fixed (2026-12-11).** Native viewers offer ALPN `waymore-vp`; the host lists it and `h3`, for browsers on WebTransport (section 2.14), and routes each connection by the ALPN negotiated (`adapters/quic/src/server.rs`, `route`). QUIC's strict ALPN means a client offering none is refused.
+- **Unchanged:** W3, W4, W6, W11 to W16. W6 is the intended trade (guessing voids codes: pairing can be blocked, not broken).
 
 - **W1. Activation tokens may be forgeable from one observed token.** `xxh3_64_with_seed` on an 8-byte input (xxhash-rust 0.8.21 `src/xxh3.rs:660-674`) works in three steps. It mixes the seed with an invertible map, XORs the input with (constants − seed), and applies `strong_avalanche`, which is a bijection. So an app holding one token, and guessing the small counter `n`, can probably recover the 64-bit seed and mint every later token. Evidence: `modules/session/src/v0.rs:386-392`, seed at `host/src/main.rs:75-80`. Impact: focus stealing. The token is also matched by non-constant-time `BTreeMap` lookup (`v0.rs:408`). Both halves come from the same 64-bit seed, so the 128-bit token holds at most 64 bits of secret.
 - **W2. The local proof is sent to every host a viewer connects to.** The reference viewer, `hostctl`, and the C SDK's `pw_viewer_connect_with_code` read this machine's proof and put it in every Hello, even to a remote host (`viewers/reference-linux/src/main.rs:123-128`, `viewers/hostctl/src/main.rs:282`, `sdk/viewer/capi/src/lib.rs:385`). A malicious or compromised remote host learns it. If the local host listens on the network, that host's operator can then pair any device here as control. The proof is a bearer secret, valid until the local host restarts, and accepted from any address.
@@ -224,6 +234,7 @@ Each item is a suspicion for you to confirm or dismiss. They were written agains
 10. Key storage: is an unencrypted PKCS#8 key in `~/.config` acceptable for Stage 2, given the same-user threat model? Should device keys move to a platform keystore or TPM later?
 11. Migration and NAT rebinding: do you see a risk in leaving quinn's migration on with the device bound only at the handshake?
 12. Is there anything in the custom `ServerCertVerifier` (`adapters/quic/src/trust.rs:267-305`) beyond the ignored name and dates that we should know about? For example, accepting any intermediates list.
+13. Browsers (2.14): is a signature in the CONNECT path, bound to the pinned certificate's hash and a time, with a bounded replay memory, adequate in place of channel binding (the browser can't reach a TLS exporter)? Is reusing the host's key for the 13-day certificate acceptable?
 
 ## 5. How to run it
 

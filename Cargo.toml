@@ -78,6 +78,7 @@ protox = "0.10"
 quinn = "0.11"
 quinn-proto = "0.11"
 rcgen = "0.14"
+ring = "0.17"
 rustix = { version = "1.1", features = ["net", "fs", "mm", "process", "std", "termios", "time"] }
 serde_json = "1"
 cbindgen = { version = "0.29", default-features = false }
@@ -87,10 +88,13 @@ khronos-egl = { version = "6", features = ["dynamic"] }
 glow = "0.16"
 softbuffer = "0.4"
 thiserror = "2"
+time = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 winit = "0.30"
+# WebTransport for the web viewer, on our quinn endpoint (docs/design/web-viewer.md).
+wtransport = { version = "0.7", default-features = false, features = ["ring", "quinn"] }
 xcursor = "0.3"
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

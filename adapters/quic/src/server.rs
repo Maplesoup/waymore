@@ -17,7 +17,10 @@ use pw_session::{
     ports::{EventSink, ViewerPort},
 };
 use pw_transport::{ErasureCoder, FrameSender, Outbound, PathStats, SenderConfig};
-use tokio::{io::AsyncReadExt, sync::mpsc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
 
 use crate::QuicError;
 
@@ -37,7 +40,7 @@ enum Outgoing {
 /// the caller: they never wait behind messages).
 struct Peer {
     tx: mpsc::UnboundedSender<Outgoing>,
-    conn: quinn::Connection,
+    datagrams: Arc<dyn crate::Datagrams>,
     repeater: crate::Repeater,
 }
 
@@ -94,7 +97,7 @@ impl ViewerPort for VpServer {
                 peer.repeater.send(bytes);
             // Fails only if the peer can't take datagrams or the path is too
             // small for this one: then it's lost, as datagrams may be.
-            } else if let Err(e) = peer.conn.send_datagram(bytes) {
+            } else if let Err(e) = peer.datagrams.send(bytes) {
                 tracing::debug!(viewer = viewer.0, error = %e, "datagram not sent");
             }
         }
@@ -143,12 +146,18 @@ where
 /// (optional: the session refuses the unknown). Public for in-process
 /// handshakes (the fuzzer's).
 pub fn config(host: &crate::trust::HostKey) -> Result<quinn::ServerConfig, QuicError> {
-    let (cert, key) = (host.cert.clone(), host.key.clone_key());
+    config_with(crate::web::Web::new(host, None)?)
+}
+
+/// As [`config`], the certificates (the host's, and browsers') from `web`:
+/// native viewers' ALPN or HTTP/3's for WebTransport.
+fn config_with(web: Arc<crate::web::Web>) -> Result<quinn::ServerConfig, QuicError> {
     let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
     let mut tls = quinn::rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&quinn::rustls::version::TLS13])?
         .with_client_cert_verifier(crate::device::AnyDevice::new(&provider))
-        .with_single_cert(vec![cert], key.into())?;
+        .with_cert_resolver(web);
+    tls.alpn_protocols = vec![crate::ALPN_VP.to_vec(), crate::ALPN_H3.to_vec()];
     tls.max_early_data_size = u32::MAX;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| QuicError::Certificate(e.to_string()))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -157,7 +166,9 @@ pub fn config(host: &crate::trust::HostKey) -> Result<quinn::ServerConfig, QuicE
 }
 
 /// Listens on `addr` as `host` (its kept key), its certificate written
-/// (DER) to `cert_path` for this machine's viewers to pin.
+/// (DER) to `cert_path` for this machine's viewers to pin, and the hash of
+/// the certificate browsers pin beside it (`web-cert-hash`, hex). Browsers
+/// connect to the same address with WebTransport.
 pub fn listen_with<S, E>(
     addr: SocketAddr,
     host: &crate::trust::HostKey,
@@ -174,7 +185,8 @@ where
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(cert_path, &cert)?;
-    let config = config(host)?;
+    let web = crate::web::Web::new(host, Some(cert_path.with_file_name("web-cert-hash")))?;
+    let config = config_with(web.clone())?;
     let endpoint = crate::endpoint(addr, Some(config.clone()))?;
     let local_addr = endpoint.local_addr()?;
     let connections = Connections::default();
@@ -217,8 +229,10 @@ where
                 sender_config.initial_loss = m.loss;
             }
             let sender = FrameSender::new((options.new_coder)(), sender_config);
+            let web = web.clone();
             tokio::spawn(async move {
-                if let Err(e) = serve(connecting, viewer, sink, connections, sender, paths, memory).await {
+                let viewer_ = Viewer { viewer, sink, connections, sender, paths, memory };
+                if let Err(e) = route(connecting, web, viewer_).await {
                     tracing::info!(viewer = viewer.0, error = %e, "viewer connection ended");
                 }
             });
@@ -231,15 +245,47 @@ fn io(e: impl std::error::Error + Send + Sync + 'static) -> QuicError {
     QuicError::Io(std::io::Error::other(e))
 }
 
-async fn serve<S, E>(
-    connecting: quinn::Connecting,
+/// What serving one viewer needs, whatever its connection.
+struct Viewer<S, E> {
     viewer: ViewerId,
     sink: S,
     connections: Connections,
     sender: FrameSender<E>,
     paths: Paths,
     memory: Option<PathMemory>,
-) -> Result<(), QuicError>
+}
+
+/// Native viewers (ALPN `waymore-vp`) are served on the QUIC connection;
+/// browsers (`h3`) on a WebTransport session on it, once their CONNECT
+/// request proves their device key (or as unknown devices without a proof).
+async fn route<S, E>(mut connecting: quinn::Connecting, web: Arc<crate::web::Web>, viewer: Viewer<S, E>) -> Result<(), QuicError>
+where
+    S: EventSink + Clone + 'static,
+    E: ErasureCoder + Send + 'static,
+{
+    let alpn = connecting.handshake_data().await?.downcast::<quinn::crypto::rustls::HandshakeData>().ok().and_then(|data| data.protocol);
+    if alpn.as_deref() != Some(crate::ALPN_H3) {
+        return serve(connecting, viewer).await;
+    }
+    let request = wtransport::endpoint::IncomingSessionFuture::with_quic_connecting(connecting).await.map_err(crate::wt)?;
+    let device = match web.admit(request.path(), std::time::SystemTime::now()) {
+        Ok(key) => Some(key),
+        Err(crate::web::Refused::Path) => {
+            request.not_found().await;
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::info!(viewer = viewer.viewer.0, refused = %e, "a browser's device proof");
+            None
+        }
+    };
+    let conn = request.accept().await.map_err(crate::wt)?;
+    // No early data over WebTransport: the handshake is done.
+    let (_completed, handshaken) = tokio::sync::watch::channel(true);
+    run(conn, device, handshaken, viewer).await
+}
+
+async fn serve<S, E>(connecting: quinn::Connecting, viewer: Viewer<S, E>) -> Result<(), QuicError>
 where
     S: EventSink + Clone + 'static,
     E: ErasureCoder + Send + 'static,
@@ -272,11 +318,29 @@ where
             });
         }
     }
+    run(conn, device, handshaken, viewer).await
+}
+
+/// Serves a viewer on `conn`, as `device`, holding everything after its Hello
+/// until `handshaken`.
+async fn run<C, S, E>(
+    conn: C,
+    device: Option<[u8; 32]>,
+    handshaken: tokio::sync::watch::Receiver<bool>,
+    Viewer { viewer, sink, connections, sender, paths, memory }: Viewer<S, E>,
+) -> Result<(), QuicError>
+where
+    C: crate::VpConnection,
+    S: EventSink + Clone + 'static,
+    E: ErasureCoder + Send + 'static,
+{
     let (control, mut recv) = conn.accept_bi().await?;
-    tracing::info!(viewer = viewer.0, remote = %conn.remote_address(), resumed = ?memory, "viewer connected");
+    let remote = conn.quic().remote_address();
+    tracing::info!(viewer = viewer.0, %remote, resumed = ?memory, web = conn.quic().handshake_data().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok()).and_then(|d| d.protocol).as_deref() == Some(crate::ALPN_H3), "viewer connected");
     let (tx, rx) = mpsc::unbounded_channel();
-    let repeater = crate::Repeater::new(conn.clone());
-    connections.lock().unwrap().insert(viewer, Peer { tx: tx.clone(), conn: conn.clone(), repeater });
+    let datagrams: Arc<dyn crate::Datagrams> = Arc::new(conn.clone());
+    let repeater = crate::Repeater::new(datagrams.clone());
+    connections.lock().unwrap().insert(viewer, Peer { tx: tx.clone(), datagrams, repeater });
     sink.push(Event::ViewerConnected(viewer));
     sink.push(Event::ViewerDevice { viewer, key: device });
     let writer = tokio::spawn(write_loop(conn.clone(), control, rx, sender, viewer, sink.clone()));
@@ -321,10 +385,10 @@ where
     // returns the loss it measured.
     drop(tx);
     let loss = tokio::time::timeout(std::time::Duration::from_secs(1), writer).await.ok().and_then(Result::ok).flatten();
-    let stats = conn.stats().path;
+    let stats = conn.quic().stats().path;
     let loss = loss.or(memory.map(|m| m.loss)).unwrap_or(pw_transport::INITIAL_LOSS);
-    paths.lock().unwrap().insert(conn.remote_address().ip(), PathMemory { rtt: stats.rtt, cwnd: stats.cwnd, loss });
-    conn.close(0u32.into(), b"bye");
+    paths.lock().unwrap().insert(remote.ip(), PathMemory { rtt: stats.rtt, cwnd: stats.cwnd, loss });
+    conn.close(0, b"bye");
     sink.push(Event::ViewerGone(viewer));
     result
 }
@@ -332,8 +396,8 @@ where
 /// Passes the viewer's datagrams (input, the microphone) to the session, once
 /// it has the Hello and the handshake has completed (never from early data,
 /// which can be replayed).
-async fn read_datagrams<S: EventSink + 'static>(
-    conn: quinn::Connection,
+async fn read_datagrams<C: crate::VpConnection, S: EventSink + 'static>(
+    conn: C,
     viewer: ViewerId,
     sink: S,
     greeted: Arc<tokio::sync::Notify>,
@@ -343,7 +407,7 @@ async fn read_datagrams<S: EventSink + 'static>(
     if handshaken.wait_for(|done| *done).await.is_err() {
         return;
     }
-    while let Ok(bytes) = conn.read_datagram().await {
+    while let Some(bytes) = conn.read_datagram().await {
         match vp::ViewerDatagram::decode(bytes) {
             Ok(vp::ViewerDatagram::Input(input)) => sink.push(Event::FromViewer(viewer, vp::ViewerMessage::Input(input))),
             Ok(vp::ViewerDatagram::Microphone(packet)) => sink.push(Event::FromViewer(viewer, vp::ViewerMessage::Microphone(packet))),
@@ -353,7 +417,7 @@ async fn read_datagrams<S: EventSink + 'static>(
 }
 
 /// Reads the viewer's feedback stream (the first stream it opens).
-async fn read_feedback(conn: quinn::Connection, tx: mpsc::UnboundedSender<Outgoing>) {
+async fn read_feedback<C: crate::VpConnection>(conn: C, tx: mpsc::UnboundedSender<Outgoing>) {
     let Ok(mut recv) = conn.accept_uni().await else { return };
     let mut deframer = Deframer::for_message::<vp::TransportFeedback>();
     loop {
@@ -372,8 +436,8 @@ async fn read_feedback(conn: quinn::Connection, tx: mpsc::UnboundedSender<Outgoi
     }
 }
 
-fn path_stats(conn: &quinn::Connection) -> PathStats {
-    let path = conn.stats().path;
+fn path_stats<C: crate::VpConnection>(conn: &C) -> PathStats {
+    let path = conn.quic().stats().path;
     PathStats {
         rtt_us: path.rtt.as_micros() as u64,
         cwnd: path.cwnd,
@@ -387,9 +451,9 @@ fn path_stats(conn: &quinn::Connection) -> PathStats {
 /// datagrams (paced, at their send times) or on their window's stream, and
 /// the session hears when the transport's flow opens and closes. Returns the
 /// loss it measured, if the session was long enough to measure it.
-async fn write_loop<E: ErasureCoder, S: EventSink>(
-    conn: quinn::Connection,
-    mut control: quinn::SendStream,
+async fn write_loop<C: crate::VpConnection, E: ErasureCoder, S: EventSink>(
+    conn: C,
+    mut control: C::Send,
     mut rx: mpsc::UnboundedReceiver<Outgoing>,
     mut sender: FrameSender<E>,
     viewer: ViewerId,
@@ -397,7 +461,7 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
 ) -> Option<f64> {
     let epoch = tokio::time::Instant::now();
     let now = || epoch.elapsed().as_micros() as u64;
-    let mut frames: BTreeMap<vp::WindowId, quinn::SendStream> = BTreeMap::new();
+    let mut frames: BTreeMap<vp::WindowId, C::Send> = BTreeMap::new();
     // One buffer for every control message, and an arena frame objects are
     // encoded into: nothing allocated per message in steady state.
     let mut out = Vec::new();
@@ -438,7 +502,7 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
                     if let vp::HostMessage::WindowRemoved { window } = &msg {
                         sender.window_removed(*window);
                         if let Some(mut stream) = frames.remove(window) {
-                            let _ = stream.finish();
+                            let _ = stream.shutdown().await;
                         }
                     }
                     out.clear();
@@ -455,7 +519,7 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
                     true
                 }
                 Some(Outgoing::Close(reason)) => {
-                    conn.close(1u32.into(), reason.as_bytes());
+                    conn.close(1, reason.as_bytes());
                     break;
                 }
             },
@@ -514,6 +578,6 @@ async fn write_loop<E: ErasureCoder, S: EventSink>(
         rate = sender.delivery_rate(),
         "frames sent"
     );
-    let measured = conn.stats().path.sent_packets >= 300;
+    let measured = conn.quic().stats().path.sent_packets >= 300;
     measured.then(|| sender.loss())
 }

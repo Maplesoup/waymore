@@ -10,6 +10,10 @@
 //! where the viewer can pin it; each viewer device presents a certificate of
 //! its own (`device`), whose key the session checks against the paired
 //! devices (draft 14).
+//!
+//! Browsers speak the same VP over WebTransport on the same port
+//! (docs/design/web-viewer.md): the host routes connections by ALPN, and
+//! everything above the connection is generic over [`VpConnection`].
 
 pub mod client;
 pub mod device;
@@ -17,6 +21,7 @@ pub mod fuzz;
 pub mod limit;
 pub mod server;
 pub mod trust;
+pub mod web;
 
 use std::{sync::Arc, time::Duration};
 
@@ -32,6 +37,12 @@ pub fn default_cert_path() -> Option<std::path::PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::Path::new(&d).join("post-wayland").join("host-cert.der"))
 }
 
+/// Native viewers' ALPN. QUIC refuses a client that offers no ALPN once the
+/// server lists any, and the host lists `h3` for browsers.
+pub const ALPN_VP: &[u8] = b"waymore-vp";
+/// HTTP/3, for WebTransport.
+pub const ALPN_H3: &[u8] = b"h3";
+
 #[derive(Debug, thiserror::Error)]
 pub enum QuicError {
     #[error("I/O: {0}")]
@@ -44,6 +55,121 @@ pub enum QuicError {
     Connect(#[from] quinn::ConnectError),
     #[error("connection: {0}")]
     Connection(#[from] quinn::ConnectionError),
+    #[error("WebTransport: {0}")]
+    WebTransport(String),
+}
+
+/// A connection VP runs over: QUIC itself, or a WebTransport session on a
+/// QUIC connection. Streams and datagrams are the session's; path statistics
+/// and the address are the QUIC connection's.
+pub trait VpConnection: Clone + Send + Sync + 'static {
+    type Send: tokio::io::AsyncWrite + Unpin + Send + 'static;
+    type Recv: tokio::io::AsyncRead + Unpin + Send + 'static;
+    fn open_uni(&self) -> impl Future<Output = Result<Self::Send, QuicError>> + Send;
+    fn open_bi(&self) -> impl Future<Output = Result<(Self::Send, Self::Recv), QuicError>> + Send;
+    fn accept_uni(&self) -> impl Future<Output = Result<Self::Recv, QuicError>> + Send;
+    fn accept_bi(&self) -> impl Future<Output = Result<(Self::Send, Self::Recv), QuicError>> + Send;
+    /// Fails if the peer takes no datagrams or this one is too big for the path.
+    fn send_datagram(&self, bytes: bytes::Bytes) -> Result<(), String>;
+    /// None once the connection is gone.
+    fn read_datagram(&self) -> impl Future<Output = Option<bytes::Bytes>> + Send;
+    /// The largest datagram [`Self::send_datagram`] takes now.
+    fn max_datagram_size(&self) -> Option<usize>;
+    /// The QUIC connection underneath.
+    fn quic(&self) -> &quinn::Connection;
+    fn close(&self, code: u32, reason: &[u8]) {
+        self.quic().close(code.into(), reason);
+    }
+}
+
+impl VpConnection for quinn::Connection {
+    type Send = quinn::SendStream;
+    type Recv = quinn::RecvStream;
+
+    async fn open_uni(&self) -> Result<Self::Send, QuicError> {
+        Ok(quinn::Connection::open_uni(self).await?)
+    }
+
+    async fn open_bi(&self) -> Result<(Self::Send, Self::Recv), QuicError> {
+        Ok(quinn::Connection::open_bi(self).await?)
+    }
+
+    async fn accept_uni(&self) -> Result<Self::Recv, QuicError> {
+        Ok(quinn::Connection::accept_uni(self).await?)
+    }
+
+    async fn accept_bi(&self) -> Result<(Self::Send, Self::Recv), QuicError> {
+        Ok(quinn::Connection::accept_bi(self).await?)
+    }
+
+    fn send_datagram(&self, bytes: bytes::Bytes) -> Result<(), String> {
+        quinn::Connection::send_datagram(self, bytes).map_err(|e| e.to_string())
+    }
+
+    async fn read_datagram(&self) -> Option<bytes::Bytes> {
+        quinn::Connection::read_datagram(self).await.ok()
+    }
+
+    fn max_datagram_size(&self) -> Option<usize> {
+        quinn::Connection::max_datagram_size(self)
+    }
+
+    fn quic(&self) -> &quinn::Connection {
+        self
+    }
+}
+
+fn wt(e: impl std::fmt::Display) -> QuicError {
+    QuicError::WebTransport(e.to_string())
+}
+
+impl VpConnection for wtransport::Connection {
+    type Send = wtransport::SendStream;
+    type Recv = wtransport::RecvStream;
+
+    async fn open_uni(&self) -> Result<Self::Send, QuicError> {
+        wtransport::Connection::open_uni(self).await.map_err(wt)?.await.map_err(wt)
+    }
+
+    async fn open_bi(&self) -> Result<(Self::Send, Self::Recv), QuicError> {
+        wtransport::Connection::open_bi(self).await.map_err(wt)?.await.map_err(wt)
+    }
+
+    async fn accept_uni(&self) -> Result<Self::Recv, QuicError> {
+        wtransport::Connection::accept_uni(self).await.map_err(wt)
+    }
+
+    async fn accept_bi(&self) -> Result<(Self::Send, Self::Recv), QuicError> {
+        wtransport::Connection::accept_bi(self).await.map_err(wt)
+    }
+
+    fn send_datagram(&self, bytes: bytes::Bytes) -> Result<(), String> {
+        wtransport::Connection::send_datagram(self, bytes).map_err(|e| e.to_string())
+    }
+
+    async fn read_datagram(&self) -> Option<bytes::Bytes> {
+        wtransport::Connection::receive_datagram(self).await.ok().map(|d| d.payload())
+    }
+
+    fn max_datagram_size(&self) -> Option<usize> {
+        wtransport::Connection::max_datagram_size(self)
+    }
+
+    fn quic(&self) -> &quinn::Connection {
+        self.quic_connection()
+    }
+}
+
+/// Sends datagrams on some connection (what [`Repeater`] and the server's
+/// viewers keep, whatever the connection).
+pub(crate) trait Datagrams: Send + Sync + 'static {
+    fn send(&self, bytes: bytes::Bytes) -> Result<(), String>;
+}
+
+impl<C: VpConnection> Datagrams for C {
+    fn send(&self, bytes: bytes::Bytes) -> Result<(), String> {
+        self.send_datagram(bytes)
+    }
 }
 
 /// UDP socket buffers asked for: the kernel default (208 KB) overflowed in the
@@ -114,13 +240,13 @@ pub const DUPLICATE_DELAYS_MS: [u64; 2] = [8, 24];
 /// the stream still carries the message.
 #[derive(Clone)]
 pub(crate) struct Repeater {
-    conn: quinn::Connection,
+    conn: Arc<dyn Datagrams>,
     later: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
 }
 
 impl Repeater {
     /// Its task, spawned on the current tokio runtime, ends with the connection.
-    pub(crate) fn new(conn: quinn::Connection) -> Self {
+    pub(crate) fn new(conn: Arc<dyn Datagrams>) -> Self {
         let (later, mut rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
         let sending = conn.clone();
         tokio::spawn(async move {
@@ -142,7 +268,7 @@ impl Repeater {
                         let now = tokio::time::Instant::now();
                         for queue in &mut due {
                             while let Some((_, bytes)) = queue.pop_front_if(|(at, _)| *at <= now) {
-                                let _ = sending.send_datagram(bytes);
+                                let _ = sending.send(bytes);
                             }
                         }
                     }
@@ -153,7 +279,7 @@ impl Repeater {
     }
 
     pub(crate) fn send(&self, bytes: bytes::Bytes) {
-        let _ = self.conn.send_datagram(bytes.clone());
+        let _ = self.conn.send(bytes.clone());
         let _ = self.later.send(bytes);
     }
 }
