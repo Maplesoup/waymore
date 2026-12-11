@@ -15,6 +15,7 @@
 //! (docs/design/web-viewer.md): the host routes connections by ALPN, and
 //! everything above the connection is generic over [`VpConnection`].
 
+pub mod check;
 pub mod client;
 pub mod device;
 pub mod fuzz;

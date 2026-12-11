@@ -2,10 +2,11 @@
 //! half here (its own runtime and state directories), the real hostrun
 //! starts a host listening where SSH arrived (loopback here), a bridge and
 //! a GTK app there, and brings back the host's address, certificate and
-//! local proof; a device
-//! with a certificate of its own then attaches with them, paired by the
-//! proof (no pairing step), and sees the app. Needs hostrun, pw-host and the
-//! bridge built, and GTK 4's Python bindings; skipped otherwise.
+//! local proof; hostrun checks QUIC gets there (`pw-viewer --check`); a
+//! device with a certificate of its own then attaches with them, paired by
+//! the proof (no pairing step), and sees the app. Needs hostrun, pw-host,
+//! pw-viewer and the bridge built, and GTK 4's Python bindings; skipped
+//! otherwise.
 
 use std::{
     path::{Path, PathBuf},
@@ -80,10 +81,46 @@ fn hostrun_over_ssh_refuses_a_public_address() {
     assert!(!started, "started nothing there");
 }
 
+/// SSH gets there but QUIC doesn't: the other machine names a host where
+/// nothing listens, and hostrun's check says so instead of starting a
+/// viewer that would wait in vain.
+#[test]
+fn hostrun_over_ssh_says_when_quic_cant_get_there() {
+    let (Some(hostrun), Some(_)) = (binary("hostrun"), binary("pw-viewer")) else {
+        return println!("remote: hostrun or pw-viewer isn't built: skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwr{}-unreached", std::process::id()));
+    let here = dir.join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let key = pw_quic::trust::HostKey::ephemeral().unwrap();
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // The stand-in ssh: the other machine's half, as if its host were at `closed`.
+    let ssh = dir.join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\necho waymore-endpoint {closed} {} {}\n", hex(&key.cert), hex(b"proof"))).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(&hostrun)
+        .args(["--ssh", "me@127.0.0.1", "--ssh-program"])
+        .arg(&ssh)
+        .args(["--print-endpoint", "--", "true"])
+        .env("XDG_RUNTIME_DIR", &here)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success(), "stopped: {stdout}");
+    assert!(stderr.contains(&format!("nothing listens on UDP port {}", closed.port())), "says what's in the way: {stderr}");
+    assert!(stderr.contains("--no-check"), "and how to try anyway: {stderr}");
+    assert!(stdout.is_empty(), "no endpoint given: {stdout}");
+}
+
 #[test]
 fn hostrun_over_ssh_attaches_to_the_other_machines_app() {
-    let (Some(hostrun), Some(_), Some(_)) = (binary("hostrun"), binary("pw-host"), binary("pw-bridge-wayland")) else {
-        return println!("remote: hostrun, pw-host or the bridge isn't built: skipped");
+    let (Some(hostrun), Some(_), Some(_), Some(_)) =
+        (binary("hostrun"), binary("pw-host"), binary("pw-bridge-wayland"), binary("pw-viewer"))
+    else {
+        return println!("remote: hostrun, pw-host, pw-viewer or the bridge isn't built: skipped");
     };
     let gtk = Command::new("python3").args(["-c", "import gi; gi.require_version('Gtk', '4.0')"]).status().is_ok_and(|s| s.success());
     if !gtk {

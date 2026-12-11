@@ -8,6 +8,7 @@
 //!     pw-viewer --connect 192.0.2.5:4433                                     # from then on
 //!     pw-viewer --desktop
 //!     pw-viewer --local                            # the host on this machine, over its Unix socket
+//!     pw-viewer --connect 192.0.2.5:4433 --check   # can QUIC get there? (says what's in the way if not)
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -68,6 +69,10 @@ struct Args {
     /// from them (draft 29).
     #[arg(long)]
     own_seat: bool,
+    /// Only check that the host can be reached over QUIC, and say what's in
+    /// the way if not (exit status 1); attaches nothing and pairs nothing.
+    #[arg(long, conflicts_with_all = ["local", "pair", "desktop"])]
+    check: bool,
 }
 
 /// How this viewer reaches the host.
@@ -94,11 +99,29 @@ fn viewer_lock() -> Option<std::fs::File> {
     Some(file)
 }
 
+/// `--check`: one handshake with the host and a probe beside it
+/// (`pw_quic::check`), remembering nothing.
+fn check(args: &Args) -> anyhow::Result<()> {
+    let known_hosts = pw_quic::device::default_device_dir().map(|dir| pw_quic::trust::known_hosts_path(&dir));
+    let recall = if args.fingerprint.is_some() { None } else { known_hosts.as_deref() };
+    let trust = pw_quic::trust::resolve(args.connect, args.cert.as_deref(), args.fingerprint.as_deref(), recall)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let found = runtime.block_on(pw_quic::check::check(args.connect, &trust, std::time::Duration::from_secs(5)));
+    println!("{}", found.explain(args.connect));
+    if !found.reached() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    if args.check {
+        return check(&args);
+    }
     // Held shared while this viewer runs, so a launcher (hostrun) can tell one is.
     let _running = viewer_lock();
     // This device's own certificate (made on first use), the host it trusts,

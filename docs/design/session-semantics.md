@@ -238,6 +238,25 @@ The host now writes where it listens (`host-listen`, beside its certificate). If
 
 **Only where SSH arrived (2026-12-11).** QUIC is UDP, which SSH doesn't carry, so the viewer reaches box's host directly, as SSH reached box. The host used to listen on every address (`0.0.0.0`), so a box with a public address answered on the internet too, if only to paired devices. Now box's half reads the address SSH arrived on (`SSH_CONNECTION`) and listens only there: SSH over Tailscale, WireGuard or a LAN keeps the host on that network. If SSH arrived on a public address, it refuses before starting anything, unless `--allow-public`; private means loopback, RFC 1918, RFC 6598 (Tailscale's, though some carriers' NAT uses it too), link-local and IPv6 unique local. A host already running on every address is offered at the arrival address, one on a particular address at that one; either way the public check applies. This half connects to the address box gave, not the target's name resolved here, and refuses a loopback one unless the target is this machine (SSH through a tunnel, which QUIC can't follow). Over a jump host or a tunnel, the session can't follow SSH at all; carrying it inside SSH's own connection (local VP's socket, forwarded) is left for later.
 
+**Checking QUIC gets there (2026-12-11).** SSH getting through says nothing about UDP, so before starting the viewer hostrun runs `pw-viewer --connect ADDR --cert … --check` (`--no-check` skips it), which anyone can run too. The check (`pw_quic::check`) runs two probes at once, within 5 seconds:
+
+- **A version probe.** One 1,200-byte QUIC packet of a reserved version (RFC 9000 §15), sent from a connected UDP socket every 250 ms. Any QUIC endpoint answers it with its versions, so an answer means UDP gets there and back and QUIC listens. A connected socket also hears "port unreachable", which quinn's unconnected one never does.
+- **The viewer's handshake.** It pins the host's certificate, presents no device (nothing is paired or admitted), and closes as soon as it completes.
+
+What it reports:
+- **reached**, with the round trip;
+- **silent:** nothing came back (a firewall, a router forwarding SSH's TCP but not this UDP port, a network blocking UDP, or the machine is off). It suggests a private network such as Tailscale;
+- **nothing listening:** the machine answered "port unreachable";
+- **not the host:** another certificate answered;
+- **stalled:** the probe was answered but the handshake never finished. The host's handshake flights are bigger than the probe's answer, so big packets from there are being lost (a small-MTU tunnel);
+- **refused**, or **failed** to start.
+
+Checked:
+- `pw_quic`'s unit tests make each finding happen on loopback: a host, another certificate, a port just freed, a bound socket that never answers, and a fake that answers only the probe. They also check that quinn answers the probe.
+- `testkit/tests/remote.rs`: the SSH test's check passes before it attaches, and an endpoint where nothing listens stops hostrun with the reason and `--no-check`, giving no endpoint.
+
+The browser page can't send its own probe (WebTransport reports only failure), so it says less.
+
 Checked (`testkit/tests/remote.rs`): a stand-in `ssh` runs the other half locally, with its own runtime and state directories and `SSH_CONNECTION` as sshd sets it. The real hostrun starts a host on a free port, listening only on the loopback address SSH "arrived" on (its `host-listen` says so), a bridge and a GTK app there. With a public arrival address it refuses, saying why and about `--allow-public`, and starts nothing. Unit tests: the arrival address (mapped IPv4, missing or scoped addresses), the endpoint for each kind of listen address, and private against public addresses. A device with its own certificate attaches with what came back, is paired there by the proof (it appears in that host's devices file), and sees the app's colour. Nothing is left running afterwards.
 
 Not checked: real SSH to another machine (no sshd here), and NAT. The host must be reachable on its UDP port, since SSH doesn't carry the QUIC session.

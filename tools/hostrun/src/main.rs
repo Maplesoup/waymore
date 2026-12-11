@@ -27,7 +27,9 @@
 //! and the bridge, and the app, detached), and brings back the host's
 //! address, certificate and local proof; the viewer then connects over QUIC
 //! with them. QUIC is UDP, which SSH doesn't carry, so the host must be
-//! reachable there: a public address is refused unless `--allow-public`. SSH has
+//! reachable there: a public address is refused unless `--allow-public`,
+//! and before the viewer starts, a check (`pw-viewer --check`) says whether
+//! QUIC gets there and, if not, what's in the way. SSH has
 //! authenticated you as that machine's user, so the proof pairs this device
 //! there as control: no pairing step.
 //!
@@ -87,6 +89,10 @@ struct Args {
     /// when SSH reaches it on one (paired devices only, but on the internet).
     #[arg(long)]
     allow_public: bool,
+    /// With --ssh: don't check that QUIC reaches the other machine's host
+    /// before starting the viewer.
+    #[arg(long)]
+    no_check: bool,
     /// The other machine's half of --ssh (run by it, over SSH).
     #[arg(long, hide = true)]
     serve_ssh: bool,
@@ -276,6 +282,29 @@ fn endpoint(listen: SocketAddr, arrived: IpAddr) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, listen.port()))
 }
 
+/// SSH got there, but QUIC may not (it's UDP): checks the host answers at
+/// `addr` with its certificate (`pw-viewer --check`), and says what's in
+/// the way if not.
+fn check_reach(addr: SocketAddr, cert: &Path, host: &str) -> Result<()> {
+    let out = Command::new(find("pw-viewer"))
+        .arg("--connect")
+        .arg(addr.to_string())
+        .arg("--cert")
+        .arg(cert)
+        .arg("--check")
+        .stdin(Stdio::null())
+        .output()
+        .context("running pw-viewer --check")?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let said = said.trim();
+    if !out.status.success() {
+        let why = if said.is_empty() { String::from_utf8_lossy(&out.stderr).trim().to_string() } else { said.to_string() };
+        bail!("SSH reached {host}, but the session can't: {why} (--no-check to try anyway)");
+    }
+    eprintln!("hostrun: {said}");
+    Ok(())
+}
+
 /// This machine's half of --ssh: run hostrun there, keep what it says,
 /// and attach a viewer (or print where).
 fn over_ssh(args: &Args, target: &str, state: &Path) -> Result<()> {
@@ -314,6 +343,9 @@ fn over_ssh(args: &Args, target: &str, state: &Path) -> Result<()> {
     std::fs::write(&cert_path, cert)?;
     std::fs::write(&proof_path, proof)?;
     std::fs::set_permissions(&proof_path, std::fs::Permissions::from_mode(0o600))?;
+    if !args.no_check {
+        check_reach(addr, &cert_path, host)?;
+    }
     if args.print_endpoint || args.no_viewer {
         println!("{addr} {} {}", cert_path.display(), proof_path.display());
         return Ok(());
