@@ -45,6 +45,7 @@ members = [
     "bridges/status-relay",
     "apps/prompt",
     "backends/winit",
+    "backends/cpal",
     "apps/mcp",
     "xtask",
 ]

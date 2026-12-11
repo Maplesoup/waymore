@@ -1,0 +1,15 @@
+[package]
+name = "pw-cpal"
+description = "A cpal host on libap: Rust apps that play and record through cpal do so in the waymore session, no PipeWire (cpal's custom host)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-libap = { path = "../../lib/ap" }
+# Only the custom host: apps choose this host or cpal's own.
+cpal = { version = "0.18", default-features = false, features = ["custom"] }
+
+[lints]
+workspace = true

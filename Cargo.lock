@@ -3141,6 +3141,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-cpal"
+version = "0.0.0"
+dependencies = [
+ "cpal",
+ "pw-libap",
+]
+
+[[package]]
 name = "pw-desktop-window"
 version = "0.0.0"
 dependencies = [

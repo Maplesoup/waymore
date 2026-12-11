@@ -92,6 +92,15 @@ Not yet:
 - **Echo cancellation** in the viewer SDK.
 - **Real capture** isn't run in tests: the end-to-end tests stand in for the device, so the user's microphone is never opened.
 
+## Native apps' audio (Stage 3)
+
+Apps that skip Wayland reach the session's audio without PipeWire through their toolkit:
+
+- **SDL apps** use the waymore audio driver (`backends/sdl/audio`). It plays as an AP stream and records the session's microphone.
+- **Apps on cpal** (rodio, kira, winit games, since winit has no audio) use pw-cpal (`backends/cpal`, 2026-12-11). It's a cpal custom host on libap, so the app changes only the host it picks.
+
+Both drivers work the same way: each stream has a connection of its own, and samples are stamped 20 ms ahead on libap's clock, 10 ms at a time. The microphone opens once the capability is granted. Each is tested end to end against a viewer: a 440 Hz tone reaches it with the right power and continuous stamps, and the app hears the viewer's 440 Hz.
+
 ## Still to do
 
 - **Pictures held until their timestamp:** the viewer maps `pts` with the stream's offset, for sync under ±10 ms.
