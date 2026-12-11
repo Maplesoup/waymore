@@ -7,6 +7,7 @@
 pub mod aria;
 pub mod device;
 pub mod screen;
+pub mod speaker;
 pub mod transport;
 
 use wasm_bindgen::prelude::*;

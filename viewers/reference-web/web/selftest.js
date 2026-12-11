@@ -1,7 +1,8 @@
 // For testkit/tests/web_page.rs, loaded only with #selftest: reports what the
 // page shows (the picture, the accessibility mirror) to the test's server,
 // then clicks and types in the first window through the DOM, as a person
-// would, and presses the mirrored button, as a screen reader would.
+// would, and presses the mirrored button, as a screen reader would; then
+// what the page's audio played.
 async function report(what) {
   await fetch("/report", { method: "POST", body: JSON.stringify(what) });
 }
@@ -69,4 +70,10 @@ export async function run() {
   // A screen reader pressing the mirrored button.
   canvas.querySelector("[role=button]").click();
   await report({ step: "input" });
+  // The app's tone, once half a second of it has played (or 20 s went by).
+  const until = performance.now() + 20000;
+  while (((globalThis.waymoreSpeakerStats?.audible ?? 0) < 24000) && performance.now() < until) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await report({ step: "audio", ...(globalThis.waymoreSpeakerStats ?? {}) });
 }

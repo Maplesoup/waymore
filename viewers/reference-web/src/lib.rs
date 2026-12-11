@@ -19,6 +19,8 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     // A page can't tell whether a screen reader runs, so it always takes the
     // accessibility trees (decision 18): a few kbit/s while typing.
     let _ = viewer.screen_reader(true);
+    // The session's audio, decoded by Opus in Rust (libopus won't build here).
+    let speaker = pw_web::speaker::WebSpeaker::open(pw_codec_opus_pure::OpusPure);
     let connect = || {
         let host = host.clone();
         async move {
@@ -45,7 +47,7 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
             })
         }
     };
-    pw_viewer_shell::run_reconnecting_on(&Browser, viewer, &name, connect, ui_rx, screen, pw_viewer_sdk::NoSpeaker)
+    pw_viewer_shell::run_reconnecting_on(&Browser, viewer, &name, connect, ui_rx, screen, speaker)
         .await
         .map_err(|e| JsValue::from(e.to_string()))
 }

@@ -10,6 +10,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+pw-codec-opus-pure.workspace = true
 pw-viewer-sdk.workspace = true
 pw-codec-ruzstd.workspace = true
 pw-fec-rs.workspace = true

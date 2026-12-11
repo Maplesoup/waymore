@@ -2798,6 +2798,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5698f600b1e6ade6b0122e8de6f94c30cb2d15cd74df2e0e34ebaeca3c6ba7f7"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3342,6 +3348,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-codec-opus-pure"
+version = "0.0.0"
+dependencies = [
+ "audiopus",
+ "opus-pure",
+ "pw-audio",
+]
+
+[[package]]
 name = "pw-codec-ruzstd"
 version = "0.0.0"
 dependencies = [
@@ -3787,6 +3802,7 @@ dependencies = [
 name = "pw-viewer-web"
 version = "0.0.0"
 dependencies = [
+ "pw-codec-opus-pure",
  "pw-codec-ruzstd",
  "pw-fec-rs",
  "pw-viewer-sdk",
@@ -3818,6 +3834,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "js-sys",
+ "pw-audio",
  "pw-frame",
  "pw-proto",
  "pw-transport",

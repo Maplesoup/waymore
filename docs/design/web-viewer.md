@@ -94,7 +94,8 @@ reference viewer is:
 - Lossless pictures are decompressed by a pure-Rust zstd decoder (ruzstd,
   `adapters/codec-ruzstd`);
   lossy windows' H.264 by WebCodecs' `VideoDecoder`; audio's Opus by
-  WebCodecs' `AudioDecoder`, played through an AudioWorklet.
+  opus-pure, Opus in Rust (`adapters/codec-opus-pure`), played through an
+  AudioWorklet (see Audio below).
 - Each remote window is a panel in the page with chrome the viewer draws
   (title, close, moved and resized by the pointer), its picture on a canvas.
   Desktop mode is the page full-screen.
@@ -167,10 +168,42 @@ The headless-Chromium test reads the mirror's roles, names and states and
 the focus pointer, and presses a mirrored button, which reaches the app as
 its click action.
 
+## Audio
+
+The SDK's playout (jitter buffers, concealment, slip, mixing; decision 20)
+runs in the page unchanged, as cpal's callback runs it on native viewers
+(`adapters/web/src/speaker.rs`, `js/speaker.js`):
+
+- Opus is decoded by opus-pure (Rust; libopus won't build for the browser),
+  checked here against the system's libopus: libopus's packets decode
+  within 65 dB of libopus's own output through concealed losses, and
+  libopus decodes opus-pure's packets within 139 dB of opus-pure. WebCodecs'
+  `AudioDecoder` was not used: it is asynchronous and can't conceal a lost
+  packet, which the playout asks for synchronously.
+- An AudioWorklet plays a ring of 48 kHz stereo on the browser's audio
+  thread; a task on the page's event loop keeps 20 ms queued in 10 ms
+  blocks, each rendered for the instant it will be heard (now, what's
+  queued ahead, the output's latency), and packets are stamped on arrival
+  by the same clock.
+- Browsers keep audio suspended until the person first presses something;
+  the page resumes it then, and the playout drops what was late meanwhile.
+- A page playing audio isn't throttled by Chrome when hidden; other
+  browsers may slow its timers, and audio would then stutter.
+- The microphone (draft 17) isn't captured yet (`getUserMedia`, encoded by
+  opus-pure).
+
+The headless-Chromium test plays an app's 440 Hz tone to Chromium's fake
+audio device (never the desktop's: `--disable-audio-output`, and no
+PulseAudio, PipeWire or ALSA for it to find) and reads what the worklet
+played: half a second at 440 Hz, its level, no underruns. Not measured
+there yet: audio's sync with pictures, which the native stack test holds
+(`testkit/tests/stack.rs`); a constant error in the time a block is heard
+moves the whole stream and the tone still plays.
+
 ## Status
 
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
-accessibility mirror (below). Next: audio, the clipboard,
+accessibility mirror and audio (above). Next: the clipboard, the microphone,
 lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
 and pairing links (`hostctl pair --web`).

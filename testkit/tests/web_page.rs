@@ -3,7 +3,8 @@
 //! WebCrypto key with a one-time code over WebTransport, shows an app's
 //! window with its pixels exactly and its accessibility tree mirrored for
 //! screen readers, and a click and a key made through the DOM, and a screen
-//! reader's press of a mirrored button, reach the app. Needs the page built (`scripts/web.sh`) and Chromium;
+//! reader's press of a mirrored button, reach the app; and the app's audio
+//! plays (to Chromium's fake device). Needs the page built (`scripts/web.sh`) and Chromium;
 //! skipped otherwise. Chromium gets a home, profile and cache of its own in a
 //! temporary directory: nothing here touches the user's.
 
@@ -107,13 +108,23 @@ impl Drop for Scratch {
     }
 }
 
-/// Chromium, killed when dropped.
+/// Chromium in a process group of its own, the whole group killed when
+/// dropped (its renderer and helpers outlive the browser's own process for
+/// a moment, writing to the profile), and waited for.
 struct Browser(std::process::Child);
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        let group = format!("-{}", self.0.id());
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).stderr(Stdio::null()).status();
         let _ = self.0.wait();
+        // Gone when no process is left in the group to signal.
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until
+            && Command::new("kill").args(["-0", "--", &group]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -139,8 +150,9 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
         let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
-        let session =
-            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_identity(identity)
+            .with_audio(pw_codec_opus::Opus);
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });
@@ -168,8 +180,21 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
             reset: true,
         };
         conn.a11y_update(window, tree, 0).unwrap();
+        // And a 440 Hz tone, played in real time, kept 60 ms ahead.
+        let stream = conn.open_audio(Some(window), 48_000, 2, "Tone").unwrap();
+        let start = pw_libap::now_us() + 20_000;
+        let mut written = 0u64;
+        let mut chunk = [0.0f32; 960];
         loop {
-            match conn.wait_event(Duration::from_millis(100)) {
+            while start + written * 1_000_000 / 48_000 < pw_libap::now_us() + 60_000 {
+                for (i, pair) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let t = (written + i as u64) as f32 / 48_000.0;
+                    pair.fill(0.5 * (std::f32::consts::TAU * 440.0 * t).sin());
+                }
+                conn.write_audio(stream, start + written * 1_000_000 / 48_000, &chunk).unwrap();
+                written += 480;
+            }
+            match conn.wait_event(Duration::from_millis(10)) {
                 Some(AppEvent::Input { event, .. }) => {
                     let _ = inputs.send(Ok(event));
                 }
@@ -214,13 +239,22 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     };
     let run = dir.join("run");
     std::fs::create_dir_all(&run).unwrap();
+    let no_alsa = dir.join("alsa.conf");
+    std::fs::write(&no_alsa, "").unwrap();
     let mut chromium = Command::new(chromium);
+    std::os::unix::process::CommandExt::process_group(&mut chromium, 0);
     bus.apply(&mut chromium);
     let _browser = Browser(
         chromium
             .args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-gpu"])
             // The page's console, in Chromium's log, for when it fails.
             .args(["--enable-logging=stderr", "--log-level=0", "--password-store=basic"])
+            // Audio to Chromium's fake device (which keeps time), never the
+            // desktop's: and nothing for it to find if it looked.
+            .args(["--disable-audio-output", "--disable-audio-input", "--autoplay-policy=no-user-gesture-required"])
+            .env("PULSE_SERVER", "unix:/nonexistent")
+            .env("PIPEWIRE_RUNTIME_DIR", &run)
+            .env("ALSA_CONFIG_PATH", &no_alsa)
             .arg(format!("--user-data-dir={}", dir.join("profile").display()))
             .arg(&url)
             .env("HOME", &home)
@@ -274,6 +308,16 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
         }
     }
     assert!(actions.contains(&A11yAction::Click { node: 2 }), "pressing the mirrored button clicked it in the app: {actions:?}");
+    next("input");
+    // The app's tone, as the page's audio worklet played it: Opus decoded
+    // in the page, through the SDK's playout, at 440 Hz.
+    let audio = next("audio");
+    println!("web_page: {audio}");
+    let (audible, crossings) = (audio["audible"].as_f64().unwrap_or(0.0), audio["crossings"].as_f64().unwrap_or(0.0));
+    assert!(audible >= 24_000.0, "half a second of the tone was played: {audio}");
+    let hz = crossings / (audible / 48_000.0);
+    assert!((420.0..460.0).contains(&hz), "the tone played at 440 Hz, not {hz:.0}: {audio}");
+    assert!((0.3..1.0).contains(&audio["peak"].as_f64().unwrap_or(0.0)), "at its level (0.5): {audio}");
     assert!(clicked, "the click reached the app");
     assert!(keyed, "the A key reached the app");
     assert!(typed, "the A key's text reached the app");

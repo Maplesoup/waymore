@@ -1,0 +1,18 @@
+[package]
+name = "pw-codec-opus-pure"
+description = "The audio codec port on opus-pure, Opus in pure Rust: for viewers where libopus won't build (the browser's)."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pw-audio.workspace = true
+opus-pure.workspace = true
+
+[dev-dependencies]
+# The C library it must agree with.
+audiopus = "0.3.0-rc.0"
+
+[lints]
+workspace = true

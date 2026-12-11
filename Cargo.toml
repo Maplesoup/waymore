@@ -25,6 +25,7 @@ members = [
     "adapters/ap-socket",
     "adapters/quic",
     "adapters/codec-ruzstd",
+    "adapters/codec-opus-pure",
     "adapters/web",
     "viewers/reference-web",
     "adapters/codec-zstd",
@@ -81,6 +82,7 @@ protox = "0.10"
 quinn = "0.11"
 quinn-proto = "0.11"
 rcgen = "0.14"
+opus-pure = "0.2.6"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 ring = "0.17"
 rustix = { version = "1.1", features = ["net", "fs", "mm", "process", "std", "termios", "time"] }
@@ -131,6 +133,7 @@ pw-device-file = { path = "adapters/device-file" }
 pw-quic = { path = "adapters/quic" }
 pw-vp-local = { path = "adapters/vp-local" }
 pw-codec-zstd = { path = "adapters/codec-zstd" }
+pw-codec-opus-pure = { path = "adapters/codec-opus-pure" }
 pw-codec-ruzstd = { path = "adapters/codec-ruzstd" }
 pw-web = { path = "adapters/web" }
 pw-codec-opus = { path = "adapters/codec-opus" }
