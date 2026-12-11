@@ -23,9 +23,11 @@
 //!
 //! With `--ssh [user@]box`, the app runs on another machine's host and a
 //! viewer here attaches to it: SSH runs hostrun there (which starts that
-//! host listening on the network if it isn't running, and the bridge, and
-//! the app, detached), and brings back the host's port, certificate and
-//! local proof; the viewer then connects over QUIC with them. SSH has
+//! host if it isn't running, listening only on the address SSH arrived on,
+//! and the bridge, and the app, detached), and brings back the host's
+//! address, certificate and local proof; the viewer then connects over QUIC
+//! with them. QUIC is UDP, which SSH doesn't carry, so the host must be
+//! reachable there: a public address is refused unless `--allow-public`. SSH has
 //! authenticated you as that machine's user, so the proof pairs this device
 //! there as control: no pairing step.
 //!
@@ -34,6 +36,7 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
+    net::{IpAddr, SocketAddr},
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -80,6 +83,10 @@ struct Args {
     /// files) instead of starting a viewer.
     #[arg(long)]
     print_endpoint: bool,
+    /// With --ssh: let the other machine's host listen on a public address,
+    /// when SSH reaches it on one (paired devices only, but on the internet).
+    #[arg(long)]
+    allow_public: bool,
     /// The other machine's half of --ssh (run by it, over SSH).
     #[arg(long, hide = true)]
     serve_ssh: bool,
@@ -91,7 +98,7 @@ struct Args {
 /// How long a started host or bridge has to come up.
 const READY: Duration = Duration::from_secs(10);
 
-/// The line the other machine's half prints: port, certificate and proof (hex).
+/// The line the other machine's half prints: address, certificate and proof (hex).
 const ENDPOINT: &str = "waymore-endpoint";
 
 fn main() -> Result<()> {
@@ -103,17 +110,26 @@ fn main() -> Result<()> {
         return over_ssh(&args, target, &state);
     }
 
+    // Over SSH, the host listens only where this SSH session arrived.
+    let arrived = if args.serve_ssh {
+        let ip = ssh_arrival(std::env::var("SSH_CONNECTION").ok().as_deref())?;
+        refuse_public(ip, args.allow_public)?;
+        Some(ip)
+    } else {
+        None
+    };
     let host_socket = std::env::var_os("POST_WAYLAND_SOCKET").map_or_else(|| state.join("host.sock"), PathBuf::from);
     if !answers(&host_socket) {
-        // Over SSH, the host must be reachable from the network.
-        let listen: Vec<OsString> =
-            if args.serve_ssh { vec!["--listen".into(), format!("0.0.0.0:{}", args.remote_port).into()] } else { Vec::new() };
+        let listen: Vec<OsString> = match arrived {
+            Some(ip) => vec!["--listen".into(), SocketAddr::new(ip, args.remote_port).to_string().into()],
+            None => Vec::new(),
+        };
         let _ = std::fs::remove_file(state.join("host-listen"));
         start("pw-host", &listen, &state)?;
         wait_for(&host_socket, "the host")?;
     }
-    if args.serve_ssh {
-        print_endpoint(&state)?;
+    if let Some(arrived) = arrived {
+        print_endpoint(&state, arrived, args.allow_public)?;
     }
     let wayland = runtime.join(&args.wayland_socket);
     let started_bridge = !answers(&wayland);
@@ -188,9 +204,9 @@ fn main() -> Result<()> {
     bail!("running {}: {error}", program.to_string_lossy())
 }
 
-/// The other machine's half of --ssh: where its host listens (it must be
-/// reachable: not loopback), its certificate and its local proof, on one line.
-fn print_endpoint(state: &Path) -> Result<()> {
+/// The other machine's half of --ssh: where to reach its host, its
+/// certificate and its local proof, on one line.
+fn print_endpoint(state: &Path, arrived: IpAddr, allow_public: bool) -> Result<()> {
     let start = Instant::now();
     let listen = loop {
         if let Some(addr) =
@@ -203,15 +219,61 @@ fn print_endpoint(state: &Path) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    if listen.ip().is_loopback() {
-        bail!("the host here only listens on {listen}: restart it with --listen 0.0.0.0:{}", listen.port());
-    }
+    let endpoint = endpoint(listen, arrived)?;
+    refuse_public(endpoint.ip(), allow_public)?;
     let cert = std::fs::read(state.join("host-cert.der")).context("the host's certificate")?;
     let proof = std::fs::read(state.join("local-proof")).context("the host's local proof (is it checking devices?)")?;
-    println!("{ENDPOINT} {} {} {}", listen.port(), hex(&cert), hex(&proof));
+    println!("{ENDPOINT} {endpoint} {} {}", hex(&cert), hex(&proof));
     use std::io::Write;
     std::io::stdout().flush()?;
     Ok(())
+}
+
+/// The address this SSH session arrived on, from `SSH_CONNECTION` (client
+/// address and port, server address and port): the network the other
+/// machine's host is offered on, so a host reached over a private network
+/// (Tailscale, WireGuard, a LAN) isn't put on the internet as well.
+fn ssh_arrival(ssh_connection: Option<&str>) -> Result<IpAddr> {
+    let connection = ssh_connection.context("SSH_CONNECTION isn't set: --serve-ssh runs over SSH")?;
+    let field = connection.split_whitespace().nth(2).with_context(|| format!("SSH_CONNECTION is {connection:?}"))?;
+    let ip: IpAddr = field.parse().with_context(|| format!("SSH arrived on {field}, which a host can't listen on"))?;
+    Ok(ip.to_canonical())
+}
+
+/// Reachable only from this machine or a private network: loopback, private
+/// IPv4 (RFC 1918), shared address space (RFC 6598: Tailscale's, and some
+/// carriers' NAT), link-local, and IPv6 unique local (Tailscale's too) and
+/// link-local addresses.
+fn is_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+fn refuse_public(ip: IpAddr, allow_public: bool) -> Result<()> {
+    if !allow_public && !is_private(ip) {
+        bail!(
+            "SSH reached this machine on {ip}, a public address: its host would answer on the internet (paired devices only). \
+             Connect over a private network (Tailscale, WireGuard, a LAN), or pass --allow-public"
+        );
+    }
+    Ok(())
+}
+
+/// Where a viewer reaches a host listening on `listen` when SSH arrived on
+/// `arrived`: the address it listens on, or the one SSH arrived on if it
+/// listens on every address. A host only on loopback can't be reached from
+/// another machine.
+fn endpoint(listen: SocketAddr, arrived: IpAddr) -> Result<SocketAddr> {
+    let ip = if listen.ip().is_unspecified() { arrived } else { listen.ip() };
+    if ip.is_loopback() && !arrived.is_loopback() {
+        bail!("the host here only listens on {listen}: restart it with --listen {}", SocketAddr::new(arrived, listen.port()));
+    }
+    Ok(SocketAddr::new(ip, listen.port()))
 }
 
 /// This machine's half of --ssh: run hostrun there, keep what it says,
@@ -220,6 +282,9 @@ fn over_ssh(args: &Args, target: &str, state: &Path) -> Result<()> {
     let mut remote = Command::new(&args.ssh_program);
     remote.arg(target).arg("--").arg(&args.remote_hostrun).arg("--serve-ssh");
     remote.args(["--wayland-socket", &args.wayland_socket, "--remote-port", &args.remote_port.to_string()]);
+    if args.allow_public {
+        remote.arg("--allow-public");
+    }
     if args.x11_desktop {
         remote.args(["--x11-desktop", "--x11-size", &args.x11_size]);
     }
@@ -230,10 +295,17 @@ fn over_ssh(args: &Args, target: &str, state: &Path) -> Result<()> {
         bail!("{target} didn't say where its host is (exit {}); is hostrun installed there?", out.status);
     };
     let fields: Vec<&str> = line.split_whitespace().collect();
-    let [_, port, cert, proof] = fields[..] else { bail!("{target} said something unexpected: {line}") };
-    let (port, cert, proof) = (port.parse::<u16>()?, unhex(cert).context("its certificate")?, unhex(proof).context("its proof")?);
+    let [_, addr, cert, proof] = fields[..] else { bail!("{target} said something unexpected: {line}") };
+    let (addr, cert, proof) = (
+        addr.parse::<SocketAddr>().with_context(|| format!("{target} said its host is at {addr}"))?,
+        unhex(cert).context("its certificate")?,
+        unhex(proof).context("its proof")?,
+    );
     let host = target.rsplit('@').next().unwrap_or(target);
-    let addr = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))?.next().with_context(|| format!("no address for {host}"))?;
+    if addr.ip().is_loopback() && !std::net::ToSocketAddrs::to_socket_addrs(&(host, 22)).is_ok_and(|mut a| a.all(|a| a.ip().is_loopback()))
+    {
+        bail!("SSH reached {host} through a tunnel to its loopback, which its host's QUIC can't follow: ssh to an address it has");
+    }
     let dir = state.join("remote");
     std::fs::create_dir_all(&dir)?;
     use std::os::unix::fs::PermissionsExt;
@@ -412,6 +484,51 @@ mod tests {
         std::fs::write(locks.join(".X11-lock"), b"").unwrap();
         assert_eq!(free_display(&sockets, &locks), Some(12), "a socket or a lock means taken");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_host_is_offered_where_ssh_arrived() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(ssh_arrival(Some("100.101.1.2 50000 100.64.0.7 22")).unwrap(), ip("100.64.0.7"));
+        assert_eq!(ssh_arrival(Some("::ffff:10.0.0.2 50000 ::ffff:10.0.0.1 22")).unwrap(), ip("10.0.0.1"), "mapped IPv4 as IPv4");
+        assert!(ssh_arrival(None).is_err(), "not over SSH");
+        assert!(ssh_arrival(Some("10.0.0.2 50000")).is_err(), "no server address");
+        assert!(ssh_arrival(Some("fe80::2 50000 fe80::1%eth0 22")).is_err(), "scoped addresses can't be listened on");
+
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            endpoint(addr("0.0.0.0:4433"), ip("192.168.1.5")).unwrap(),
+            addr("192.168.1.5:4433"),
+            "every address: where SSH arrived"
+        );
+        assert_eq!(endpoint(addr("100.64.0.7:4433"), ip("192.168.1.5")).unwrap(), addr("100.64.0.7:4433"), "the address it listens on");
+        assert!(endpoint(addr("127.0.0.1:4433"), ip("192.168.1.5")).is_err(), "loopback only, SSH from elsewhere");
+        assert_eq!(endpoint(addr("127.0.0.1:4433"), ip("127.0.0.1")).unwrap(), addr("127.0.0.1:4433"));
+    }
+
+    #[test]
+    fn public_addresses_are_refused_unless_allowed() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.0.9",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "::ffff:192.168.0.9",
+        ] {
+            assert!(is_private(private.parse().unwrap()), "{private}");
+            assert!(refuse_public(private.parse().unwrap(), false).is_ok(), "{private}");
+        }
+        for public in ["8.8.8.8", "100.63.255.255", "100.128.0.0", "172.32.0.1", "2001:db8::1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(!is_private(public.parse().unwrap()), "{public}");
+            assert!(refuse_public(public.parse().unwrap(), false).is_err(), "{public}");
+            assert!(refuse_public(public.parse().unwrap(), true).is_ok(), "{public} when allowed");
+        }
     }
 
     #[test]
