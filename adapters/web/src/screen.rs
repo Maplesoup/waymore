@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use pw_proto::{
-    common::{A11yUpdate, InputEvent, WindowStates},
+    common::{A11yAction, A11yNode, A11yUpdate, InputEvent, WindowStates},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
@@ -23,6 +23,18 @@ const FIRST: (i32, i32) = (24, 24);
 
 type Listener = Closure<dyn FnMut(web_sys::Event)>;
 
+use crate::aria::{Aria, aria};
+
+/// A mirrored node's element id: unique in the page.
+fn mirror_id(window: WindowId, node: u64) -> String {
+    format!("a11y-{window}-{node}")
+}
+
+/// The node a mirrored element stands for.
+fn mirrored_node(id: &str) -> Option<u64> {
+    id.strip_prefix("a11y-")?.split_once('-')?.1.parse().ok()
+}
+
 /// A remote window's panel.
 struct Panel {
     frame: HtmlElement,
@@ -36,6 +48,11 @@ struct Panel {
     /// Kept alive while the panel's elements may call them.
     _listeners: Vec<Listener>,
     resize: (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>),
+    /// The accessibility tree's mirror, inside the canvas (its fallback
+    /// content, which browsers give screen readers): each node's element
+    /// and what was written into it. Bound: the window's tree's nodes
+    /// (the SDK's tree is bounded); nodes gone from the tree are dropped.
+    mirror: BTreeMap<u64, (web_sys::Element, Aria)>,
 }
 
 /// The page's [`Presenter`]: panels in `root`, input sent to `ui`.
@@ -45,6 +62,8 @@ pub struct Screen {
     ui: mpsc::UnboundedSender<UiEvent>,
     panels: BTreeMap<WindowId, Panel>,
     next: (i32, i32),
+    /// Live regions for apps' announcements: polite, assertive.
+    live: [HtmlElement; 2],
 }
 
 fn element<T: JsCast>(document: &Document, tag: &str) -> T {
@@ -59,8 +78,15 @@ impl Screen {
     /// Panels go in the element with id `root_id`.
     pub fn new(root_id: &str, ui: mpsc::UnboundedSender<UiEvent>) -> Result<Screen, String> {
         let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
-        let root = document.get_element_by_id(root_id).ok_or_else(|| format!("no element #{root_id}"))?.unchecked_into();
-        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST })
+        let root: HtmlElement = document.get_element_by_id(root_id).ok_or_else(|| format!("no element #{root_id}"))?.unchecked_into();
+        let live = ["polite", "assertive"].map(|politeness| {
+            let region: HtmlElement = element(&document, "div");
+            region.set_class_name("sr-only");
+            let _ = region.set_attribute("aria-live", politeness);
+            let _ = root.after_with_node_1(&region);
+            region
+        });
+        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live })
     }
 
     /// Where a new window goes: beside its parent if it has one, else the
@@ -183,6 +209,18 @@ impl Presenter for Screen {
             let send = input.clone();
             listen(target, name, &mut listeners, move |_| send(InputEvent::KeyboardFocus { focused }));
         }
+        // A screen reader's clicks and focus moves on the mirror, as the
+        // app's own accessibility actions.
+        for (name, click) in [("click", true), ("focusin", false)] {
+            let ui = self.ui.clone();
+            listen(target, name, &mut listeners, move |e| {
+                let node = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|t| mirrored_node(&t.id()));
+                if let Some(node) = node {
+                    let action = if click { A11yAction::Click { node } } else { A11yAction::Focus { node } };
+                    let _ = ui.send(UiEvent::A11yAction { window: id, action });
+                }
+            });
+        }
         let ui = self.ui.clone();
         listen(close.as_ref(), "click", &mut listeners, move |_| {
             let _ = ui.send(UiEvent::Close { window: id });
@@ -243,6 +281,7 @@ impl Presenter for Screen {
                 size: (0, 0),
                 _listeners: listeners,
                 resize: (resize, observer),
+                mirror: BTreeMap::new(),
             },
         );
     }
@@ -298,13 +337,113 @@ impl Presenter for Screen {
         }
     }
 
-    fn accessibility_changed(&mut self, _window: &RemoteWindow, _update: &A11yUpdate) {
-        // The tree's mirror into the DOM (docs/design/web-viewer.md) is next.
+    /// The tree mirrored again into the canvas: elements kept and changed
+    /// where their nodes are, made or dropped as nodes come and go.
+    fn accessibility_changed(&mut self, window: &RemoteWindow, _update: &A11yUpdate) {
+        let Some(panel) = self.panels.get_mut(&window.id) else { return };
+        let tree = &window.a11y;
+        // The nodes reachable from the root, parents first (at most the tree's).
+        let mut order = Vec::with_capacity(tree.len());
+        let mut seen = std::collections::BTreeSet::new();
+        if tree.root() != 0 {
+            order.push(tree.root());
+            seen.insert(tree.root());
+        }
+        let mut next = 0;
+        while next < order.len() {
+            if let Some(node) = tree.get(order[next]) {
+                for &child in &node.children {
+                    if tree.get(child).is_some() && seen.insert(child) {
+                        order.push(child);
+                    }
+                }
+            }
+            next += 1;
+        }
+        panel.mirror.retain(|id, _| seen.contains(id));
+        for &id in &order {
+            let node = tree.get(id).expect("reachable nodes are in the tree");
+            let wanted = aria(node);
+            let fresh = match panel.mirror.get(&id) {
+                Some((_, had)) if *had == wanted => continue,
+                Some((_, had)) => had.tag != wanted.tag,
+                None => true,
+            };
+            let element: web_sys::Element = if fresh {
+                self.document.create_element(wanted.tag).expect("a known element")
+            } else {
+                let element = panel.mirror[&id].0.clone();
+                for name in element.get_attribute_names().iter() {
+                    if let Some(name) = name.as_string() {
+                        let _ = element.remove_attribute(&name);
+                    }
+                }
+                element
+            };
+            let _ = element.set_attribute("id", &mirror_id(window.id, id));
+            if let Some(role) = wanted.role {
+                let _ = element.set_attribute("role", role);
+            }
+            for (name, value) in &wanted.attributes {
+                let _ = element.set_attribute(name, value);
+            }
+            if node.states & A11yNode::FOCUSABLE != 0 || node.actions & A11yNode::CAN_FOCUS != 0 {
+                let _ = element.set_attribute("tabindex", "-1");
+            }
+            panel.mirror.insert(id, (element, wanted));
+        }
+        // Each element's own text, then its children's elements, in order.
+        for &id in &order {
+            let node = tree.get(id).expect("reachable nodes are in the tree");
+            let (element, aria) = &panel.mirror[&id];
+            let children = js_sys::Array::new();
+            if let Some(text) = &aria.text {
+                children.push(&self.document.create_text_node(text));
+            }
+            for child in &node.children {
+                if let Some((child, _)) = panel.mirror.get(child) {
+                    children.push(child);
+                }
+            }
+            element.replace_children_with_node(&children);
+        }
+        match panel.mirror.get(&tree.root()) {
+            Some((root, _)) => panel.canvas.replace_children_with_node_1(root),
+            None => panel.canvas.replace_children_with_node_0(),
+        }
+        match tree.focus() {
+            0 => {
+                let _ = panel.canvas.remove_attribute("aria-activedescendant");
+            }
+            focus if panel.mirror.contains_key(&focus) => {
+                let _ = panel.canvas.set_attribute("aria-activedescendant", &mirror_id(window.id, focus));
+            }
+            _ => {}
+        }
+    }
+
+    fn announce(&mut self, _window: &RemoteWindow, text: &str, assertive: bool) {
+        let region = &self.live[usize::from(assertive)];
+        region.set_text_content(None);
+        region.set_text_content(Some(text));
     }
 
     fn focus(&mut self, window: &RemoteWindow) {
         if let Some(panel) = self.panels.get(&window.id) {
             let _ = panel.canvas.focus();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrored_elements_name_their_nodes() {
+        assert_eq!(mirrored_node(&mirror_id(7, 12345)), Some(12345));
+        for other in ["", "a11y-", "a11y-7", "a11y-7-x", "root", "a11y7-1"] {
+            assert_eq!(mirrored_node(other), None, "{other}");
         }
     }
 }

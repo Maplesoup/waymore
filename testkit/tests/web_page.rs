@@ -1,8 +1,9 @@
 //! The web viewer's page in headless Chromium (docs/design/web-viewer.md):
 //! served from localhost (a secure context), it pairs this browser's own
 //! WebCrypto key with a one-time code over WebTransport, shows an app's
-//! window with its pixels exactly, and a click and a key made through the DOM
-//! reach the app. Needs the page built (`scripts/web.sh`) and Chromium;
+//! window with its pixels exactly and its accessibility tree mirrored for
+//! screen readers, and a click and a key made through the DOM, and a screen
+//! reader's press of a mirrored button, reach the app. Needs the page built (`scripts/web.sh`) and Chromium;
 //! skipped otherwise. Chromium gets a home, profile and cache of its own in a
 //! temporary directory: nothing here touches the user's.
 
@@ -16,6 +17,7 @@ use std::{
 };
 
 use pw_libap::{Connection, Event as AppEvent, InputEvent};
+use pw_proto::common::{A11yAction, A11yNode, A11yUpdate};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -136,10 +138,29 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
         let window = conn.create_window("In a browser", 48, 32).unwrap();
         let pixels: Vec<u8> = (0..48 * 32).flat_map(|i| [(i % 48) as u8, (i / 48) as u8, 0x80, 0xff]).collect();
         conn.commit(window, 48, 32, 1.0, &pixels, &[], 0).unwrap();
+        // Its accessibility tree: a button (focused) and a checked checkbox.
+        let node = |id, role: &str, label: &str, states, actions, children: Vec<u64>| {
+            pw_a11y::whole(&A11yNode { id, role: role.into(), label: label.into(), states, actions, children, ..Default::default() })
+        };
+        let tree = A11yUpdate {
+            nodes: vec![
+                node(1, "Window", "In a browser", 0, 0, vec![2, 3]),
+                node(2, "Button", "Allow", A11yNode::FOCUSABLE, A11yNode::CAN_FOCUS | A11yNode::CAN_CLICK, vec![]),
+                node(3, "CheckBox", "Remember", A11yNode::FOCUSABLE | A11yNode::CHECKED, A11yNode::CAN_CLICK, vec![]),
+            ],
+            removed: vec![],
+            root: 1,
+            focus: 2,
+            reset: true,
+        };
+        conn.a11y_update(window, tree, 0).unwrap();
         loop {
             match conn.wait_event(Duration::from_millis(100)) {
                 Some(AppEvent::Input { event, .. }) => {
-                    let _ = inputs.send(event);
+                    let _ = inputs.send(Ok(event));
+                }
+                Some(AppEvent::A11yAction { action, .. }) => {
+                    let _ = inputs.send(Err(action));
                 }
                 Some(AppEvent::Disconnected) => return,
                 _ => {}
@@ -173,17 +194,39 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     assert_eq!((shown["width"].as_u64(), shown["height"].as_u64()), (Some(48), Some(32)));
     assert_eq!(shown["first"], serde_json::json!([0x80, 0, 0, 255]));
     assert_eq!(shown["last"], serde_json::json!([0x80, 31, 47, 255]));
+    // The accessibility tree, mirrored into the canvas for screen readers.
+    let tree = report.recv_timeout(WAIT).expect("the page reported its accessibility mirror");
+    println!("web_page: {tree}");
+    assert_eq!(tree["step"], "a11y");
+    assert_eq!(
+        tree["nodes"],
+        serde_json::json!([
+            {"role": "application", "label": "In a browser", "checked": null},
+            {"role": "button", "label": "Allow", "checked": null},
+            {"role": "checkbox", "label": "Remember", "checked": "true"},
+        ])
+    );
+    assert_eq!(tree["focused"], "Allow", "the canvas points screen readers at the app's focus");
     // A click and the A key, through the DOM, reach the app as the protocol has them.
-    let (mut clicked, mut keyed, mut typed) = (false, false, false);
+    let (mut clicked, mut keyed, mut typed, mut actions) = (false, false, false, Vec::new());
     let until = Instant::now() + WAIT;
     while !(clicked && keyed && typed) && Instant::now() < until {
         match got_input.recv_timeout(Duration::from_millis(200)) {
-            Ok(InputEvent::PointerButton { button: 0, pressed: true }) => clicked = true,
-            Ok(InputEvent::Key(k)) if k.code == "KeyA" && k.key == "a" && k.pressed => keyed = true,
-            Ok(InputEvent::Text(pw_proto::common::TextEdit::Commit { text, .. })) if text == "a" => typed = true,
+            Ok(Ok(InputEvent::PointerButton { button: 0, pressed: true })) => clicked = true,
+            Ok(Ok(InputEvent::Key(k))) if k.code == "KeyA" && k.key == "a" && k.pressed => keyed = true,
+            Ok(Ok(InputEvent::Text(pw_proto::common::TextEdit::Commit { text, .. }))) if text == "a" => typed = true,
+            Ok(Err(action)) => actions.push(action),
             _ => {}
         }
     }
+    // The screen reader pressed the mirrored button: the app's own action.
+    let until = Instant::now() + WAIT;
+    while !actions.contains(&A11yAction::Click { node: 2 }) && Instant::now() < until {
+        if let Ok(Err(action)) = got_input.recv_timeout(Duration::from_millis(200)) {
+            actions.push(action);
+        }
+    }
+    assert!(actions.contains(&A11yAction::Click { node: 2 }), "pressing the mirrored button clicked it in the app: {actions:?}");
     assert!(clicked, "the click reached the app");
     assert!(keyed, "the A key reached the app");
     assert!(typed, "the A key's text reached the app");

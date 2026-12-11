@@ -4,6 +4,7 @@
 //! from DOM events ([`screen`]), and the browser's clock and timers, which
 //! the composition root gives the viewer shell.
 
+pub mod aria;
 pub mod device;
 pub mod screen;
 pub mod transport;

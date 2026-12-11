@@ -16,6 +16,9 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     let screen = pw_web::screen::Screen::new("root", ui)?;
     let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_ruzstd::Ruzstd::default());
     viewer.set_credentials(Vec::new(), code);
+    // A page can't tell whether a screen reader runs, so it always takes the
+    // accessibility trees (decision 18): a few kbit/s while typing.
+    let _ = viewer.screen_reader(true);
     let connect = || {
         let host = host.clone();
         async move {

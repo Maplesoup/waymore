@@ -136,10 +136,37 @@ secure context.
   with `#selftest`, reports to the test's server). Skipped without the page
   built or Chromium.
 
+## Accessibility
+
+Each window's accessibility tree (decision 18) is mirrored into the DOM
+inside its canvas, as the canvas's fallback content, which browsers give
+screen readers in the canvas's place (`adapters/web/src/aria.rs`, pure, and
+the screen's `accessibility_changed`):
+
+- Each node becomes an element with ARIA's role for its AccessKit role
+  (every role the Wayland bridge sends has one, or is text or a plain
+  container), its name, description, states (checked, expanded, disabled,
+  selected, ...) and value: a text field's text as its text, a range's as
+  `aria-valuetext`. Password fields' text never enters the page.
+- Elements are kept across updates and rewritten only where their nodes
+  changed; nodes gone from the tree take their elements with them.
+- The canvas's `aria-activedescendant` points at the app's focus, so the
+  screen reader follows it while keys go to the canvas.
+- A screen reader's click on a mirrored element, or its moving focus to
+  one, reaches the app as the accessibility action (click, focus), as from
+  any viewer.
+- Apps' announcements go to two live regions, polite and assertive.
+- A page can't tell whether a screen reader runs, so the page always asks
+  for the trees: a few kbit/s while typing (`accessibility-over-network.md`).
+
+The headless-Chromium test reads the mirror's roles, names and states and
+the focus pointer, and presses a mirrored button, which reaches the app as
+its click action.
+
 ## Status
 
 Built: the transport, the device proof, the page's windows (pictures,
-chrome, moving and resizing), pointer, wheel and keys. Next: the
-accessibility tree's mirror into the DOM, then audio, the clipboard,
+chrome, moving and resizing), pointer, wheel and keys, and the
+accessibility mirror (below). Next: audio, the clipboard,
 lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
 and pairing links (`hostctl pair --web`).

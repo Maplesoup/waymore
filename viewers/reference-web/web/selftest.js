@@ -1,6 +1,7 @@
 // For testkit/tests/web_page.rs, loaded only with #selftest: reports what the
-// page shows to the test's server, then clicks and types in the first window
-// through the DOM, as a person would.
+// page shows (the picture, the accessibility mirror) to the test's server,
+// then clicks and types in the first window through the DOM, as a person
+// would, and presses the mirrored button, as a screen reader would.
 async function report(what) {
   await fetch("/report", { method: "POST", body: JSON.stringify(what) });
 }
@@ -32,6 +33,15 @@ export async function run() {
     first: pixel(0, 0),
     last: pixel(canvas.width - 1, canvas.height - 1),
   });
+  // The accessibility mirror (the canvas's fallback content), once it's there.
+  while (!canvas.querySelector("[role]")) await new Promise((r) => setTimeout(r, 50));
+  const nodes = Array.from(canvas.querySelectorAll("[role]")).map((e) => ({
+    role: e.getAttribute("role"),
+    label: e.getAttribute("aria-label"),
+    checked: e.getAttribute("aria-checked"),
+  }));
+  const focused = document.getElementById(canvas.getAttribute("aria-activedescendant"));
+  await report({ step: "a11y", nodes, focused: focused?.getAttribute("aria-label") ?? null });
   const rect = canvas.getBoundingClientRect();
   const at = { clientX: rect.left + 5, clientY: rect.top + 6, bubbles: true, pointerId: 1, button: 0 };
   canvas.dispatchEvent(new PointerEvent("pointerdown", at));
@@ -39,5 +49,7 @@ export async function run() {
   for (const type of ["keydown", "keyup"]) {
     canvas.dispatchEvent(new KeyboardEvent(type, { code: "KeyA", key: "a", bubbles: true }));
   }
+  // A screen reader pressing the mirrored button.
+  canvas.querySelector("[role=button]").click();
   await report({ step: "input" });
 }
