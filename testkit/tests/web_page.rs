@@ -827,6 +827,18 @@ fn the_page_shows_the_session_as_one_desktop() {
     let input = reports.next("input");
     assert_eq!(input["clicked"], "Right button", "the canvas's active descendant follows the keys to the window clicked");
     assert_eq!(input["active"], "Left button", "and to the one Super+Left moved them to");
+    // Full screen with the keyboard locked: offered by this Chromium; a
+    // button first in the tab order; full screen first, then the lock, then
+    // the keys to the session; its button hidden meanwhile; said; let go.
+    let full = reports.next("fullscreen");
+    println!("web_page: {full}");
+    assert_eq!(full["offered"], serde_json::json!({ "fullscreen": true, "lock": true }), "Chromium offers both");
+    assert_eq!(full["before"], serde_json::json!({ "hidden": false, "name": "Full screen", "tabFirst": true }));
+    assert_eq!(full["entered"]["calls"], serde_json::json!(["fullscreen", "lock"]), "the lock asks for full screen first");
+    assert_eq!((&full["entered"]["hidden"], &full["entered"]["focused"]), (&serde_json::json!(true), &serde_json::json!(true)));
+    assert_eq!(full["entered"]["said"], "Full screen: every key goes to the session. Hold Escape to leave.");
+    assert_eq!(full["left"]["calls"], serde_json::json!(["fullscreen", "lock", "unlock"]));
+    assert_eq!((&full["left"]["hidden"], &full["left"]["said"]), (&serde_json::json!(false), &serde_json::json!("Left full screen.")));
     let mut got = Vec::new();
     while let Ok(event) = hear.recv_timeout(Duration::from_secs(2)) {
         got.push(event);

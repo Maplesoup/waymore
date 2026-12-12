@@ -202,6 +202,32 @@ async function runDesktop() {
   key("KeyL", "l");
   await waitFor(() => named() === "Left button", () => `the active descendant ${named()}`);
   await report({ step: "input", clicked, active: named() });
+  // Full screen with the keyboard locked. What this browser offers, then
+  // (a synthetic click is no person's gesture, so the browser would refuse
+  // it) the two calls stood in for, firing fullscreenchange as it would.
+  const button = document.querySelector("button.fullscreen");
+  const said = () => document.querySelector("#root > [role=status]")?.textContent ?? null;
+  const offered = { fullscreen: document.fullscreenEnabled, lock: typeof navigator.keyboard?.lock === "function" };
+  const calls = [];
+  let full = null;
+  Object.defineProperty(document, "fullscreenElement", { configurable: true, get: () => full });
+  const change = (to) => {
+    full = to;
+    document.dispatchEvent(new Event("fullscreenchange"));
+  };
+  document.documentElement.requestFullscreen = async () => {
+    calls.push(full ? "fullscreen again" : "fullscreen");
+    change(document.documentElement);
+  };
+  navigator.keyboard.lock = async () => calls.push(full ? "lock" : "lock before full screen");
+  navigator.keyboard.unlock = () => calls.push("unlock");
+  const before = { hidden: button?.hidden ?? null, name: button?.textContent ?? null, tabFirst: button?.nextElementSibling === canvas };
+  canvas.blur();
+  button.click();
+  await waitFor(() => calls.includes("lock") && document.activeElement === canvas, () => `calls ${calls}`);
+  const entered = { calls: [...calls], hidden: button.hidden, focused: document.activeElement === canvas, said: said() };
+  change(null);
+  await report({ step: "fullscreen", offered, before, entered, left: { calls: [...calls], hidden: button.hidden, said: said() } });
 }
 
 // With #selftest=pair, on the page the host serves (where reports can't be

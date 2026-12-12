@@ -129,9 +129,20 @@ reference viewer is:
   and the keyboard's buttons likewise; the canvas's active descendant is
   the focus of the window keys go to. Predictive echo is drawn on each
   window's own picture as in a panel, so the desktop stretches it with the
-  picture into the window's place. Browsers keep some keys (Super on most
-  systems, Ctrl+W): full screen with the Keyboard Lock API, where the
-  browser offers it, is still to do.
+  picture into the window's place.
+- Full screen in desktop mode (`adapters/web/js/fullscreen.js`). Browsers
+  keep some keys for themselves (Super on most systems, Ctrl+W, Ctrl+T,
+  Alt+Tab) and give them to a page only while it's full screen and has
+  locked the keyboard (the Keyboard Lock API, in Chromium-based browsers).
+  Full screen needs a person's gesture, so it's a button's, top left (over
+  the desktop's corner, a little transparent until pointed at or focused),
+  first in the tab order since the canvas takes every key, Tab included.
+  It makes the whole page full screen, then locks every key, then gives the
+  canvas the keys; it's hidden while full screen. Locked, holding Esc
+  leaves full screen (the browser says so, and the page's live region
+  too); where the browser has no lock (Firefox, Safari), full screen alone,
+  and Esc leaves. Screen readers' own keys are the system's, taken before
+  the browser sees them, so they keep working. Leaving lets the lock go.
 - Keys come from `KeyboardEvent.code` and `.key`, already W3C's (decision 23);
   shortcuts the browser keeps (Ctrl+W, Ctrl+T, Ctrl+N) need the page
   full-screen with the Keyboard Lock API, where the browser offers it.
@@ -260,6 +271,15 @@ so it must be one the person trusts.
   moves the keys to the left window (L reaches it, and no app hears
   Super+Left), the canvas's active descendant with them. Checked against a
   page that sends the canvas's events to the shell untranslated: it fails.
+  Then full screen: Chromium offers both the Fullscreen API and the
+  keyboard's lock; the button is named, shown and first in the tab order.
+  A synthetic click is no person's gesture, so the two calls are stood in
+  for (each recorded, firing `fullscreenchange` as the browser would): the
+  click asks for full screen and only then the lock, the canvas has the
+  keys, the button is hidden and the live region says how to leave;
+  leaving unlocks, shows the button again and says so. Checked against a
+  page that locks before asking for full screen (which browsers refuse):
+  it fails.
 - The browser tests take turns with Chromium (one at a time: the page's
   audio is real time, and several browsers at once starve it); the five
   take about 5 s. Pitches (the tone the page plays, the microphone the
@@ -388,5 +408,5 @@ Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
 lossy windows through WebCodecs, predictive echo, desktop mode, and the
-page served by the host with pairing links (above). Next: full screen with
-the Keyboard Lock API in desktop mode.
+page served by the host with pairing links, and full screen with the
+keyboard locked in desktop mode (above).

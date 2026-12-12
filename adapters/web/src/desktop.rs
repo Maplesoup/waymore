@@ -12,6 +12,10 @@
 //! - The page's input on the desktop canvas is the canvas window's
 //!   (`CANVAS`), translated by the SDK before it reaches the shell.
 //! - The on-screen keyboard is drawn across the canvas's foot.
+//! - A button (top left, hidden while full screen) makes the page full
+//!   screen and locks the keyboard where the browser can (Keyboard Lock),
+//!   so keys it keeps otherwise (Super, Ctrl+W) reach the session; holding
+//!   Esc leaves (`js/fullscreen.js`).
 //! - For screen readers, each placed window's tree is mirrored inside the
 //!   canvas (its fallback content) in a group named by its title, and the
 //!   keyboard's buttons likewise; the canvas's active descendant is the
@@ -37,6 +41,12 @@ use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlElement};
 
 use crate::screen::{Listener, Mirror, Painted, Screen, active_descendant, mirror_tree};
+
+#[wasm_bindgen(module = "/js/fullscreen.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = offerFullscreen)]
+    fn offer_fullscreen(button: &HtmlElement, canvas: &HtmlCanvasElement, said: &HtmlElement);
+}
 
 /// What shows where no window is.
 const BACKGROUND: &str = "#202020";
@@ -235,6 +245,19 @@ impl WebDesktop {
         let _ = canvas.set_attribute("aria-roledescription", "remote desktop");
         let _ = canvas.set_attribute("aria-label", "Session");
         let _ = inner.root().append_child(&canvas);
+        // Full screen with the keyboard locked, so keys the browser keeps
+        // (Super, Ctrl+W) reach the session: a person's button.
+        let button: HtmlElement = document.create_element("button").map_err(|_| "no button")?.unchecked_into();
+        button.set_class_name("fullscreen");
+        button.set_text_content(Some("Full screen"));
+        let said: HtmlElement = document.create_element("p").map_err(|_| "no paragraph")?.unchecked_into();
+        said.set_class_name("sr-only");
+        let _ = said.set_attribute("role", "status");
+        // Before the canvas, which takes every key (Tab included): the
+        // first stop tabbing into the page.
+        let _ = inner.root().insert_before(&button, Some(&canvas));
+        let _ = inner.root().append_child(&said);
+        offer_fullscreen(&button, &canvas, &said);
         let context: CanvasRenderingContext2d = canvas.get_context("2d").ok().flatten().ok_or("no 2D context")?.unchecked_into();
         let desk = Rc::new(RefCell::new(Desk {
             core: Canvas::default(),
