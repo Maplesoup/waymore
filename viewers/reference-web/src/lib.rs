@@ -9,15 +9,21 @@ use wasm_bindgen::prelude::*;
 /// browsers has the SHA-256 `cert_hash` (hex), as `name`, putting windows in
 /// the element `#root`, and stays attached. `code`, if not empty, is a
 /// one-time code that pairs this browser's device key with the host.
+/// `desktop`: the session as one desktop filling the page (desktop mode)
+/// rather than each window a panel.
 #[wasm_bindgen]
-pub async fn start(host: String, cert_hash: String, name: String, code: String) -> Result<(), JsValue> {
+pub async fn start(host: String, cert_hash: String, name: String, code: String, desktop: bool) -> Result<(), JsValue> {
     let hash = unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?;
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let mic = ui.clone();
     // Lossy windows decoded by WebCodecs, where the browser has it (the
     // host is told otherwise, and keeps the windows lossless).
     let video = pw_web::video::WebVideo::new(ui.clone());
-    let screen = pw_web::screen::Screen::new("root", ui)?;
+    let screen = if desktop {
+        Presenter::Desktop(pw_web::desktop::WebDesktop::new("root", ui)?)
+    } else {
+        Presenter::Panels(pw_web::screen::Screen::new("root", ui)?)
+    };
     let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_ruzstd::Ruzstd::default(), video);
     // Predictive echo measures text in the browser's fonts.
     viewer.set_text_measure(Box::new(pw_web::echo::WebMeasure));
@@ -25,6 +31,9 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     // A page can't tell whether a screen reader runs, so it always takes the
     // accessibility trees (decision 18): a few kbit/s while typing.
     let _ = viewer.screen_reader(true);
+    // In desktop mode, this viewer may lay the session out (its authority
+    // while it's driven).
+    viewer.set_desktop_mode(desktop);
     // The session's audio, decoded by Opus in Rust (libopus won't build
     // here), and the microphone while the session asks, which the browser
     // asks the person for.
@@ -32,7 +41,10 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     let speaker = pw_web::speaker::WebSpeaker::open(pw_codec_opus_pure::OpusPure)
         .with_microphone(encoder, move |packet| drop(mic.send(pw_viewer_sdk::UiEvent::Microphone(packet))))
         .on_microphone_refused({
-            let status = screen.microphone_status();
+            let status = match &screen {
+                Presenter::Panels(s) => s.microphone_status(),
+                Presenter::Desktop(d) => d.microphone_status(),
+            };
             move |reason, apps| status.refused(reason, apps)
         });
     let connect = || {
@@ -61,9 +73,19 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
             })
         }
     };
-    pw_viewer_shell::run_reconnecting_on(&Browser, viewer, &name, connect, ui_rx, screen, speaker)
-        .await
-        .map_err(|e| JsValue::from(e.to_string()))
+    match screen {
+        Presenter::Panels(screen) => pw_viewer_shell::run_reconnecting_on(&Browser, viewer, &name, connect, ui_rx, screen, speaker).await,
+        Presenter::Desktop(desktop) => {
+            pw_viewer_shell::run_reconnecting_on(&Browser, viewer, &name, connect, ui_rx, desktop, speaker).await
+        }
+    }
+    .map_err(|e| JsValue::from(e.to_string()))
+}
+
+/// The page's screen: windows as panels, or the session as one desktop.
+enum Presenter {
+    Panels(pw_web::screen::Screen),
+    Desktop(pw_web::desktop::WebDesktop),
 }
 
 /// The browser's clock and timers, for the viewer shell.

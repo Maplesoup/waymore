@@ -23,6 +23,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 pub mod aids;
+pub mod canvas;
 pub mod desktop;
 pub mod keys;
 pub mod magnify;

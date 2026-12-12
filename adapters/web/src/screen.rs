@@ -21,7 +21,7 @@ const LINE_PIXELS: f64 = 40.0;
 const CASCADE: (i32, i32) = (32, 32);
 const FIRST: (i32, i32) = (24, 24);
 
-type Listener = Closure<dyn FnMut(web_sys::Event)>;
+pub(crate) type Listener = Closure<dyn FnMut(web_sys::Event)>;
 
 use crate::{
     aria::{Aria, aria},
@@ -33,9 +33,106 @@ fn mirror_id(window: WindowId, node: u64) -> String {
     format!("a11y-{window}-{node}")
 }
 
-/// The node a mirrored element stands for.
-fn mirrored_node(id: &str) -> Option<u64> {
-    id.strip_prefix("a11y-")?.split_once('-')?.1.parse().ok()
+/// The window and node a mirrored element stands for.
+fn mirrored(id: &str) -> Option<(WindowId, u64)> {
+    let (window, node) = id.strip_prefix("a11y-")?.split_once('-')?;
+    Some((window.parse().ok()?, node.parse().ok()?))
+}
+
+/// A window's accessibility tree mirrored into the DOM: each node's element
+/// and what was written into it. Bound: the window's tree's nodes (the
+/// SDK's tree is bounded); nodes gone from the tree are dropped.
+pub(crate) type Mirror = BTreeMap<u64, (web_sys::Element, Aria)>;
+
+/// Mirrors `window`'s `tree` into `mirror` again: elements kept and changed
+/// where their nodes are, made or dropped as nodes come and go. The root's
+/// element, if the tree has one.
+pub(crate) fn mirror_tree(
+    document: &Document,
+    mirror: &mut Mirror,
+    window: WindowId,
+    tree: &pw_viewer_sdk::A11yTree,
+) -> Option<web_sys::Element> {
+    // The nodes reachable from the root, parents first (at most the tree's).
+    let mut order = Vec::with_capacity(tree.len());
+    let mut seen = std::collections::BTreeSet::new();
+    if tree.root() != 0 {
+        order.push(tree.root());
+        seen.insert(tree.root());
+    }
+    let mut next = 0;
+    while next < order.len() {
+        if let Some(node) = tree.get(order[next]) {
+            for &child in &node.children {
+                if tree.get(child).is_some() && seen.insert(child) {
+                    order.push(child);
+                }
+            }
+        }
+        next += 1;
+    }
+    mirror.retain(|id, _| seen.contains(id));
+    for &id in &order {
+        let node = tree.get(id).expect("reachable nodes are in the tree");
+        let wanted = aria(node);
+        let fresh = match mirror.get(&id) {
+            Some((_, had)) if *had == wanted => continue,
+            Some((_, had)) => had.tag != wanted.tag,
+            None => true,
+        };
+        let element: web_sys::Element = if fresh {
+            document.create_element(wanted.tag).expect("a known element")
+        } else {
+            let element = mirror[&id].0.clone();
+            for name in element.get_attribute_names().iter() {
+                if let Some(name) = name.as_string() {
+                    let _ = element.remove_attribute(&name);
+                }
+            }
+            element
+        };
+        let _ = element.set_attribute("id", &mirror_id(window, id));
+        if let Some(role) = wanted.role {
+            let _ = element.set_attribute("role", role);
+        }
+        for (name, value) in &wanted.attributes {
+            let _ = element.set_attribute(name, value);
+        }
+        if node.states & A11yNode::FOCUSABLE != 0 || node.actions & A11yNode::CAN_FOCUS != 0 {
+            let _ = element.set_attribute("tabindex", "-1");
+        }
+        mirror.insert(id, (element, wanted));
+    }
+    // Each element's own text, then its children's elements, in order.
+    for &id in &order {
+        let node = tree.get(id).expect("reachable nodes are in the tree");
+        let (element, aria) = &mirror[&id];
+        let children = js_sys::Array::new();
+        if let Some(text) = &aria.text {
+            children.push(&document.create_text_node(text));
+        }
+        for child in &node.children {
+            if let Some((child, _)) = mirror.get(child) {
+                children.push(child);
+            }
+        }
+        element.replace_children_with_node(&children);
+    }
+    mirror.get(&tree.root()).map(|(root, _)| root.clone())
+}
+
+/// Points `element`'s active descendant at `window`'s focused node, if it's
+/// mirrored (none without a focus).
+pub(crate) fn active_descendant(element: &web_sys::Element, window: WindowId, focus: u64, mirror: &Mirror) {
+    match focus {
+        0 => {
+            let _ = element.remove_attribute("aria-activedescendant");
+        }
+        focus if mirror.contains_key(&focus) => {
+            let _ = element.set_attribute("aria-activedescendant", &mirror_id(window, focus));
+        }
+        _ => {}
+    }
 }
 
 /// A remote window's panel.
@@ -55,17 +152,15 @@ struct Panel {
     _listeners: Vec<Listener>,
     resize: (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>),
     /// The accessibility tree's mirror, inside the canvas (its fallback
-    /// content, which browsers give screen readers): each node's element
-    /// and what was written into it. Bound: the window's tree's nodes
-    /// (the SDK's tree is bounded); nodes gone from the tree are dropped.
-    mirror: BTreeMap<u64, (web_sys::Element, Aria)>,
+    /// content, which browsers give screen readers).
+    mirror: Mirror,
 }
 
 /// What a predicted scroll uncovers that was never seen (RGBA).
 const UNKNOWN: [u8; 4] = [0x30, 0x30, 0x30, 0xff];
 
 /// Picture pixels (BGRX) as the canvas takes them (RGBA).
-fn to_rgba(out: &mut [u8], bgrx: &[u8]) {
+pub(crate) fn to_rgba(out: &mut [u8], bgrx: &[u8]) {
     for (out, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(bgrx.as_chunks::<4>().0) {
         *out = [p[2], p[1], p[0], 0xff];
     }
@@ -155,6 +250,16 @@ fn px(v: impl std::fmt::Display) -> String {
 }
 
 impl Screen {
+    /// The page's document.
+    pub(crate) fn document(&self) -> &Document {
+        &self.document
+    }
+
+    /// The element panels go in.
+    pub(crate) fn root(&self) -> &HtmlElement {
+        &self.root
+    }
+
     /// The page's word on the microphone, for the speaker to say it's refused.
     pub fn microphone_status(&self) -> MicrophoneStatus {
         self.microphone.clone()
@@ -213,6 +318,105 @@ impl Screen {
         }
         at
     }
+    /// Listens on `canvas` for input to window `id` (its pointer, wheel,
+    /// keys, paste and focus, and a screen reader's actions on the mirror
+    /// inside it), sent to the shell; `page_height`, what a wheel's page is.
+    pub(crate) fn listen_input(&self, canvas: &HtmlCanvasElement, id: WindowId, page_height: u32, listeners: &mut Vec<Listener>) {
+        let input = {
+            let ui = self.ui.clone();
+            move |event: InputEvent| {
+                let _ = ui.send(UiEvent::Input { window: id, event });
+            }
+        };
+        let target: &web_sys::EventTarget = canvas.as_ref();
+        let send = input.clone();
+        listen(target, "pointermove", listeners, move |e| {
+            let e: web_sys::MouseEvent = e.unchecked_into();
+            send(InputEvent::PointerMotion { x: f64::from(e.offset_x()), y: f64::from(e.offset_y()) });
+        });
+        let (send, focus) = (input.clone(), canvas.clone());
+        listen(target, "pointerdown", listeners, move |e| {
+            let e: web_sys::PointerEvent = e.unchecked_into();
+            e.prevent_default();
+            let _ = focus.focus();
+            let _ = focus.set_pointer_capture(e.pointer_id());
+            send(InputEvent::PointerMotion { x: f64::from(e.offset_x()), y: f64::from(e.offset_y()) });
+            send(InputEvent::PointerButton { button: e.button().max(0) as u32, pressed: true });
+        });
+        let send = input.clone();
+        listen(target, "pointerup", listeners, move |e| {
+            let e: web_sys::PointerEvent = e.unchecked_into();
+            send(InputEvent::PointerButton { button: e.button().max(0) as u32, pressed: false });
+        });
+        let send = input.clone();
+        listen(target, "pointerleave", listeners, move |_| send(InputEvent::PointerLeave));
+        let (send, height) = (input.clone(), page_height);
+        listen(target, "wheel", listeners, move |e| {
+            let e: web_sys::WheelEvent = e.unchecked_into();
+            e.prevent_default();
+            let unit = match e.delta_mode() {
+                web_sys::WheelEvent::DOM_DELTA_LINE => LINE_PIXELS,
+                web_sys::WheelEvent::DOM_DELTA_PAGE => f64::from(height),
+                _ => 1.0,
+            };
+            send(InputEvent::Scroll { dx: e.delta_x() * unit, dy: e.delta_y() * unit });
+        });
+        listen(target, "contextmenu", listeners, |e| e.prevent_default());
+        for (name, pressed) in [("keydown", true), ("keyup", false)] {
+            let send = input.clone();
+            let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
+            listen(target, name, listeners, move |e| {
+                let e: web_sys::KeyboardEvent = e.unchecked_into();
+                let modifiers = pw_viewer_sdk::keys::modifiers(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key());
+                let text = if pressed { typed(&e) } else { None };
+                let events = pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref());
+                let paste = pressed && crate::clipboard::is_paste(&e.code(), e.ctrl_key(), e.shift_key(), e.alt_key(), e.meta_key());
+                if paste {
+                    // Held for the paste event the browser fires next (its
+                    // default action), which offers the device's text first;
+                    // sent anyway if none comes.
+                    release_held(&clipboard, &ui);
+                    clipboard.borrow_mut().held = Some((id, events));
+                    let (clipboard, ui) = (clipboard.clone(), ui.clone());
+                    wasm_bindgen_futures::spawn_local(async move {
+                        crate::sleep_ms(0).await;
+                        release_held(&clipboard, &ui);
+                    });
+                    return;
+                }
+                e.prevent_default();
+                release_held(&clipboard, &ui);
+                for event in events {
+                    send(event);
+                }
+            });
+        }
+        let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
+        listen(target, "paste", listeners, move |e| {
+            e.prevent_default();
+            let e: web_sys::ClipboardEvent = e.unchecked_into();
+            if let Some(text) = e.clipboard_data().and_then(|d| d.get_data("text/plain").ok()) {
+                offer_device_text(&clipboard, &ui, text);
+            }
+            release_held(&clipboard, &ui);
+        });
+        for (name, focused) in [("focus", true), ("blur", false)] {
+            let send = input.clone();
+            listen(target, name, listeners, move |_| send(InputEvent::KeyboardFocus { focused }));
+        }
+        // A screen reader's clicks and focus moves on the mirror, as the
+        // app's own accessibility actions (its window's, by the element).
+        for (name, click) in [("click", true), ("focusin", false)] {
+            let ui = self.ui.clone();
+            listen(target, name, listeners, move |e| {
+                let node = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|t| mirrored(&t.id()));
+                if let Some((window, node)) = node {
+                    let action = if click { A11yAction::Click { node } } else { A11yAction::Focus { node } };
+                    let _ = ui.send(UiEvent::A11yAction { window, action });
+                }
+            });
+        }
+    }
 }
 
 /// The text a key types, if any: a single character, unless a shortcut
@@ -263,100 +467,7 @@ impl Presenter for Screen {
         let context: CanvasRenderingContext2d = canvas.get_context("2d").ok().flatten().expect("a 2D context").unchecked_into();
 
         let mut listeners = Vec::new();
-        let input = {
-            let ui = self.ui.clone();
-            move |event: InputEvent| {
-                let _ = ui.send(UiEvent::Input { window: id, event });
-            }
-        };
-        let target: &web_sys::EventTarget = canvas.as_ref();
-        let send = input.clone();
-        listen(target, "pointermove", &mut listeners, move |e| {
-            let e: web_sys::MouseEvent = e.unchecked_into();
-            send(InputEvent::PointerMotion { x: f64::from(e.offset_x()), y: f64::from(e.offset_y()) });
-        });
-        let (send, focus) = (input.clone(), canvas.clone());
-        listen(target, "pointerdown", &mut listeners, move |e| {
-            let e: web_sys::PointerEvent = e.unchecked_into();
-            e.prevent_default();
-            let _ = focus.focus();
-            let _ = focus.set_pointer_capture(e.pointer_id());
-            send(InputEvent::PointerMotion { x: f64::from(e.offset_x()), y: f64::from(e.offset_y()) });
-            send(InputEvent::PointerButton { button: e.button().max(0) as u32, pressed: true });
-        });
-        let send = input.clone();
-        listen(target, "pointerup", &mut listeners, move |e| {
-            let e: web_sys::PointerEvent = e.unchecked_into();
-            send(InputEvent::PointerButton { button: e.button().max(0) as u32, pressed: false });
-        });
-        let send = input.clone();
-        listen(target, "pointerleave", &mut listeners, move |_| send(InputEvent::PointerLeave));
-        let (send, height) = (input.clone(), window.height);
-        listen(target, "wheel", &mut listeners, move |e| {
-            let e: web_sys::WheelEvent = e.unchecked_into();
-            e.prevent_default();
-            let unit = match e.delta_mode() {
-                web_sys::WheelEvent::DOM_DELTA_LINE => LINE_PIXELS,
-                web_sys::WheelEvent::DOM_DELTA_PAGE => f64::from(height),
-                _ => 1.0,
-            };
-            send(InputEvent::Scroll { dx: e.delta_x() * unit, dy: e.delta_y() * unit });
-        });
-        listen(target, "contextmenu", &mut listeners, |e| e.prevent_default());
-        for (name, pressed) in [("keydown", true), ("keyup", false)] {
-            let send = input.clone();
-            let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
-            listen(target, name, &mut listeners, move |e| {
-                let e: web_sys::KeyboardEvent = e.unchecked_into();
-                let modifiers = pw_viewer_sdk::keys::modifiers(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key());
-                let text = if pressed { typed(&e) } else { None };
-                let events = pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref());
-                let paste = pressed && crate::clipboard::is_paste(&e.code(), e.ctrl_key(), e.shift_key(), e.alt_key(), e.meta_key());
-                if paste {
-                    // Held for the paste event the browser fires next (its
-                    // default action), which offers the device's text first;
-                    // sent anyway if none comes.
-                    release_held(&clipboard, &ui);
-                    clipboard.borrow_mut().held = Some((id, events));
-                    let (clipboard, ui) = (clipboard.clone(), ui.clone());
-                    wasm_bindgen_futures::spawn_local(async move {
-                        crate::sleep_ms(0).await;
-                        release_held(&clipboard, &ui);
-                    });
-                    return;
-                }
-                e.prevent_default();
-                release_held(&clipboard, &ui);
-                for event in events {
-                    send(event);
-                }
-            });
-        }
-        let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
-        listen(target, "paste", &mut listeners, move |e| {
-            e.prevent_default();
-            let e: web_sys::ClipboardEvent = e.unchecked_into();
-            if let Some(text) = e.clipboard_data().and_then(|d| d.get_data("text/plain").ok()) {
-                offer_device_text(&clipboard, &ui, text);
-            }
-            release_held(&clipboard, &ui);
-        });
-        for (name, focused) in [("focus", true), ("blur", false)] {
-            let send = input.clone();
-            listen(target, name, &mut listeners, move |_| send(InputEvent::KeyboardFocus { focused }));
-        }
-        // A screen reader's clicks and focus moves on the mirror, as the
-        // app's own accessibility actions.
-        for (name, click) in [("click", true), ("focusin", false)] {
-            let ui = self.ui.clone();
-            listen(target, name, &mut listeners, move |e| {
-                let node = e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|t| mirrored_node(&t.id()));
-                if let Some(node) = node {
-                    let action = if click { A11yAction::Click { node } } else { A11yAction::Focus { node } };
-                    let _ = ui.send(UiEvent::A11yAction { window: id, action });
-                }
-            });
-        }
+        self.listen_input(&canvas, id, window.height, &mut listeners);
         let ui = self.ui.clone();
         listen(close.as_ref(), "click", &mut listeners, move |_| {
             let _ = ui.send(UiEvent::Close { window: id });
@@ -494,85 +605,11 @@ impl Presenter for Screen {
     /// where their nodes are, made or dropped as nodes come and go.
     fn accessibility_changed(&mut self, window: &RemoteWindow, _update: &A11yUpdate) {
         let Some(panel) = self.panels.get_mut(&window.id) else { return };
-        let tree = &window.a11y;
-        // The nodes reachable from the root, parents first (at most the tree's).
-        let mut order = Vec::with_capacity(tree.len());
-        let mut seen = std::collections::BTreeSet::new();
-        if tree.root() != 0 {
-            order.push(tree.root());
-            seen.insert(tree.root());
-        }
-        let mut next = 0;
-        while next < order.len() {
-            if let Some(node) = tree.get(order[next]) {
-                for &child in &node.children {
-                    if tree.get(child).is_some() && seen.insert(child) {
-                        order.push(child);
-                    }
-                }
-            }
-            next += 1;
-        }
-        panel.mirror.retain(|id, _| seen.contains(id));
-        for &id in &order {
-            let node = tree.get(id).expect("reachable nodes are in the tree");
-            let wanted = aria(node);
-            let fresh = match panel.mirror.get(&id) {
-                Some((_, had)) if *had == wanted => continue,
-                Some((_, had)) => had.tag != wanted.tag,
-                None => true,
-            };
-            let element: web_sys::Element = if fresh {
-                self.document.create_element(wanted.tag).expect("a known element")
-            } else {
-                let element = panel.mirror[&id].0.clone();
-                for name in element.get_attribute_names().iter() {
-                    if let Some(name) = name.as_string() {
-                        let _ = element.remove_attribute(&name);
-                    }
-                }
-                element
-            };
-            let _ = element.set_attribute("id", &mirror_id(window.id, id));
-            if let Some(role) = wanted.role {
-                let _ = element.set_attribute("role", role);
-            }
-            for (name, value) in &wanted.attributes {
-                let _ = element.set_attribute(name, value);
-            }
-            if node.states & A11yNode::FOCUSABLE != 0 || node.actions & A11yNode::CAN_FOCUS != 0 {
-                let _ = element.set_attribute("tabindex", "-1");
-            }
-            panel.mirror.insert(id, (element, wanted));
-        }
-        // Each element's own text, then its children's elements, in order.
-        for &id in &order {
-            let node = tree.get(id).expect("reachable nodes are in the tree");
-            let (element, aria) = &panel.mirror[&id];
-            let children = js_sys::Array::new();
-            if let Some(text) = &aria.text {
-                children.push(&self.document.create_text_node(text));
-            }
-            for child in &node.children {
-                if let Some((child, _)) = panel.mirror.get(child) {
-                    children.push(child);
-                }
-            }
-            element.replace_children_with_node(&children);
-        }
-        match panel.mirror.get(&tree.root()) {
-            Some((root, _)) => panel.canvas.replace_children_with_node_1(root),
+        match mirror_tree(&self.document, &mut panel.mirror, window.id, &window.a11y) {
+            Some(root) => panel.canvas.replace_children_with_node_1(&root),
             None => panel.canvas.replace_children_with_node_0(),
         }
-        match tree.focus() {
-            0 => {
-                let _ = panel.canvas.remove_attribute("aria-activedescendant");
-            }
-            focus if panel.mirror.contains_key(&focus) => {
-                let _ = panel.canvas.set_attribute("aria-activedescendant", &mirror_id(window.id, focus));
-            }
-            _ => {}
-        }
+        active_descendant(&panel.canvas, window.id, window.a11y.focus(), &panel.mirror);
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
@@ -631,9 +668,9 @@ mod tests {
 
     #[test]
     fn mirrored_elements_name_their_nodes() {
-        assert_eq!(mirrored_node(&mirror_id(7, 12345)), Some(12345));
-        for other in ["", "a11y-", "a11y-7", "a11y-7-x", "root", "a11y7-1"] {
-            assert_eq!(mirrored_node(other), None, "{other}");
+        assert_eq!(mirrored(&mirror_id(7, 12345)), Some((7, 12345)));
+        for other in ["", "a11y-", "a11y-7", "a11y-7-x", "a11y-x-7", "root", "a11y7-1"] {
+            assert_eq!(mirrored(other), None, "{other}");
         }
     }
 }

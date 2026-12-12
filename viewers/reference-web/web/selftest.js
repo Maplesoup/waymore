@@ -107,7 +107,56 @@ async function runEcho() {
   await report({ step: "hidden", predicted, pixels: picture(canvas) });
 }
 
+// With #selftest=desktop (and &desktop): the session as one desktop. Driven,
+// the page lays it out: two windows side by side; a click and keys go to
+// the window clicked, and Super+Left moves the keys to the other.
+async function runDesktop() {
+  await waitFor(() => document.querySelector("canvas.desktop"), () => "no desktop canvas");
+  const canvas = document.querySelector("canvas.desktop");
+  const context = canvas.getContext("2d");
+  const pixel = (x, y) => Array.from(context.getImageData(Math.round(x), Math.round(y), 1, 1).data);
+  const at = (type, x, y) => {
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + x, clientY: rect.top + y, bubbles: true, pointerId: 1, button: 0 }));
+  };
+  const key = (code, key, metaKey = false) => {
+    for (const type of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(type, { code, key, metaKey, bubbles: true }));
+  };
+  const { width, height } = canvas.getBoundingClientRect();
+  const left = () => pixel(canvas.width / 4, canvas.height / 2);
+  const right = () => pixel((3 * canvas.width) / 4, canvas.height / 2);
+  // Driven (the pointer on it), it's the layout's authority, and tiles the windows.
+  await waitFor(
+    () => {
+      at("pointermove", 5, 5);
+      return left()[0] === 0xc0 && right()[1] === 0xc0;
+    },
+    () => `left ${left()}, right ${right()}`,
+  );
+  const groups = Array.from(canvas.children).map((g) => ({
+    label: g.getAttribute("aria-label"),
+    buttons: Array.from(g.querySelectorAll("[role=button]")).map((b) => b.getAttribute("aria-label") ?? b.textContent),
+  }));
+  await report({ step: "tiled", width, height, left: left(), right: right(), groups });
+  // The right window clicked, and K typed: both its.
+  at("pointermove", (3 * width) / 4, height / 2);
+  at("pointerdown", (3 * width) / 4, height / 2);
+  at("pointerup", (3 * width) / 4, height / 2);
+  key("KeyK", "k");
+  // (The page's input reaches the window manager on the next turn of the event loop.)
+  const active = () => document.getElementById(canvas.getAttribute("aria-activedescendant") ?? "");
+  const named = () => active()?.getAttribute("aria-label") ?? active()?.textContent ?? null;
+  await waitFor(() => named() === "Right button", () => `the active descendant ${named()}`);
+  const clicked = named();
+  // Super+Left: the keys to the left window; L is its.
+  key("ArrowLeft", "ArrowLeft", true);
+  key("KeyL", "l");
+  await waitFor(() => named() === "Left button", () => `the active descendant ${named()}`);
+  await report({ step: "input", clicked, active: named() });
+}
+
 export async function run(mode) {
+  if (mode === "desktop") return runDesktop();
   if (mode === "lossy") return runLossy();
   if (mode === "echo") return runEcho();
   // Wait for a window with its picture drawn (its last pixel opaque).

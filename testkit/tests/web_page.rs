@@ -197,11 +197,17 @@ impl Reports {
     }
 }
 
+/// Chromium runs one test at a time: the page's audio is real time, and
+/// several browsers at once starve it.
+static ONE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Chromium on `url`, headless, with a home, profile, session bus and
 /// runtime directory of its own in `dir` (so it never reaches the desktop's
 /// portals, keyrings or screensavers), its audio and microphone fake ones;
-/// None without a dbus-daemon. Dropping it kills Chromium, then the bus.
-fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit::bus::PrivateBus)> {
+/// None without a dbus-daemon. Dropping it kills Chromium, then the bus,
+/// then lets the next test's Chromium start.
+fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit::bus::PrivateBus, std::sync::MutexGuard<'static, ()>)> {
+    let turn = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
     let bus = pw_testkit::bus::PrivateBus::start(dir)?;
     let (home, run) = (dir.join("home"), dir.join("run"));
     std::fs::create_dir_all(&home).unwrap();
@@ -216,6 +222,7 @@ fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit
     let browser = Browser(
         chromium
             .args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-gpu"])
+            .arg("--window-size=800,600")
             // The page's console, in Chromium's log, for when it fails.
             .args(["--enable-logging=stderr", "--log-level=0", "--password-store=basic"])
             // Audio to Chromium's fake device (which keeps time), never the
@@ -242,7 +249,7 @@ fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit
             .spawn()
             .unwrap(),
     );
-    Some((browser, bus))
+    Some((browser, bus, turn))
 }
 
 #[test]
@@ -416,9 +423,12 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     // in the page, through the SDK's playout, at 440 Hz.
     let audio = next("audio");
     println!("web_page: {audio}");
-    let (audible, crossings) = (audio["audible"].as_f64().unwrap_or(0.0), audio["crossings"].as_f64().unwrap_or(0.0));
+    let (audible, period) = (audio["audible"].as_f64().unwrap_or(0.0), audio["period"].as_f64().unwrap_or(0.0));
     assert!(audible >= 24_000.0, "half a second of the tone was played: {audio}");
-    let hz = crossings / (audible / 48_000.0);
+    // By the median period between rising crossings, which a skip (the
+    // playout catching up after the page stalled) doesn't move, where
+    // crossings over time would read it as a higher pitch.
+    let hz = 48_000.0 / period.max(1.0);
     assert!((420.0..460.0).contains(&hz), "the tone played at 440 Hz, not {hz:.0}: {audio}");
     assert!((0.3..1.0).contains(&audio["peak"].as_f64().unwrap_or(0.0)), "at its level (0.5): {audio}");
     // The app copied: the page wrote its text to the browser's clipboard.
@@ -459,8 +469,11 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     };
     // Past the start (Opus's ramp-in, the capture starting): pitch and level.
     let tail = &heard[20 * 480..];
-    let crossings = tail.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
-    let pitch = crossings as f32 / (tail.len() as f32 / 48_000.0);
+    // By the median period between rising crossings, as the page's tone.
+    let rising: Vec<usize> = tail.windows(2).enumerate().filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0).map(|(i, _)| i).collect();
+    let mut periods: Vec<usize> = rising.windows(2).map(|p| p[1] - p[0]).collect();
+    periods.sort_unstable();
+    let pitch = 48_000.0 / periods.get(periods.len() / 2).copied().unwrap_or(1) as f32;
     let level = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
     println!("web_page: the app heard the microphone: {} samples, {pitch:.0} Hz, level {level:.3}", heard.len());
     assert!((pitch - 660.0).abs() < 660.0 * 0.03, "the app heard the device's 660 Hz, not {pitch:.0}");
@@ -690,6 +703,124 @@ fn the_page_draws_predictive_echo_until_the_app_answers() {
     let rgba: Vec<u8> = hidden.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
     let wrong = shown.iter().zip(&rgba).filter(|(a, b)| a != b).count();
     assert_eq!(wrong, 0, "the missed prediction was taken away ({wrong} values differ)");
+    drop(_browser);
+    drop(runtime);
+}
+
+/// Desktop mode in the page (`&desktop`): the session as one desktop on a
+/// canvas filling the page, laid out by the viewer SDK's window manager. An
+/// app's two windows, driven, tile side by side at half the page each (the
+/// app redraws at the size it's given), each one's tree mirrored in a group
+/// named by its title; a click goes to the window under it in its own
+/// points and the keys follow it, and Super+Left moves them to the other
+/// window, the canvas's active descendant with them; Super+Left itself goes
+/// to no app.
+#[test]
+fn the_page_shows_the_session_as_one_desktop() {
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebdesk{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    // Two windows, red and green, each with a button; drawn at whatever size
+    // they're given. What input reaches which: (window's title, what).
+    let (heard, hear) = mpsc::channel::<(&str, String)>();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebDesktopTest").unwrap();
+        let colours = [("Left", [0, 0, 0xc0, 0xff]), ("Right", [0, 0xc0, 0, 0xff])];
+        let mut windows = Vec::new();
+        for (title, colour) in colours {
+            let window = conn.create_window(title, 100, 100).unwrap();
+            conn.commit(window, 100, 100, 1.0, &colour.repeat(100 * 100), &[], 0).unwrap();
+            let node = |id, role: &str, label: &str, children: Vec<u64>| {
+                let (states, actions) = if role == "Button" { (A11yNode::FOCUSABLE, A11yNode::CAN_CLICK) } else { (0, 0) };
+                pw_a11y::whole(&A11yNode { id, role: role.into(), label: label.into(), states, actions, children, ..Default::default() })
+            };
+            let tree = A11yUpdate {
+                nodes: vec![node(1, "Window", title, vec![2]), node(2, "Button", &format!("{title} button"), vec![])],
+                removed: vec![],
+                root: 1,
+                focus: 2,
+                reset: true,
+            };
+            conn.a11y_update(window, tree, 0).unwrap();
+            windows.push((window, title, colour));
+        }
+        let mut at = (0.0, 0.0);
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Configure { window, width, height, scale, .. }) => {
+                    let Some(&(_, _, colour)) = windows.iter().find(|w| w.0 == window) else { continue };
+                    let (w, h) = ((f64::from(width) * scale).round() as u32, (f64::from(height) * scale).round() as u32);
+                    conn.commit(window, w, h, scale, &colour.repeat((w * h) as usize), &[], 0).unwrap();
+                }
+                Some(AppEvent::Input { window, event, .. }) => {
+                    let Some(&(_, title, _)) = windows.iter().find(|w| w.0 == window) else { continue };
+                    match event {
+                        InputEvent::PointerMotion { x, y } => at = (x, y),
+                        InputEvent::PointerButton { pressed: true, .. } => drop(heard.send((title, format!("click {} {}", at.0, at.1)))),
+                        InputEvent::Key(k) if k.pressed => drop(heard.send((title, format!("key {}", k.code)))),
+                        _ => {}
+                    }
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url =
+        format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&desktop&selftest=desktop", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    let tiled = reports.next("tiled");
+    println!("web_page: {tiled}");
+    assert_eq!(tiled["left"], serde_json::json!([0xc0, 0, 0, 255]), "the left half the red window's");
+    assert_eq!(tiled["right"], serde_json::json!([0, 0xc0, 0, 255]), "the right half the green window's");
+    let groups = tiled["groups"].as_array().unwrap();
+    for title in ["Left", "Right"] {
+        let group = groups.iter().find(|g| g["label"] == title).unwrap_or_else(|| panic!("{title}'s group: {groups:?}"));
+        assert_eq!(group["buttons"], serde_json::json!([format!("{title} button")]), "its tree mirrored in it");
+    }
+    let (width, height) = (tiled["width"].as_f64().unwrap(), tiled["height"].as_f64().unwrap());
+    let input = reports.next("input");
+    assert_eq!(input["clicked"], "Right button", "the canvas's active descendant follows the keys to the window clicked");
+    assert_eq!(input["active"], "Left button", "and to the one Super+Left moved them to");
+    let mut got = Vec::new();
+    while let Ok(event) = hear.recv_timeout(Duration::from_secs(2)) {
+        got.push(event);
+        if got.len() == 3 {
+            break;
+        }
+    }
+    println!("web_page: the app heard {got:?}");
+    // (The page's pointer offsets are whole pixels.)
+    let click = format!("click {} {}", (width * 3.0 / 4.0).floor() - width / 2.0, (height / 2.0).floor());
+    assert_eq!(
+        got,
+        [("Right", click), ("Right", "key KeyK".to_string()), ("Left", "key KeyL".to_string())],
+        "the click in the right window's own points, keys to it, then (Super+Left, the window manager's) to the left"
+    );
     drop(_browser);
     drop(runtime);
 }

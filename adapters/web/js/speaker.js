@@ -18,11 +18,15 @@ class WaymoreSpeaker extends AudioWorkletProcessor {
     this.underruns = 0;
     this.blocks = 0;
     // What was heard, for tests: frames not silent, the left channel's
-    // rising zero crossings, its peak.
+    // rising zero crossings, its peak, and the frames between crossings
+    // (counts by length, up to 2047): their median is the pitch's period,
+    // whatever a skip or a dropped block did to a few of them.
     this.audible = 0;
     this.crossings = 0;
     this.peak = 0;
     this.last = 0;
+    this.since = 0;
+    this.periods = new Uint32Array(2048);
     // An empty message drops what's queued.
     this.port.onmessage = (e) => (e.data.length === 0 ? (this.filled = 0) : this.push(e.data));
   }
@@ -41,6 +45,16 @@ class WaymoreSpeaker extends AudioWorkletProcessor {
     }
   }
 
+  medianPeriod() {
+    const counted = this.periods.reduce((a, b) => a + b, 0);
+    let seen = 0;
+    for (let n = 0; n < this.periods.length; n++) {
+      seen += this.periods[n];
+      if (counted > 0 && 2 * seen >= counted) return n;
+    }
+    return 0;
+  }
+
   process(_inputs, outputs) {
     const [left, right] = outputs[0];
     const ring = this.ring;
@@ -53,7 +67,12 @@ class WaymoreSpeaker extends AudioWorkletProcessor {
       left[i] = l;
       if (right) right[i] = r;
       if (l !== 0 || r !== 0) this.audible++;
-      if (this.last < 0 && l >= 0) this.crossings++;
+      this.since++;
+      if (this.last < 0 && l >= 0) {
+        this.crossings++;
+        if (this.crossings > 1 && this.since < this.periods.length) this.periods[this.since]++;
+        this.since = 0;
+      }
       this.last = l;
       this.peak = Math.max(this.peak, Math.abs(l), Math.abs(r));
     }
@@ -67,7 +86,7 @@ class WaymoreSpeaker extends AudioWorkletProcessor {
     if (++this.blocks % 4 === 0) {
       this.port.postMessage({
         played: this.played, underruns: this.underruns,
-        audible: this.audible, crossings: this.crossings, peak: this.peak,
+        audible: this.audible, crossings: this.crossings, peak: this.peak, period: this.medianPeriod(),
       });
     }
     return true;

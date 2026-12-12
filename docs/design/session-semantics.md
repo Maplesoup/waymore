@@ -324,16 +324,18 @@ The plan's desktop mode: the whole session as one desktop, full screen, mirrorin
 
   `hit` finds the window under a point, in its own coordinates.
 - **Authority.** A desktop-mode viewer claims the layout on every connection. While the user drives it, the session makes it the authority, and the authority follows the user from one desktop to another. Viewers that show windows natively never become it that way.
-- **The reference viewer's `pw-viewer --desktop`** (`adapters/desktop-window/src/desktop_mode.rs`) works with both backends unchanged:
-  - **One canvas window.** A presenter keeps each window's latest picture, composes them into one canvas by the scene, and shows it as one native window, made full screen (xdg-shell or winit).
+- **The window manager and input** (`sdk/viewer/src/canvas.rs`, pure; moved into the viewer SDK from the reference viewer on 2026-12-12, so every viewer's desktop mode is the same):
   - **Input.** A translator in front of the shell sends pointer events to the window under the pointer and keys to the window last clicked.
   - **Sizes and hiding.** The canvas's size gives tiled windows their tiles' sizes. Hiding the canvas hides every window.
   - **Window manager.** While it's the authority, new toplevels join the active workspace's tile row, a first window-manager policy. Popups are placed by their rules and told to the host.
+  - **What it asks of the viewer.** What it sends the shell it queues for the viewer to take after each call, and what needs drawing again it says: everything, a window's place, or the on-screen keyboard.
+- **The reference viewer's `pw-viewer --desktop`** (`adapters/desktop-window/src/desktop_mode.rs`) works with both backends unchanged. A presenter keeps each window's latest picture, composes them into one canvas where the SDK places them, and shows it as one native window, made full screen (xdg-shell or winit).
+- **The web viewer's desktop mode** (`adapters/web/src/desktop.rs`): the same, on a canvas filling the page (`docs/design/web-viewer.md`).
 
 Checked:
 - **The scene:** unit tests (splits, nested splits, floating, unplaced, dialogs, popups, workspaces, hit testing) and a property test: tiles cover the screen exactly once, whatever the sizes.
 - **Session test:** authority follows the driving desktop.
-- **Translator test:** tiling new windows, the canvas's halves, pointer and key routing, hiding.
+- **Translator test** (now the SDK's): tiling new windows, the canvas's halves, pointer and key routing, hiding.
 - **End to end** (`testkit/tests/coexisting.rs`): two GTK apps through the bridge, and the viewer in desktop mode on the stand-in desktop. The stand-in desktop has one window, the canvas, showing the app's colour. The session's layout holds both apps as tiles side by side, and the apps were resized to their tiles.
 
 Damage to the surface (2026-12-04). Each canvas picture says what changed since the one before. The Wayland backend gathers that over pictures it hasn't drawn yet, and when it draws into the buffer it keeps, it paints and damages only that region of the surface. That buffer is free again only once the compositor is done with it, so it still holds the frame drawn last. A new buffer, or a new size or scale, is painted whole, as is anything with predictive echo drawn over it (and the paint after one, to cover it). Per-window mode does the same: the viewer SDK's pictures now carry what their frame changed. That's the rows a delta moved, changed or pasted cached tiles into, the whole width; a keyframe or video frame is all of it. Checked by an SDK test (a delta's rows, an unchanged delta's empty damage, a keyframe's whole), and the allocation test is unchanged. Checked by a paint test: the damage painted over the last frame at a fractional scale equals a whole paint. The coexisting tests pass unchanged with the real viewer drawing on the stand-in desktop.

@@ -117,7 +117,20 @@ reference viewer is:
   `docs/design/prediction.md`.
 - Each remote window is a panel in the page with chrome the viewer draws
   (title, close, moved and resized by the pointer), its picture on a canvas.
-  Desktop mode is the page full-screen.
+- Desktop mode (`&desktop` in the link; `adapters/web/src/desktop.rs`): the
+  session as one desktop on a canvas filling the page, as `pw-viewer
+  --desktop` shows it. The window manager and input are the viewer SDK's
+  (`pw_viewer_sdk::canvas`: tiling while this viewer drives, workspaces,
+  Super keys, mirroring the authority's layout letterboxed, the magnifier's
+  view and the on-screen keyboard's keys); the page keeps each window's
+  picture on a canvas of its own and draws it where the SDK places it, a new
+  picture redrawing only its place, and draws the on-screen keyboard. Each
+  window's tree is mirrored inside the canvas in a group named by its title,
+  and the keyboard's buttons likewise; the canvas's active descendant is
+  the focus of the window keys go to. Browsers keep some keys (Super on most
+  systems, Ctrl+W): full screen with the Keyboard Lock API, where the
+  browser offers it, is still to do, as is predictive echo on the desktop's
+  canvas (drawn in panels only so far).
 - Keys come from `KeyboardEvent.code` and `.key`, already W3C's (decision 23);
   shortcuts the browser keeps (Ctrl+W, Ctrl+T, Ctrl+N) need the page
   full-screen with the Keyboard Lock API, where the browser offers it.
@@ -182,8 +195,24 @@ so it must be one the person trusts.
   password field): predicted, then taken away when its answer, changing only
   a status row, comes with the caret unmoved. Checked against a page that
   draws no text, one that keeps an overlay past the frame after it, and an
-  SDK that doesn't redraw on a caret: each fails. The three browser tests
-  take about 2.2 s.
+  SDK that doesn't redraw on a caret: each fails.
+- Desktop mode in headless Chromium (`&desktop`, `#selftest=desktop`): an
+  app's two windows, red and green, each with a button in its tree. Driven
+  (the pointer on the canvas), the page is the layout's authority and tiles
+  them: the left half red, the right green, each app redrawing at its tile's
+  size; each tree mirrored in a group named by its window. A click on the
+  right window reaches it in its own points and K follows it; Super+Left
+  moves the keys to the left window (L reaches it, and no app hears
+  Super+Left), the canvas's active descendant with them. Checked against a
+  page that sends the canvas's events to the shell untranslated: it fails.
+- The browser tests take turns with Chromium (one at a time: the page's
+  audio is real time, and several browsers at once starve it); the four
+  take about 4.3 s. Pitches (the tone the page plays, the microphone the
+  app hears) are measured as the median period between rising zero
+  crossings: counting crossings over time read the playout's skips after a
+  stalled page as a higher pitch (515 Hz for 440 under load), where the
+  median stays at 109 samples. Under heavy load (a load average of 15 to 25
+  from other work) the paste shortcut's order has failed once.
 
 ## Accessibility
 
@@ -303,5 +332,6 @@ hears the offer before the shortcut and reads the browser's text).
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
-lossy windows through WebCodecs and predictive echo (above). Next: desktop
-mode, and pairing links (`hostctl pair --web`).
+lossy windows through WebCodecs, predictive echo and desktop mode (above).
+Next: pairing links (`hostctl pair --web`), and in desktop mode full
+screen with the Keyboard Lock API and predictive echo.
