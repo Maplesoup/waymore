@@ -1059,6 +1059,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 .as_ref()
                 .filter(|s| s.takes_passed())
                 .map(|s| vp::PassedBuffers { memory: true, gpu: s.imports_gpu() }),
+            lossy_frames: self.video_codec.decodes(),
         }
     }
 
@@ -2217,6 +2218,13 @@ mod tests {
         );
         assert_eq!(v.drop(7, 1.0, 2.0, 3), ViewerMessage::Drop { window: 7, x: 1.0, y: 2.0, action: 0 }, "two actions at once is none");
         assert_eq!(v.drag_done(2), ViewerMessage::DragDone { action: 2 });
+    }
+
+    #[test]
+    fn a_viewer_says_whether_it_decodes_lossy_frames() {
+        let says = |hello| matches!(hello, ViewerMessage::Hello { lossy_frames: true, .. });
+        assert!(!says(Viewer::new(Uncompressed).hello("v")), "no video codec: lossless only (draft 40)");
+        assert!(says(Viewer::with_video(Uncompressed, pw_frame::FakeVideo).hello("v")));
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub enum ViewerMessage {
         /// Apps' own buffers passed through where the transport carries them
         /// (draft 38; None: none).
         passed_buffers: Option<PassedBuffers>,
+        /// It decodes lossy frames (H.264, draft 40): without it, the host
+        /// sends its windows losslessly whatever the path.
+        lossy_frames: bool,
     },
     Input(Input),
     FrameAck {
@@ -808,6 +811,7 @@ impl Message for ViewerMessage {
                     own_seat: h.own_seat,
                     shared_pictures: h.shared_pictures,
                     passed_buffers: h.passed_buffers.map(PassedBuffers::from_wire).transpose()?,
+                    lossy_frames: h.lossy_frames,
                 }
             }
             Msg::Input(i) => {
@@ -899,24 +903,34 @@ impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
         let msg = match self {
-            ViewerMessage::Hello { version, name, tiles, control, proof, code, own_seat, shared_pictures, passed_buffers } => {
-                Msg::Hello(w::Hello {
-                    version: *version,
-                    own_seat: *own_seat,
-                    shared_pictures: *shared_pictures,
-                    passed_buffers: passed_buffers
-                        .as_ref()
-                        .map(|p| w::PassedBuffers { memory: p.memory, gpu: p.gpu.iter().map(common::GpuFormat::to_wire).collect() }),
-                    name: name.clone(),
-                    control_only: *control,
-                    local_proof: proof.clone().into(),
-                    pairing_code: code.clone(),
-                    tile_cache: tiles.as_ref().map(|t| w::TileCache {
-                        slots: t.slots,
-                        held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
-                    }),
-                })
-            }
+            ViewerMessage::Hello {
+                version,
+                name,
+                tiles,
+                control,
+                proof,
+                code,
+                own_seat,
+                shared_pictures,
+                passed_buffers,
+                lossy_frames,
+            } => Msg::Hello(w::Hello {
+                version: *version,
+                lossy_frames: *lossy_frames,
+                own_seat: *own_seat,
+                shared_pictures: *shared_pictures,
+                passed_buffers: passed_buffers
+                    .as_ref()
+                    .map(|p| w::PassedBuffers { memory: p.memory, gpu: p.gpu.iter().map(common::GpuFormat::to_wire).collect() }),
+                name: name.clone(),
+                control_only: *control,
+                local_proof: proof.clone().into(),
+                pairing_code: code.clone(),
+                tile_cache: tiles.as_ref().map(|t| w::TileCache {
+                    slots: t.slots,
+                    held: t.held.iter().map(|&(slot, hash)| w::TileHeld { slot, hash }).collect(),
+                }),
+            }),
             ViewerMessage::Input(i) => Msg::Input(w::Input { seq: i.seq, window: i.window, event: Some(i.event.to_wire()) }),
             ViewerMessage::FrameAck { window, seq } => Msg::FrameAck(w::FrameAck { window: *window, seq: *seq }),
             ViewerMessage::ResizeWindow { window, width, height, states, scale } => Msg::ResizeWindow(w::ResizeWindow {
@@ -1630,6 +1644,7 @@ mod tests {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         });
         round_trip(ViewerMessage::Hello {
             version: crate::VERSION,
@@ -1641,6 +1656,7 @@ mod tests {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {

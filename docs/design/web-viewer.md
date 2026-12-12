@@ -268,5 +268,6 @@ hears the offer before the shortcut and reads the browser's text).
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone and the clipboard's text
-(above). Next: lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
+(above). The page has no video decoder yet, and says so (VP draft 40), so
+the host keeps its windows lossless on any path. Next: lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
 and pairing links (`hostctl pair --web`).

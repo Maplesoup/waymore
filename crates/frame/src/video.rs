@@ -37,6 +37,11 @@ pub trait VideoCodec {
     type Decoder: VideoDecoder;
     fn encoder(&self, width: u32, height: u32) -> Result<Self::Encoder, VideoError>;
     fn decoder(&self, width: u32, height: u32) -> Result<Self::Decoder, VideoError>;
+    /// Whether it decodes at all: a viewer tells the host (draft 40), which
+    /// sends one that doesn't lossless frames only.
+    fn decodes(&self) -> bool {
+        true
+    }
 }
 
 /// No video codec: lossy mode is never available.
@@ -65,6 +70,9 @@ impl VideoCodec for NoVideo {
     }
     fn decoder(&self, _: u32, _: u32) -> Result<NoVideoCoder, VideoError> {
         Err(VideoError("no video codec".into()))
+    }
+    fn decodes(&self) -> bool {
+        false
     }
 }
 

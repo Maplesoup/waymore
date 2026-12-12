@@ -54,6 +54,7 @@ fn attach<S: SharedMemory, A: AudioCodec>(s: &mut Session<Uncompressed, S, A>, v
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         },
     ))
 }
@@ -372,6 +373,7 @@ fn whole_buffer_commits_are_held_until_something_reads_them() {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         },
     ));
     let pick =
@@ -730,6 +732,7 @@ mod v0 {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         };
         s.handle(Event::FromViewer(CTL, hello));
         let mint = |s: &mut Session<Uncompressed>, id, at| {
@@ -1008,7 +1011,17 @@ fn accessibility_trees_share_an_apps_budget_and_the_sessions() {
 /// A session coding windows by `Auto` with the stand-in video codec, on a
 /// path so slow (and late) that no lossless frame fits: windows go lossy.
 fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_audio::NoAudio, pw_frame::FakeVideo>, Vec<WindowId>) {
-    let mut s = Session::new(Uncompressed).with_video(pw_frame::FakeVideo, CodecMode::Auto).with_limits(limits);
+    session_for(limits, CodecMode::Auto, true)
+}
+
+/// As [`lossy_session`], in `mode`, the viewer saying whether it decodes
+/// lossy frames (draft 40).
+fn session_for(
+    limits: Limits,
+    mode: CodecMode,
+    lossy_frames: bool,
+) -> (Session<Uncompressed, NoSharedMemory, pw_audio::NoAudio, pw_frame::FakeVideo>, Vec<WindowId>) {
+    let mut s = Session::new(Uncompressed).with_video(pw_frame::FakeVideo, mode).with_limits(limits);
     s.handle(Event::AppConnected(APP));
     s.handle(Event::FromApp(APP, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
     let mut ids = Vec::new();
@@ -1031,6 +1044,7 @@ fn lossy_session(limits: Limits) -> (Session<Uncompressed, NoSharedMemory, pw_au
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames,
         },
     ));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
@@ -1059,6 +1073,24 @@ fn commit_to(window: u32, value: u8) -> AppMessage {
     let AppMessage::Commit(mut c) = full_commit(value, 0) else { unreachable!() };
     c.window = window;
     AppMessage::Commit(c)
+}
+
+/// Draft 40: a viewer that doesn't decode lossy frames gets lossless ones,
+/// however slow its path and even when the host is told always lossy.
+#[test]
+fn a_viewer_that_cant_decode_video_is_sent_lossless_frames() {
+    let lossy = |f: &[(WindowId, Update)]| f.iter().any(|(_, u)| matches!(u, Update::Lossy { .. }));
+    for mode in [CodecMode::Auto, CodecMode::Lossy] {
+        let (mut s, ids) = session_for(Limits::default(), mode, false);
+        let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(1, 1)), 1_000);
+        assert!(f.iter().any(|(w, u)| *w == ids[0] && matches!(u, Update::Keyframe { .. })), "{mode:?}: {f:?}");
+        let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(1, 2)), 2_000);
+        assert!(!lossy(&f) && !f.is_empty(), "{mode:?}: {f:?}");
+        // The same viewer saying it decodes them gets them.
+        let (mut s, _) = session_for(Limits::default(), mode, true);
+        let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(1, 1)), 1_000);
+        assert!(lossy(&f), "{mode:?}, decoding: {f:?}");
+    }
 }
 
 #[test]
@@ -1356,6 +1388,7 @@ fn control_clients_get_only_their_replies_and_never_drive() {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         },
     ));
     assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
@@ -1509,6 +1542,7 @@ mod several_viewers {
                 own_seat: true,
                 shared_pictures: false,
                 passed_buffers: None,
+                lossy_frames: false,
             },
         ))
     }
@@ -1685,6 +1719,7 @@ mod devices {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         };
         s.handle(Event::FromViewer(viewer, hello))
     }
@@ -1846,6 +1881,7 @@ mod devices {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         };
         let out = s.handle(Event::FromViewer(DESK, hello_msg));
         assert_eq!(added(&out, DESK), Some(prompt), "the new driver is shown it");
@@ -3157,6 +3193,7 @@ mod shared_pictures {
                 own_seat: false,
                 shared_pictures: true,
                 passed_buffers: None,
+                lossy_frames: false,
             },
         ));
     }
@@ -3312,6 +3349,7 @@ mod passed_buffers {
                 own_seat: false,
                 shared_pictures: true,
                 passed_buffers: Some(vp::PassedBuffers { memory: true, gpu }),
+                lossy_frames: false,
             },
         ))
     }
@@ -3500,6 +3538,7 @@ mod passed_buffers {
                 own_seat: false,
                 shared_pictures: false,
                 passed_buffers,
+                lossy_frames: false,
             },
         ));
         for commit in [whole(1, vec![]), whole_gpu(2, 0, vec![])] {
@@ -3912,6 +3951,7 @@ fn connections_that_never_say_hello_are_closed_in_time() {
         own_seat: false,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     };
     s.handle_at(Event::FromViewer(control, hello), 1_000_000);
     let closed = |out: &[Effect]| -> Vec<ViewerId> {

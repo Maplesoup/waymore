@@ -39,6 +39,7 @@ fn seeds() -> Vec<Vec<u8>> {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         }
         .encode(),
     );
@@ -76,6 +77,7 @@ fn seeds() -> Vec<Vec<u8>> {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         };
         let mut seed = vec![1u8];
         seed.extend([7u8; 32]);

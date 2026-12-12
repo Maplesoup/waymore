@@ -284,6 +284,9 @@ struct Viewer<E> {
     /// pictures in its slots, not encoded.
     can_share: bool,
     shared: bool,
+    /// It decodes lossy frames (draft 40): without it, its frames are
+    /// lossless whatever the codec mode.
+    lossy: bool,
     /// The apps' buffers it takes passed through (draft 38; only where it
     /// takes shared pictures, which follow passed frames whole). Bound: the
     /// formats it imports, each once (checked on decode), MAX_GPU_LAYOUTS
@@ -920,6 +923,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         can_share: false,
                         passes: vp::PassedBuffers::default(),
                         shared: false,
+                        lossy: false,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -1168,8 +1172,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     state.control = true;
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
                 }
-                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, passed_buffers, .. } => {
+                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, passed_buffers, lossy_frames, .. } => {
                     state.greeted = true;
+                    state.lossy = lossy_frames;
                     // Shared pictures, and apps' buffers, only where the transport carries memory.
                     state.shared = shared_pictures && state.can_share;
                     // Apps' buffers too, where shared pictures follow them (a
@@ -1722,8 +1727,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 scratch.set_video_room(video_encoders < limits.video_encoders);
                 let had_video = vw.encoder.has_video_encoder();
+                // Lossy only for a viewer that decodes it.
+                let mode = if state.lossy { *mode } else { CodecMode::Lossless };
                 let update =
-                    vw.encoder.encode_for_in(scratch, &picture.pixels, compressor, video, *mode, &state.path, now, state.tiles.as_mut());
+                    vw.encoder.encode_for_in(scratch, &picture.pixels, compressor, video, mode, &state.path, now, state.tiles.as_mut());
                 video_encoders = video_encoders + usize::from(vw.encoder.has_video_encoder()) - usize::from(had_video);
                 vw.sent += 1;
                 vw.commit = picture.commit;

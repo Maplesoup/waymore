@@ -481,6 +481,7 @@ fn the_quic_adapter_meets_the_viewer_port_contract() {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         })
         .unwrap();
     let viewer = wait_for(&sink, |e| if let Event::ViewerConnected(v) = e { Some(*v) } else { None });
@@ -521,6 +522,7 @@ fn early_data_beyond_the_hello_waits_for_the_handshake() {
         own_seat: false,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     };
     // Events so far, kept (wait_for drops what it passes over).
     let mut events = Vec::new();

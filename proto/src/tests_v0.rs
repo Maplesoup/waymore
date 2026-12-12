@@ -310,6 +310,7 @@ fn the_tile_cache_round_trips() {
         own_seat: false,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     });
     // Holding a slot it doesn't have is refused.
     use crate::wire::vp::v0 as w;
@@ -506,6 +507,7 @@ fn draft_29_seats() {
         own_seat: true,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     });
     rt(ap::HostMessage::Input { window: 1, serial: 2, event: InputEvent::PointerLeave, seat: 3 });
     rt(ap::HostMessage::SeatsChanged(vec![ap::Seat { id: 1, name: "guest".into() }, ap::Seat { id: 4, name: String::new() }]));
@@ -580,6 +582,7 @@ fn draft_38_passed_buffers() {
         own_seat: false,
         shared_pictures: true,
         passed_buffers,
+        lossy_frames: false,
     };
     rt(hello(Some(PassedBuffers { memory: true, gpu: vec![] })));
     let formats = vec![

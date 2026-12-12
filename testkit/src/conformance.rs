@@ -242,6 +242,7 @@ impl Harness {
                 own_seat: false,
                 shared_pictures: false,
                 passed_buffers: None,
+                lossy_frames: false,
             },
         );
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
@@ -264,6 +265,7 @@ impl Harness {
                 own_seat: false,
                 shared_pictures: false,
                 passed_buffers: None,
+                lossy_frames: false,
             },
         );
         (viewer, out)
@@ -470,6 +472,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         },
     );
     check!(
@@ -488,6 +491,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         },
     );
     check!(closed_viewer(&out, late), "a second hello accepted");
@@ -505,6 +509,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             own_seat: false,
             shared_pictures: false,
             passed_buffers: None,
+            lossy_frames: false,
         },
     );
     check!(closed_viewer(&out, wrong), "a future draft accepted");
@@ -670,6 +675,7 @@ fn whole_buffers(h: &mut Harness) -> Verdict {
         own_seat: false,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     };
     h.viewer_msg(control, hello);
     let ask = |h: &mut Harness, command| {
@@ -786,6 +792,7 @@ fn control_clients(h: &mut Harness) -> Verdict {
         own_seat: false,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     };
     let out = h.viewer_msg(control, hello);
     check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
@@ -950,6 +957,7 @@ fn shared_pictures(h: &mut Harness) -> Verdict {
         own_seat: false,
         shared_pictures: true,
         passed_buffers: None,
+        lossy_frames: false,
     };
     // Asked for over a transport that can't carry memory: encoded frames.
     let remote = ViewerId(1);
@@ -998,6 +1006,7 @@ fn passed_buffers(h: &mut Harness) -> Verdict {
         own_seat: false,
         shared_pictures: true,
         passed_buffers: Some(vp::PassedBuffers { memory: true, gpu: vec![] }),
+        lossy_frames: false,
     };
     let local = ViewerId(2);
     h.event(Event::ViewerConnected(local));
@@ -1764,6 +1773,7 @@ fn seats(h: &mut Harness) -> Verdict {
         own_seat: true,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     };
     let out = h.viewer_msg(guest, hello);
     let seats = vec![ap::Seat { id: 1, name: "guest".into() }];

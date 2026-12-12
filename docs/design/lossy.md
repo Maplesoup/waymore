@@ -13,6 +13,7 @@
   - **Quality per frame.** The quantiser is raised per frame (up to +20) so a frame crosses the path in ~16 ms, and lowered by at most one a frame.
   - **Ports.** The codec is a port (`VideoEncoder`, `VideoDecoder`, `VideoCodec`); `FakeVideo` is a lossy stand-in for tests.
 - **Protocol.** `LossyFrame` (an access unit, its IDR flag and the ring) and `RefreshBand` (a lossless delta against the picture the viewer kept, and which rows of it to show) join `Keyframe` and `Delta`.
+- **Only to viewers that decode it** (VP draft 40, 2026-12-12). A viewer's Hello says whether it decodes lossy frames (`lossy_frames`; the SDK sets it from its video codec, so one built with `NoVideo`, such as the web viewer until WebCodecs, says no). The session codes that viewer's windows losslessly whatever the mode. Before this, a slow path sent H.264 to any viewer, and one without a decoder failed on it and stopped.
 - **Viewer** (SDK core). While a window is lossy, the viewer keeps its last lossless picture. Bands patch that picture and show their rows over the lossy one; the band that reaches the last row ends the refresh, leaving the exact picture. Lossy frames decode through the port, then rotate out of the ring.
 - **Adapter** (`adapters/codec-ffmpeg`, the system's FFmpeg).
   - **Encoding:** VA-API H.264 at constant QP, with the per-frame offset as a whole-frame region of interest.

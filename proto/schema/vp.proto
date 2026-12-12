@@ -447,6 +447,11 @@ message Hello {
   // Draft 38: apps' own buffers passed through where the transport can
   // carry them (the local socket), so the host copies nothing. Absent: none.
   PassedBuffers passed_buffers = 9;
+  // Draft 40: it decodes lossy frames (H.264). Without it, the host sends
+  // its windows losslessly whatever the path, so a viewer with no video
+  // decoder (a browser without WebCodecs, an SDK built without one) is
+  // never sent what it can't show.
+  bool lossy_frames = 10;
 }
 
 // The apps' buffers a viewer can take (draft 38).

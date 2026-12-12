@@ -69,8 +69,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// whole-buffer commits, the host's copy counters, and apps' memory and GPU
 /// buffers passed to local viewers that take them); draft 39 captures that
 /// may end on the desktop instead (the prompt offers "something on the
-/// desktop" to a portal backend serving apps outside the host).
-pub const VERSION: u32 = 39;
+/// desktop" to a portal backend serving apps outside the host); draft 40
+/// viewers saying whether they decode lossy frames (the host keeps those that
+/// don't lossless).
+pub const VERSION: u32 = 40;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

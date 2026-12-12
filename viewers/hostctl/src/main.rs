@@ -298,6 +298,7 @@ async fn main() -> Result<()> {
         own_seat: false,
         shared_pictures: false,
         passed_buffers: None,
+        lossy_frames: false,
     };
     host.outgoing.send(hello)?;
     let mut reply = ask(&mut host, requests(&args.command)?, 0).await?;
