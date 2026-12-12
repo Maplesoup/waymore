@@ -109,6 +109,12 @@ reference viewer is:
   naming its browser half in a table the page's thread keeps. A browser
   without WebCodecs says it decodes no video (VP draft 40) and its windows
   stay lossless.
+- Predictive echo (decisions 21 and 22; `adapters/web/src/echo.rs`): the
+  SDK's predictors run as on native viewers; the page measures text with a
+  canvas's `measureText` in the browser's fonts, draws predicted characters
+  with the canvas's own text in the colours the SDK reads at the caret, and
+  shows a predicted scroll's rows (`RemoteWindow::predicted_row`). See
+  `docs/design/prediction.md`.
 - Each remote window is a panel in the page with chrome the viewer draws
   (title, close, moved and resized by the pointer), its picture on a canvas.
   Desktop mode is the page full-screen.
@@ -168,6 +174,16 @@ so it must be one the person trusts.
   app's picture within 47 dB (40 required), in its own colours. Skipped
   without a VA-API encoder. Checked against a page that says it decodes no
   video and one whose decoder never hands its picture back: both fail.
+- Predictive echo in headless Chromium (`#selftest=echo`): a terminal-like
+  window with a block caret. The app answers the first character typed
+  (confirming the predictor) and holds the second, which the page draws at
+  once as a glyph in the caret's colour with the caret a cell on; the app's
+  answer then replaces it exactly. A third it takes without drawing (a
+  password field): predicted, then taken away when its answer, changing only
+  a status row, comes with the caret unmoved. Checked against a page that
+  draws no text, one that keeps an overlay past the frame after it, and an
+  SDK that doesn't redraw on a caret: each fails. The three browser tests
+  take about 2.2 s.
 
 ## Accessibility
 
@@ -287,5 +303,5 @@ hears the offer before the shortcut and reads the browser's text).
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
-lossy windows through WebCodecs (above). Next: predictive echo's drawing,
-desktop mode, and pairing links (`hostctl pair --web`).
+lossy windows through WebCodecs and predictive echo (above). Next: desktop
+mode, and pairing links (`hostctl pair --web`).

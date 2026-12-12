@@ -19,6 +19,8 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     let video = pw_web::video::WebVideo::new(ui.clone());
     let screen = pw_web::screen::Screen::new("root", ui)?;
     let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_ruzstd::Ruzstd::default(), video);
+    // Predictive echo measures text in the browser's fonts.
+    viewer.set_text_measure(Box::new(pw_web::echo::WebMeasure));
     viewer.set_credentials(Vec::new(), code);
     // A page can't tell whether a screen reader runs, so it always takes the
     // accessibility trees (decision 18): a few kbit/s while typing.

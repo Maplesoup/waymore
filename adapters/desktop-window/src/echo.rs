@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use pw_viewer_sdk::predict::{TextMeasure, TextOverlay};
+use pw_viewer_sdk::predict::{TextMeasure, TextOverlay, overlay_colours};
 
 /// Fonts by name, and their glyphs. Cheap to clone; shared by the viewer
 /// core (measuring) and the window thread (drawing).
@@ -51,29 +51,11 @@ impl TextMeasure for Fonts {
     }
 }
 
-/// Text and background colours at the caret, read from the drawn picture:
-/// a block caret (a terminal's) is drawn in the text colour, with the
-/// background just after it; a thin one shows the background beside it.
-fn colours(buffer: &[u32], width: usize, (x, y, w, h): (usize, usize, usize, usize), stated: u32) -> (u32, u32) {
+/// Text and background colours at the caret, read from the drawn picture
+/// (the SDK's rule, `overlay_colours`).
+fn colours(buffer: &[u32], width: usize, caret: (usize, usize, usize, usize), stated: u32) -> (u32, u32) {
     let at = |x: usize, y: usize| buffer.get(y * width + x.min(width.saturating_sub(1))).copied().unwrap_or(0);
-    let bg = at(x + w + 1, y + h / 2);
-    let fg = if stated != 0 {
-        let [r, g, b, _] = stated.to_be_bytes();
-        u32::from_be_bytes([0, r, g, b])
-    } else if w >= 4 {
-        at(x + w / 2, y + h / 2)
-    } else {
-        // A thin caret's colour, or failing that, whatever stands out.
-        let c = at(x, y + h / 2);
-        if c != bg {
-            c
-        } else if bg & 0x80_80_80 == 0 {
-            0x00ff_ffff
-        } else {
-            0
-        }
-    };
-    (fg, bg)
+    overlay_colours(at, caret, stated)
 }
 
 impl Fonts {

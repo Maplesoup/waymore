@@ -573,3 +573,123 @@ fn the_page_decodes_lossy_windows_through_webcodecs() {
     drop(_browser);
     drop(runtime);
 }
+
+/// Predictive echo in the page: a terminal-like window (8 × 16 cells, a
+/// white block caret it reports as its text field's) is typed into. The app
+/// answers the first character, confirming the predictor, and holds back
+/// the second, which the page draws at once at the caret in the caret's
+/// colour, moving the caret on; when the app answers, its picture replaces
+/// the prediction exactly. A third it takes without drawing (a password
+/// field): predicted, then taken away when its answer, changing only a
+/// status row, comes with the caret where it was.
+#[test]
+fn the_page_draws_predictive_echo_until_the_app_answers() {
+    use pw_proto::common::{Rect as LogicalRect, TextCaret, TextEdit, TextField};
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    const W: u32 = 160;
+    const H: u32 = 40;
+    let dir = std::env::temp_dir().join(format!("pwwebecho{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    // The terminal with `typed` characters (each a grey box) and the caret
+    // after them; with `status`, a status row below.
+    let screen = |typed: usize, status: bool| -> Vec<u8> {
+        let mut pixels = [0x20, 0x20, 0x20, 0xff].repeat((W * H) as usize);
+        if status {
+            for p in pixels[(32 * W * 4) as usize..(36 * W * 4) as usize].as_chunks_mut::<4>().0 {
+                p[..3].fill(0x40);
+            }
+        }
+        let mut fill = |x0: u32, colour: u8| {
+            for y in 12..28 {
+                for x in x0..x0 + 8 {
+                    pixels[((y * W + x) * 4) as usize..][..3].fill(colour);
+                }
+            }
+        };
+        for n in 0..typed as u32 {
+            fill(8 + 8 * n, 0x80);
+        }
+        fill(8 + 8 * typed as u32, 0xff);
+        pixels
+    };
+    let (answered, hidden) = (screen(2, false), screen(2, true));
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebEchoTest").unwrap();
+        let window = conn.create_window("Echo", W, H).unwrap();
+        let answer = |conn: &mut Connection, typed: usize, serial: u64| {
+            conn.commit(window, W, H, 1.0, &screen(typed.min(2), typed > 2), &[], serial).unwrap();
+            let typed = typed.min(2);
+            let rect = LogicalRect { x: f64::from(8 + 8 * typed as u32), y: 12.0, width: 8.0, height: 16.0 };
+            let caret = TextCaret { rect: Some(rect), ..Default::default() };
+            conn.set_text_field(window, TextField { enabled: true, caret: Some(caret), ..Default::default() }, serial).unwrap();
+        };
+        answer(&mut conn, 0, 0);
+        let mut typed = 0;
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event: InputEvent::Text(TextEdit::Commit { text, .. }), serial, .. }) => {
+                    typed += text.chars().count();
+                    // The first answered at once; the second held; the third
+                    // (not drawn) answered after a while.
+                    if typed == 1 {
+                        answer(&mut conn, typed, serial);
+                    } else if typed == 3 {
+                        std::thread::sleep(Duration::from_millis(300));
+                        answer(&mut conn, typed, serial);
+                    }
+                }
+                Some(AppEvent::Input { event: InputEvent::Key(k), serial, .. }) if k.pressed && k.code == "F2" => {
+                    answer(&mut conn, typed, serial);
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=echo", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    let predicted = reports.next("predicted");
+    println!("web_page: predicted {predicted}");
+    // The second cell holds a glyph in the caret's colour over the background.
+    let bright = predicted["bright"].as_u64().unwrap();
+    assert!((4..100).contains(&bright), "a glyph drawn in the second cell: {bright} of 128 pixels bright");
+    assert_eq!(predicted["caret"], serde_json::json!([255, 255, 255, 255]), "the caret moved on a cell");
+    assert_eq!(predicted["answered"], serde_json::json!([0x80, 0x80, 0x80, 255]), "the app's own first character");
+    let shown = reports.next("answered");
+    let shown: Vec<u8> = shown["pixels"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+    let rgba: Vec<u8> = answered.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    let wrong = shown.iter().zip(&rgba).filter(|(a, b)| a != b).count();
+    assert_eq!(wrong, 0, "the app's answer replaced the prediction exactly ({wrong} values differ)");
+    let after = reports.next("hidden");
+    assert_eq!(after["predicted"], true, "the third character was predicted");
+    let shown: Vec<u8> = after["pixels"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+    let rgba: Vec<u8> = hidden.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+    let wrong = shown.iter().zip(&rgba).filter(|(a, b)| a != b).count();
+    assert_eq!(wrong, 0, "the missed prediction was taken away ({wrong} values differ)");
+    drop(_browser);
+    drop(runtime);
+}

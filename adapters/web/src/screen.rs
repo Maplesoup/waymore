@@ -48,6 +48,9 @@ struct Panel {
     rgba: Vec<u8>,
     /// The canvas's buffer size, in picture pixels.
     size: (u32, u32),
+    /// Something predicted is drawn over the picture (so the next picture
+    /// is drawn whole, which takes it away).
+    overlaid: bool,
     /// Kept alive while the panel's elements may call them.
     _listeners: Vec<Listener>,
     resize: (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>),
@@ -56,6 +59,16 @@ struct Panel {
     /// and what was written into it. Bound: the window's tree's nodes
     /// (the SDK's tree is bounded); nodes gone from the tree are dropped.
     mirror: BTreeMap<u64, (web_sys::Element, Aria)>,
+}
+
+/// What a predicted scroll uncovers that was never seen (RGBA).
+const UNKNOWN: [u8; 4] = [0x30, 0x30, 0x30, 0xff];
+
+/// Picture pixels (BGRX) as the canvas takes them (RGBA).
+fn to_rgba(out: &mut [u8], bgrx: &[u8]) {
+    for (out, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(bgrx.as_chunks::<4>().0) {
+        *out = [p[2], p[1], p[0], 0xff];
+    }
 }
 
 /// The page's [`Presenter`]: panels in `root`, input sent to `ui`.
@@ -402,6 +415,7 @@ impl Presenter for Screen {
                 context,
                 rgba: Vec::new(),
                 size: (0, 0),
+                overlaid: false,
                 _listeners: listeners,
                 resize: (resize, observer),
                 mirror: BTreeMap::new(),
@@ -430,10 +444,15 @@ impl Presenter for Screen {
             return;
         }
         let (width, height) = (picture.width, picture.height);
+        // Predictive echo (the SDK's): a scroll shifts the region's rows,
+        // and text is drawn over the picture; either, or taking one away,
+        // draws the picture whole.
+        let predicted = window.text_prediction.is_some() || window.scroll_prediction.is_some();
         let mut rows = match picture.damage {
-            Some([_, y, _, h]) if panel.size == (width, height) => y.min(height)..(y + h).min(height),
+            Some([_, y, _, h]) if panel.size == (width, height) && !predicted && !panel.overlaid => y.min(height)..(y + h).min(height),
             _ => 0..height,
         };
+        panel.overlaid = predicted;
         if panel.size != (width, height) {
             panel.canvas.set_width(width);
             panel.canvas.set_height(height);
@@ -449,14 +468,25 @@ impl Presenter for Screen {
         // BGRX to RGBA, the damaged rows only.
         let stride = width as usize * 4;
         let span = rows.start as usize * stride..rows.end as usize * stride;
-        for (out, bgrx) in panel.rgba[span.clone()].as_chunks_mut::<4>().0.iter_mut().zip(picture.pixels[span.clone()].as_chunks::<4>().0) {
-            *out = [bgrx[2], bgrx[1], bgrx[0], 0xff];
+        if window.scroll_prediction.is_some() {
+            for (y, out) in (rows.start..rows.end).zip(panel.rgba[span.clone()].chunks_exact_mut(stride)) {
+                match window.predicted_row(y) {
+                    Some(row) => to_rgba(out, row),
+                    // Uncovered and never seen: the page's background.
+                    None => out.as_chunks_mut::<4>().0.fill(UNKNOWN),
+                }
+            }
+        } else {
+            to_rgba(&mut panel.rgba[span.clone()], &picture.pixels[span.clone()]);
         }
         match ImageData::new_with_u8_clamped_array_and_sh(Clamped(&panel.rgba[span]), width, rows.end - rows.start) {
             Ok(image) => {
                 let _ = panel.context.put_image_data(&image, 0.0, f64::from(rows.start));
             }
             Err(e) => tracing::warn!(error = ?e, "a picture the canvas didn't take"),
+        }
+        if let Some(text) = &window.text_prediction {
+            crate::echo::draw(&panel.context, &panel.rgba, width as usize, height as usize, picture.scale, text);
         }
     }
 

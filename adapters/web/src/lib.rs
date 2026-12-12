@@ -7,6 +7,7 @@
 pub mod aria;
 pub mod clipboard;
 pub mod device;
+pub mod echo;
 pub mod screen;
 pub mod speaker;
 pub mod transport;

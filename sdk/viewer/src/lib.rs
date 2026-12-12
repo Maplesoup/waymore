@@ -212,6 +212,26 @@ impl RemoteWindow {
         self.predict.rows.row(region_row)
     }
 
+    /// Picture row `y` as it shows under a predicted scroll: the row shifted
+    /// into its place, or one the region showed before; the picture's own
+    /// with no scroll predicted. None: nothing known to show there (a row
+    /// past the picture, or one uncovered that was never seen).
+    pub fn predicted_row(&self, y: u32) -> Option<&[u8]> {
+        let picture = self.picture.as_ref()?;
+        let stride = picture.width as usize * 4;
+        let row = |r: i64| -> Option<&[u8]> {
+            let r = usize::try_from(r).ok().filter(|&r| r < picture.height as usize)?;
+            picture.pixels.get(r * stride..(r + 1) * stride)
+        };
+        match self.scroll_prediction.zip(self.scroll_region()) {
+            Some((offset, (top, bottom))) if (top..bottom).contains(&y) => {
+                let from = i64::from(y) + offset;
+                if (i64::from(top)..i64::from(bottom)).contains(&from) { row(from) } else { self.remembered_row(from - i64::from(top)) }
+            }
+            _ => row(i64::from(y)),
+        }
+    }
+
     /// Remembered rows that came back into view and matched the app's rows,
     /// and those that didn't.
     pub fn remembered_rows(&self) -> (u64, u64) {
@@ -1385,6 +1405,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, out),
             HostMessage::TextField { window, field, input_seq } => {
                 if let Some(w) = self.windows.get_mut(&window) {
+                    let before = w.text_prediction.clone();
                     // The caret for predictive echo, shown with its picture.
                     match field.caret.as_ref().and_then(|c| c.rect.map(|r| (c, r))).filter(|_| field.enabled) {
                         Some((c, r)) => {
@@ -1408,6 +1429,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                         }
                     }
                     w.predict(self.measure.as_ref());
+                    // What's predicted changed with no frame to show it (a
+                    // miss the app draws nothing for, as a password field
+                    // does): drawn again, the overlay taken away or moved.
+                    if w.text_prediction != before && w.picture.is_some() {
+                        out.push(Effect::Present(window));
+                    }
                 }
                 let field = field.enabled.then_some((field, input_seq));
                 self.change(window, |w| w.text_field = field, out);
@@ -2647,6 +2674,23 @@ mod tests {
         let p = v.window(7).unwrap().text_prediction.clone().expect("predicted");
         assert_eq!((p.from_x, p.cursor_x), (8.0, 16.0));
         assert_eq!(v.window(7).unwrap().prediction_stats().0, (1, 0));
+        // The app takes "b" and "c" without moving its caret (a password
+        // field). Its frame comes first (drawn with the overlay still on),
+        // then its caret: a miss, and the window is drawn again to take the
+        // overlay away.
+        let ViewerMessage::Input(second) = typed("c", &mut v) else { panic!() };
+        let mut drawn = frame(3, Update::Keyframe { compression: Compression::None, pixels: Bytes::from(vec![0u8; 8]) });
+        if let HostMessage::Frame(f) = &mut drawn {
+            f.input_seq = second.seq;
+        }
+        v.handle(drawn).unwrap();
+        assert!(v.window(7).unwrap().text_prediction.is_some(), "not judged until its caret comes");
+        let out = v.handle(caret(8.0, second.seq)).unwrap();
+        assert!(v.window(7).unwrap().text_prediction.is_none(), "a miss: nothing predicted");
+        assert!(out.contains(&Effect::Present(7)), "drawn again without the overlay: {out:?}");
+        // A caret that changes nothing predicted asks for nothing.
+        let out = v.handle(caret(8.0, second.seq)).unwrap();
+        assert!(!out.contains(&Effect::Present(7)), "{out:?}");
     }
 
     #[test]

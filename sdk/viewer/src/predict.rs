@@ -517,6 +517,33 @@ impl RowCache {
     }
 }
 
+/// The text and background colours (0RGB) to draw a text overlay in, read
+/// from what's drawn at the caret: `at(x, y)` the pixel there (0RGB; out of
+/// range clamps or reads 0), the caret at `(x, y, w, h)` in the same pixels,
+/// `stated` the colour the app said (RGBA; 0 if it didn't). A block caret (a
+/// terminal's) is drawn in the text colour, with the background just after
+/// it; a thin one shows the background beside it.
+pub fn overlay_colours(at: impl Fn(usize, usize) -> u32, (x, y, w, h): (usize, usize, usize, usize), stated: u32) -> (u32, u32) {
+    let bg = at(x + w + 1, y + h / 2);
+    let fg = if stated != 0 {
+        let [r, g, b, _] = stated.to_be_bytes();
+        u32::from_be_bytes([0, r, g, b])
+    } else if w >= 4 {
+        at(x + w / 2, y + h / 2)
+    } else {
+        // A thin caret's colour, or failing that, whatever stands out.
+        let c = at(x, y + h / 2);
+        if c != bg {
+            c
+        } else if bg & 0x80_80_80 == 0 {
+            0x00ff_ffff
+        } else {
+            0
+        }
+    };
+    (fg, bg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

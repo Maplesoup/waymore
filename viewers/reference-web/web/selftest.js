@@ -71,8 +71,45 @@ async function runLossy() {
   await report({ step: "lossy", decoded: decoded(), width: canvas.width, height: canvas.height, pixels: picture(canvas) });
 }
 
+// With #selftest=echo: predictive echo over a terminal-like window, whose
+// cells are 8 × 16 from (8, 12) and whose caret is a white block.
+async function runEcho() {
+  await waitFor(() => firstCanvas()?.width > 1 && picture(firstCanvas()).at(-1) === 255, () => "no window drawn");
+  const canvas = firstCanvas();
+  const context = canvas.getContext("2d");
+  const pixel = (x, y) => Array.from(context.getImageData(x, y, 1, 1).data);
+  const type = (code, key) => {
+    for (const t of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(t, { code, key, bubbles: true }));
+  };
+  // Cell n's centre is (12 + 8n, 20). The first character: the app answers
+  // it, which confirms the predictor.
+  await waitFor(() => pixel(12, 20)[0] === 255, () => "the caret not drawn");
+  type("KeyA", "a");
+  await waitFor(() => pixel(12, 20)[0] === 0x80 && pixel(20, 20)[0] === 255, () => `the app's answer to a: ${pixel(12, 20)}`);
+  // The second: the app holds its answer, so only a prediction shows it.
+  type("KeyB", "b");
+  await waitFor(() => pixel(28, 20)[0] === 255, () => `no predicted caret: ${pixel(28, 20)}`);
+  const cell = context.getImageData(16, 12, 8, 16).data;
+  let bright = 0;
+  for (let i = 0; i < cell.length; i += 4) if (cell[i] > 0x80) bright++;
+  await report({ step: "predicted", bright, caret: pixel(28, 20), answered: pixel(12, 20) });
+  // F2 (which no one can predict): the app answers, and its picture replaces the prediction.
+  type("F2", "F2");
+  await waitFor(() => pixel(20, 20)[0] === 0x80, () => `the app's answer to b: ${pixel(20, 20)}`);
+  await new Promise((r) => setTimeout(r, 100));
+  await report({ step: "answered", pixels: picture(canvas) });
+  // A third, which the app takes without drawing it (a password field):
+  // predicted, then its answer changes only a status row and leaves the caret.
+  type("KeyC", "c");
+  const predicted = await waitFor(() => pixel(36, 20)[0] === 255, () => `no predicted caret: ${pixel(36, 20)}`);
+  await waitFor(() => pixel(40, 34)[0] === 0x40, () => `no status row: ${pixel(40, 34)}`);
+  await new Promise((r) => setTimeout(r, 100));
+  await report({ step: "hidden", predicted, pixels: picture(canvas) });
+}
+
 export async function run(mode) {
   if (mode === "lossy") return runLossy();
+  if (mode === "echo") return runEcho();
   // Wait for a window with its picture drawn (its last pixel opaque).
   let canvas;
   for (;;) {
@@ -160,10 +197,15 @@ export async function run(mode) {
 
 // Waits for `done` (15 s at most, less than the test waits), saying what
 // it last saw (`seen`) if it gives up.
+// Whether `done` came true within 15 s (if not, says what was seen).
 async function waitFor(done, seen) {
   const end = performance.now() + 15000;
   while (!done()) {
-    if (performance.now() > end) return console.warn(`gave up waiting: ${seen()}`);
+    if (performance.now() > end) {
+      console.warn(`gave up waiting: ${seen()}`);
+      return false;
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
+  return true;
 }
