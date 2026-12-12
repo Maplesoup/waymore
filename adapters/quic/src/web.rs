@@ -119,6 +119,13 @@ impl Web {
     }
 
     /// The SHA-256 of the certificate browsers are given now.
+    /// The hash browsers pin at `now` (reissuing the certificate first if
+    /// it's due).
+    pub fn hash_at(&self, now: SystemTime) -> [u8; 32] {
+        self.current(now);
+        self.hash()
+    }
+
     pub fn hash(&self) -> [u8; 32] {
         self.state.lock().unwrap().issued.hash
     }

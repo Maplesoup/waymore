@@ -21,6 +21,7 @@ wtransport.workspace = true
 time.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tracing.workspace = true
 thiserror.workspace = true
 

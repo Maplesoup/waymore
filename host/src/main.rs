@@ -4,6 +4,9 @@
 //!
 //!     pw-host                       # viewers on this machine only
 //!     pw-host --listen 0.0.0.0:4433 # viewers on the network (paired devices only)
+//!
+//! Browsers load the web viewer's page from the same address over HTTPS
+//! (TCP), when the page is found: `hostctl pair --web` makes a link to it.
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -12,9 +15,15 @@ use clap::Parser;
 
 #[derive(Parser)]
 struct Args {
-    /// Where viewers connect (QUIC).
+    /// Where viewers connect (QUIC), and browsers load the web viewer's page
+    /// (HTTPS).
     #[arg(long, default_value_t = SocketAddr::from(([127, 0, 0, 1], pw_quic::DEFAULT_PORT)))]
     listen: SocketAddr,
+    /// The web viewer's page (scripts/web.sh builds it) [default: `web`
+    /// beside the directory this program is in (target/web for a build
+    /// here), else /usr/share/post-wayland/web]; `off` for none.
+    #[arg(long)]
+    web_page: Option<PathBuf>,
     /// Where viewers on this machine connect without QUIC [default:
     /// $XDG_RUNTIME_DIR/post-wayland/viewer.sock]; `off` for none.
     #[arg(long)]
@@ -145,6 +154,23 @@ async fn main() -> anyhow::Result<()> {
         let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("pw-prompt"))).filter(|p| p.exists());
         let prompt = beside.unwrap_or_else(|| PathBuf::from("pw-prompt"));
         pw_ap_socket::run_system_client(prompt, socket.clone(), apps.system_clients());
+    }
+    let page_dir = match args.web_page {
+        Some(p) if p.as_os_str() == "off" => None,
+        Some(p) => Some(p),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|e| Some(e.parent()?.parent()?.join("web")))
+            .into_iter()
+            .chain([PathBuf::from("/usr/share/post-wayland/web")])
+            .find(|d| d.join("index.html").exists()),
+    };
+    if let Some(dir) = page_dir {
+        let page = pw_quic::page::Page::load(&dir).with_context(|| format!("the web viewer's page in {}", dir.display()))?;
+        let serving =
+            pw_quic::page::serve(viewers.local_addr, &key, viewers.web.clone(), page).await.context("serving the web viewer's page")?;
+        tracing::info!(page = %serving.local_addr, dir = %dir.display(), "the web viewer's page (https)");
+        tokio::spawn(serving.accept);
     }
     tokio::spawn(viewers.accept);
     if let Some(accept) = accept_local {

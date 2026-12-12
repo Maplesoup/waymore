@@ -206,7 +206,12 @@ static ONE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// portals, keyrings or screensavers), its audio and microphone fake ones;
 /// None without a dbus-daemon. Dropping it kills Chromium, then the bus,
 /// then lets the next test's Chromium start.
-fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit::bus::PrivateBus, std::sync::MutexGuard<'static, ()>)> {
+fn launch(
+    chromium: &Path,
+    dir: &Path,
+    url: &str,
+    extra: &[&str],
+) -> Option<(Browser, pw_testkit::bus::PrivateBus, std::sync::MutexGuard<'static, ()>)> {
     let turn = ONE_BROWSER.lock().unwrap_or_else(|e| e.into_inner());
     let bus = pw_testkit::bus::PrivateBus::start(dir)?;
     let (home, run) = (dir.join("home"), dir.join("run"));
@@ -239,6 +244,7 @@ fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
             .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+            .args(extra)
             .arg(url)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -375,7 +381,7 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest", hash.trim());
     let mut reports = Reports { report, said: Vec::new() };
     let mut next = |step: &str| reports.next(step);
-    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     // The window, as the canvas shows it: the app's BGRX as RGBA.
     let shown = next("shown");
     println!("web_page: {shown}");
@@ -566,7 +572,7 @@ fn the_page_decodes_lossy_windows_through_webcodecs() {
     let port = serve(page, reports);
     let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=lossy", hash.trim());
     let mut reports = Reports { report, said: Vec::new() };
-    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     // The app's BGRX as the canvas's RGBA.
     let rgba: Vec<i32> = second.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255].map(i32::from)).collect();
     let pixels = |value: &serde_json::Value| -> Vec<i32> {
@@ -699,7 +705,7 @@ fn echo(desktop: bool) {
         if desktop { "&desktop" } else { "" }
     );
     let mut reports = Reports { report, said: Vec::new() };
-    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     let predicted = reports.next("predicted");
     println!("web_page: predicted {predicted}");
     // The second cell holds a glyph in the caret's colour over the background.
@@ -807,7 +813,7 @@ fn the_page_shows_the_session_as_one_desktop() {
     let url =
         format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&desktop&selftest=desktop", hash.trim());
     let mut reports = Reports { report, said: Vec::new() };
-    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     let tiled = reports.next("tiled");
     println!("web_page: {tiled}");
     assert_eq!(tiled["left"], serde_json::json!([0xc0, 0, 0, 255]), "the left half the red window's");
@@ -836,6 +842,92 @@ fn the_page_shows_the_session_as_one_desktop() {
         [("Right", click), ("Right", "key KeyK".to_string()), ("Left", "key KeyL".to_string())],
         "the click in the right window's own points, keys to it, then (Super+Left, the window manager's) to the left"
     );
+    drop(_browser);
+    drop(runtime);
+}
+
+/// A pairing link (`hostctl pair --web`): the host serves the page itself
+/// over HTTPS where viewers connect, with its own certificate, and the
+/// files only by exact path, under a content security policy; the page,
+/// opened at `https://<host>/#code=…` with nothing else in the link, asks
+/// its host for the certificate browsers pin, attaches to it, and pairs by
+/// the code (the app hears what it types: an unpaired browser is refused).
+/// Nothing the page does breaks the policy.
+#[test]
+fn a_pairing_link_opens_the_page_the_host_serves_and_pairs_the_browser() {
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebpair{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let key = pw_quic::trust::HostKey::load_or_create(&dir.join("key")).unwrap();
+    let fingerprint = pw_quic::device::key_of(&key.cert);
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let files = pw_quic::page::Page::load(&page).unwrap();
+    let served = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen_with("127.0.0.1:0".parse().unwrap(), &key, &cert, sink, options).unwrap();
+        let page = pw_quic::page::serve(viewers.local_addr, &key, viewers.web.clone(), files).await.unwrap();
+        tokio::spawn(page.accept);
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        page.local_addr
+    });
+    // Over HTTPS, pinned to the host's certificate as native viewers pin it.
+    let get = |path: &str| runtime.block_on(pw_quic::page::get(served, fingerprint, path)).unwrap();
+    let index = get("/");
+    assert_eq!((index.status, index.header("content-type")), (200, Some("text/html; charset=utf-8")));
+    assert_eq!(index.body, std::fs::read(page.join("index.html")).unwrap());
+    let policy = index.header("content-security-policy").unwrap_or_default().to_string();
+    assert!(policy.starts_with("default-src 'none'") && policy.contains("connect-src 'self'"), "{policy}");
+    assert_eq!(get("/pw_viewer_web_bg.wasm").header("content-type"), Some("application/wasm"));
+    let hash = String::from_utf8(get("/web-cert-hash").body).unwrap();
+    assert_eq!(hash, std::fs::read_to_string(dir.join("web-cert-hash")).unwrap(), "the hash browsers pin");
+    for missing in ["/nothing.js", "/../Cargo.toml", "/snippets"] {
+        assert_eq!(get(missing).status, 404, "{missing}");
+    }
+    // An app's window; it reports the keys it gets.
+    let (keys, typed) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebPairTest").unwrap();
+        let window = conn.create_window("Paired", 48, 32).unwrap();
+        conn.commit(window, 48, 32, 1.0, &[0x30, 0x60, 0x90, 0xff].repeat(48 * 32), &[], 0).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event: InputEvent::Key(k), .. }) if k.pressed => drop(keys.send(k.code)),
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    // The link as hostctl pair --web prints it (and a self-test that types P).
+    // The browser asks a person once whether to trust the host's own
+    // certificate; Chromium here is told to.
+    let url = format!("https://{served}/#code={code}&selftest=pair");
+    let Some(_browser) = launch(&chromium, &dir, &url, &["--ignore-certificate-errors"]) else {
+        return println!("web_page: no dbus-daemon: skipped");
+    };
+    let log = || std::fs::read_to_string(dir.join("chromium.log")).unwrap_or_default();
+    match typed.recv_timeout(WAIT) {
+        Ok(key) => assert_eq!(key, "KeyP"),
+        Err(_) => panic!("the paired browser's key never reached the app; Chromium said:\n{}", log()),
+    }
+    // Its audio worklet (a blob) and WebAssembly ran under the policy: give
+    // the page a moment more, then look for what it refused.
+    std::thread::sleep(Duration::from_millis(500));
+    let refused: Vec<_> =
+        log().lines().filter(|l| l.contains("Content Security Policy") || l.contains("Refused to")).map(String::from).collect();
+    assert!(refused.is_empty(), "the policy refused the page something: {refused:#?}");
     drop(_browser);
     drop(runtime);
 }

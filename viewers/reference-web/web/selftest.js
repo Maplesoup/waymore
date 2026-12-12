@@ -204,7 +204,16 @@ async function runDesktop() {
   await report({ step: "input", clicked, active: named() });
 }
 
+// With #selftest=pair, on the page the host serves (where reports can't be
+// posted): once a window is drawn, P typed into it, which the app hears only
+// if the link's code paired this browser.
+async function runPair() {
+  await waitFor(() => firstCanvas()?.width > 1 && picture(firstCanvas()).at(-1) === 255, () => "no window drawn");
+  for (const type of ["keydown", "keyup"]) firstCanvas().dispatchEvent(new KeyboardEvent(type, { code: "KeyP", key: "p", bubbles: true }));
+}
+
 export async function run(mode) {
+  if (mode === "pair") return runPair();
   if (mode === "desktop") return runDesktop();
   if (mode === "lossy") return runLossy();
   if (mode === "echo") return runEcho();

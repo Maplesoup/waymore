@@ -35,6 +35,8 @@ Quit the viewer and start it again: the app keeps running and the window comes b
 
 For a viewer on another machine, start the host with `--listen 0.0.0.0:4433`, run `hostctl pair` there, and run the command it prints on the other machine (`pw-viewer --connect HOST:4433 --fingerprint … --pair CODE`). The code pairs that device once; the fingerprint is the host's own key, kept across restarts and remembered by the viewer, so later `pw-viewer --connect HOST:4433` is enough. Only paired devices can attach. `hostrun --ssh user@HOST -- app` does all of this over SSH; the host there listens only on the address SSH arrived on and refuses a public one unless `--allow-public`, so reach it over a LAN or a private network such as Tailscale (the session is QUIC, UDP, which SSH doesn't carry). It checks QUIC gets there before starting the viewer, and says what's in the way if not; `pw-viewer --connect HOST:4433 --check` runs the same check by itself.
 
+In a browser: build the page once (`scripts/web.sh`, which needs Rust's wasm32 target and wasm-bindgen-cli), start the host listening where the browser can reach it, and run `hostctl pair --web` there. It prints a link, `https://HOST:4433/#code=…`; open it on the device (add `&desktop` for the whole session as one desktop). The host serves the page itself, so the browser asks once whether to trust the host's certificate: compare the fingerprint `hostctl` printed. The link pairs that browser once; afterwards `https://HOST:4433/` is enough. See `docs/design/web-viewer.md`.
+
 ## Check it
 
 ```sh

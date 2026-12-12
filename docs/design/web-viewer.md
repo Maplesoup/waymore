@@ -145,16 +145,52 @@ WebTransport and WebCodecs need a secure context: the page must come from
 
 ## Where the page comes from
 
-Open (to decide before the page is offered to anyone): a static page at a
-public HTTPS origin the project publishes, given the host's address and
-certificate hash in the link's fragment by `hostctl pair --web`; the host
-serving the page itself over HTTPS with its own certificate (a warning to
-click through once); or `localhost` only, through SSH port forwarding. The
-host's certificate for browsers is reissued every 9 to 13 days, so a page
-not served by the host needs to be told the next hash before then.
+Decided (2026-12-12): **the host serves the page itself**, over HTTPS on
+its viewer port (TCP, beside QUIC on UDP, so it's reached and bound exactly
+as the host is), with its own long-lived certificate
+(`adapters/quic/src/page.rs`). The alternatives were a static page at a
+public origin the project publishes (whoever controls that origin controls
+the code every session runs, and the page must be told each reissued
+certificate's hash) and `localhost` only through SSH port forwarding
+(awkward on phones; still possible, as for development).
 
-For development and tests, the page is served from `localhost`, which is a
-secure context.
+- **Pairing links.** `hostctl pair --web` prints
+  `https://<host>:<port>/#code=<one-time code>`, and the SHA-256 fingerprint
+  of the host's certificate. The address is the one given (`--address`, a
+  name or address), else the one hostctl connected to unless that's this
+  machine, else the one the host listens on unless that's any address,
+  else this machine's name.
+- **Trusting the certificate.** The browser asks once per device whether to
+  trust the host's own certificate (self-signed), showing its SHA-256
+  fingerprint, which `hostctl pair --web` prints to compare. WebTransport
+  still pins the short-lived certificate for browsers by its hash, which
+  the page asks its own origin for (`/web-cert-hash`) on every load, so
+  links and bookmarks outlive reissues.
+- **The page's link** names nothing but the code (and `&desktop` if
+  wanted): served by the host, the page attaches to the host it came from.
+  The code is taken out of the address as soon as it's read, so it isn't
+  kept in history or bookmarks; a device already paired is admitted
+  whatever code it brings.
+- **What's served.** The page's files as they were when the host started
+  (`--web-page`; by default `web` beside the directory `pw-host` is in,
+  which is `target/web` for a build here, else
+  `/usr/share/post-wayland/web`; `off` for none), by exact path, to `GET`
+  and `HEAD`; the hash; nothing else (404, 405). At most 64 files and
+  64 MiB, loaded at start.
+- **Headers.** A content security policy: nothing by default; scripts only
+  the page's own, WebAssembly and blobs (its audio worklets); connections
+  only to its own origin (WebTransport included); inline styles (its one
+  `<style>`); no base, forms or framing. No referrer, no sniffing,
+  revalidated on every load.
+- **Limits.** TLS 1.3 only; 64 connections at once (past them a new one is
+  closed); handshakes per address limited as QUIC's; 10 s to finish a
+  handshake or send a request's head, 8 KiB of head, 100 requests per
+  connection; `Connection: close` honoured.
+- **Not yet.** A page left open across two reissues (about three weeks)
+  without reloading can't reconnect: the hash is read when the page loads.
+
+For development and tests, the page is also served from `localhost`, a
+secure context, with the host and hash in its link.
 
 Decided (2026-12-11): there is no relay, rendezvous or directory service,
 and hosts are never offered on the internet by default. A browser reaches
@@ -166,6 +202,19 @@ leave the browser. Its risk is that it serves the code every browser runs,
 so it must be one the person trusts.
 
 ## Testing
+
+- The page served by the host, and a pairing link
+  (`a_pairing_link_opens_the_page_the_host_serves_and_pairs_the_browser`):
+  over HTTPS pinned to the host's certificate, the index, the WebAssembly
+  with its type, the policy, the hash browsers pin, and 404 for anything
+  else (`..` included). Chromium, told to trust the host's certificate as a
+  person would once, opens `https://<host>/#code=…&selftest=pair`: the page
+  asks its host for the hash, attaches, pairs by the code, and P typed into
+  its window reaches the app. Chromium's log must show no policy refusal.
+  Checked against a policy without blobs (the audio worklet refused: the
+  log check fails) and a link without its code (not admitted: no key).
+  Unit tests: request lines, exact paths, headers, `Connection: close`,
+  the page's limits; and hostctl's link address rule.
 
 - VP over WebTransport, natively: a Rust WebTransport client (wtransport)
   with a browser-style key attaches to an in-process host, is admitted by its
@@ -338,6 +387,6 @@ hears the offer before the shortcut and reads the browser's text).
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
-lossy windows through WebCodecs, predictive echo and desktop mode (above).
-Next: pairing links (`hostctl pair --web`), and in desktop mode full
-screen with the Keyboard Lock API.
+lossy windows through WebCodecs, predictive echo, desktop mode, and the
+page served by the host with pairing links (above). Next: full screen with
+the Keyboard Lock API in desktop mode.

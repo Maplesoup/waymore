@@ -114,6 +114,8 @@ impl ViewerPort for VpServer {
 pub struct Listening<F> {
     pub server: VpServer,
     pub local_addr: SocketAddr,
+    /// The certificate for browsers (for the page's server: the hash they pin).
+    pub web: Arc<crate::web::Web>,
     /// The accept loop, to spawn.
     pub accept: F,
 }
@@ -187,6 +189,7 @@ where
     std::fs::write(cert_path, &cert)?;
     let web = crate::web::Web::new(host, Some(cert_path.with_file_name("web-cert-hash")))?;
     let config = config_with(web.clone())?;
+    let for_page = web.clone();
     let endpoint = crate::endpoint(addr, Some(config.clone()))?;
     let local_addr = endpoint.local_addr()?;
     let connections = Connections::default();
@@ -238,7 +241,7 @@ where
             });
         }
     };
-    Ok(Listening { server, local_addr, accept })
+    Ok(Listening { server, local_addr, web: for_page, accept })
 }
 
 fn io(e: impl std::error::Error + Send + Sync + 'static) -> QuicError {

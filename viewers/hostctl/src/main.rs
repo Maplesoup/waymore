@@ -106,6 +106,16 @@ enum Command {
         /// What to call it.
         #[arg(long, default_value = "")]
         name: String,
+        /// Print a link that pairs a browser: the host's own page, with the
+        /// code (the host serves the page over HTTPS where viewers connect).
+        #[arg(long)]
+        web: bool,
+        /// The host's address in the link, as the browser reaches it (a
+        /// name or address, with or without a port) [default: the address
+        /// hostctl connected to, else the one the host listens on, else
+        /// this machine's name].
+        #[arg(long, requires = "web")]
+        address: Option<String>,
     },
     /// The paired devices.
     Devices,
@@ -252,7 +262,7 @@ fn request(command: &Command) -> Request {
         Command::Workspace { id } => Request::SwitchWorkspace(id),
         Command::Screenshot { window, .. } => Request::Screenshot(vp::WindowCommand { window }),
         Command::Pick { window, x, y } => Request::PickColor(vp::PickColor { window, x, y }),
-        Command::Pair { view_only, ref name } => Request::PairDevice(vp::PairDevice { view_only, name: name.clone() }),
+        Command::Pair { view_only, ref name, .. } => Request::PairDevice(vp::PairDevice { view_only, name: name.clone() }),
         Command::Devices => Request::ListDevices(vp::ListDevices {}),
         Command::Revoke { ref device } => Request::RevokeDevice(device.clone()),
         Command::Permissions => Request::ListPermissions(vp::ListPermissions {}),
@@ -348,14 +358,26 @@ async fn main() -> Result<()> {
                 pw_quic::trust::Trust::Cert(cert) => pw_quic::device::key_of(cert),
                 pw_quic::trust::Trust::Fingerprint(f) => *f,
             };
+            let listening = pw_quic::default_cert_path()
+                .and_then(|c| std::fs::read_to_string(c.with_file_name("host-listen")).ok())
+                .and_then(|a| a.trim().parse::<SocketAddr>().ok());
+            if let Command::Pair { web: true, ref address, .. } = args.command {
+                let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+                let at = link_address(address.as_deref(), args.connect, listening, machine.trim());
+                println!("https://{at}/#code={}", code.code);
+                eprintln!("good for {} s, once: open it on the new device.", code.expires_in_s);
+                eprintln!("The browser asks once whether to trust this host's certificate; its SHA-256 fingerprint is");
+                eprintln!("  {}", fingerprint.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"));
+                if listening.is_some_and(|a| a.ip().is_loopback()) {
+                    eprintln!("note: the host listens only on this machine; start it with --listen <address>:{}", pw_quic::DEFAULT_PORT);
+                }
+                return Ok(());
+            }
             let fingerprint = pw_quic::trust::fingerprint_text(&fingerprint);
             println!("{}", code.code);
             eprintln!("good for {} s, once. On the new device, run its viewer (or hostctl) with:", code.expires_in_s);
             eprintln!("  pw-viewer --connect <this machine>:{} --fingerprint {fingerprint} --pair {}", args.connect.port(), code.code);
             eprintln!("(the fingerprint is this host's; it stays the same across restarts)");
-            let listening = pw_quic::default_cert_path()
-                .and_then(|c| std::fs::read_to_string(c.with_file_name("host-listen")).ok())
-                .and_then(|a| a.trim().parse::<SocketAddr>().ok());
             if listening.is_some_and(|a| a.ip().is_loopback()) {
                 eprintln!("note: the host listens only on this machine; start it with --listen 0.0.0.0:{}", pw_quic::DEFAULT_PORT);
             }
@@ -428,6 +450,32 @@ fn capability_by_name(name: &str) -> Capability {
     CAPABILITIES.iter().find(|(n, _)| *n == name).map_or(Capability::Unspecified, |(_, c)| *c)
 }
 
+/// Where a pairing link's browser reaches the host (`host:port`): the
+/// address given (with the host's port if it has none), else the one
+/// hostctl connected to unless that's this machine, else the one the host
+/// listens on unless that's any address, else this machine's name.
+fn link_address(given: Option<&str>, connected: SocketAddr, listening: Option<SocketAddr>, machine: &str) -> String {
+    let port = listening.map_or(connected.port(), |l| l.port());
+    if let Some(given) = given {
+        // An address with a port, or name:port (not a bare IPv6 address).
+        let has_port = given.parse::<SocketAddr>().is_ok()
+            || given.rsplit_once(':').is_some_and(|(name, port)| !name.contains(':') && port.parse::<u16>().is_ok());
+        return match (has_port, given.parse::<std::net::IpAddr>()) {
+            (true, _) => given.to_string(),
+            (false, Ok(ip)) => SocketAddr::new(ip, port).to_string(),
+            (false, Err(_)) => format!("{given}:{port}"),
+        };
+    }
+    if !connected.ip().is_loopback() {
+        return connected.to_string();
+    }
+    match listening {
+        Some(l) if !l.ip().is_unspecified() => l.to_string(),
+        _ if !machine.is_empty() => format!("{machine}:{port}"),
+        _ => SocketAddr::from(([127, 0, 0, 1], port)).to_string(),
+    }
+}
+
 fn capability_name(value: i32) -> &'static str {
     CAPABILITIES.iter().find(|(_, c)| *c as i32 == value).map_or("unknown", |(n, _)| n)
 }
@@ -474,6 +522,25 @@ fn save_png(shot: &vp::Screenshot, file: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod script_tests {
     use super::*;
+
+    #[test]
+    fn a_pairing_link_names_the_host_as_the_browser_reaches_it() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let tailnet: SocketAddr = "100.64.1.2:4433".parse().unwrap();
+        let any: SocketAddr = "0.0.0.0:5000".parse().unwrap();
+        // Connected from elsewhere: that address.
+        assert_eq!(link_address(None, tailnet, None, "box"), "100.64.1.2:4433");
+        // On the host's machine: where it listens, unless that's anywhere.
+        assert_eq!(link_address(None, local, Some(tailnet), "box"), "100.64.1.2:4433");
+        assert_eq!(link_address(None, local, Some(any), "box"), "box:5000");
+        assert_eq!(link_address(None, local, None, ""), "127.0.0.1:4433");
+        // Given: as given, with the host's port if it has none.
+        assert_eq!(link_address(Some("box.tail1234.ts.net"), local, Some(any), "box"), "box.tail1234.ts.net:5000");
+        assert_eq!(link_address(Some("box:7000"), local, Some(any), "box"), "box:7000");
+        assert_eq!(link_address(Some("192.168.1.9"), local, None, "box"), "192.168.1.9:4433");
+        assert_eq!(link_address(Some("fd7a:115c::5"), local, None, "box"), "[fd7a:115c::5]:4433");
+        assert_eq!(link_address(Some("[fd7a:115c::5]:9"), local, None, "box"), "[fd7a:115c::5]:9");
+    }
 
     #[test]
     fn typing_and_clicking_are_scripts_of_input() {

@@ -20,6 +20,7 @@ pub mod client;
 pub mod device;
 pub mod fuzz;
 pub mod limit;
+pub mod page;
 pub mod server;
 pub mod trust;
 pub mod web;
@@ -58,6 +59,8 @@ pub enum QuicError {
     Connection(#[from] quinn::ConnectionError),
     #[error("WebTransport: {0}")]
     WebTransport(String),
+    #[error("the web viewer's page: {0}")]
+    Page(String),
 }
 
 /// A connection VP runs over: QUIC itself, or a WebTransport session on a
