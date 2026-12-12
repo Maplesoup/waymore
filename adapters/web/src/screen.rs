@@ -69,7 +69,7 @@ pub struct Screen {
     live: [HtmlElement; 2],
     /// Says, plainly, while the session hears this device's microphone and
     /// for which apps (decision 8); a status, so screen readers say it too.
-    microphone: HtmlElement,
+    microphone: MicrophoneStatus,
     clipboard: Rc<RefCell<Clipboard>>,
     /// The page's own listeners (its focus), kept alive with it.
     _page: Vec<Listener>,
@@ -103,6 +103,36 @@ fn write_device(clipboard: Rc<RefCell<Clipboard>>, text: String) {
     });
 }
 
+/// The page's word on the microphone: on, and for whom, or refused and why.
+/// The speaker holds one too, to say when the browser refuses it.
+#[derive(Clone)]
+pub struct MicrophoneStatus(HtmlElement);
+
+impl MicrophoneStatus {
+    fn show(&self, text: Option<&str>) {
+        self.0.set_text_content(text);
+        self.0.set_hidden(text.is_none());
+    }
+
+    /// The browser didn't give the microphone (`reason`, a DOMException's
+    /// name) to `apps`: said until the session stops asking.
+    pub fn refused(&self, reason: &str, apps: &str) {
+        self.show(Some(&refusal(reason, apps)));
+    }
+}
+
+/// What the page says when the browser refuses the microphone, by its reason.
+pub fn refusal(reason: &str, apps: &str) -> String {
+    match reason {
+        "NotAllowedError" | "SecurityError" => {
+            format!("Microphone blocked by the browser: {apps} can't hear you. Allow the microphone in this site's settings")
+        }
+        "NotFoundError" | "OverconstrainedError" => format!("No microphone found: {apps} can't hear you"),
+        "NotReadableError" | "AbortError" => format!("The microphone is in use elsewhere: {apps} can't hear you"),
+        _ => format!("Microphone unavailable: {apps} can't hear you"),
+    }
+}
+
 fn element<T: JsCast>(document: &Document, tag: &str) -> T {
     document.create_element(tag).expect("a known element").unchecked_into()
 }
@@ -112,6 +142,11 @@ fn px(v: impl std::fmt::Display) -> String {
 }
 
 impl Screen {
+    /// The page's word on the microphone, for the speaker to say it's refused.
+    pub fn microphone_status(&self) -> MicrophoneStatus {
+        self.microphone.clone()
+    }
+
     /// Panels go in the element with id `root_id`.
     pub fn new(root_id: &str, ui: mpsc::UnboundedSender<UiEvent>) -> Result<Screen, String> {
         let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
@@ -128,6 +163,7 @@ impl Screen {
         let _ = microphone.set_attribute("role", "status");
         microphone.set_hidden(true);
         let _ = root.after_with_node_1(&microphone);
+        let microphone = MicrophoneStatus(microphone);
         // On the page's focus: the session's text it couldn't write, and the
         // device's text where reading it is already allowed.
         let clipboard = Rc::new(RefCell::new(Clipboard::default()));
@@ -530,13 +566,8 @@ impl Presenter for Screen {
     }
 
     fn microphone_in_use(&mut self, apps: &[String]) {
-        if apps.is_empty() {
-            self.microphone.set_text_content(None);
-            self.microphone.set_hidden(true);
-        } else {
-            self.microphone.set_text_content(Some(&format!("Microphone on: heard by {}", apps.join(", "))));
-            self.microphone.set_hidden(false);
-        }
+        let on = (!apps.is_empty()).then(|| format!("Microphone on: heard by {}", apps.join(", ")));
+        self.microphone.show(on.as_deref());
     }
 
     fn announce(&mut self, _window: &RemoteWindow, text: &str, assertive: bool) {
@@ -555,6 +586,18 @@ impl Presenter for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_microphone_says_why_and_for_whom() {
+        let says = |reason| refusal(reason, "org.example.Call");
+        assert!(says("NotAllowedError").contains("blocked by the browser") && says("NotAllowedError").contains("site's settings"));
+        assert!(says("NotFoundError").starts_with("No microphone found"));
+        assert!(says("NotReadableError").contains("in use elsewhere"));
+        assert!(says("").starts_with("Microphone unavailable"));
+        for reason in ["NotAllowedError", "NotFoundError", "NotReadableError", "TypeError"] {
+            assert!(says(reason).contains("org.example.Call can't hear you"), "{reason}");
+        }
+    }
 
     #[test]
     fn mirrored_elements_name_their_nodes() {

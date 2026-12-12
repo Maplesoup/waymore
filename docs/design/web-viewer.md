@@ -212,7 +212,11 @@ runs in the page unchanged, as cpal's callback runs it on native viewers
   session stops asking, the tracks stop, so the browser's recording mark
   goes too. While it's on, the page shows "Microphone on: heard by" and the
   apps, as a status, so screen readers say it too. A capture asked for and
-  stopped before the browser opened it closes as soon as it opens.
+  stopped before the browser opened it closes as soon as it opens. If the
+  browser refuses it, the same status says so and why, by the refusal's
+  name: blocked (the person or a policy said no: allow it in the site's
+  settings), no microphone found, or in use elsewhere. It says so until the
+  session stops asking.
 
 The headless-Chromium test plays an app's 440 Hz tone to Chromium's fake
 audio device (never the desktop's: `--disable-audio-output`, and no
@@ -224,7 +228,9 @@ granted the microphone, opens it: Chromium's fake microphone plays a
 hears 660 Hz at its level. The page says who hears it, and after the app
 closes it, hides that and has stopped the device's tracks. Never stopping
 the tracks, dropping every block, never showing the status and garbling
-the samples each fail it. Not measured
+the samples each fail it. Asked again, the page's `getUserMedia` refuses as a
+browser does when the person says no (`NotAllowedError`), and the page says
+the microphone is blocked, for that app, until the app stops asking. Not measured
 there yet: audio's sync with pictures, which the native stack test holds
 (`testkit/tests/stack.rs`); a constant error in the time a block is heard
 moves the whole stream and the tone still plays.

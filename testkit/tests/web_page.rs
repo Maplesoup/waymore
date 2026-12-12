@@ -243,6 +243,16 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
             }
             match conn.wait_event(Duration::from_millis(10)) {
                 Some(AppEvent::Input { event, .. }) => {
+                    // M asks for the microphone again, N stops asking.
+                    match &event {
+                        InputEvent::Key(k) if k.pressed && k.code == "KeyM" => mic = Some(conn.open_microphone().unwrap()),
+                        InputEvent::Key(k) if k.pressed && k.code == "KeyN" => {
+                            if let Some(stream) = mic.take() {
+                                conn.close_microphone(stream).unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
                     let _ = inputs.send(Heard::Input(event));
                 }
                 Some(AppEvent::A11yAction { action, .. }) => {
@@ -448,6 +458,17 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     println!("web_page: {off}");
     assert_eq!(off["hidden"], true, "the page no longer says it's on: {off}");
     assert_eq!(off["ended"], true, "the device's microphone stopped: {off}");
+    // Asked again, the person refuses: the page says so, and why, until the
+    // app stops asking.
+    let blocked = next("microphone blocked");
+    println!("web_page: {blocked}");
+    assert_eq!(
+        blocked["text"],
+        "Microphone blocked by the browser: org.waymore.WebPageTest can't hear you. Allow the microphone in this site's settings"
+    );
+    let unasked = next("microphone unasked");
+    assert_eq!(unasked["hidden"], true, "said only while asked: {unasked}");
+    assert_eq!(unasked["streams"], 1, "no stream opened when refused: {unasked}");
     assert!(clicked, "the click reached the app");
     assert!(keyed, "the A key reached the app");
     assert!(typed, "the A key's text reached the app");

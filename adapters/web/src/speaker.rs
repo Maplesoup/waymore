@@ -72,9 +72,15 @@ struct State<C: AudioCodec> {
     mic: Option<Microphone<C::Encoder>>,
 }
 
+/// Says the browser refused the microphone: its reason, the apps that asked.
+type Refused = Rc<dyn Fn(&str, &str)>;
+
 /// The microphone's half.
 struct Microphone<E> {
     encoding: Rc<RefCell<Encoding<E>>>,
+    /// Told when the browser refuses it: the reason's name (a DOMException's,
+    /// such as `NotAllowedError`) and the apps that asked.
+    refused: Option<Refused>,
     /// Bumped whenever the session asks or stops asking, so a capture that
     /// opens after it was stopped closes at once.
     generation: u64,
@@ -180,7 +186,17 @@ impl<C: AudioCodec + 'static> WebSpeaker<C> {
     /// `UiEvent::Microphone` for the shell).
     pub fn with_microphone(self, encoder: C::Encoder, sink: impl Fn(bytes::Bytes) + 'static) -> Self {
         let encoding = Encoding { encoder, sink: Box::new(sink), pcm: [0.0; MIC_FRAME], packet: Vec::new(), late: 0 };
-        self.state.borrow_mut().mic = Some(Microphone { encoding: Rc::new(RefCell::new(encoding)), generation: 0, capture: None });
+        let mic = Microphone { encoding: Rc::new(RefCell::new(encoding)), refused: None, generation: 0, capture: None };
+        self.state.borrow_mut().mic = Some(mic);
+        self
+    }
+
+    /// Calls `refused` (the reason's name, the apps that asked) when the
+    /// browser doesn't give the microphone, so the page can say so.
+    pub fn on_microphone_refused(self, refused: impl Fn(&str, &str) + 'static) -> Self {
+        if let Some(mic) = &mut self.state.borrow_mut().mic {
+            mic.refused = Some(Rc::new(refused));
+        }
         self
     }
 
@@ -233,7 +249,7 @@ where
             crate::log("microphone off");
             return;
         }
-        let (generation, encoding, weak) = (mic.generation, mic.encoding.clone(), Rc::downgrade(&self.state));
+        let (generation, encoding, refused, weak) = (mic.generation, mic.encoding.clone(), mic.refused.clone(), Rc::downgrade(&self.state));
         let apps = apps.join(", ");
         wasm_bindgen_futures::spawn_local(async move {
             // Still asked for (and the speaker still here)?
@@ -259,7 +275,15 @@ where
             });
             let handle = match JsFuture::from(mic_open(&output, &on_frame)).await {
                 Ok(handle) => handle,
-                Err(e) => return crate::log(&format!("microphone: the browser didn't give it: {e:?}")),
+                Err(e) => {
+                    let name = js_sys::Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_default();
+                    crate::log(&format!("microphone: the browser didn't give it: {name} {e:?}"));
+                    // Said only while it's still asked for.
+                    if let (Some(refused), Some(_)) = (refused, current(&weak)) {
+                        refused(&name, &apps);
+                    }
+                    return;
+                }
             };
             // Dropped (closing it) unless it's still asked for.
             let capture = Capture { handle, _on_frame: on_frame };

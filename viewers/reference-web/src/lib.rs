@@ -25,7 +25,11 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     // asks the person for.
     let encoder = pw_audio::AudioCodec::encoder(&pw_codec_opus_pure::OpusPure, pw_audio::PLAY_RATE, 1).map_err(|e| e.to_string())?;
     let speaker = pw_web::speaker::WebSpeaker::open(pw_codec_opus_pure::OpusPure)
-        .with_microphone(encoder, move |packet| drop(mic.send(pw_viewer_sdk::UiEvent::Microphone(packet))));
+        .with_microphone(encoder, move |packet| drop(mic.send(pw_viewer_sdk::UiEvent::Microphone(packet))))
+        .on_microphone_refused({
+            let status = screen.microphone_status();
+            move |reason, apps| status.refused(reason, apps)
+        });
     let connect = || {
         let host = host.clone();
         async move {

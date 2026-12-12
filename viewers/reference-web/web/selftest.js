@@ -30,11 +30,14 @@ export function capture() {
       return write(text);
     };
   }
-  // The microphone's streams, kept to see they're stopped.
+  // The microphone's streams, kept to see they're stopped; and refused, as
+  // a browser refuses when the person says no, once the test asks.
   globalThis.waymoreMicStreams = [];
+  globalThis.waymoreMicRefuse = false;
   if (navigator.mediaDevices) {
     const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
     navigator.mediaDevices.getUserMedia = async (constraints) => {
+      if (globalThis.waymoreMicRefuse) throw new DOMException("Permission denied", "NotAllowedError");
       const stream = await get(constraints);
       globalThis.waymoreMicStreams.push(stream);
       return stream;
@@ -121,6 +124,17 @@ export async function run() {
   const ended = () => globalThis.waymoreMicStreams.every((s) => s.getTracks().every((t) => t.readyState === "ended"));
   await waitFor(() => mic.hidden && ended(), seen);
   await report({ step: "microphone off", hidden: mic.hidden, ended: ended(), streams: globalThis.waymoreMicStreams.length });
+  // The person says no this time: M has the app ask again, N stop asking.
+  globalThis.waymoreMicRefuse = true;
+  const press = (code) => {
+    for (const type of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(type, { code, key: code.slice(3).toLowerCase(), bubbles: true }));
+  };
+  press("KeyM");
+  await waitFor(() => !mic.hidden && mic.textContent.includes("blocked"), seen);
+  await report({ step: "microphone blocked", text: mic.textContent });
+  press("KeyN");
+  await waitFor(() => mic.hidden, seen);
+  await report({ step: "microphone unasked", hidden: mic.hidden, streams: globalThis.waymoreMicStreams.length });
 }
 
 // Waits for `done` (15 s at most, less than the test waits), saying what
