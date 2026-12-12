@@ -525,7 +525,8 @@ where
     viewer.set_shared_slots(shared);
     let mut dispatch = Dispatch::default();
     dispatch.greet(viewer, name, &mut send)?;
-    // The input aids' clock: milliseconds since this connection began.
+    // The input aids' clock: milliseconds since this connection began,
+    // rounded down, so a time it gives may be up to a millisecond past.
     let epoch = runtime.now_ms();
     let now_ms = || runtime.now_ms() - epoch;
     loop {
@@ -533,7 +534,11 @@ where
         tokio::select! {
             () = async {
                 match aids_due {
-                    Some(at) => runtime.sleep_ms(at.saturating_sub(now_ms())).await,
+                    // Woken once the clock reads a millisecond past the
+                    // deadline, so no aid acts before its time: a press
+                    // read as 10 (at 10.99) waits until 161, a whole 150 ms
+                    // for slow keys, where 160 would be 149.01.
+                    Some(at) => runtime.sleep_ms((at + 1).saturating_sub(now_ms())).await,
                     None => std::future::pending().await,
                 }
             } => {
