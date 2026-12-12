@@ -30,6 +30,7 @@ use pw_viewer_sdk::{
     canvas::{self as core, START_SIZE},
     desktop,
     osk::Keyboard,
+    predict::TextOverlay,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -59,6 +60,10 @@ pub struct Canvas {
     /// drawing from) and the other, composed into next.
     buffers: [Composed; 2],
     current: usize,
+    /// Predictive echo: the text predicted in a window (only the one keys
+    /// go to has any), and the window's logical size, drawn by the backend
+    /// over the canvas where the window is.
+    echo: Option<(WindowId, TextOverlay, (f64, f64))>,
 }
 
 /// A composed canvas and what it hasn't caught up with yet.
@@ -97,6 +102,7 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         shell,
         buffers: Default::default(),
         current: 0,
+        echo: None,
     }))
 }
 
@@ -179,6 +185,16 @@ impl Canvas {
 
     /// The whole canvas: every placed window's picture in its place, bottom
     /// to top.
+    /// The predicted text where its window is on the canvas (logical
+    /// pixels, as the canvas is painted): moved to its place and stretched
+    /// as its picture is; none if the window isn't shown.
+    fn echo_on_canvas(&self) -> Option<TextOverlay> {
+        let (id, overlay, (width, height)) = self.echo.as_ref()?;
+        let p = self.core.scene().iter().find(|p| p.id == *id)?;
+        let r = self.core.on_canvas(p.rect);
+        Some(overlay.placed((r.x, r.y), (r.width / width.max(1.0), r.height / height.max(1.0))))
+    }
+
     fn compose(&mut self) -> Shown {
         self.compose_into(None)
     }
@@ -243,7 +259,7 @@ impl Canvas {
             height: b.size.1,
             scale: self.core.desk_scale(),
             pixels: b.pixels.clone(),
-            text: None,
+            text: self.echo_on_canvas(),
             scroll: None,
             damage,
             filter: None,
@@ -461,7 +477,13 @@ impl Presenter for DesktopMode {
     fn window_removed(&mut self, id: WindowId) {
         self.inner.sink.send(Command::GraftGone(CANVAS, id));
         self.inner.alert_gone(id);
-        self.canvas.lock().unwrap().pictures.remove(&id);
+        {
+            let mut c = self.canvas.lock().unwrap();
+            c.pictures.remove(&id);
+            if c.echo.as_ref().is_some_and(|e| e.0 == id) {
+                c.echo = None;
+            }
+        }
         self.with(|c| c.window_removed(id));
     }
 
@@ -485,6 +507,12 @@ impl Presenter for DesktopMode {
             let mut c = self.canvas.lock().unwrap();
             let Some(picture) = c.pictures.get_mut(&w.id) else { return };
             *picture = w.picture.as_ref().map(|p| (p.width, p.height, p.pixels.clone()));
+            // The SDK presents a window again when its prediction changes.
+            match &w.text_prediction {
+                Some(text) => c.echo = Some((w.id, text.clone(), (f64::from(w.width), f64::from(w.height)))),
+                None if c.echo.as_ref().is_some_and(|e| e.0 == w.id) => c.echo = None,
+                None => {}
+            }
         }
         self.with(|c| c.window_drawn(w.id, w.width, w.height));
     }
@@ -597,6 +625,33 @@ mod tests {
         let shown = c.compose();
         let at = (99 * 200 + 1) * 4;
         assert_eq!(shown.pixels[at..at + 3], [0x22, 0x1e, 0x1e]);
+    }
+
+    #[test]
+    fn predicted_text_is_drawn_where_its_window_is() {
+        let shared = shared((200, 100), &[toplevel(1, 10, 10), toplevel(2, 10, 10)]);
+        let mut c = shared.lock().unwrap();
+        // Window 2 (the right half: 100 × 100 at x 100, its picture 10 × 10)
+        // has a character predicted at its x 4: on the canvas, x 140,
+        // stretched ten times.
+        let cell = pw_viewer_sdk::predict::Cell { x: 4.0, w: 1.0, ch: Some('x') };
+        let overlay = TextOverlay {
+            y: 2.0,
+            h: 1.0,
+            cells: vec![cell],
+            cursor_x: 5.0,
+            cursor_w: 1.0,
+            from_x: 4.0,
+            font: String::new(),
+            size: 0.0,
+            color: 0,
+        };
+        c.echo = Some((2, overlay.clone(), (10.0, 10.0)));
+        let text = c.compose().text.expect("the prediction drawn");
+        assert_eq!((text.cells[0].x, text.cells[0].w, text.y, text.h, text.cursor_x), (140.0, 10.0, 20.0, 10.0, 150.0));
+        // Its window gone from the screen (another workspace's): not drawn.
+        c.echo = Some((3, overlay, (10.0, 10.0)));
+        assert_eq!(c.compose().text, None);
     }
 
     #[test]

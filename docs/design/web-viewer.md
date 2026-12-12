@@ -127,10 +127,11 @@ reference viewer is:
   picture redrawing only its place, and draws the on-screen keyboard. Each
   window's tree is mirrored inside the canvas in a group named by its title,
   and the keyboard's buttons likewise; the canvas's active descendant is
-  the focus of the window keys go to. Browsers keep some keys (Super on most
+  the focus of the window keys go to. Predictive echo is drawn on each
+  window's own picture as in a panel, so the desktop stretches it with the
+  picture into the window's place. Browsers keep some keys (Super on most
   systems, Ctrl+W): full screen with the Keyboard Lock API, where the
-  browser offers it, is still to do, as is predictive echo on the desktop's
-  canvas (drawn in panels only so far).
+  browser offers it, is still to do.
 - Keys come from `KeyboardEvent.code` and `.key`, already W3C's (decision 23);
   shortcuts the browser keeps (Ctrl+W, Ctrl+T, Ctrl+N) need the page
   full-screen with the Keyboard Lock API, where the browser offers it.
@@ -195,7 +196,12 @@ so it must be one the person trusts.
   password field): predicted, then taken away when its answer, changing only
   a status row, comes with the caret unmoved. Checked against a page that
   draws no text, one that keeps an overlay past the frame after it, and an
-  SDK that doesn't redraw on a caret: each fails.
+  SDK that doesn't redraw on a caret: each fails. The same test runs on the
+  desktop's canvas (`&desktop`): the terminal tiled over the page, each of
+  its pixels read from the middle of the block it's stretched to, with the
+  same results; checked against a desktop that doesn't draw a window's
+  place again when only its prediction changed, and against no echo drawn:
+  both fail.
 - Desktop mode in headless Chromium (`&desktop`, `#selftest=desktop`): an
   app's two windows, red and green, each with a button in its tree. Driven
   (the pointer on the canvas), the page is the layout's authority and tiles
@@ -206,8 +212,8 @@ so it must be one the person trusts.
   Super+Left), the canvas's active descendant with them. Checked against a
   page that sends the canvas's events to the shell untranslated: it fails.
 - The browser tests take turns with Chromium (one at a time: the page's
-  audio is real time, and several browsers at once starve it); the four
-  take about 4.3 s. Pitches (the tone the page plays, the microphone the
+  audio is real time, and several browsers at once starve it); the five
+  take about 5 s. Pitches (the tone the page plays, the microphone the
   app hears) are measured as the median period between rising zero
   crossings: counting crossings over time read the playout's skips after a
   stalled page as a higher pitch (515 Hz for 440 under load), where the
@@ -334,4 +340,4 @@ chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
 lossy windows through WebCodecs, predictive echo and desktop mode (above).
 Next: pairing links (`hostctl pair --web`), and in desktop mode full
-screen with the Keyboard Lock API and predictive echo.
+screen with the Keyboard Lock API.

@@ -73,13 +73,63 @@ async function runLossy() {
 
 // With #selftest=echo: predictive echo over a terminal-like window, whose
 // cells are 8 × 16 from (8, 12) and whose caret is a white block.
-async function runEcho() {
-  await waitFor(() => firstCanvas()?.width > 1 && picture(firstCanvas()).at(-1) === 255, () => "no window drawn");
-  const canvas = firstCanvas();
+// The echo test's window as the page shows it, in its own pixels: its
+// panel's canvas, or with &desktop the desktop's, where the one window,
+// tiled, fills the screen and each of its pixels is read from the middle of
+// the block it's stretched to (W × H: the test's terminal).
+async function echoView() {
+  if (!location.hash.includes("&desktop")) {
+    await waitFor(() => firstCanvas()?.width > 1 && picture(firstCanvas()).at(-1) === 255, () => "no window drawn");
+    const canvas = firstCanvas();
+    const context = canvas.getContext("2d");
+    return {
+      target: canvas,
+      pixel: (x, y) => Array.from(context.getImageData(x, y, 1, 1).data),
+      whole: () => picture(canvas),
+    };
+  }
+  const [W, H] = [160, 40];
+  await waitFor(() => document.querySelector("canvas.desktop"), () => "no desktop canvas");
+  const canvas = document.querySelector("canvas.desktop");
   const context = canvas.getContext("2d");
-  const pixel = (x, y) => Array.from(context.getImageData(x, y, 1, 1).data);
+  const middle = (x, y) => [Math.floor(((x + 0.5) * canvas.width) / W), Math.floor(((y + 0.5) * canvas.height) / H)];
+  const pixel = (x, y) => Array.from(context.getImageData(...middle(x, y), 1, 1).data);
+  const whole = () => {
+    const all = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const out = [];
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const [cx, cy] = middle(x, y);
+        out.push(...all.subarray((cy * canvas.width + cx) * 4, (cy * canvas.width + cx) * 4 + 4));
+      }
+    }
+    return out;
+  };
+  const at = (type, x, y) => {
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + x, clientY: rect.top + y, bubbles: true, pointerId: 1, button: 0 }));
+  };
+  // Driven, the page tiles the window over the screen: the caret's block
+  // (cells 8 to 16 across, 12 to 28 down) exactly where it should be.
+  await waitFor(
+    () => {
+      at("pointermove", 5, 5);
+      return [pixel(8, 12), pixel(15, 27)].every((p) => p[0] === 255) && [pixel(7, 20), pixel(16, 20), pixel(12, 11), pixel(12, 28)].every((p) => p[0] === 0x20);
+    },
+    () => `the caret ${pixel(8, 12)} ${pixel(15, 27)}, around it ${pixel(7, 20)} ${pixel(16, 20)}`,
+  );
+  // Clicked, keys go to it.
+  const { width, height } = canvas.getBoundingClientRect();
+  at("pointerdown", width / 2, height / 2);
+  at("pointerup", width / 2, height / 2);
+  return { target: canvas, pixel, whole };
+}
+
+async function runEcho() {
+  const view = await echoView();
+  const pixel = view.pixel;
   const type = (code, key) => {
-    for (const t of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(t, { code, key, bubbles: true }));
+    for (const t of ["keydown", "keyup"]) view.target.dispatchEvent(new KeyboardEvent(t, { code, key, bubbles: true }));
   };
   // Cell n's centre is (12 + 8n, 20). The first character: the app answers
   // it, which confirms the predictor.
@@ -89,22 +139,21 @@ async function runEcho() {
   // The second: the app holds its answer, so only a prediction shows it.
   type("KeyB", "b");
   await waitFor(() => pixel(28, 20)[0] === 255, () => `no predicted caret: ${pixel(28, 20)}`);
-  const cell = context.getImageData(16, 12, 8, 16).data;
   let bright = 0;
-  for (let i = 0; i < cell.length; i += 4) if (cell[i] > 0x80) bright++;
+  for (let y = 12; y < 28; y++) for (let x = 16; x < 24; x++) if (pixel(x, y)[0] > 0x80) bright++;
   await report({ step: "predicted", bright, caret: pixel(28, 20), answered: pixel(12, 20) });
   // F2 (which no one can predict): the app answers, and its picture replaces the prediction.
   type("F2", "F2");
   await waitFor(() => pixel(20, 20)[0] === 0x80, () => `the app's answer to b: ${pixel(20, 20)}`);
   await new Promise((r) => setTimeout(r, 100));
-  await report({ step: "answered", pixels: picture(canvas) });
+  await report({ step: "answered", pixels: view.whole() });
   // A third, which the app takes without drawing it (a password field):
   // predicted, then its answer changes only a status row and leaves the caret.
   type("KeyC", "c");
   const predicted = await waitFor(() => pixel(36, 20)[0] === 255, () => `no predicted caret: ${pixel(36, 20)}`);
   await waitFor(() => pixel(40, 34)[0] === 0x40, () => `no status row: ${pixel(40, 34)}`);
   await new Promise((r) => setTimeout(r, 100));
-  await report({ step: "hidden", predicted, pixels: picture(canvas) });
+  await report({ step: "hidden", predicted, pixels: view.whole() });
 }
 
 // With #selftest=desktop (and &desktop): the session as one desktop. Driven,

@@ -597,12 +597,23 @@ fn the_page_decodes_lossy_windows_through_webcodecs() {
 /// status row, comes with the caret where it was.
 #[test]
 fn the_page_draws_predictive_echo_until_the_app_answers() {
+    echo(false);
+}
+
+/// The same on the desktop's canvas (`&desktop`): the window tiled over the
+/// page, its picture stretched to its place with the prediction drawn on it.
+#[test]
+fn the_desktop_draws_predictive_echo_until_the_app_answers() {
+    echo(true);
+}
+
+fn echo(desktop: bool) {
     use pw_proto::common::{Rect as LogicalRect, TextCaret, TextEdit, TextField};
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
     const W: u32 = 160;
     const H: u32 = 40;
-    let dir = std::env::temp_dir().join(format!("pwwebecho{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pwwebecho{}{}", if desktop { "desk" } else { "" }, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
@@ -682,7 +693,11 @@ fn the_page_draws_predictive_echo_until_the_app_answers() {
     });
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
-    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=echo", hash.trim());
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium{}&selftest=echo",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
     let predicted = reports.next("predicted");

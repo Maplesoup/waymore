@@ -33,22 +33,19 @@ use pw_viewer_sdk::{
     osk::Keyboard,
 };
 use tokio::sync::mpsc;
-use wasm_bindgen::{Clamped, JsCast, prelude::*};
-use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlElement, ImageData};
+use wasm_bindgen::{JsCast, prelude::*};
+use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlElement};
 
-use crate::screen::{Listener, Mirror, Screen, active_descendant, mirror_tree};
+use crate::screen::{Listener, Mirror, Painted, Screen, active_descendant, mirror_tree};
 
 /// What shows where no window is.
 const BACKGROUND: &str = "#202020";
 
 /// A session window as the desktop keeps it.
 struct Window {
-    /// Its latest picture (RGBA), on a canvas of its own, and the RGBA kept
-    /// between pictures. Bound: one picture of the window.
-    picture: HtmlCanvasElement,
-    context: CanvasRenderingContext2d,
-    rgba: Vec<u8>,
-    size: (u32, u32),
+    /// Its latest picture, on a canvas of its own, with predictive echo
+    /// drawn over it as in a panel. Bound: one picture of the window.
+    picture: Painted,
     /// Its tree mirrored for screen readers, in a group named by its title,
     /// and its focused node.
     group: HtmlElement,
@@ -123,9 +120,9 @@ impl Desk {
         c.set_fill_style_str(BACKGROUND);
         c.fill_rect(x as f64, y as f64, w as f64, h as f64);
         for p in self.core.scene() {
-            let Some(window) = self.windows.get(&p.id).filter(|w| w.size != (0, 0)) else { continue };
+            let Some(window) = self.windows.get(&p.id).filter(|w| w.picture.size != (0, 0)) else { continue };
             let (px, py, pw, ph) = self.core.place(p);
-            let _ = c.draw_image_with_html_canvas_element_and_dw_and_dh(&window.picture, px as f64, py as f64, pw as f64, ph as f64);
+            let _ = c.draw_image_with_html_canvas_element_and_dw_and_dh(&window.picture.canvas, px as f64, py as f64, pw as f64, ph as f64);
         }
         if let Some(kb) = self.core.keyboard() {
             draw_keyboard(c, kb, self.core.panel_place(), self.core.desk_scale());
@@ -296,12 +293,11 @@ impl Presenter for WebDesktop {
     fn window_added(&mut self, w: &RemoteWindow) {
         {
             let mut d = self.desk.borrow_mut();
-            let picture: HtmlCanvasElement = d.document.create_element("canvas").expect("a canvas").unchecked_into();
-            let context = picture.get_context("2d").ok().flatten().expect("a 2D context").unchecked_into();
+            let picture = Painted::new(d.document.create_element("canvas").expect("a canvas").unchecked_into());
             let group: HtmlElement = d.document.create_element("div").expect("a div").unchecked_into();
             let _ = group.set_attribute("role", "group");
             let _ = group.set_attribute("aria-label", &w.title);
-            let window = Window { picture, context, rgba: Vec::new(), size: (0, 0), group, mirror: Mirror::new(), focus: 0 };
+            let window = Window { picture, group, mirror: Mirror::new(), focus: 0 };
             d.windows.insert(w.id, window);
         }
         let info = desktop::Shown { id: w.id, width: w.width, height: w.height, role: w.role, parent: w.parent, positioner: w.positioner };
@@ -321,32 +317,12 @@ impl Presenter for WebDesktop {
     }
 
     fn present(&mut self, w: &RemoteWindow) {
-        {
-            let mut d = self.desk.borrow_mut();
-            let Some(window) = d.windows.get_mut(&w.id) else { return };
-            let Some(picture) = w.picture.as_ref().filter(|p| p.gpu.is_none() && !p.pixels.is_empty()) else { return };
-            let (width, height) = (picture.width, picture.height);
-            let mut rows = match picture.damage {
-                Some([_, y, _, h]) if window.size == (width, height) => y.min(height)..(y + h).min(height),
-                _ => 0..height,
-            };
-            if window.size != (width, height) {
-                window.picture.set_width(width);
-                window.picture.set_height(height);
-                window.rgba.resize(width as usize * height as usize * 4, 0);
-                window.size = (width, height);
-                rows = 0..height;
-            }
-            if !rows.is_empty() {
-                let stride = width as usize * 4;
-                let span = rows.start as usize * stride..rows.end as usize * stride;
-                crate::screen::to_rgba(&mut window.rgba[span.clone()], &picture.pixels[span.clone()]);
-                if let Ok(image) = ImageData::new_with_u8_clamped_array_and_sh(Clamped(&window.rgba[span]), width, rows.end - rows.start) {
-                    let _ = window.context.put_image_data(&image, 0.0, f64::from(rows.start));
-                }
-            }
+        // The picture, with what's predicted over it (the SDK presents a
+        // window again when its prediction changes), then its place redrawn.
+        let painted = self.desk.borrow_mut().windows.get_mut(&w.id).and_then(|window| window.picture.paint(w));
+        if painted.is_some() {
+            self.with(|c| c.window_drawn(w.id, w.width, w.height));
         }
-        self.with(|c| c.window_drawn(w.id, w.width, w.height));
     }
 
     fn accessibility_changed(&mut self, w: &RemoteWindow, _update: &A11yUpdate) {

@@ -135,19 +135,86 @@ pub(crate) fn active_descendant(element: &web_sys::Element, window: WindowId, fo
     }
 }
 
-/// A remote window's panel.
-struct Panel {
-    frame: HtmlElement,
-    title: HtmlElement,
-    canvas: HtmlCanvasElement,
+/// A window's picture on a canvas, with what the SDK predicts drawn over
+/// it (predictive echo): the panels' canvases, and desktop mode's (never
+/// shown, drawn onto the desktop where the window is placed).
+pub(crate) struct Painted {
+    pub(crate) canvas: HtmlCanvasElement,
     context: CanvasRenderingContext2d,
     /// The picture as the canvas takes it (RGBA), kept between frames.
     rgba: Vec<u8>,
     /// The canvas's buffer size, in picture pixels.
-    size: (u32, u32),
+    pub(crate) size: (u32, u32),
     /// Something predicted is drawn over the picture (so the next picture
     /// is drawn whole, which takes it away).
     overlaid: bool,
+}
+
+impl Painted {
+    pub(crate) fn new(canvas: HtmlCanvasElement) -> Painted {
+        let context = canvas.get_context("2d").ok().flatten().expect("a 2D context").unchecked_into();
+        Painted { canvas, context, rgba: Vec::new(), size: (0, 0), overlaid: false }
+    }
+
+    /// Draws `window`'s latest picture: its damaged rows, or all of it when
+    /// resized or something is (or was) predicted over it; a predicted
+    /// scroll shifts the region's rows, and predicted text is drawn over
+    /// it. Whether the canvas was resized; None if there's nothing to draw.
+    pub(crate) fn paint(&mut self, window: &RemoteWindow) -> Option<bool> {
+        let picture = window.picture.as_ref()?;
+        if picture.gpu.is_some() || picture.pixels.is_empty() {
+            return None;
+        }
+        let (width, height) = (picture.width, picture.height);
+        let predicted = window.text_prediction.is_some() || window.scroll_prediction.is_some();
+        let mut rows = match picture.damage {
+            Some([_, y, _, h]) if self.size == (width, height) && !predicted && !self.overlaid => y.min(height)..(y + h).min(height),
+            _ => 0..height,
+        };
+        self.overlaid = predicted;
+        let resized = self.size != (width, height);
+        if resized {
+            self.canvas.set_width(width);
+            self.canvas.set_height(height);
+            self.rgba.resize(width as usize * height as usize * 4, 0);
+            self.size = (width, height);
+            rows = 0..height;
+        }
+        if rows.is_empty() {
+            return Some(resized);
+        }
+        // BGRX to RGBA, the damaged rows only.
+        let stride = width as usize * 4;
+        let span = rows.start as usize * stride..rows.end as usize * stride;
+        if window.scroll_prediction.is_some() {
+            for (y, out) in (rows.start..rows.end).zip(self.rgba[span.clone()].chunks_exact_mut(stride)) {
+                match window.predicted_row(y) {
+                    Some(row) => to_rgba(out, row),
+                    // Uncovered and never seen: the page's background.
+                    None => out.as_chunks_mut::<4>().0.fill(UNKNOWN),
+                }
+            }
+        } else {
+            to_rgba(&mut self.rgba[span.clone()], &picture.pixels[span.clone()]);
+        }
+        match ImageData::new_with_u8_clamped_array_and_sh(Clamped(&self.rgba[span]), width, rows.end - rows.start) {
+            Ok(image) => {
+                let _ = self.context.put_image_data(&image, 0.0, f64::from(rows.start));
+            }
+            Err(e) => tracing::warn!(error = ?e, "a picture the canvas didn't take"),
+        }
+        if let Some(text) = &window.text_prediction {
+            crate::echo::draw(&self.context, &self.rgba, width as usize, height as usize, picture.scale, text);
+        }
+        Some(resized)
+    }
+}
+
+/// A remote window's panel.
+struct Panel {
+    frame: HtmlElement,
+    title: HtmlElement,
+    picture: Painted,
     /// Kept alive while the panel's elements may call them.
     _listeners: Vec<Listener>,
     resize: (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>),
@@ -160,7 +227,7 @@ struct Panel {
 const UNKNOWN: [u8; 4] = [0x30, 0x30, 0x30, 0xff];
 
 /// Picture pixels (BGRX) as the canvas takes them (RGBA).
-pub(crate) fn to_rgba(out: &mut [u8], bgrx: &[u8]) {
+fn to_rgba(out: &mut [u8], bgrx: &[u8]) {
     for (out, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(bgrx.as_chunks::<4>().0) {
         *out = [p[2], p[1], p[0], 0xff];
     }
@@ -464,8 +531,6 @@ impl Presenter for Screen {
         let _ = frame.append_child(&title);
         let _ = frame.append_child(&canvas);
         let _ = self.root.append_child(&frame);
-        let context: CanvasRenderingContext2d = canvas.get_context("2d").ok().flatten().expect("a 2D context").unchecked_into();
-
         let mut listeners = Vec::new();
         self.listen_input(&canvas, id, window.height, &mut listeners);
         let ui = self.ui.clone();
@@ -522,11 +587,7 @@ impl Presenter for Screen {
             Panel {
                 frame,
                 title: name,
-                canvas,
-                context,
-                rgba: Vec::new(),
-                size: (0, 0),
-                overlaid: false,
+                picture: Painted::new(canvas),
                 _listeners: listeners,
                 resize: (resize, observer),
                 mirror: BTreeMap::new(),
@@ -544,60 +605,18 @@ impl Presenter for Screen {
     fn title_changed(&mut self, window: &RemoteWindow) {
         if let Some(panel) = self.panels.get(&window.id) {
             panel.title.set_text_content(Some(&window.title));
-            let _ = panel.canvas.set_attribute("aria-label", &window.title);
+            let _ = panel.picture.canvas.set_attribute("aria-label", &window.title);
             let _ = panel.frame.set_attribute("aria-label", &window.title);
         }
     }
 
     fn present(&mut self, window: &RemoteWindow) {
-        let (Some(panel), Some(picture)) = (self.panels.get_mut(&window.id), window.picture.as_ref()) else { return };
-        if picture.gpu.is_some() || picture.pixels.is_empty() {
-            return;
-        }
-        let (width, height) = (picture.width, picture.height);
-        // Predictive echo (the SDK's): a scroll shifts the region's rows,
-        // and text is drawn over the picture; either, or taking one away,
-        // draws the picture whole.
-        let predicted = window.text_prediction.is_some() || window.scroll_prediction.is_some();
-        let mut rows = match picture.damage {
-            Some([_, y, _, h]) if panel.size == (width, height) && !predicted && !panel.overlaid => y.min(height)..(y + h).min(height),
-            _ => 0..height,
-        };
-        panel.overlaid = predicted;
-        if panel.size != (width, height) {
-            panel.canvas.set_width(width);
-            panel.canvas.set_height(height);
-            let _ = panel.canvas.style().set_property("width", &px(window.width));
-            let _ = panel.canvas.style().set_property("height", &px(window.height));
-            panel.rgba.resize(width as usize * height as usize * 4, 0);
-            panel.size = (width, height);
-            rows = 0..height;
-        }
-        if rows.is_empty() {
-            return;
-        }
-        // BGRX to RGBA, the damaged rows only.
-        let stride = width as usize * 4;
-        let span = rows.start as usize * stride..rows.end as usize * stride;
-        if window.scroll_prediction.is_some() {
-            for (y, out) in (rows.start..rows.end).zip(panel.rgba[span.clone()].chunks_exact_mut(stride)) {
-                match window.predicted_row(y) {
-                    Some(row) => to_rgba(out, row),
-                    // Uncovered and never seen: the page's background.
-                    None => out.as_chunks_mut::<4>().0.fill(UNKNOWN),
-                }
-            }
-        } else {
-            to_rgba(&mut panel.rgba[span.clone()], &picture.pixels[span.clone()]);
-        }
-        match ImageData::new_with_u8_clamped_array_and_sh(Clamped(&panel.rgba[span]), width, rows.end - rows.start) {
-            Ok(image) => {
-                let _ = panel.context.put_image_data(&image, 0.0, f64::from(rows.start));
-            }
-            Err(e) => tracing::warn!(error = ?e, "a picture the canvas didn't take"),
-        }
-        if let Some(text) = &window.text_prediction {
-            crate::echo::draw(&panel.context, &panel.rgba, width as usize, height as usize, picture.scale, text);
+        let Some(panel) = self.panels.get_mut(&window.id) else { return };
+        // Predictive echo (the SDK's) is drawn over the picture.
+        if panel.picture.paint(window) == Some(true) {
+            let style = panel.picture.canvas.style();
+            let _ = style.set_property("width", &px(window.width));
+            let _ = style.set_property("height", &px(window.height));
         }
     }
 
@@ -606,10 +625,10 @@ impl Presenter for Screen {
     fn accessibility_changed(&mut self, window: &RemoteWindow, _update: &A11yUpdate) {
         let Some(panel) = self.panels.get_mut(&window.id) else { return };
         match mirror_tree(&self.document, &mut panel.mirror, window.id, &window.a11y) {
-            Some(root) => panel.canvas.replace_children_with_node_1(&root),
-            None => panel.canvas.replace_children_with_node_0(),
+            Some(root) => panel.picture.canvas.replace_children_with_node_1(&root),
+            None => panel.picture.canvas.replace_children_with_node_0(),
         }
-        active_descendant(&panel.canvas, window.id, window.a11y.focus(), &panel.mirror);
+        active_descendant(&panel.picture.canvas, window.id, window.a11y.focus(), &panel.mirror);
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
@@ -645,7 +664,7 @@ impl Presenter for Screen {
 
     fn focus(&mut self, window: &RemoteWindow) {
         if let Some(panel) = self.panels.get(&window.id) {
-            let _ = panel.canvas.focus();
+            let _ = panel.picture.canvas.focus();
         }
     }
 }

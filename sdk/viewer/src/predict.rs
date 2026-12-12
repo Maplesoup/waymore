@@ -517,6 +517,26 @@ impl RowCache {
     }
 }
 
+impl TextOverlay {
+    /// The overlay where its window is shown with its origin at `(x, y)`,
+    /// stretched by `(sx, sy)` (a desktop mode's canvas, where windows are
+    /// drawn in their places): positions and widths across by `sx`, the
+    /// line and the font's size by `sy`.
+    pub fn placed(&self, (x, y): (f64, f64), (sx, sy): (f64, f64)) -> TextOverlay {
+        TextOverlay {
+            y: y + self.y * sy,
+            h: self.h * sy,
+            cells: self.cells.iter().map(|c| Cell { x: x + c.x * sx, w: c.w * sx, ch: c.ch }).collect(),
+            cursor_x: x + self.cursor_x * sx,
+            cursor_w: self.cursor_w * sx,
+            from_x: x + self.from_x * sx,
+            font: self.font.clone(),
+            size: self.size * sy,
+            color: self.color,
+        }
+    }
+}
+
 /// The text and background colours (0RGB) to draw a text overlay in, read
 /// from what's drawn at the caret: `at(x, y)` the pixel there (0RGB; out of
 /// range clamps or reads 0), the caret at `(x, y, w, h)` in the same pixels,
@@ -548,6 +568,28 @@ pub fn overlay_colours(at: impl Fn(usize, usize) -> u32, (x, y, w, h): (usize, u
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn an_overlay_placed_moves_and_stretches_with_its_window() {
+        let overlay = TextOverlay {
+            y: 12.0,
+            h: 16.0,
+            cells: vec![Cell { x: 16.0, w: 8.0, ch: Some('b') }],
+            cursor_x: 24.0,
+            cursor_w: 8.0,
+            from_x: 16.0,
+            font: "Mono".into(),
+            size: 0.0,
+            color: 0xffff_ffff,
+        };
+        let placed = overlay.placed((100.0, 50.0), (2.0, 3.0));
+        assert_eq!((placed.y, placed.h, placed.cursor_x, placed.cursor_w, placed.from_x), (86.0, 48.0, 148.0, 16.0, 132.0));
+        assert_eq!(placed.cells, [Cell { x: 132.0, w: 16.0, ch: Some('b') }]);
+        assert_eq!((placed.font.as_str(), placed.size, placed.color), ("Mono", 0.0, 0xffff_ffff), "a terminal's font still fits the line");
+        let sized = TextOverlay { size: 14.0, ..overlay.clone() }.placed((0.0, 0.0), (1.0, 1.5));
+        assert_eq!(sized.size, 21.0);
+        assert_eq!(overlay.placed((0.0, 0.0), (1.0, 1.0)), overlay, "unmoved, unchanged");
+    }
 
     fn caret(x: f64, input_seq: u64) -> Option<Caret> {
         Some(Caret { x, y: 100.0, w: 10.0, h: 20.0, font: String::new(), size: 0.0, color: 0, before: None, input_seq })
