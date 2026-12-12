@@ -30,7 +30,10 @@ if (!host || !hash) {
   await init();
   selftest?.run(params.get("selftest"));
   status.textContent = `Attaching to ${host}…`;
-  start(host, hash.trim(), params.get("name") ?? navigator.userAgent.split(" ").pop(), code, params.has("desktop"))
+  // Served by the host, the page asks it for the hash again before every
+  // connection (it changes when the host restarts or reissues).
+  const name = params.get("name") ?? navigator.userAgent.split(" ").pop();
+  start(host, hash.trim(), name, code, params.has("desktop"), served ? "/web-cert-hash" : "")
     .then(() => (status.textContent = "Closed."))
     .catch((e) => (status.textContent = `Stopped: ${e}`));
 }

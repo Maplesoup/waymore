@@ -10,10 +10,13 @@ use wasm_bindgen::prelude::*;
 /// the element `#root`, and stays attached. `code`, if not empty, is a
 /// one-time code that pairs this browser's device key with the host.
 /// `desktop`: the session as one desktop filling the page (desktop mode)
-/// rather than each window a panel.
+/// rather than each window a panel. `hash_url`, if not empty, is where the
+/// host that served the page says the hash it has browsers pin now (it
+/// changes when the host restarts and every 9 to 13 days), asked before
+/// every connection, so the page reconnects across both.
 #[wasm_bindgen]
-pub async fn start(host: String, cert_hash: String, name: String, code: String, desktop: bool) -> Result<(), JsValue> {
-    let hash = unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?;
+pub async fn start(host: String, cert_hash: String, name: String, code: String, desktop: bool, hash_url: String) -> Result<(), JsValue> {
+    let pinned = std::rc::Rc::new(std::cell::Cell::new(unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?));
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let mic = ui.clone();
     // Lossy windows decoded by WebCodecs, where the browser has it (the
@@ -48,8 +51,18 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String, 
             move |reason, apps| status.refused(reason, apps)
         });
     let connect = || {
-        let host = host.clone();
+        let (host, pinned, hash_url) = (host.clone(), pinned.clone(), hash_url.clone());
         async move {
+            if !hash_url.is_empty() {
+                match pw_web::transport::fetch_text(&hash_url).await.map(|t| unhex(t.trim())) {
+                    Ok(Some(hash)) => pinned.set(hash),
+                    // Unreachable (the connection would fail too) or
+                    // garbled: the last hash known.
+                    Ok(None) => pw_web::log("the host's certificate hash isn't 64 hex digits: trying the last one"),
+                    Err(e) => pw_web::log(&format!("the host's certificate hash: {e}: trying the last one")),
+                }
+            }
+            let hash = pinned.get();
             let path = pw_web::device::proof_path(&hash, pw_web::unix_ms()).await?;
             let host = pw_web::transport::connect(&format!("https://{host}{path}"), &hash, pw_fec_rs::ReedSolomon::default()).await?;
             pw_web::log("attached");

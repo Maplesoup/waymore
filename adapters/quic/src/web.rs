@@ -118,7 +118,6 @@ impl Web {
         Ok(Arc::new(web))
     }
 
-    /// The SHA-256 of the certificate browsers are given now.
     /// The hash browsers pin at `now` (reissuing the certificate first if
     /// it's due).
     pub fn hash_at(&self, now: SystemTime) -> [u8; 32] {
@@ -126,6 +125,7 @@ impl Web {
         self.hash()
     }
 
+    /// The SHA-256 of the certificate browsers are given now.
     pub fn hash(&self) -> [u8; 32] {
         self.state.lock().unwrap().issued.hash
     }

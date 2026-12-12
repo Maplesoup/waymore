@@ -12,7 +12,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -942,4 +942,104 @@ fn a_pairing_link_opens_the_page_the_host_serves_and_pairs_the_browser() {
     assert!(refused.is_empty(), "the policy refused the page something: {refused:#?}");
     drop(_browser);
     drop(runtime);
+}
+
+/// A page the host served reconnects by itself across the host restarting:
+/// the real host, killed and started again where it was (same address and
+/// kept key), gives browsers a new certificate, and the page asks it for its
+/// hash before connecting again, rather than pinning the one it loaded with
+/// (as it would a reissue's, every 9 to 13 days). Pairing is off, so only
+/// the certificate counts.
+#[test]
+fn a_page_the_host_served_reconnects_after_the_host_restarts_with_a_new_certificate() {
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let Some(host) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-host")).find(|p| p.exists()) else {
+        return println!("web_page: pw-host isn't built: skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwwebrestart{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (state, socket) = (dir.join("run/post-wayland"), dir.join("app.sock"));
+    // The host on `listen` with an app whose window is `colour` (BGRA),
+    // reporting the keys it gets: the host (killed when dropped), where it
+    // listens and the hash browsers pin.
+    let start = |listen: &str, colour: [u8; 4], keys: mpsc::Sender<String>| {
+        let _ = std::fs::remove_file(state.join("host-listen"));
+        let child = HostProcess(
+            Command::new(&host)
+                .args(["--listen", listen, "--prompt", "off", "--devices", "off", "--codec", "zstd", "--local-viewers", "off"])
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--web-page")
+                .arg(&page)
+                .envs([
+                    ("XDG_RUNTIME_DIR", dir.join("run")),
+                    ("XDG_STATE_HOME", dir.join("state")),
+                    ("XDG_CONFIG_HOME", dir.join("config")),
+                ])
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(dir.join("host.log")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        let addr: SocketAddr = loop {
+            if let Some(addr) = std::fs::read_to_string(state.join("host-listen")).ok().and_then(|a| a.trim().parse().ok()) {
+                break addr;
+            }
+            assert!(
+                started.elapsed() < WAIT,
+                "the host didn't start: {}",
+                std::fs::read_to_string(dir.join("host.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let app_socket = socket.clone();
+        std::thread::spawn(move || {
+            let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebRestartTest").unwrap();
+            let window = conn.create_window("Restarted", 48, 32).unwrap();
+            conn.commit(window, 48, 32, 1.0, &colour.repeat(48 * 32), &[], 0).unwrap();
+            loop {
+                match conn.wait_event(Duration::from_millis(100)) {
+                    Some(AppEvent::Input { event: InputEvent::Key(k), .. }) if k.pressed => drop(keys.send(k.code)),
+                    Some(AppEvent::Disconnected) => return,
+                    _ => {}
+                }
+            }
+        });
+        (child, addr, std::fs::read_to_string(state.join("web-cert-hash")).unwrap())
+    };
+    let (keys, typed) = mpsc::channel();
+    // Red, then green.
+    let (first, served, hash) = start("127.0.0.1:0", [0, 0, 0xc0, 0xff], keys.clone());
+    let url = format!("https://{served}/#selftest=reconnect");
+    let Some(_browser) = launch(&chromium, &dir, &url, &["--ignore-certificate-errors"]) else {
+        return println!("web_page: no dbus-daemon: skipped");
+    };
+    let log = || std::fs::read_to_string(dir.join("chromium.log")).unwrap_or_default();
+    assert_eq!(typed.recv_timeout(WAIT).unwrap_or_else(|_| panic!("the first host's app heard nothing:\n{}", log())), "KeyR");
+    // The host is killed, and starts again where it was, with a new
+    // certificate for browsers; the page finds the host gone (its idle
+    // timeout) and reconnects.
+    drop(first);
+    let (_second, again, rehash) = start(&served.to_string(), [0, 0xc0, 0, 0xff], keys);
+    assert_eq!(again, served);
+    assert_ne!(hash, rehash, "a new certificate for browsers");
+    match typed.recv_timeout(Duration::from_secs(60)) {
+        Ok(key) => assert_eq!(key, "KeyG", "the page reconnected to the restarted host by itself"),
+        Err(_) => panic!("the page never reached the restarted host; Chromium said:\n{}", log()),
+    }
+    drop(_browser);
+}
+
+/// A host process, killed when dropped.
+struct HostProcess(std::process::Child);
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

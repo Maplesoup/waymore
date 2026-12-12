@@ -238,7 +238,31 @@ async function runPair() {
   for (const type of ["keydown", "keyup"]) firstCanvas().dispatchEvent(new KeyboardEvent(type, { code: "KeyP", key: "p", bubbles: true }));
 }
 
+// With #selftest=reconnect, on the page a host serves: R typed into the
+// first window (red); then, once the page has reconnected by itself to the
+// host that replaced it (with a new certificate for browsers) and shows its
+// window (green), G typed into that.
+async function runReconnect() {
+  // The panel showing the window in `red` or else green (the first's may
+  // stay beside the second's).
+  const shown = (red) =>
+    Array.from(document.querySelectorAll("#root .window canvas")).find((canvas) => {
+      if (!(canvas.width > 1)) return false;
+      const [r, g] = canvas.getContext("2d").getImageData(0, 0, 1, 1).data;
+      return red ? r === 0xc0 && g === 0 : r === 0 && g === 0xc0;
+    });
+  const type = (canvas, code, key) => {
+    for (const t of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(t, { code, key, bubbles: true }));
+  };
+  await waitFor(() => shown(true), () => "no red window");
+  type(shown(true), "KeyR", "r");
+  const end = performance.now() + 60000;
+  while (!shown(false) && performance.now() < end) await new Promise((r) => setTimeout(r, 100));
+  if (shown(false)) type(shown(false), "KeyG", "g");
+}
+
 export async function run(mode) {
+  if (mode === "reconnect") return runReconnect();
   if (mode === "pair") return runPair();
   if (mode === "desktop") return runDesktop();
   if (mode === "lossy") return runLossy();

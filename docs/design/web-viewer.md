@@ -175,8 +175,14 @@ certificate's hash) and `localhost` only through SSH port forwarding
   trust the host's own certificate (self-signed), showing its SHA-256
   fingerprint, which `hostctl pair --web` prints to compare. WebTransport
   still pins the short-lived certificate for browsers by its hash, which
-  the page asks its own origin for (`/web-cert-hash`) on every load, so
-  links and bookmarks outlive reissues.
+  the page asks its own origin for (`/web-cert-hash`) when it loads and
+  again before every connection. That hash changes every 9 to 13 days and
+  whenever the host starts (it issues a new one), and a pinned connection
+  must match the certificate served now, so a page that kept the hash it
+  loaded with couldn't reconnect after either; asking again, it reconnects
+  by itself across both, and links and bookmarks outlive them. If the
+  question fails (the host is down; the connection would fail too) the
+  last hash known is tried.
 - **The page's link** names nothing but the code (and `&desktop` if
   wanted): served by the host, the page attaches to the host it came from.
   The code is taken out of the address as soon as it's read, so it isn't
@@ -197,8 +203,6 @@ certificate's hash) and `localhost` only through SSH port forwarding
   closed); handshakes per address limited as QUIC's; 10 s to finish a
   handshake or send a request's head, 8 KiB of head, 100 requests per
   connection; `Connection: close` honoured.
-- **Not yet.** A page left open across two reissues (about three weeks)
-  without reloading can't reconnect: the hash is read when the page loads.
 
 For development and tests, the page is also served from `localhost`, a
 secure context, with the host and hash in its link.
@@ -226,6 +230,14 @@ so it must be one the person trusts.
   log check fails) and a link without its code (not admitted: no key).
   Unit tests: request lines, exact paths, headers, `Connection: close`,
   the page's limits; and hostctl's link address rule.
+- Reconnecting across a new certificate
+  (`a_page_the_host_served_reconnects_after_the_host_restarts_with_a_new_certificate`):
+  the real `pw-host` serves the page (pairing off) and an app's red window;
+  Chromium opens it and types into it. The host is killed and started
+  again on the same address with the same kept key, its certificate for
+  browsers new, with an app's green window: the page reconnects by itself
+  and types into that. Checked against a page that never asks for the
+  hash again: it never reaches the restarted host.
 
 - VP over WebTransport, natively: a Rust WebTransport client (wtransport)
   with a browser-style key attaches to an in-process host, is admitted by its
