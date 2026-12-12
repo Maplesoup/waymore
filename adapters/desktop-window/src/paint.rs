@@ -63,12 +63,8 @@ pub fn paint_rows(
     let source = |sy: usize| -> Option<&[u8]> {
         let picture = |r: usize| shown.pixels.get(r * stride..(r + 1) * stride);
         match &shown.scroll {
-            Some(s) if (s.region.0 as usize..s.region.1 as usize).contains(&sy) => {
-                let (r0, r1) = (i64::from(s.region.0), i64::from(s.region.1));
-                let from = sy as i64 + s.offset;
-                if (r0..r1).contains(&from) { picture(from as usize) } else { s.rows.get(&(from - r0)).map(Vec::as_slice) }
-            }
-            _ => picture(sy),
+            Some(s) => s.row(sy, picture),
+            None => picture(sy),
         }
     };
     for y in ry0..ry1 {

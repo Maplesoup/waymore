@@ -7,7 +7,9 @@
 //!
 //! - [`DesktopMode`] is the presenter: it keeps every window's latest
 //!   picture, composes them into one canvas where the SDK places them
-//!   (nearest neighbour, bottom to top), paints the on-screen keyboard over
+//!   (nearest neighbour, bottom to top; a window's predicted scroll shifts
+//!   its rows as it's composed, as a window of its own is painted), paints
+//!   the on-screen keyboard over
 //!   the canvas's foot, and shows the canvas as a single native window, made
 //!   full screen.
 //! - [`Canvas::translate`] sits between the native window and the viewer
@@ -34,10 +36,23 @@ use pw_viewer_sdk::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{Command, DesktopPresenter, NewNative, Shown, Sink};
+use crate::{Command, DesktopPresenter, NewNative, Scroll, Shown, Sink};
 
-/// A window's latest picture: its size in pixels, and its pixels.
-type Picture = (u32, u32, Arc<Vec<u8>>);
+/// A window's latest picture: its size in pixels, its pixels, and the
+/// scroll predicted over it.
+struct Picture {
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+    scroll: Option<Scroll>,
+}
+
+impl Picture {
+    /// `w`'s picture, if it has one, with its predicted scroll.
+    fn of(w: &RemoteWindow) -> Option<Picture> {
+        w.picture.as_ref().map(|p| Picture { width: p.width, height: p.height, pixels: p.pixels.clone(), scroll: Scroll::of(w) })
+    }
+}
 
 /// What the presenter and the input translator share.
 pub struct Canvas {
@@ -294,18 +309,26 @@ impl Canvas {
             }
         }
         for (id, (x0, y0, dw, dh)) in places {
-            let Some((pw, ph, src)) = self.pictures.get(&id).and_then(Option::as_ref) else { continue };
+            let Some(picture) = self.pictures.get(&id).and_then(Option::as_ref) else { continue };
+            let (pw, ph, stride) = (picture.width, picture.height, picture.width as usize * 4);
+            let own = |r: usize| picture.pixels.get(r * stride..(r + 1) * stride);
             // This window's part of the clip.
             let (ox0, oy0, ox1, oy1) = (x0.max(cx0), y0.max(cy0), (x0 + dw).min(cx1), (y0 + dh).min(cy1));
             if ox0 >= ox1 || oy0 >= oy1 {
                 continue;
             }
             for y in oy0..oy1 {
-                let sy = (((y - y0) * i64::from(*ph)) / dh) as usize;
-                let src_row = &src[sy * *pw as usize * 4..][..*pw as usize * 4];
+                let sy = (((y - y0) * i64::from(ph)) / dh) as usize;
+                // Under a predicted scroll, the row shifted into its place.
+                let Some(src_row) = (match &picture.scroll {
+                    Some(s) => s.row(sy, own),
+                    None => own(sy),
+                }) else {
+                    continue;
+                };
                 let dst_row = &mut pixels[y as usize * width as usize * 4..][..width as usize * 4];
                 for x in ox0..ox1 {
-                    let sx = (((x - x0) * i64::from(*pw)) / dw) as usize;
+                    let sx = (((x - x0) * i64::from(pw)) / dw) as usize;
                     dst_row[x as usize * 4..][..4].copy_from_slice(&src_row[sx * 4..][..4]);
                 }
             }
@@ -469,8 +492,7 @@ impl Presenter for DesktopMode {
 
     fn window_added(&mut self, w: &RemoteWindow) {
         let info = desktop::Shown { id: w.id, width: w.width, height: w.height, role: w.role, parent: w.parent, positioner: w.positioner };
-        let picture = w.picture.as_ref().map(|p| (p.width, p.height, p.pixels.clone()));
-        self.canvas.lock().unwrap().pictures.insert(w.id, picture);
+        self.canvas.lock().unwrap().pictures.insert(w.id, Picture::of(w));
         self.with(|c| c.window_added(info));
     }
 
@@ -506,8 +528,8 @@ impl Presenter for DesktopMode {
         {
             let mut c = self.canvas.lock().unwrap();
             let Some(picture) = c.pictures.get_mut(&w.id) else { return };
-            *picture = w.picture.as_ref().map(|p| (p.width, p.height, p.pixels.clone()));
-            // The SDK presents a window again when its prediction changes.
+            // The SDK presents a window again when its predictions change.
+            *picture = Picture::of(w);
             match &w.text_prediction {
                 Some(text) => c.echo = Some((w.id, text.clone(), (f64::from(w.width), f64::from(w.height)))),
                 None if c.echo.as_ref().is_some_and(|e| e.0 == w.id) => c.echo = None,
@@ -591,13 +613,18 @@ mod tests {
             c.core.translate(UiEvent::Resize { window: CANVAS, width: size.0, height: size.1, scale: 1.0, states: Default::default() });
             for w in windows {
                 let (pw, ph) = (w.width, w.height);
-                c.pictures.insert(w.id, Some((pw, ph, Arc::new(vec![w.id as u8; (pw * ph * 4) as usize]))));
+                c.pictures.insert(w.id, Some(plain(pw, ph, vec![w.id as u8; (pw * ph * 4) as usize])));
                 c.core.window_added(w.clone());
             }
             c.core.take_sent();
             c.core.take_redraw();
         }
         shared
+    }
+
+    /// A picture with nothing predicted over it.
+    fn plain(width: u32, height: u32, pixels: Vec<u8>) -> Picture {
+        Picture { width, height, pixels: Arc::new(pixels), scroll: None }
     }
 
     fn toplevel(id: WindowId, width: u32, height: u32) -> desktop::Shown {
@@ -655,6 +682,26 @@ mod tests {
     }
 
     #[test]
+    fn a_predicted_scroll_shifts_its_windows_rows_where_it_is_composed() {
+        let shared = shared((100, 100), &[toplevel(1, 10, 10)]);
+        let mut c = shared.lock().unwrap();
+        // Picture row y is filled with y + 1; its rows 2..8 scroll, two rows
+        // ahead of the picture, uncovering two the region showed before.
+        let pixels = (0..10u8).flat_map(|y| [y + 1; 10 * 4]).collect();
+        let rows = [(6, vec![99; 40]), (7, vec![98; 40])].into_iter().collect();
+        let scroll = Scroll { offset: 2, region: (2, 8), rows };
+        c.pictures.insert(1, Some(Picture { scroll: Some(scroll), ..plain(10, 10, pixels) }));
+        // The window fills the canvas, each picture row ten canvas rows.
+        let row = |shown: &Shown, y: usize| shown.pixels[y * 100 * 4];
+        let shifted = c.compose_window(1);
+        let rows: Vec<u8> = (0..10).map(|r| row(&shifted, r * 10 + 5)).collect();
+        assert_eq!(rows, [1, 2, 5, 6, 7, 8, 99, 98, 9, 10], "the region shifted, the rows around it still");
+        // Composed whole, the same.
+        c.buffers = Default::default();
+        assert!(c.compose().pixels == shifted.pixels);
+    }
+
+    #[test]
     fn a_mirror_is_letterboxed() {
         let shared = shared((1000, 400), &[toplevel(1, 640, 800), toplevel(2, 640, 800)]);
         let mut c = shared.lock().unwrap();
@@ -687,15 +734,15 @@ mod tests {
         let before = c.compose();
         assert_eq!(before.pixels[((100 * 400 + 200) * 4) as usize], 3, "the dialog on top in the middle");
         // Window 1 draws anew: only its place is recomposed, the dialog still on top.
-        c.pictures.insert(1, Some((10, 10, Arc::new(vec![7; 10 * 10 * 4]))));
+        c.pictures.insert(1, Some(plain(10, 10, vec![7; 10 * 10 * 4])));
         let partial = c.compose_window(1);
         // Window 2 next, the other canvas behind by window 1's place.
-        c.pictures.insert(2, Some((10, 10, Arc::new(vec![8; 10 * 10 * 4]))));
+        c.pictures.insert(2, Some(plain(10, 10, vec![8; 10 * 10 * 4])));
         let partial2 = c.compose_window(2);
         c.buffers = Default::default();
         let full = c.compose();
         assert!(partial2.pixels == full.pixels, "a canvas that caught up differs from a full compose");
-        c.pictures.insert(2, Some((10, 10, Arc::new(vec![2; 10 * 10 * 4]))));
+        c.pictures.insert(2, Some(plain(10, 10, vec![2; 10 * 10 * 4])));
         c.buffers = Default::default();
         let full = c.compose();
         assert!(partial.pixels == full.pixels, "a partial compose differs from a full one");

@@ -73,6 +73,30 @@ struct Scroll {
     rows: HashMap<i64, Vec<u8>>,
 }
 
+impl Scroll {
+    /// The scroll predicted in `w`, if any, with the rows it uncovers (a few).
+    fn of(w: &RemoteWindow) -> Option<Scroll> {
+        w.scroll_prediction.zip(w.scroll_region()).map(|(offset, region)| {
+            let len = i64::from(region.1 - region.0);
+            let uncovered = if offset > 0 { len..len + offset } else { offset..0 };
+            let rows = uncovered.filter_map(|r| w.remembered_row(r).map(|row| (r, row.to_vec()))).collect();
+            Scroll { offset, region, rows }
+        })
+    }
+
+    /// Picture row `y` as it shows under the scroll, `picture(r)` the
+    /// picture's own row `r`: the row shifted into its place, or one the
+    /// region showed before; None if neither is there.
+    fn row<'a>(&'a self, y: usize, picture: impl Fn(usize) -> Option<&'a [u8]>) -> Option<&'a [u8]> {
+        let (r0, r1) = (i64::from(self.region.0), i64::from(self.region.1));
+        if !(r0..r1).contains(&(y as i64)) {
+            return picture(y);
+        }
+        let from = y as i64 + self.offset;
+        if (r0..r1).contains(&from) { picture(from as usize) } else { self.rows.get(&(from - r0)).map(Vec::as_slice) }
+    }
+}
+
 /// A remote window to show.
 struct NewNative {
     id: WindowId,
@@ -310,12 +334,7 @@ impl Presenter for DesktopPresenter {
     fn present(&mut self, w: &RemoteWindow) {
         if let Some(p) = &w.picture {
             // A predicted scroll takes the rows it uncovers along (a few).
-            let scroll = w.scroll_prediction.zip(w.scroll_region()).map(|(offset, region)| {
-                let len = i64::from(region.1 - region.0);
-                let uncovered = if offset > 0 { len..len + offset } else { offset..0 };
-                let rows = uncovered.filter_map(|r| w.remembered_row(r).map(|row| (r, row.to_vec()))).collect();
-                Scroll { offset, region, rows }
-            });
+            let scroll = Scroll::of(w);
             let shown = Shown {
                 width: p.width,
                 height: p.height,
