@@ -3802,6 +3802,7 @@ dependencies = [
 name = "pw-viewer-web"
 version = "0.0.0"
 dependencies = [
+ "pw-audio",
  "pw-codec-opus-pure",
  "pw-codec-ruzstd",
  "pw-fec-rs",

@@ -2,7 +2,8 @@
 // page shows (the picture, the accessibility mirror) to the test's server,
 // then clicks and types in the first window through the DOM, as a person
 // would, and presses the mirrored button, as a screen reader would; then
-// what the page's audio played, what it wrote to the clipboard, and a paste.
+// what the page's audio played, what it wrote to the clipboard, a paste, and
+// the microphone shown on and off (Chromium's fake one, which the test fills).
 async function report(what) {
   await fetch("/report", { method: "POST", body: JSON.stringify(what) });
 }
@@ -27,6 +28,16 @@ export function capture() {
     navigator.clipboard.writeText = (text) => {
       globalThis.waymoreClipboardWrites.push(text);
       return write(text);
+    };
+  }
+  // The microphone's streams, kept to see they're stopped.
+  globalThis.waymoreMicStreams = [];
+  if (navigator.mediaDevices) {
+    const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (constraints) => {
+      const stream = await get(constraints);
+      globalThis.waymoreMicStreams.push(stream);
+      return stream;
     };
   }
   const status = document.getElementById("status");
@@ -101,4 +112,23 @@ export async function run() {
   canvas.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
   canvas.dispatchEvent(new KeyboardEvent("keyup", ctrl));
   await report({ step: "pasted" });
+  // The app opens the microphone after the paste: the page says so while
+  // the session hears it, and stops the device's microphone after.
+  const mic = document.querySelector(".microphone");
+  const seen = () => `shown ${!mic.hidden} ("${mic.textContent}"), streams ${globalThis.waymoreMicStreams.length}`;
+  await waitFor(() => !mic.hidden && globalThis.waymoreMicStreams.length > 0, seen);
+  await report({ step: "microphone", text: mic.textContent, role: mic.getAttribute("role") });
+  const ended = () => globalThis.waymoreMicStreams.every((s) => s.getTracks().every((t) => t.readyState === "ended"));
+  await waitFor(() => mic.hidden && ended(), seen);
+  await report({ step: "microphone off", hidden: mic.hidden, ended: ended(), streams: globalThis.waymoreMicStreams.length });
+}
+
+// Waits for `done` (15 s at most, less than the test waits), saying what
+// it last saw (`seen`) if it gives up.
+async function waitFor(done, seen) {
+  const end = performance.now() + 15000;
+  while (!done()) {
+    if (performance.now() > end) return console.warn(`gave up waiting: ${seen()}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }

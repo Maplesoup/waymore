@@ -1,7 +1,9 @@
 // The page's audio output: an AudioWorklet playing a ring of 48 kHz stereo
 // samples that the viewer (Rust, adapters/web/src/speaker.rs) renders ahead
 // from the SDK's playout. The worklet runs on the browser's audio thread, so
-// the main thread's pauses don't glitch what's already queued.
+// the main thread's pauses don't glitch what's already queued. And the
+// microphone, while the session asks: another worklet cutting what it hears
+// into 10 ms blocks of 48 kHz mono for the viewer to encode.
 
 // The worklet's own code, loaded from a blob (it runs in its own scope).
 const PROCESSOR = `
@@ -72,6 +74,34 @@ class WaymoreSpeaker extends AudioWorkletProcessor {
   }
 }
 registerProcessor("waymore-speaker", WaymoreSpeaker);
+
+class WaymoreMicrophone extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.frame = new Float32Array(480);
+    this.filled = 0;
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    const channels = input.length;
+    if (channels === 0) return true;
+    for (let i = 0; i < input[0].length; i++) {
+      let sum = 0;
+      for (let c = 0; c < channels; c++) sum += input[c][i];
+      this.frame[this.filled++] = sum / channels;
+      if (this.filled === this.frame.length) {
+        // With when it ended, on the context's clock, so the page can tell
+        // a block it was too busy to take in time.
+        this.port.postMessage({ samples: this.frame, at: currentTime }, [this.frame.buffer]);
+        this.frame = new Float32Array(480);
+        this.filled = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("waymore-microphone", WaymoreMicrophone);
 `;
 
 // Opens the output; resolves to a handle, or rejects without Web Audio.
@@ -114,6 +144,36 @@ export function speakerLatency(handle) {
 export function speakerPush(handle, samples) {
   handle.pushed += samples.length / 2;
   handle.node.port.postMessage(samples, [samples.buffer]);
+}
+
+// Opens the microphone (the browser asks the person, the first time) and
+// calls onFrame(samples, late) with each 10 ms of 48 kHz mono, `late` the
+// seconds since it was heard. Rejects if the browser or the person refuses.
+// Echo cancellation is on (the session's sound from this device's speakers
+// is taken out of what its microphone hears, which only the device can do);
+// noise suppression and gain control are left to the apps, as on native
+// viewers.
+export async function micOpen(handle, onFrame) {
+  const context = handle.context;
+  if (context.sampleRate !== 48000) throw new Error(`audio runs at ${context.sampleRate} Hz, not 48000`);
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: false },
+  });
+  const source = context.createMediaStreamSource(stream);
+  // An output (silent) to the destination, so the graph runs it.
+  const node = new AudioWorkletNode(context, "waymore-microphone", { numberOfInputs: 1, numberOfOutputs: 1 });
+  node.port.onmessage = (e) => onFrame(e.data.samples, Math.max(0, context.currentTime - e.data.at));
+  source.connect(node);
+  node.connect(context.destination);
+  return { stream, source, node };
+}
+
+// Stops the microphone: the browser's "recording" mark goes too.
+export function micClose(mic) {
+  mic.node.port.onmessage = null;
+  mic.source.disconnect();
+  mic.node.disconnect();
+  for (const track of mic.stream.getTracks()) track.stop();
 }
 
 // Drops what's queued (the session stopped sending this viewer audio).

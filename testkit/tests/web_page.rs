@@ -4,8 +4,10 @@
 //! window with its pixels exactly and its accessibility tree mirrored for
 //! screen readers, and a click and a key made through the DOM, and a screen
 //! reader's press of a mirrored button, reach the app; and the app's audio
-//! plays (to Chromium's fake device); and the clipboard goes both ways. Needs the page built (`scripts/web.sh`) and Chromium;
-//! skipped otherwise. Chromium gets a home, profile and cache of its own in a
+//! plays (to Chromium's fake device); and the clipboard goes both ways; and
+//! the device's microphone (Chromium's fake one, playing a tone from a file)
+//! reaches an app granted it, shown while it's on and stopped after. Needs
+//! the page built (`scripts/web.sh`) and Chromium; skipped otherwise. Chromium gets a home, profile and cache of its own in a
 //! temporary directory: nothing here touches the user's.
 
 use std::{
@@ -108,6 +110,35 @@ enum Heard {
     Offered(Vec<String>),
     /// The device's clipboard, as the app read it.
     Pasted(Vec<u8>),
+    /// What the app heard from the device's microphone (48 kHz mono).
+    Microphone(Vec<f32>),
+    /// The session refused the app the microphone.
+    MicrophoneEnded(String),
+}
+
+/// What the fake microphone plays: 3 s of `hz` at half level, 48 kHz mono
+/// 16-bit WAV (Chromium loops it; a whole number of cycles, so seamlessly).
+fn tone_wav(hz: f32) -> Vec<u8> {
+    let samples: Vec<i16> =
+        (0..3 * 48_000).map(|i| (0.5 * (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin() * f32::from(i16::MAX)) as i16).collect();
+    let data = samples.len() as u32 * 2;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
 }
 
 /// The test's directory, removed when dropped (if the test fails too).
@@ -163,7 +194,11 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
         tokio::spawn(viewers.accept);
         let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
             .with_identity(identity)
-            .with_audio(pw_codec_opus::Opus);
+            .with_audio(pw_codec_opus::Opus)
+            .with_permissions(pw_session::Permissions::new([(
+                "org.waymore.WebPageTest".to_string(),
+                pw_proto::common::Capability::Microphone,
+            )]));
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });
@@ -196,6 +231,7 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
         let start = pw_libap::now_us() + 20_000;
         let mut written = 0u64;
         let mut chunk = [0.0f32; 960];
+        let (mut mic, mut heard) = (None, Vec::new());
         loop {
             while start + written * 1_000_000 / 48_000 < pw_libap::now_us() + 60_000 {
                 for (i, pair) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -223,6 +259,19 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
                 }
                 Some(AppEvent::ClipboardContents { request: 7, data, .. }) => {
                     let _ = inputs.send(Heard::Pasted(data.unwrap_or_default()));
+                    // Then it listens: 0.7 s of the device's microphone.
+                    mic = Some(conn.open_microphone().unwrap());
+                }
+                Some(AppEvent::Microphone { stream, samples, .. }) if Some(stream) == mic => {
+                    heard.extend(pw_libap::mic_samples(&samples));
+                    if heard.len() >= 70 * 480 {
+                        conn.close_microphone(stream).unwrap();
+                        mic = None;
+                        let _ = inputs.send(Heard::Microphone(std::mem::take(&mut heard)));
+                    }
+                }
+                Some(AppEvent::MicrophoneEnded { reason, .. }) => {
+                    let _ = inputs.send(Heard::MicrophoneEnded(reason));
                 }
                 Some(AppEvent::Disconnected) => return,
                 _ => {}
@@ -264,6 +313,8 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     std::fs::create_dir_all(&run).unwrap();
     let no_alsa = dir.join("alsa.conf");
     std::fs::write(&no_alsa, "").unwrap();
+    let tone = dir.join("microphone.wav");
+    std::fs::write(&tone, tone_wav(660.0)).unwrap();
     let mut chromium = Command::new(chromium);
     std::os::unix::process::CommandExt::process_group(&mut chromium, 0);
     bus.apply(&mut chromium);
@@ -273,8 +324,12 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
             // The page's console, in Chromium's log, for when it fails.
             .args(["--enable-logging=stderr", "--log-level=0", "--password-store=basic"])
             // Audio to Chromium's fake device (which keeps time), never the
-            // desktop's: and nothing for it to find if it looked.
-            .args(["--disable-audio-output", "--disable-audio-input", "--autoplay-policy=no-user-gesture-required"])
+            // desktop's: and nothing for it to find if it looked. The
+            // microphone its fake one, playing the tone, allowed without a
+            // prompt (a person answers it otherwise).
+            .args(["--disable-audio-output", "--autoplay-policy=no-user-gesture-required"])
+            .args(["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"])
+            .arg(format!("--use-file-for-fake-audio-capture={}", tone.display()))
             .env("PULSE_SERVER", "unix:/nonexistent")
             .env("PIPEWIRE_RUNTIME_DIR", &run)
             .env("ALSA_CONFIG_PATH", &no_alsa)
@@ -365,6 +420,34 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     );
     assert!(offered.is_some() && offered < shortcut, "the device's text offered before Ctrl+V: {heard:?}");
     assert!(heard.iter().any(|h| matches!(h, Heard::Pasted(d) if d == b"from the browser")), "the app read the device's text: {heard:?}");
+    // The app opened the microphone: the page says so, plainly and to
+    // screen readers, and the app hears the device's 660 Hz.
+    let shown = next("microphone");
+    println!("web_page: {shown}");
+    assert_eq!(shown["text"], "Microphone on: heard by org.waymore.WebPageTest", "the page says who hears it: {shown}");
+    assert_eq!(shown["role"], "status");
+    let until = Instant::now() + WAIT;
+    let heard = loop {
+        match got_input.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Heard::Microphone(samples)) => break samples,
+            Ok(Heard::MicrophoneEnded(reason)) => panic!("the session refused the app the microphone: {reason}"),
+            Ok(_) => {}
+            Err(e) => panic!("the app heard no microphone ({e})"),
+        }
+    };
+    // Past the start (Opus's ramp-in, the capture starting): pitch and level.
+    let tail = &heard[20 * 480..];
+    let crossings = tail.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let pitch = crossings as f32 / (tail.len() as f32 / 48_000.0);
+    let level = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+    println!("web_page: the app heard the microphone: {} samples, {pitch:.0} Hz, level {level:.3}", heard.len());
+    assert!((pitch - 660.0).abs() < 660.0 * 0.03, "the app heard the device's 660 Hz, not {pitch:.0}");
+    assert!(level > 0.05, "at a level ({level:.3})");
+    // It closed it: the page says so, and the device's microphone stopped.
+    let off = next("microphone off");
+    println!("web_page: {off}");
+    assert_eq!(off["hidden"], true, "the page no longer says it's on: {off}");
+    assert_eq!(off["ended"], true, "the device's microphone stopped: {off}");
     assert!(clicked, "the click reached the app");
     assert!(keyed, "the A key reached the app");
     assert!(typed, "the A key's text reached the app");

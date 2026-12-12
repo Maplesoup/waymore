@@ -67,6 +67,9 @@ pub struct Screen {
     next: (i32, i32),
     /// Live regions for apps' announcements: polite, assertive.
     live: [HtmlElement; 2],
+    /// Says, plainly, while the session hears this device's microphone and
+    /// for which apps (decision 8); a status, so screen readers say it too.
+    microphone: HtmlElement,
     clipboard: Rc<RefCell<Clipboard>>,
     /// The page's own listeners (its focus), kept alive with it.
     _page: Vec<Listener>,
@@ -120,6 +123,11 @@ impl Screen {
             let _ = root.after_with_node_1(&region);
             region
         });
+        let microphone: HtmlElement = element(&document, "p");
+        microphone.set_class_name("microphone");
+        let _ = microphone.set_attribute("role", "status");
+        microphone.set_hidden(true);
+        let _ = root.after_with_node_1(&microphone);
         // On the page's focus: the session's text it couldn't write, and the
         // device's text where reading it is already allowed.
         let clipboard = Rc::new(RefCell::new(Clipboard::default()));
@@ -139,7 +147,7 @@ impl Screen {
                 }
             });
         });
-        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live, clipboard, _page: page })
+        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live, microphone, clipboard, _page: page })
     }
 
     /// Where a new window goes: beside its parent if it has one, else the
@@ -518,6 +526,16 @@ impl Presenter for Screen {
         let text = self.clipboard.borrow_mut().session_text(request, data);
         if let Some(text) = text {
             write_device(self.clipboard.clone(), text);
+        }
+    }
+
+    fn microphone_in_use(&mut self, apps: &[String]) {
+        if apps.is_empty() {
+            self.microphone.set_text_content(None);
+            self.microphone.set_hidden(true);
+        } else {
+            self.microphone.set_text_content(Some(&format!("Microphone on: heard by {}", apps.join(", "))));
+            self.microphone.set_hidden(false);
         }
     }
 

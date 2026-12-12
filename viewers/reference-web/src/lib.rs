@@ -13,14 +13,19 @@ use wasm_bindgen::prelude::*;
 pub async fn start(host: String, cert_hash: String, name: String, code: String) -> Result<(), JsValue> {
     let hash = unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?;
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mic = ui.clone();
     let screen = pw_web::screen::Screen::new("root", ui)?;
     let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_ruzstd::Ruzstd::default());
     viewer.set_credentials(Vec::new(), code);
     // A page can't tell whether a screen reader runs, so it always takes the
     // accessibility trees (decision 18): a few kbit/s while typing.
     let _ = viewer.screen_reader(true);
-    // The session's audio, decoded by Opus in Rust (libopus won't build here).
-    let speaker = pw_web::speaker::WebSpeaker::open(pw_codec_opus_pure::OpusPure);
+    // The session's audio, decoded by Opus in Rust (libopus won't build
+    // here), and the microphone while the session asks, which the browser
+    // asks the person for.
+    let encoder = pw_audio::AudioCodec::encoder(&pw_codec_opus_pure::OpusPure, pw_audio::PLAY_RATE, 1).map_err(|e| e.to_string())?;
+    let speaker = pw_web::speaker::WebSpeaker::open(pw_codec_opus_pure::OpusPure)
+        .with_microphone(encoder, move |packet| drop(mic.send(pw_viewer_sdk::UiEvent::Microphone(packet))));
     let connect = || {
         let host = host.clone();
         async move {

@@ -123,6 +123,15 @@ not served by the host needs to be told the next hash before then.
 For development and tests, the page is served from `localhost`, which is a
 secure context.
 
+Decided (2026-12-11): there is no relay, rendezvous or directory service,
+and hosts are never offered on the internet by default. A browser reaches
+a host directly over UDP, as native viewers do: on a LAN, or over a
+private network such as Tailscale or WireGuard. SSH can't carry it
+(WebTransport is QUIC, which is UDP). Whatever serves the page sees only
+that it was loaded: the host's address and hash in a link's fragment never
+leave the browser. Its risk is that it serves the code every browser runs,
+so it must be one the person trusts.
+
 ## Testing
 
 - VP over WebTransport, natively: a Rust WebTransport client (wtransport)
@@ -137,7 +146,7 @@ secure context.
   with `#selftest`, reports to the test's server, with the page's console,
   which the test prints if a step never comes). Chromium runs on a private
   session bus and profile, never the desktop's. The whole run takes about
-  0.3 s. CI builds the page (`scripts/web.sh`) when Rust's wasm32 target and
+  1.7 s. CI builds the page (`scripts/web.sh`) when Rust's wasm32 target and
   wasm-bindgen-cli are installed; the test skips without the page built or
   Chromium.
 
@@ -189,13 +198,33 @@ runs in the page unchanged, as cpal's callback runs it on native viewers
   the page resumes it then, and the playout drops what was late meanwhile.
 - A page playing audio isn't throttled by Chrome when hidden; other
   browsers may slow its timers, and audio would then stutter.
-- The microphone (draft 17) isn't captured yet (`getUserMedia`, encoded by
-  opus-pure).
+- The microphone (draft 17), while the session asks for it (an app granted
+  it listens and this viewer drives): `getUserMedia`, which the browser asks
+  the person for the first time. That prompt is the device's consent, where
+  native viewers need `--microphone`, having none. It runs in the output's
+  audio context at 48 kHz. A second worklet cuts what it hears into 10 ms
+  blocks of mono, which the page encodes with opus-pure and sends as
+  `UiEvent::Microphone` (datagrams, as native viewers send them). Echo
+  cancellation is asked for, since only the device can take its own
+  speakers' sound out of its microphone. Noise suppression and gain control
+  are left to the apps, as native viewers leave them. A block the page was
+  too busy to take within 200 ms is dropped, not sent late. When the
+  session stops asking, the tracks stop, so the browser's recording mark
+  goes too. While it's on, the page shows "Microphone on: heard by" and the
+  apps, as a status, so screen readers say it too. A capture asked for and
+  stopped before the browser opened it closes as soon as it opens.
 
 The headless-Chromium test plays an app's 440 Hz tone to Chromium's fake
 audio device (never the desktop's: `--disable-audio-output`, and no
 PulseAudio, PipeWire or ALSA for it to find) and reads what the worklet
-played: half a second at 440 Hz, its level, no underruns. Not measured
+played: half a second at 440 Hz, its level, no underruns. Then the app,
+granted the microphone, opens it: Chromium's fake microphone plays a
+660 Hz tone from a file the test writes (permission given by
+`--use-fake-ui-for-media-stream`, where a person would answer), and the app
+hears 660 Hz at its level. The page says who hears it, and after the app
+closes it, hides that and has stopped the device's tracks. Never stopping
+the tracks, dropping every block, never showing the status and garbling
+the samples each fail it. Not measured
 there yet: audio's sync with pictures, which the native stack test holds
 (`testkit/tests/stack.rs`); a constant error in the time a block is heard
 moves the whole stream and the tone still plays.
@@ -232,6 +261,6 @@ hears the offer before the shortcut and reads the browser's text).
 
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
-accessibility mirror, audio and the clipboard's text (above). Next: the microphone,
-lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
+accessibility mirror, audio, the microphone and the clipboard's text
+(above). Next: lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
 and pairing links (`hostctl pair --web`).

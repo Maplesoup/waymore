@@ -9,6 +9,13 @@
 //! on arrival by the same clock (`performance.now`). Until the person first
 //! presses something the browser keeps the output suspended, and nothing is
 //! rendered; the playout drops what's late, as it does for any device.
+//!
+//! With [`WebSpeaker::with_microphone`], it also captures the microphone
+//! while the session asks (draft 17): the browser asks the person the first
+//! time, which is this device's consent (native viewers ask for
+//! `--microphone` instead, having no prompt); a worklet cuts what it hears
+//! into 10 ms of 48 kHz mono, encoded here and sent as
+//! `UiEvent::Microphone`. The tracks stop when the session stops asking.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -32,7 +39,19 @@ extern "C" {
     fn speaker_push(handle: &JsValue, samples: js_sys::Float32Array);
     #[wasm_bindgen(js_name = speakerClear)]
     fn speaker_clear(handle: &JsValue);
+    #[wasm_bindgen(js_name = micOpen)]
+    fn mic_open(handle: &JsValue, on_frame: &Closure<dyn FnMut(js_sys::Float32Array, f64)>) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = micClose)]
+    fn mic_close(mic: &JsValue);
 }
+
+/// A block of the microphone this late (the page was too busy to take it)
+/// is dropped rather than sent: the host's microphone playout would only
+/// drop it, and a backlog would keep everything after it late.
+const MIC_LATE_S: f64 = 0.2;
+/// How long a capture asked for waits for the output's audio context,
+/// which it shares, to open.
+const MIC_WAIT_MS: u32 = 2_000;
 
 /// Audio kept queued in the worklet: enough to ride out the page's timers
 /// (which wake every [`PUMP_MS`], later under load), little enough to add
@@ -50,6 +69,62 @@ struct State<C: AudioCodec> {
     listening: bool,
     /// The output, once open (None before, or if the browser has none).
     output: Option<JsValue>,
+    mic: Option<Microphone<C::Encoder>>,
+}
+
+/// The microphone's half.
+struct Microphone<E> {
+    encoding: Rc<RefCell<Encoding<E>>>,
+    /// Bumped whenever the session asks or stops asking, so a capture that
+    /// opens after it was stopped closes at once.
+    generation: u64,
+    capture: Option<Capture>,
+}
+
+struct Encoding<E> {
+    encoder: E,
+    sink: Box<dyn Fn(bytes::Bytes)>,
+    /// One block's samples and packet, kept between blocks.
+    pcm: [f32; MIC_FRAME],
+    packet: Vec<u8>,
+    /// Blocks dropped as late ([`MIC_LATE_S`]).
+    late: u64,
+}
+
+/// 10 ms of 48 kHz mono.
+const MIC_FRAME: usize = (PLAY_RATE / 100) as usize;
+
+/// A running capture; dropping it stops the microphone.
+struct Capture {
+    handle: JsValue,
+    _on_frame: Closure<dyn FnMut(js_sys::Float32Array, f64)>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        mic_close(&self.handle);
+    }
+}
+
+impl<E: pw_audio::AudioEncoder> Encoding<E> {
+    /// Encodes and sends one block, unless it's late or not 10 ms.
+    fn frame(&mut self, samples: &js_sys::Float32Array, late: f64) {
+        if late > MIC_LATE_S {
+            self.late += 1;
+            if self.late.is_power_of_two() {
+                crate::log(&format!("microphone: {} blocks dropped as late", self.late));
+            }
+            return;
+        }
+        if samples.length() as usize != MIC_FRAME {
+            return;
+        }
+        samples.copy_to(&mut self.pcm);
+        match self.encoder.encode(&self.pcm, &mut self.packet) {
+            Ok(()) => (self.sink)(bytes::Bytes::copy_from_slice(&self.packet)),
+            Err(e) => crate::log(&format!("microphone: can't encode: {e}")),
+        }
+    }
 }
 
 /// Plays the session's audio through Web Audio; dropping it stops the pump.
@@ -60,7 +135,7 @@ pub struct WebSpeaker<C: AudioCodec> {
 impl<C: AudioCodec + 'static> WebSpeaker<C> {
     /// Opens the output and starts the pump.
     pub fn open(codec: C) -> Self {
-        let state = Rc::new(RefCell::new(State { playout: Playout::new(codec), listening: false, output: None }));
+        let state = Rc::new(RefCell::new(State { playout: Playout::new(codec), listening: false, output: None, mic: None }));
         let weak = Rc::downgrade(&state);
         wasm_bindgen_futures::spawn_local(async move {
             let output = match JsFuture::from(speaker_open()).await {
@@ -77,7 +152,7 @@ impl<C: AudioCodec + 'static> WebSpeaker<C> {
                 crate::sleep_ms(PUMP_MS).await;
                 let Some(state) = weak.upgrade() else { return };
                 let mut state = state.borrow_mut();
-                let State { playout, listening, output } = &mut *state;
+                let State { playout, listening, output, .. } = &mut *state;
                 let output = output.as_ref().expect("set before the pump runs");
                 if *listening && speaker_running(output) {
                     let latency_us = speaker_latency(output) * 1e6;
@@ -100,12 +175,24 @@ impl<C: AudioCodec + 'static> WebSpeaker<C> {
         WebSpeaker { state }
     }
 
+    /// Also captures the microphone while the session asks for it, each
+    /// 10 ms encoded by `encoder` (48 kHz mono) and given to `sink` (as
+    /// `UiEvent::Microphone` for the shell).
+    pub fn with_microphone(self, encoder: C::Encoder, sink: impl Fn(bytes::Bytes) + 'static) -> Self {
+        let encoding = Encoding { encoder, sink: Box::new(sink), pcm: [0.0; MIC_FRAME], packet: Vec::new(), late: 0 };
+        self.state.borrow_mut().mic = Some(Microphone { encoding: Rc::new(RefCell::new(encoding)), generation: 0, capture: None });
+        self
+    }
+
     pub fn stats(&self) -> PlayoutStats {
         self.state.borrow().playout.stats()
     }
 }
 
-impl<C: AudioCodec> Speaker for WebSpeaker<C> {
+impl<C: AudioCodec + 'static> Speaker for WebSpeaker<C>
+where
+    C::Encoder: 'static,
+{
     fn stream_started(&mut self, start: &vp::AudioStart) {
         if let Err(e) = self.state.borrow_mut().playout.start(start.stream, start.rate, start.channels) {
             crate::log(&format!("can't play audio stream {}: {e}", start.stream));
@@ -129,5 +216,57 @@ impl<C: AudioCodec> Speaker for WebSpeaker<C> {
 
     fn packet(&mut self, p: vp::AudioPacket) {
         self.state.borrow_mut().playout.packet(p.stream, p.seq, p.pts_us, p.data, crate::now_us());
+    }
+
+    fn microphone(&mut self, on: bool, apps: &[String]) {
+        let mut state = self.state.borrow_mut();
+        let Some(mic) = &mut state.mic else {
+            if on {
+                crate::log(&format!("the session asks for the microphone for {apps:?}; this viewer doesn't capture"));
+            }
+            return;
+        };
+        mic.generation += 1;
+        // Stops any capture running.
+        mic.capture = None;
+        if !on {
+            crate::log("microphone off");
+            return;
+        }
+        let (generation, encoding, weak) = (mic.generation, mic.encoding.clone(), Rc::downgrade(&self.state));
+        let apps = apps.join(", ");
+        wasm_bindgen_futures::spawn_local(async move {
+            // Still asked for (and the speaker still here)?
+            let current = |weak: &std::rc::Weak<RefCell<State<C>>>| {
+                weak.upgrade().filter(|s| s.borrow().mic.as_ref().is_some_and(|m| m.generation == generation))
+            };
+            // The output's context, which the capture shares.
+            let mut waited = 0;
+            let output = loop {
+                let Some(state) = current(&weak) else { return };
+                if let Some(output) = state.borrow().output.clone() {
+                    break output;
+                }
+                if waited >= MIC_WAIT_MS {
+                    return crate::log("microphone: no audio context to capture with");
+                }
+                drop(state);
+                crate::sleep_ms(50).await;
+                waited += 50;
+            };
+            let on_frame = Closure::<dyn FnMut(js_sys::Float32Array, f64)>::new(move |samples, late| {
+                encoding.borrow_mut().frame(&samples, late);
+            });
+            let handle = match JsFuture::from(mic_open(&output, &on_frame)).await {
+                Ok(handle) => handle,
+                Err(e) => return crate::log(&format!("microphone: the browser didn't give it: {e:?}")),
+            };
+            // Dropped (closing it) unless it's still asked for.
+            let capture = Capture { handle, _on_frame: on_frame };
+            if let Some(state) = current(&weak) {
+                crate::log(&format!("MICROPHONE ON: the session hears this device's microphone, for {apps}"));
+                state.borrow_mut().mic.as_mut().expect("checked").capture = Some(capture);
+            }
+        });
     }
 }
