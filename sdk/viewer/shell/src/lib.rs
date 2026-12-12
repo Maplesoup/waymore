@@ -77,6 +77,19 @@ impl Dispatch {
         Ok(viewer.handle_into(msg, &mut self.effects)?)
     }
 
+    /// A picture a video decoder decoded later (`UiEvent::VideoDecoded`): the
+    /// frames it held up go on in the core; [`Dispatch::apply`] carries out
+    /// what they asked for.
+    pub fn video_decoded<D: Decompressor, V: VideoCodec>(
+        &mut self,
+        viewer: &mut Viewer<D, V>,
+        window: vp::WindowId,
+        picture: Result<Vec<u8>, String>,
+    ) -> Result<(), ShellError> {
+        self.effects = viewer.video_decoded(window, picture.map_err(pw_frame::VideoError))?;
+        Ok(())
+    }
+
     /// Carries out the effects of the last [`Dispatch::handle`].
     pub fn apply<D: Decompressor, V: VideoCodec, P: Presenter, S: Speaker>(
         &mut self,
@@ -309,6 +322,11 @@ impl Dispatch {
         }
         send(match event {
             UiEvent::Microphone(_) | UiEvent::KeyRepeat { .. } => unreachable!("handled above"),
+            // The runner hands it to Dispatch::video_decoded, whose effects it applies.
+            UiEvent::VideoDecoded { window, .. } => {
+                tracing::warn!(window, "a decoded picture passed to Dispatch::ui: dropped");
+                return Ok(());
+            }
             UiEvent::Input { .. } | UiEvent::Shown { .. } => unreachable!("handled above"),
             UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
             UiEvent::Resize { window, width, height, scale, states } => viewer.resize_scaled(window, width, height, scale, states),
@@ -535,6 +553,11 @@ where
             Some(datagram) = datagrams.recv() => dispatch.datagram(viewer, datagram, speaker),
             event = ui.recv() => {
                 let Some(event) = event else { return Ok(()) };
+                if let UiEvent::VideoDecoded { window, picture } = event {
+                    dispatch.video_decoded(viewer, window, picture)?;
+                    dispatch.apply(viewer, presenter, speaker, now_ms(), &mut send)?;
+                    continue;
+                }
                 dispatch.ui(viewer, event, presenter, now_ms(), &mut send)?;
             }
         }

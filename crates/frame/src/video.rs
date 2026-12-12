@@ -25,10 +25,23 @@ pub trait VideoEncoder: Send {
     fn encode(&mut self, picture: &[u8], key: bool, qp_offset: i32, out: &mut Vec<u8>) -> Result<bool, VideoError>;
 }
 
+/// What a decoder did with an access unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decoded {
+    /// The picture is in `out`.
+    Now,
+    /// It's decoding: the picture comes later, handed to the viewer
+    /// (`Viewer::video_decoded`) by whoever runs the decoder, for decoders
+    /// that can't answer at once (the browser's WebCodecs). The window's
+    /// frames wait behind it meanwhile.
+    Later,
+}
+
 /// Decodes one window's pictures at one size.
 pub trait VideoDecoder: Send {
-    /// Decodes an access unit into `out` (packed BGRX at the decoder's size).
-    fn decode(&mut self, access_unit: &[u8], out: &mut Vec<u8>) -> Result<(), VideoError>;
+    /// Decodes an access unit into `out` (packed BGRX at the decoder's
+    /// size), now or later.
+    fn decode(&mut self, access_unit: &[u8], out: &mut Vec<u8>) -> Result<Decoded, VideoError>;
 }
 
 /// Makes encoders and decoders.
@@ -37,6 +50,12 @@ pub trait VideoCodec {
     type Decoder: VideoDecoder;
     fn encoder(&self, width: u32, height: u32) -> Result<Self::Encoder, VideoError>;
     fn decoder(&self, width: u32, height: u32) -> Result<Self::Decoder, VideoError>;
+    /// A decoder for `window`'s pictures, for one that answers later and
+    /// says for which window (by default, [`VideoCodec::decoder`]).
+    fn decoder_for(&self, window: u64, width: u32, height: u32) -> Result<Self::Decoder, VideoError> {
+        let _ = window;
+        self.decoder(width, height)
+    }
     /// Whether it decodes at all: a viewer tells the host (draft 40), which
     /// sends one that doesn't lossless frames only.
     fn decodes(&self) -> bool {
@@ -57,7 +76,7 @@ impl VideoEncoder for NoVideoCoder {
 }
 
 impl VideoDecoder for NoVideoCoder {
-    fn decode(&mut self, _: &[u8], _: &mut Vec<u8>) -> Result<(), VideoError> {
+    fn decode(&mut self, _: &[u8], _: &mut Vec<u8>) -> Result<Decoded, VideoError> {
         match *self {}
     }
 }
@@ -100,13 +119,13 @@ impl VideoEncoder for FakeVideoCoder {
 }
 
 impl VideoDecoder for FakeVideoCoder {
-    fn decode(&mut self, au: &[u8], out: &mut Vec<u8>) -> Result<(), VideoError> {
+    fn decode(&mut self, au: &[u8], out: &mut Vec<u8>) -> Result<Decoded, VideoError> {
         if au.len() != self.len + 1 {
             return Err(VideoError(format!("an access unit of {} bytes", au.len())));
         }
         out.clear();
         out.extend_from_slice(&au[1..]);
-        Ok(())
+        Ok(Decoded::Now)
     }
 }
 

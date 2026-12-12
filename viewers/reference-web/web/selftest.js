@@ -51,7 +51,28 @@ function firstCanvas() {
   return document.querySelector("#root .window canvas");
 }
 
-export async function run() {
+// The page's whole picture of the first window, as RGBA.
+function picture(canvas) {
+  return Array.from(canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data);
+}
+
+// With #selftest=lossy: a lossy window's two pictures, decoded by WebCodecs.
+async function runLossy() {
+  const decoded = () => globalThis.waymoreVideoStats?.decoded ?? 0;
+  await waitFor(() => decoded() >= 1 && firstCanvas(), () => `decoded ${decoded()}`);
+  // B has the app commit its second picture, predicted from the first.
+  const canvas = firstCanvas();
+  // Drawn: its last pixel opaque.
+  await waitFor(() => picture(canvas).at(-1) === 255, () => "the first picture not drawn");
+  const before = picture(canvas).join();
+  for (const type of ["keydown", "keyup"]) canvas.dispatchEvent(new KeyboardEvent(type, { code: "KeyB", key: "b", bubbles: true }));
+  // Decoded, then drawn (the count goes up as the picture goes to the viewer).
+  await waitFor(() => decoded() >= 2 && picture(canvas).join() !== before, () => `decoded ${decoded()}`);
+  await report({ step: "lossy", decoded: decoded(), width: canvas.width, height: canvas.height, pixels: picture(canvas) });
+}
+
+export async function run(mode) {
+  if (mode === "lossy") return runLossy();
   // Wait for a window with its picture drawn (its last pixel opaque).
   let canvas;
   for (;;) {

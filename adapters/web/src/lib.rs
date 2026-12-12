@@ -10,6 +10,7 @@ pub mod device;
 pub mod screen;
 pub mod speaker;
 pub mod transport;
+pub mod video;
 
 use wasm_bindgen::prelude::*;
 

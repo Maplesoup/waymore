@@ -25,7 +25,7 @@ use std::{
 };
 
 use ffmpeg_sys_next as ff;
-use pw_frame::{VideoCodec, VideoDecoder, VideoEncoder, VideoError};
+use pw_frame::{Decoded, VideoCodec, VideoDecoder, VideoEncoder, VideoError};
 
 /// Threads for colour conversion on the CPU.
 const CONVERT_THREADS: c_int = 4;
@@ -160,6 +160,13 @@ impl H264Encoder {
             c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
             c.hw_frames_ctx = ff::av_buffer_ref(enc.frames);
             c.max_b_frames = 0;
+            // What swscale converts to (BT.601's matrix, limited range) from
+            // sRGB, said in the stream's VUI: decoders that would guess
+            // otherwise (browsers assume BT.709) then get the colours right.
+            c.colorspace = ff::AVColorSpace::AVCOL_SPC_SMPTE170M;
+            c.color_range = ff::AVColorRange::AVCOL_RANGE_MPEG;
+            c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
+            c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
             // IDR pictures only when asked for.
             c.gop_size = 1 << 20;
             c.profile = ff::AV_PROFILE_H264_HIGH as c_int;
@@ -364,7 +371,7 @@ impl H264Decoder {
 }
 
 impl VideoDecoder for H264Decoder {
-    fn decode(&mut self, access_unit: &[u8], out: &mut Vec<u8>) -> Result<(), VideoError> {
+    fn decode(&mut self, access_unit: &[u8], out: &mut Vec<u8>) -> Result<Decoded, VideoError> {
         let (w, h) = (self.width as usize, self.height as usize);
         // SAFETY: the packet gets its own copy of the access unit; the frames
         // and the converter are this decoder's.
@@ -418,7 +425,7 @@ impl VideoDecoder for H264Decoder {
             );
             ff::av_frame_unref(self.frame);
         }
-        Ok(())
+        Ok(Decoded::Now)
     }
 }
 

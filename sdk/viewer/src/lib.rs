@@ -34,7 +34,8 @@ pub mod visual;
 
 pub use pw_a11y::{Tree as A11yTree, TreeError};
 use pw_frame::{
-    Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, tiles::TileStore, video,
+    Decoded, Decompressor, FrameError, NoVideo, VideoCodec, VideoDecoder, VideoError, apply_delta, apply_delta_into, tiles::TileStore,
+    video,
 };
 
 /// Tile cache slots a viewer keeps by default: 32 MB.
@@ -68,6 +69,9 @@ pub struct ViewerLimits {
     /// Video decoders at once (windows lossy now; a window's goes when it's
     /// lossless again).
     pub video_decoders: usize,
+    /// Frames of a window waiting behind a picture its decoder is still
+    /// decoding (one that answers later). The host sends few unacknowledged.
+    pub frames_waiting: usize,
     /// Bytes of accessibility trees, all windows together.
     pub a11y_bytes: usize,
 }
@@ -81,6 +85,7 @@ impl Default for ViewerLimits {
             early_windows: 16,
             early_frames: MAX_EARLY_FRAMES,
             video_decoders: 16,
+            frames_waiting: 32,
             a11y_bytes: 4 * pw_a11y::MAX_TREE_BYTES,
         }
     }
@@ -489,6 +494,13 @@ pub enum UiEvent {
     /// 10 ms the microphone heard (Opus, 48 kHz mono), from the [`Speaker`]
     /// while it captures.
     Microphone(bytes::Bytes),
+    /// A picture a video decoder that answered later decoded for `window`
+    /// (packed BGRX at its frame's size), or why it couldn't: for
+    /// [`Viewer::video_decoded`].
+    VideoDecoded {
+        window: WindowId,
+        picture: Result<Vec<u8>, String>,
+    },
     /// The user clicked (`activated`) or dismissed a notification.
     NotificationAnswered {
         notification: u64,
@@ -842,11 +854,17 @@ struct WindowVideo<Dec> {
     lossless: Option<Vec<u8>>,
     /// Bound: one decoded picture, while the window is lossy.
     decoded: Vec<u8>,
+    /// A lossy frame its decoder is still decoding (it answered later):
+    /// finished by [`Viewer::video_decoded`].
+    waiting: Option<vp::Frame>,
+    /// Bound: `limits.frames_waiting`, the window's frames behind `waiting`
+    /// in order; a host sending more is an error.
+    behind: std::collections::VecDeque<vp::Frame>,
 }
 
 impl<Dec> Default for WindowVideo<Dec> {
     fn default() -> Self {
-        Self { decoder: None, lossless: None, decoded: Vec::new() }
+        Self { decoder: None, lossless: None, decoded: Vec::new(), waiting: None, behind: Default::default() }
     }
 }
 
@@ -1254,7 +1272,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.windows.insert(window, RemoteWindow::new(added));
                 out.push(Effect::WindowAdded(window));
                 for frame in self.early.remove(&window).unwrap_or_default() {
-                    self.frame(frame, out)?;
+                    self.take_frame(frame, out)?;
                 }
             }
             HostMessage::WindowRemoved { window } => {
@@ -1450,7 +1468,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::ControlReply(reply) => out.push(Effect::ControlReply(reply)),
             HostMessage::Frame(frame) => {
                 if self.windows.contains_key(&frame.window) {
-                    self.frame(frame, out)?;
+                    self.take_frame(frame, out)?;
                 } else if frame.window <= self.max_announced {
                     // A removed window's frame, still in flight when it went.
                 } else {
@@ -1779,6 +1797,44 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         ViewerMessage::ScreenReader { active }
     }
 
+    /// A frame of a known window: shown now, or queued behind a picture its
+    /// decoder is still decoding.
+    fn take_frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
+        let limit = self.limits.frames_waiting;
+        match self.video.get_mut(&frame.window).filter(|v| v.waiting.is_some()) {
+            Some(v) if v.behind.len() >= limit => Err(ViewerError::Limit { what: "frames waiting on a video decoder", limit }),
+            Some(v) => {
+                v.behind.push_back(frame);
+                Ok(())
+            }
+            None => self.frame(frame, out, None),
+        }
+    }
+
+    /// The picture a decoder that answered [`Decoded::Later`] decoded for
+    /// `window` (packed BGRX at the frame's size), or its failure: finishes
+    /// that frame, then the window's frames behind it, until one waits on
+    /// its decoder again. A picture for a window gone, or from before a
+    /// reattach, is dropped.
+    pub fn video_decoded(&mut self, window: WindowId, picture: Result<Vec<u8>, VideoError>) -> Result<Vec<Effect>, ViewerError> {
+        let mut out = Vec::new();
+        let Some(frame) = self.video.get_mut(&window).and_then(|v| v.waiting.take()) else { return Ok(out) };
+        let seq = frame.seq;
+        let picture = picture.map_err(|error| ViewerError::Video { window, seq, error })?;
+        let mut behind = self.video.get_mut(&window).map(|v| std::mem::take(&mut v.behind)).unwrap_or_default();
+        self.frame(frame, &mut out, Some(picture))?;
+        while let Some(next) = behind.pop_front() {
+            if let Some(v) = self.video.get_mut(&window).filter(|v| v.waiting.is_some()) {
+                // Waiting again: the rest stay behind it.
+                behind.push_front(next);
+                v.behind = behind;
+                break;
+            }
+            self.frame(next, &mut out, None)?;
+        }
+        Ok(out)
+    }
+
     /// Keeps a frame of a window not yet announced.
     fn hold(&mut self, frame: vp::Frame) -> Result<(), ViewerError> {
         let limits = self.limits;
@@ -1793,11 +1849,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         Ok(())
     }
 
-    fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>) -> Result<(), ViewerError> {
+    /// Shows a frame of a known window; `decoded`, its lossy picture when
+    /// its decoder answered later (the frame checked and begun before).
+    fn frame(&mut self, frame: vp::Frame, out: &mut Vec<Effect>, decoded: Option<Vec<u8>>) -> Result<(), ViewerError> {
         let Self { windows, video, video_codec, decompressor, scratch, xor, pictures, measure, tiles, limits, shared, .. } = self;
-        let window = windows.get_mut(&frame.window).expect("caller checked");
+        let Some(window) = windows.get_mut(&frame.window) else { return Ok(()) };
         let expected = window.picture.as_ref().map_or(1, |p| p.seq + 1);
-        if frame.seq != expected {
+        if decoded.is_none() && frame.seq != expected {
             return Err(ViewerError::OutOfOrder { window: frame.window, got: frame.seq, expected });
         }
         let err = |error| ViewerError::Frame { window: frame.window, seq: frame.seq, error };
@@ -1919,10 +1977,18 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                     if !key {
                         return Err(err(FrameError::NoReference));
                     }
-                    state.decoder = Some((video_codec.decoder(width, height).map_err(verr)?, width, height));
+                    state.decoder = Some((video_codec.decoder_for(frame.window, width, height).map_err(verr)?, width, height));
                 }
                 let (decoder, _, _) = state.decoder.as_mut().expect("made above");
-                decoder.decode(&data, &mut state.decoded).map_err(verr)?;
+                if let Some(picture) = decoded {
+                    state.decoded = picture;
+                } else if decoder.decode(&data, &mut state.decoded).map_err(verr)? == Decoded::Later {
+                    // Its picture comes later (Viewer::video_decoded): the
+                    // window keeps the picture it shows, and its frames wait.
+                    window.picture = prev;
+                    state.waiting = Some(vp::Frame { update: Update::Lossy { key, ring, data }, ..frame });
+                    return Ok(());
+                }
                 if state.decoded.len() != len {
                     return Err(err(FrameError::WrongSize { got: state.decoded.len(), expected: len }));
                 }
@@ -2818,6 +2884,119 @@ mod tests {
         let next: Vec<u8> = (5..45).map(|i| i * 3 + 2).collect();
         send(&mut v, enc.encode_for(&picture(&next), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), now, None));
         assert_eq!(shown(&v), picture(&next).to_packed());
+    }
+
+    /// The stand-in video codec, its decoder answering later (as the
+    /// browser's does): the test hands the pictures back.
+    #[derive(Clone, Copy, Default)]
+    struct LaterVideo;
+
+    struct LaterDecoder(usize);
+
+    impl VideoDecoder for LaterDecoder {
+        fn decode(&mut self, au: &[u8], _: &mut Vec<u8>) -> Result<Decoded, VideoError> {
+            if au.len() != self.0 + 1 {
+                return Err(VideoError("wrong size".into()));
+            }
+            Ok(Decoded::Later)
+        }
+    }
+
+    impl VideoCodec for LaterVideo {
+        type Encoder = pw_frame::video::FakeVideoCoder;
+        type Decoder = LaterDecoder;
+        fn encoder(&self, w: u32, h: u32) -> Result<Self::Encoder, VideoError> {
+            pw_frame::FakeVideo.encoder(w, h)
+        }
+        fn decoder(&self, w: u32, h: u32) -> Result<LaterDecoder, VideoError> {
+            Ok(LaterDecoder(w as usize * h as usize * 4))
+        }
+    }
+
+    #[test]
+    fn pictures_decoded_later_show_in_order_with_the_frames_behind_them() {
+        use pw_encode::{CodecMode, PathNow, REFRESH_DELAY_US, WindowEncoder};
+        use pw_frame::{FakeVideo, Pixels};
+        let picture = |rows: &[u8]| Pixels::update(None, 4, rows.len() as u32, |_, _| true, |y, row| row.fill(rows[y]));
+        let slow = PathNow { rate: Some(100), queued: 0, late: true };
+        let mut enc = WindowEncoder::default();
+        let mut v = Viewer::with_video(Uncompressed, LaterVideo);
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 4, height: 40, ..Default::default() })).unwrap();
+        let mut seq = 0;
+        let mut frame = |update: Update| {
+            seq += 1;
+            let (width, height, scale, format, input_seq, pts_us) = (4, 40, 1.0, PixelFormat::Bgrx8888, 0, 0);
+            HostMessage::Frame(vp::Frame { window: 7, seq, width, height, scale, format, input_seq, pts_us, update })
+        };
+        // What the stand-in decodes an access unit to.
+        let decode = |update: &Update| match update {
+            Update::Lossy { data, .. } => data[1..].to_vec(),
+            _ => unreachable!(),
+        };
+        let shown = |v: &Viewer<Uncompressed, LaterVideo>| v.window(7).unwrap().picture.as_ref().map(|p| (p.seq, p.pixels.to_vec()));
+        let presented = |out: &[Effect], seq| {
+            out.contains(&Effect::Present(7)) && out.contains(&Effect::Send(ViewerMessage::FrameAck { window: 7, seq }))
+        };
+        let first: Vec<u8> = (0..40).map(|i| i * 3).collect();
+        let out =
+            v.handle(frame(enc.encode_for(&picture(&first), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &PathNow::default(), 0, None)));
+        assert!(presented(&out.unwrap(), 1));
+        // Two lossy pictures: the first waits on its decoder, the second behind it.
+        let second: Vec<u8> = (5..45).map(|i| i * 3 + 1).collect();
+        let third: Vec<u8> = (9..49).map(|i| i * 3 + 2).collect();
+        let lossy2 = enc.encode_for(&picture(&second), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &slow, 1, None);
+        let lossy3 = enc.encode_for(&picture(&third), &mut Uncompressed, &FakeVideo, CodecMode::Auto, &slow, 2, None);
+        let (pic2, pic3) = (decode(&lossy2), decode(&lossy3));
+        assert_eq!(v.handle(frame(lossy2)), Ok(vec![]), "nothing shown or acknowledged while it decodes");
+        assert_eq!(v.handle(frame(lossy3)), Ok(vec![]), "the next waits behind it");
+        assert_eq!(shown(&v).unwrap().0, 1, "the window keeps showing the picture it had");
+        // The refresh's bands (lossless) queue behind them too.
+        let mut now = 2 + REFRESH_DELAY_US;
+        let mut bands = 0;
+        while let Some(update) = enc.refresh(&mut Uncompressed, &slow, now) {
+            assert_eq!(v.handle(frame(update)), Ok(vec![]));
+            bands += 1;
+            now += pw_encode::REFRESH_DRAIN_US;
+        }
+        assert!(bands > 1);
+        // The first picture comes: shown, then the second starts decoding.
+        let out = v.video_decoded(7, Ok(pic2.clone())).unwrap();
+        assert!(presented(&out, 2), "{out:?}");
+        assert!(!out.contains(&Effect::Send(ViewerMessage::FrameAck { window: 7, seq: 3 })), "the second still decoding");
+        assert_eq!(shown(&v).unwrap().0, 2);
+        // The second: shown, and every band behind it, ending exact.
+        let out = v.video_decoded(7, Ok(pic3)).unwrap();
+        assert!(presented(&out, 3) && presented(&out, 3 + bands), "{out:?}");
+        assert_eq!(shown(&v), Some((3 + bands, picture(&third).to_packed())), "the refresh ends with the exact picture");
+        // A picture for nothing waiting (late, or from before a reattach) is dropped.
+        assert_eq!(v.video_decoded(7, Ok(pic2)), Ok(vec![]));
+        assert_eq!(v.video_decoded(9, Ok(Vec::new())), Ok(vec![]));
+    }
+
+    #[test]
+    fn frames_waiting_on_a_decoder_are_limited_and_failures_are_errors() {
+        use pw_encode::{CodecMode, PathNow, WindowEncoder};
+        use pw_frame::{FakeVideo, Pixels};
+        let limits = ViewerLimits { frames_waiting: 1, ..ViewerLimits::default() };
+        let mut v = Viewer::with_video(Uncompressed, LaterVideo).with_limits(limits);
+        v.handle(HostMessage::Welcome { version: VERSION }).unwrap();
+        v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 4, height: 4, ..Default::default() })).unwrap();
+        let mut enc = WindowEncoder::default();
+        let slow = PathNow { rate: Some(1), queued: 0, late: true };
+        let pic = |n: u8| Pixels::update(None, 4, 4, |_, _| true, |_, row| row.fill(n));
+        let mut seq = 0;
+        let mut frame = |n: u8, mode| {
+            seq += 1;
+            let update = enc.encode_for(&pic(n), &mut Uncompressed, &FakeVideo, mode, &slow, u64::from(n), None);
+            let (width, height, scale, format, input_seq, pts_us) = (4, 4, 1.0, PixelFormat::Bgrx8888, 0, 0);
+            HostMessage::Frame(vp::Frame { window: 7, seq, width, height, scale, format, input_seq, pts_us, update })
+        };
+        assert_eq!(v.handle(frame(1, CodecMode::Lossy)), Ok(vec![]));
+        assert_eq!(v.handle(frame(2, CodecMode::Lossy)), Ok(vec![]), "one may wait");
+        assert!(matches!(v.handle(frame(3, CodecMode::Lossy)), Err(ViewerError::Limit { .. })), "a second is past the limit");
+        let failed = v.video_decoded(7, Err(VideoError("broken".into())));
+        assert!(matches!(failed, Err(ViewerError::Video { window: 7, seq: 1, .. })), "{failed:?}");
     }
 
     #[test]

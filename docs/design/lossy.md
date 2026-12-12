@@ -18,6 +18,8 @@
 - **Adapter** (`adapters/codec-ffmpeg`, the system's FFmpeg).
   - **Encoding:** VA-API H.264 at constant QP, with the per-frame offset as a whole-frame region of interest.
   - **Decoding:** VA-API through libavcodec's hwaccel, falling back to libavcodec's software decoder.
+  - **Colours:** swscale converts BGRX with BT.601's matrix at limited range, and the encoder says so in the stream's VUI (with sRGB's primaries and transfer). Before it did (2026-12-12), FFmpeg's decoder guessed BT.601 and matched, but browsers guess BT.709 and showed every colour shifted (R 96, G 20 came back 102, 27): 26 dB against 47 dB after.
+- **Decoders that answer later** (2026-12-12; the browser's WebCodecs). A decoder may answer `Decoded::Later`; the SDK then keeps the window's picture, holds that frame and those behind it (`ViewerLimits::frames_waiting`, past which is an error), acknowledges none of them, and goes on when the picture comes (`Viewer::video_decoded`, `UiEvent::VideoDecoded` through the shell). A picture for a window gone or reattached is dropped.
   - **Safety:** the one crate that allows `unsafe`, for FFmpeg's C API.
 - **Session.**
   - **Time.** It takes the time with each event (`handle_at`) and asks its shell to wake it when a band is due (`Effect::WakeAt`).

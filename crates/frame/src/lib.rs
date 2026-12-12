@@ -20,7 +20,7 @@ pub mod video;
 pub use pixels::{BAND_ROWS, Change, Pixels};
 pub use pool::BufferPool;
 use pw_proto::vp::{Compression, RowRun, Zone};
-pub use video::{FakeVideo, NoVideo, VideoCodec, VideoDecoder, VideoEncoder, VideoError};
+pub use video::{Decoded, FakeVideo, NoVideo, VideoCodec, VideoDecoder, VideoEncoder, VideoError};
 
 /// Why a frame update couldn't be applied.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

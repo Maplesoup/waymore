@@ -15,7 +15,7 @@ if (!host || !hash) {
   const selftest = params.has("selftest") ? await import("./selftest.js") : null;
   selftest?.capture();
   await init();
-  selftest?.run();
+  selftest?.run(params.get("selftest"));
   status.textContent = `Attaching to ${host}…`;
   start(host, hash, params.get("name") ?? navigator.userAgent.split(" ").pop(), params.get("code") ?? "")
     .then(() => (status.textContent = "Closed."))

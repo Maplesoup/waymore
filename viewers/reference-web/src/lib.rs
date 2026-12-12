@@ -14,8 +14,11 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String) 
     let hash = unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?;
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let mic = ui.clone();
+    // Lossy windows decoded by WebCodecs, where the browser has it (the
+    // host is told otherwise, and keeps the windows lossless).
+    let video = pw_web::video::WebVideo::new(ui.clone());
     let screen = pw_web::screen::Screen::new("root", ui)?;
-    let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_ruzstd::Ruzstd::default());
+    let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_ruzstd::Ruzstd::default(), video);
     viewer.set_credentials(Vec::new(), code);
     // A page can't tell whether a screen reader runs, so it always takes the
     // accessibility trees (decision 18): a few kbit/s while typing.

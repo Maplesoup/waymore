@@ -96,6 +96,19 @@ reference viewer is:
   lossy windows' H.264 by WebCodecs' `VideoDecoder`; audio's Opus by
   opus-pure, Opus in Rust (`adapters/codec-opus-pure`), played through an
   AudioWorklet (see Audio below).
+- Lossy windows (`adapters/web/src/video.rs`, `js/video.js`): WebCodecs
+  answers later, so the video port's decoders may answer
+  `Decoded::Later` and the SDK holds that window's frame, with the frames
+  behind it (at most `ViewerLimits::frames_waiting`), until the picture comes
+  back as `UiEvent::VideoDecoded`. The window keeps the picture it shows and
+  nothing is acknowledged meanwhile, so the host's flow control sees the
+  decoder's pace. The decoder is configured from the first key picture's SPS
+  (`avc1.PPCCLL`) for low latency; pictures come back as BGRX through
+  `VideoFrame.copyTo`, or a canvas where the browser can't convert. The
+  port's decoders must be `Send` and a browser's aren't, so each is a number
+  naming its browser half in a table the page's thread keeps. A browser
+  without WebCodecs says it decodes no video (VP draft 40) and its windows
+  stay lossless.
 - Each remote window is a panel in the page with chrome the viewer draws
   (title, close, moved and resized by the pointer), its picture on a canvas.
   Desktop mode is the page full-screen.
@@ -149,6 +162,12 @@ so it must be one the person trusts.
   1.7 s. CI builds the page (`scripts/web.sh`) when Rust's wasm32 target and
   wasm-bindgen-cli are installed; the test skips without the page built or
   Chromium.
+- Lossy windows in headless Chromium (`#selftest=lossy`): a host told
+  always to send H.264 (VA-API) sends an app's two pictures, the second
+  predicted from the first; WebCodecs decodes both and the canvas shows the
+  app's picture within 47 dB (40 required), in its own colours. Skipped
+  without a VA-API encoder. Checked against a page that says it decodes no
+  video and one whose decoder never hands its picture back: both fail.
 
 ## Accessibility
 
@@ -267,7 +286,6 @@ hears the offer before the shortcut and reads the browser's text).
 
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
-accessibility mirror, audio, the microphone and the clipboard's text
-(above). The page has no video decoder yet, and says so (VP draft 40), so
-the host keeps its windows lossless on any path. Next: lossy windows through WebCodecs, predictive echo's drawing, desktop mode,
-and pairing links (`hostctl pair --web`).
+accessibility mirror, audio, the microphone, the clipboard's text and
+lossy windows through WebCodecs (above). Next: predictive echo's drawing,
+desktop mode, and pairing links (`hostctl pair --web`).

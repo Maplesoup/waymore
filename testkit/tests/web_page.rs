@@ -170,6 +170,81 @@ impl Drop for Browser {
     }
 }
 
+/// The page's reports in order; its console lines are kept, printed as
+/// they come and again if a step never arrives.
+struct Reports {
+    report: mpsc::Receiver<serde_json::Value>,
+    said: Vec<String>,
+}
+
+impl Reports {
+    fn next(&mut self, step: &str) -> serde_json::Value {
+        let until = Instant::now() + WAIT;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.report.recv_timeout(left) {
+                Ok(value) if value["step"] == "log" => {
+                    println!("web_page: page {}: {}", value["level"], value["text"]);
+                    self.said.push(format!("{}: {}", value["level"], value["text"]));
+                }
+                Ok(value) => {
+                    assert_eq!(value["step"], step, "the page's steps in order: {value}");
+                    return value;
+                }
+                Err(e) => panic!("the page's {step} step ({e}); the page said:\n{}", self.said.join("\n")),
+            }
+        }
+    }
+}
+
+/// Chromium on `url`, headless, with a home, profile, session bus and
+/// runtime directory of its own in `dir` (so it never reaches the desktop's
+/// portals, keyrings or screensavers), its audio and microphone fake ones;
+/// None without a dbus-daemon. Dropping it kills Chromium, then the bus.
+fn launch(chromium: &Path, dir: &Path, url: &str) -> Option<(Browser, pw_testkit::bus::PrivateBus)> {
+    let bus = pw_testkit::bus::PrivateBus::start(dir)?;
+    let (home, run) = (dir.join("home"), dir.join("run"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let no_alsa = dir.join("alsa.conf");
+    std::fs::write(&no_alsa, "").unwrap();
+    let tone = dir.join("microphone.wav");
+    std::fs::write(&tone, tone_wav(660.0)).unwrap();
+    let mut chromium = Command::new(chromium);
+    std::os::unix::process::CommandExt::process_group(&mut chromium, 0);
+    bus.apply(&mut chromium);
+    let browser = Browser(
+        chromium
+            .args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-gpu"])
+            // The page's console, in Chromium's log, for when it fails.
+            .args(["--enable-logging=stderr", "--log-level=0", "--password-store=basic"])
+            // Audio to Chromium's fake device (which keeps time), never the
+            // desktop's: and nothing for it to find if it looked. The
+            // microphone its fake one, playing the tone, allowed without a
+            // prompt (a person answers it otherwise).
+            .args(["--disable-audio-output", "--autoplay-policy=no-user-gesture-required"])
+            .args(["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"])
+            .arg(format!("--use-file-for-fake-audio-capture={}", tone.display()))
+            .env("PULSE_SERVER", "unix:/nonexistent")
+            .env("PIPEWIRE_RUNTIME_DIR", &run)
+            .env("ALSA_CONFIG_PATH", &no_alsa)
+            // Its clipboard its own (headless), and no desktop to reach.
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+            .arg(url)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_RUNTIME_DIR", &run)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("chromium.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    Some((browser, bus))
+}
+
 #[test]
 fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_reaches_the_app() {
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
@@ -291,72 +366,9 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
     let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest", hash.trim());
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let log = dir.join("chromium.log");
-    // The page's reports in order; its console lines are kept, printed as
-    // they come and again if a step never arrives.
-    let mut said = Vec::new();
-    let mut next = |step: &str| -> serde_json::Value {
-        let until = Instant::now() + WAIT;
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            match report.recv_timeout(left) {
-                Ok(value) if value["step"] == "log" => {
-                    println!("web_page: page {}: {}", value["level"], value["text"]);
-                    said.push(format!("{}: {}", value["level"], value["text"]));
-                }
-                Ok(value) => {
-                    assert_eq!(value["step"], step, "the page's steps in order: {value}");
-                    return value;
-                }
-                Err(e) => panic!("the page's {step} step ({e}); the page said:\n{}", said.join("\n")),
-            }
-        }
-    };
-    // Its own session bus, so it never reaches the desktop's (portals,
-    // keyrings, screensavers).
-    let Some(bus) = pw_testkit::bus::PrivateBus::start(&dir) else {
-        return println!("web_page: no dbus-daemon: skipped");
-    };
-    let run = dir.join("run");
-    std::fs::create_dir_all(&run).unwrap();
-    let no_alsa = dir.join("alsa.conf");
-    std::fs::write(&no_alsa, "").unwrap();
-    let tone = dir.join("microphone.wav");
-    std::fs::write(&tone, tone_wav(660.0)).unwrap();
-    let mut chromium = Command::new(chromium);
-    std::os::unix::process::CommandExt::process_group(&mut chromium, 0);
-    bus.apply(&mut chromium);
-    let _browser = Browser(
-        chromium
-            .args(["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-gpu"])
-            // The page's console, in Chromium's log, for when it fails.
-            .args(["--enable-logging=stderr", "--log-level=0", "--password-store=basic"])
-            // Audio to Chromium's fake device (which keeps time), never the
-            // desktop's: and nothing for it to find if it looked. The
-            // microphone its fake one, playing the tone, allowed without a
-            // prompt (a person answers it otherwise).
-            .args(["--disable-audio-output", "--autoplay-policy=no-user-gesture-required"])
-            .args(["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"])
-            .arg(format!("--use-file-for-fake-audio-capture={}", tone.display()))
-            .env("PULSE_SERVER", "unix:/nonexistent")
-            .env("PIPEWIRE_RUNTIME_DIR", &run)
-            .env("ALSA_CONFIG_PATH", &no_alsa)
-            // Its clipboard its own (headless), and no desktop to reach.
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("DISPLAY")
-            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
-            .arg(&url)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("XDG_RUNTIME_DIR", &run)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-    );
+    let mut reports = Reports { report, said: Vec::new() };
+    let mut next = |step: &str| reports.next(step);
+    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
     // The window, as the canvas shows it: the app's BGRX as RGBA.
     let shown = next("shown");
     println!("web_page: {shown}");
@@ -472,6 +484,92 @@ fn the_page_in_chromium_pairs_its_own_key_by_code_shows_a_window_and_its_input_r
     assert!(clicked, "the click reached the app");
     assert!(keyed, "the A key reached the app");
     assert!(typed, "the A key's text reached the app");
+    drop(_browser);
+    drop(runtime);
+}
+
+/// Lossy windows in the page: a host told always to send lossy frames (VA-API
+/// H.264) sends the page an app's two pictures, the second predicted from the
+/// first, which WebCodecs decodes (the SDK waiting for each); the page shows
+/// the app's picture closely, in its own colours (the stream says how they
+/// were converted; browsers would assume BT.709). Skipped without VA-API
+/// encoding. (The lossless refresh after, only in `auto`, is the lossless
+/// path the other test covers, queued behind a decoding picture in the SDK's.)
+#[test]
+fn the_page_decodes_lossy_windows_through_webcodecs() {
+    use pw_frame::VideoCodec;
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let (width, height) = (320u32, 200u32);
+    if let Err(e) = pw_codec_ffmpeg::FfmpegH264::default().encoder(width, height) {
+        return println!("web_page: no H.264 encoder ({e}): skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwweblossy{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_identity(identity)
+            .with_video(pw_codec_ffmpeg::FfmpegH264::default(), pw_session::CodecMode::Lossy);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    // Smooth gradients (what H.264 keeps well), the second brighter.
+    let gradient = move |shift: u32| -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|i| [((i % width) * 200 / width + shift) as u8, ((i / width) * 200 / height + shift) as u8, 0x60, 0xff])
+            .collect()
+    };
+    let second = gradient(20);
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebLossyTest").unwrap();
+        let window = conn.create_window("Lossy", width, height).unwrap();
+        conn.commit(window, width, height, 1.0, &gradient(0), &[], 0).unwrap();
+        // The second when the page has shown the first (it presses B).
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event: InputEvent::Key(k), .. }) if k.pressed && k.code == "KeyB" => {
+                    conn.commit(window, width, height, 1.0, &gradient(20), &[], 0).unwrap();
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=lossy", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url) else { return println!("web_page: no dbus-daemon: skipped") };
+    // The app's BGRX as the canvas's RGBA.
+    let rgba: Vec<i32> = second.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255].map(i32::from)).collect();
+    let pixels = |value: &serde_json::Value| -> Vec<i32> {
+        value["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap() as i32).collect()
+    };
+    let psnr = |got: &[i32]| {
+        let mse = got.iter().zip(&rgba).map(|(a, b)| f64::from((a - b).pow(2))).sum::<f64>() / got.len() as f64;
+        10.0 * (255.0f64.powi(2) / mse.max(1e-9)).log10()
+    };
+    let lossy = reports.next("lossy");
+    let shown = pixels(&lossy);
+    println!("web_page: WebCodecs decoded {}; the picture within {:.1} dB", lossy["decoded"], psnr(&shown));
+    assert_eq!((lossy["width"].as_u64(), lossy["height"].as_u64()), (Some(320), Some(200)));
+    assert!(lossy["decoded"].as_u64() >= Some(2), "both pictures decoded by WebCodecs: {}", lossy["decoded"]);
+    assert_eq!(shown.len(), rgba.len());
+    assert!(psnr(&shown) > 40.0, "close to the app's picture: {:.1} dB", psnr(&shown));
     drop(_browser);
     drop(runtime);
 }
