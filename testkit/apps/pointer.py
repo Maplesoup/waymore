@@ -6,6 +6,8 @@ until stdin ends, doing a line of stdin at a time, each answered by `ok`
 once the compositor has taken it:
 
 - `move X Y`: to (X, Y) on the output;
+- `nudge DX DY`: by (DX, DY), as a mouse moves (what a locked pointer's
+  app hears);
 - `wheel N`: N notches (positive: down, scrolling the content up);
 - `press B`, `release B`: button B (evdev's: 272 left, 273 right).
 
@@ -109,6 +111,8 @@ def main():
         args = list(map(int, args))
         if action == "move":
             d.send(pointer, 1, struct.pack("<IIIII", ms(), args[0], args[1], width, height))  # motion_absolute
+        elif action == "nudge":
+            d.send(pointer, 0, struct.pack("<Iii", ms(), args[0] * 256, args[1] * 256))  # motion (wl_fixed)
         elif action == "wheel":
             # A wheel's notches: its source, the distance (15 a notch, as libinput's) and the steps.
             d.send(pointer, 5, struct.pack("<I", 0))  # axis_source: wheel

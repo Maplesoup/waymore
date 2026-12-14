@@ -693,6 +693,193 @@ fn on_sway_drags_with_the_pointer_cross_every_way() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "desk-drag.log", "sway.log"]);
 }
 
+/// What [`on_sway_pointer_locks_and_confines_reach_the_app`]'s app heard.
+#[derive(Debug)]
+enum Heard {
+    Input(InputEvent),
+    Constraint(bool),
+    Size(u32, u32),
+}
+
+/// Pointer constraints on sway (`zwp_pointer_constraints_v1`): an app (on
+/// libap, in the test's process) whose window sway floats at 400 x 300
+/// asks for them, and sway's pointer (virtual, as `pointer.py` makes it)
+/// moves over it:
+/// 1. locked once its window has sway's focus (a click): the app hears it
+///    lock, and the pointer's motion as relative motion (the mouse's own,
+///    unaccelerated), never as a place;
+/// 2. sway on another workspace lets it go and the app hears so; back, it
+///    locks again (the lock lasts until the app lets go);
+/// 3. let go by the app: places again, no relative motion;
+/// 4. confined: pushed far past the window's corner, the pointer slides
+///    to it (wlroots keeps it at the nearest point inside) and the app
+///    hears it there, its last pixel, never leaving.
+#[test]
+fn on_sway_pointer_locks_and_confines_reach_the_app() {
+    let Some(viewer) = binary("pw-viewer") else {
+        return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    let dir = private_dir("pwlk");
+    let rule = r#"for_window [app_id="org.waymore.LockTest"] floating enable, resize set 400 300, move position 100 100"#;
+    let Some(sway) = Sway::start(&dir, rule) else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let Some(mut pointer) = sway.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    use pw_proto::common::ConstraintKind;
+    let (heard, hearing) = std::sync::mpsc::channel::<Heard>();
+    let (ask, asked) = std::sync::mpsc::channel::<ConstraintKind>();
+    let socket = dir.join("app.sock");
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.LockTest").unwrap();
+        let window = conn.create_window("Game", 400, 300).unwrap();
+        let draw = |conn: &mut pw_libap::Connection, w: u32, h: u32| {
+            let _ = conn.commit(window, w, h, 1.0, &[0x40, 0x40, 0x40, 0xff].repeat((w * h) as usize), &[], 0);
+        };
+        draw(&mut conn, 400, 300);
+        loop {
+            if let Ok(kind) = asked.try_recv() {
+                conn.constrain_pointer(window, kind, None).unwrap();
+            }
+            match conn.wait_event(Duration::from_millis(20)) {
+                Some(pw_libap::Event::Configure { width, height, .. }) => {
+                    draw(&mut conn, width, height);
+                    let _ = heard.send(Heard::Size(width, height));
+                }
+                Some(pw_libap::Event::Input { event, .. }) => {
+                    let _ = heard.send(Heard::Input(event));
+                }
+                Some(pw_libap::Event::PointerConstraintChanged { active, .. }) => {
+                    let _ = heard.send(Heard::Constraint(active));
+                }
+                Some(pw_libap::Event::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
+    cmd.args(["--audio", "off", "--no-notifications"]);
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+    // Waits for what `want` picks out; everything heard before it.
+    let listen = |want: &dyn Fn(&Heard) -> bool, what: &str| -> Result<Vec<Heard>, String> {
+        let started = Instant::now();
+        let mut before = Vec::new();
+        while started.elapsed() < GIVE_UP {
+            match hearing.recv_timeout(Duration::from_millis(100)) {
+                Ok(h) if want(&h) => return Ok(before),
+                Ok(other) => before.push(other),
+                Err(_) => {}
+            }
+        }
+        Err(format!("the app never heard {what}; it heard {before:?}"))
+    };
+    // Everything heard in the next `wait`.
+    let drain = |wait: Duration| -> Vec<Heard> {
+        let started = Instant::now();
+        let mut out = Vec::new();
+        while let Some(left) = wait.checked_sub(started.elapsed()) {
+            if let Ok(h) = hearing.recv_timeout(left) {
+                out.push(h);
+            }
+        }
+        out
+    };
+    let place = |e: &Heard| matches!(e, Heard::Input(InputEvent::PointerMotion { .. }));
+    let relative = |e: &Heard| matches!(e, Heard::Input(InputEvent::PointerRelative { .. }));
+    // The window's size as the app last heard it.
+    let size = std::cell::Cell::new((400.0, 300.0));
+    let saw = |heard: &[Heard]| {
+        for h in heard {
+            if let Heard::Size(w, h) = h {
+                size.set((f64::from(*w), f64::from(*h)));
+            }
+        }
+    };
+    let outcome = (|| {
+        let views = sway.wait_views(|views| views.iter().any(|v| v["name"] == "Game" && v["rect"]["width"].as_i64() <= Some(420)));
+        let v = views.iter().find(|v| v["name"] == "Game").ok_or("sway never showed the window")?;
+        let n = |k: &str| v["rect"][k].as_i64().unwrap_or(0);
+        let (x, y) = (n("x") + n("width") / 2, n("y") + n("height") / 2);
+        println!("coexisting: on sway, the window at {:?}, its middle {:?}", (n("x"), n("y"), n("width"), n("height")), (x, y));
+        pointer.act(&format!("move {x} {y}"))?;
+        saw(&listen(&place, "the pointer over its window")?);
+        // A click: the window has sway's focus, so sway constrains it.
+        pointer.act("press 272")?;
+        pointer.act("release 272")?;
+        // 1. Locked.
+        let _ = ask.send(ConstraintKind::Lock);
+        listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer locked")?;
+        for _ in 0..3 {
+            pointer.act("nudge 7 -3")?;
+        }
+        pointer.act(&format!("move {} {}", x + 150, y + 100))?;
+        let locked = drain(Duration::from_millis(500));
+        let moves: Vec<(f64, f64)> = locked
+            .iter()
+            .filter_map(|h| match h {
+                Heard::Input(InputEvent::PointerRelative { dx, dy }) => Some((*dx, *dy)),
+                _ => None,
+            })
+            .collect();
+        if moves.iter().filter(|&&m| m == (7.0, -3.0)).count() != 3 || !moves.contains(&(150.0, 100.0)) {
+            return Err(format!("locked, the app heard relative motion {moves:?}, not three (7, -3) and the move's (150, 100)"));
+        }
+        if let Some(h) = locked.iter().find(|h| place(h)) {
+            return Err(format!("locked, the app heard the pointer's place: {h:?}"));
+        }
+        println!("coexisting: locked, the app heard relative motion {moves:?} and no places");
+        // 2. Sway lets it go, and locks it again.
+        sway.command("swaymsg").arg("workspace 2").output().map_err(|e| e.to_string())?;
+        listen(&|h| matches!(h, Heard::Constraint(false)), "the lock let go with its window on another workspace")?;
+        sway.command("swaymsg").arg("workspace 1").output().map_err(|e| e.to_string())?;
+        listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer locked again with its window back")?;
+        // 3. The app lets go.
+        let _ = ask.send(ConstraintKind::None);
+        listen(&|h| matches!(h, Heard::Constraint(false)), "the lock let go by the app")?;
+        pointer.act("nudge 5 5")?;
+        let free = drain(Duration::from_millis(500));
+        if !free.iter().any(place) || free.iter().any(relative) {
+            return Err(format!("let go, the app heard {free:?}, not the pointer's place alone"));
+        }
+        // 4. Confined, then pushed past the corner.
+        pointer.act(&format!("move {x} {y}"))?;
+        let _ = ask.send(ConstraintKind::Confine);
+        saw(&listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer confined")?);
+        saw(&drain(Duration::from_millis(200)));
+        pointer.act("move 1200 780")?;
+        let pushed = drain(Duration::from_millis(500));
+        saw(&pushed);
+        if pushed.iter().any(|h| matches!(h, Heard::Input(InputEvent::PointerLeave))) {
+            return Err(format!("confined, the pointer left the window: {pushed:?}"));
+        }
+        let last = pushed
+            .iter()
+            .rev()
+            .find_map(|h| match h {
+                Heard::Input(InputEvent::PointerMotion { x, y }) => Some((*x, *y)),
+                _ => None,
+            })
+            .ok_or_else(|| format!("confined and pushed, the app heard no place: {pushed:?}"))?;
+        // The window's last pixel (sway's window is larger: its border and title).
+        let (w, h) = size.get();
+        if !((last.0 - (w - 1.0)).abs() <= 1.0 && (last.1 - (h - 1.0)).abs() <= 1.0) {
+            return Err(format!(
+                "confined and pushed past its corner, the pointer stopped at {last:?}, not at the last pixel of {w} x {h}"
+            ));
+        }
+        println!("coexisting: confined and pushed past its corner, the pointer stopped at {last:?} in {w} x {h}");
+        let _ = ask.send(ConstraintKind::None);
+        Ok(())
+    })();
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "sway.log", "pointer.log"]);
+}
+
 /// The session's app (`command`) behind the bridge, and the reference
 /// viewer on `sway`; the app host's viewer address.
 fn on_sway(
