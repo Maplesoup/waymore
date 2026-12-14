@@ -1,28 +1,46 @@
 #!/usr/bin/env python3
-"""A mouse (and on KWin a keyboard) on a headless compositor, for tests:
-headless compositors have none, and wtype only types where there's a
+"""A mouse (and on KWin and GNOME a keyboard) on a headless compositor, for
+tests: headless compositors have none, and wtype only types where there's a
 virtual keyboard. `pointer.py WIDTH HEIGHT` adds a virtual pointer on an
-output WIDTH x HEIGHT (wlroots' zwlr_virtual_pointer_v1, or KWin's
-org_kde_kwin_fake_input) and keeps it until stdin ends, doing a line of
-stdin at a time, each answered by `ok` once the compositor has taken it:
+output WIDTH x HEIGHT (wlroots' zwlr_virtual_pointer_v1, KWin's
+org_kde_kwin_fake_input, or on GNOME Shell, which has neither, Clutter's
+virtual devices through its unsafe mode's Eval on the session bus) and
+keeps it until stdin ends, doing a line of stdin at a time, each answered
+by `ok` once the compositor has taken it:
 
 - `move X Y`: to (X, Y) on the output;
 - `nudge DX DY`: by (DX, DY), as a mouse moves (what a locked pointer's
   app hears);
 - `wheel N`: N notches (positive: down, scrolling the content up);
 - `press B`, `release B`: button B (evdev's: 272 left, 273 right);
-- `keydown K`, `keyup K`: key K (evdev's), on KWin only.
+- `keydown K`, `keyup K`: key K (evdev's), on KWin and GNOME only.
 
 Start it before the clients it points at: a pointer that came and went
 with each action would be gone before they had bound it.
 
-Only the standard library: the Wayland wire protocol, by hand."""
+Only the standard library: the Wayland wire protocol by hand, and GNOME
+Shell's Eval through `gdbus`."""
 
+import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
+
+
+def shell_eval(code):
+    """GNOME Shell's Eval of `code`: its result (JSON), or None."""
+    out = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path", "/org/gnome/Shell",
+         "--method", "org.gnome.Shell.Eval", code],
+        capture_output=True, text=True)
+    # gdbus prints (true, 'result') with the result a GVariant string.
+    text = out.stdout.strip()
+    if not text.startswith("(true, '"):
+        return None
+    return text[len("(true, '"):-2].encode().decode("unicode_escape")
 
 
 class Display:
@@ -141,8 +159,55 @@ def main():
             else:
                 sys.exit(f"pointer.py: what's {action!r}?")
 
+    elif shell_eval("global.context.unsafe_mode") == "true":
+        # Clutter's virtual devices in the shell, kept by this process's id.
+        p, k = f"globalThis.waymorePointer{os.getpid()}", f"globalThis.waymoreKeyboard{os.getpid()}"
+        seat = "global.stage.context.get_backend().get_default_seat()"
+        made = shell_eval(
+            f"const C = imports.gi.Clutter; {p} = {seat}.create_virtual_device(C.InputDeviceType.POINTER_DEVICE); "
+            f"{k} = {seat}.create_virtual_device(C.InputDeviceType.KEYBOARD_DEVICE); 'made'")
+        if made != '"made"':
+            sys.exit(f"pointer.py: GNOME Shell made no virtual devices: {made}")
+
+        def run(code):
+            if shell_eval("const C = imports.gi.Clutter; " + code + "; 'ok'") != '"ok"':
+                sys.exit(f"pointer.py: GNOME Shell's Eval refused {code}")
+
+        def at():
+            return json.loads(json.loads(shell_eval("JSON.stringify(global.get_pointer().slice(0, 2))") or '"[]"'))
+
+        def act(action, args):
+            if action == "move":
+                # Taken once the shell's pointer is there (its input has a
+                # thread of its own); a new device's first move can be
+                # lost, so moved again if it isn't there soon. (A locked or
+                # confined pointer may never get there: taken all the same.)
+                for _ in range(3):
+                    run(f"{p}.notify_absolute_motion(0, {args[0]}, {args[1]})")
+                    started = time.monotonic()
+                    while time.monotonic() - started < 0.3:
+                        if at() == args[:2]:
+                            return
+                        time.sleep(0.01)
+            elif action == "nudge":
+                run(f"{p}.notify_relative_motion(0, {args[0]}, {args[1]})")
+            elif action == "wheel":
+                direction = "C.ScrollDirection.DOWN" if args[0] > 0 else "C.ScrollDirection.UP"
+                for _ in range(abs(args[0])):
+                    run(f"{p}.notify_discrete_scroll(0, {direction}, C.ScrollSource.WHEEL)")
+            elif action in ("press", "release"):
+                # Clutter's buttons, not evdev's: 1 left, 2 middle, 3 right.
+                button = {272: 1, 274: 2, 273: 3}.get(args[0], args[0] - 272 + 8)
+                state = "PRESSED" if action == "press" else "RELEASED"
+                run(f"{p}.notify_button(0, {button}, C.ButtonState.{state})")
+            elif action in ("keydown", "keyup"):
+                state = "PRESSED" if action == "keydown" else "RELEASED"
+                run(f"{k}.notify_key(0, {args[0]}, C.KeyState.{state})")
+            else:
+                sys.exit(f"pointer.py: what's {action!r}?")
+
     else:
-        sys.exit(f"pointer.py: no {wlr} or {kde}")
+        sys.exit(f"pointer.py: no {wlr} or {kde}, and no GNOME Shell in unsafe mode")
     d.roundtrip()
     print("ready", flush=True)
 

@@ -555,6 +555,36 @@ trait Desktop {
     /// type (sway's needs wtype).
     fn keyboard(&self, held: bool) -> Option<Keyboard>;
 
+    /// Whether it draws a cursor's translucent pixels (less than half
+    /// opaque: its shadow) as the theme's picture blended over what's under
+    /// it, as its solid ones (within 2 of 255 levels).
+    fn compares_shadows(&self) -> bool {
+        true
+    }
+    /// How many pixels from its hotspot it may draw a cursor.
+    fn hotspot_slack(&self) -> usize {
+        0
+    }
+
+    /// Lets an app's keyboard grab (inhibiting the desktop's shortcuts,
+    /// as desktop mode does) take hold, as the user would: GNOME asks them
+    /// first, and the test answers Allow; the others grant it unasked.
+    fn allow_shortcuts(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Its clipboard's text, as a program of its own reads it (wl-paste,
+    /// through data control).
+    fn paste(&self) -> Option<String> {
+        let out = self.command("wl-paste").arg("-n").output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    /// Copies `text` to its clipboard, as a program of its own does
+    /// (wl-copy, which stays to serve it).
+    fn copy(&self, text: &str) {
+        let _ = self.command("wl-copy").arg(text).status();
+    }
+
     /// A pointer on its seat until dropped (headless compositors have
     /// none): `testkit/apps/pointer.py`'s virtual one; None if it found no
     /// way to make one. Make it before the clients it's for, which bind a
@@ -566,6 +596,7 @@ trait Desktop {
     /// `testkit/apps/pointer.py` on its display, logging to `log`.
     fn virtual_input(&self, log: &str) -> Option<Pointer> {
         let mut cmd = self.command("python3");
+        isolate(&mut cmd, self.dir());
         cmd.arg(root().join("testkit/apps/pointer.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
         cmd.stderr(std::fs::File::create(self.dir().join(log)).ok()?);
         let mut running = Running::spawn(cmd).ok()?;
@@ -928,11 +959,330 @@ impl Desktop for Kwin {
     }
 }
 
+/// GNOME Shell's settings for the tests (a GSettings keyfile): Adwaita's
+/// cursors at 24, no animations, hot corner, edge tiling, notification
+/// banners, screen lock or welcome tour, and two fixed workspaces.
+const GNOME_SETTINGS: &str = "[org/gnome/desktop/interface]
+cursor-theme='Adwaita'
+cursor-size=24
+enable-animations=false
+enable-hot-corners=false
+
+[org/gnome/mutter]
+dynamic-workspaces=false
+edge-tiling=false
+
+[org/gnome/desktop/wm/preferences]
+num-workspaces=2
+
+[org/gnome/desktop/notifications]
+show-banners=false
+
+[org/gnome/desktop/screensaver]
+lock-enabled=false
+
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/shell]
+welcome-dialog-last-shown-version='999'
+";
+
+/// The automation script GNOME Shell runs at start (`--automation-script`,
+/// its own for performance tests): unsafe mode on, so its Eval answers the
+/// tests; its overview, which it starts in, hidden; then it waits for ever.
+const GNOME_START: &str = "export var METRICS = {};
+export async function run() {
+    globalThis.Main = await import('resource:///org/gnome/shell/ui/main.js');
+    global.context.unsafe_mode = true;
+    Main.overview.hide();
+    await new Promise(() => {});
+}
+export function finish() {}
+";
+
+/// GNOME Shell (on Mutter), headless (`gnome-shell --headless
+/// --virtual-monitor`), for the same tests as sway and KWin: its home,
+/// settings and runtime directory in the test's own directory, on the
+/// test's own session bus. Tests drive it through its Eval, which only its
+/// unsafe mode answers ([`GNOME_START`] turns that on). Stopped when
+/// dropped.
+struct Gnome {
+    _running: Running,
+    dir: PathBuf,
+    /// Its session bus, and a runtime to call it on.
+    bus: zbus::Connection,
+    runtime: tokio::runtime::Runtime,
+    /// Screenshots taken so far (each a file of its own).
+    shots: std::cell::Cell<u32>,
+}
+
+impl Gnome {
+    /// GNOME Shell with one 1280 x 800 virtual monitor and
+    /// [`GNOME_SETTINGS`], running `setup` (JavaScript) once it answers;
+    /// None if it isn't installed or doesn't start.
+    fn start(dir: &Path, setup: &str) -> Option<Gnome> {
+        Command::new("gnome-shell").arg("--version").output().ok().filter(|o| o.status.success())?;
+        let home = dir.join("gnome-home");
+        let settings = home.join(".config/glib-2.0/settings");
+        std::fs::create_dir_all(&settings).ok()?;
+        std::fs::write(settings.join("keyfile"), GNOME_SETTINGS).ok()?;
+        let script = dir.join("gnome-start.js");
+        std::fs::write(&script, GNOME_START).ok()?;
+        let mut cmd = Command::new("gnome-shell");
+        cmd.args(["--headless", "--wayland", "--no-x11", "--virtual-monitor", "1280x800", "--wayland-display", "gs-0"])
+            .arg(format!("--automation-script={}", script.display()))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("GSETTINGS_BACKEND", "keyfile")
+            // Cursor themes from the system's alone, never the user's own.
+            .env("XCURSOR_PATH", "/usr/share/icons");
+        // Nothing of the user's desktop: its display, cursors, compose
+        // file and input method.
+        for name in [
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "QT_QPA_PLATFORM",
+            "QT_IM_MODULE",
+            "GTK_IM_MODULE",
+            "XMODIFIERS",
+            "XCOMPOSEFILE",
+            "XCURSOR_THEME",
+            "XCURSOR_SIZE",
+        ] {
+            cmd.env_remove(name);
+        }
+        let running = spawn(cmd, &dir.join("gnome-shell.log"));
+        let started = Instant::now();
+        while !dir.join("gs-0").exists() {
+            if started.elapsed() > GIVE_UP {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        let address = bus_for(dir)?;
+        let bus = runtime.block_on(async { zbus::connection::Builder::address(address.as_str())?.build().await }).ok()?;
+        let gnome = Gnome { _running: running, dir: dir.to_path_buf(), bus, runtime, shots: std::cell::Cell::new(0) };
+        // Ready once its Eval answers, its overview hidden.
+        while gnome.eval("Main.overview.hide(); Main.overview.visible").as_deref() != Some("false") {
+            if started.elapsed() > GIVE_UP {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // A setup it refuses is the test's mistake, never a skip.
+        assert!(setup.is_empty() || gnome.eval(&format!("{setup}; true")).is_some(), "GNOME Shell refused the test's setup: {setup}");
+        Some(gnome)
+    }
+
+    /// GNOME Shell's Eval of `code`: its result as JSON; None if refused or
+    /// it threw.
+    fn eval(&self, code: &str) -> Option<String> {
+        let (ok, result): (bool, String) = self
+            .runtime
+            .block_on(async {
+                let reply =
+                    self.bus.call_method(Some("org.gnome.Shell"), "/org/gnome/Shell", Some("org.gnome.Shell"), "Eval", &(code,)).await?;
+                reply.body().deserialize::<(bool, String)>()
+            })
+            .ok()?;
+        ok.then_some(result)
+    }
+
+    /// What `code` makes, a value JSON.stringify'd in the shell, parsed.
+    fn eval_json(&self, code: &str) -> Option<serde_json::Value> {
+        let said: String = serde_json::from_str(&self.eval(&format!("JSON.stringify({code})"))?).ok()?;
+        serde_json::from_str(&said).ok()
+    }
+
+    /// JavaScript that runs `body` with `w` each window titled `title`.
+    fn for_window(title: &str, body: &str) -> String {
+        let title = serde_json::to_string(title).unwrap_or_default();
+        format!("for (const w of global.display.list_all_windows()) if (w.get_title() === {title}) {{ {body} }} true")
+    }
+}
+
+impl Desktop for Gnome {
+    fn name(&self) -> &'static str {
+        "GNOME"
+    }
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+    fn log(&self) -> &'static str {
+        "gnome-shell.log"
+    }
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("WAYLAND_DISPLAY", "gs-0").env("XDG_RUNTIME_DIR", &self.dir);
+        isolate(&mut cmd, &self.dir);
+        cmd
+    }
+    /// `org.gnome.Shell.Screenshot.Screenshot` (allowed in unsafe mode), a
+    /// PNG it writes.
+    fn screen(&self, cursor: bool) -> Option<Vec<u8>> {
+        let n = self.shots.get() + 1;
+        self.shots.set(n);
+        let path = self.dir.join(format!("gnome-shot-{n}.png"));
+        let file = path.to_str()?.to_string();
+        let (done, _): (bool, String) = self
+            .runtime
+            .block_on(async {
+                let reply = self
+                    .bus
+                    .call_method(
+                        Some("org.gnome.Shell"),
+                        "/org/gnome/Shell/Screenshot",
+                        Some("org.gnome.Shell.Screenshot"),
+                        "Screenshot",
+                        &(cursor, false, file.as_str()),
+                    )
+                    .await?;
+                reply.body().deserialize::<(bool, String)>()
+            })
+            .ok()?;
+        let png = std::fs::read(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        if !done {
+            return None;
+        }
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png?));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().ok()?;
+        let mut data = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut data).ok()?;
+        if (info.width, info.height) != (1280, 800) {
+            return None;
+        }
+        let channels = match info.color_type {
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            _ => return None,
+        };
+        let mut rgb = Vec::with_capacity(1280 * 800 * 3);
+        for row in data.chunks(info.line_size).take(800) {
+            for p in row[..1280 * channels].chunks(channels) {
+                rgb.extend_from_slice(&p[..3]);
+            }
+        }
+        Some(rgb)
+    }
+    fn windows(&self) -> Vec<DeskWindow> {
+        let code = "global.display.list_all_windows().filter(w => [0, 3, 4].includes(w.get_window_type())).map(w => { \
+            const r = w.get_frame_rect(); const p = w.get_transient_for(); \
+            return { title: w.get_title(), app_id: w.get_wm_class(), x: r.x, y: r.y, width: r.width, height: r.height, \
+                     parent: p ? p.get_title() : null, above: w.is_above() }; })";
+        let Some(serde_json::Value::Array(windows)) = self.eval_json(code) else { return Vec::new() };
+        windows
+            .iter()
+            .map(|w| {
+                let n = |k: &str| w[k].as_i64().unwrap_or(0);
+                DeskWindow {
+                    title: w["title"].as_str().unwrap_or_default().into(),
+                    app_id: w["app_id"].as_str().unwrap_or_default().into(),
+                    rect: (n("x"), n("y"), n("width"), n("height")),
+                    floating: true,
+                    parent: w["parent"].as_str().map(Into::into),
+                    ruled: w["above"] == true,
+                }
+            })
+            .collect()
+    }
+    fn place(&self, title: &str, (x, y, w, h): (i64, i64, i64, i64)) {
+        self.eval(&Gnome::for_window(
+            title,
+            &format!(
+                "if (w.maximized_horizontally || w.maximized_vertically) {{ try {{ w.unmaximize(); }} \
+                 catch (e) {{ w.unmaximize(imports.gi.Meta.MaximizeFlags.BOTH); }} }} \
+                 w.move_resize_frame(true, {x}, {y}, {w}, {h});"
+            ),
+        ));
+    }
+    fn away(&self, away: bool) {
+        self.eval(&format!(
+            "global.workspace_manager.get_workspace_by_index({}).activate(global.get_current_time()); true",
+            u8::from(away)
+        ));
+    }
+    fn focus(&self, title: &str) {
+        self.eval(&Gnome::for_window(title, "w.activate(global.get_current_time());"));
+    }
+    fn keyboard(&self, _held: bool) -> Option<Keyboard> {
+        self.virtual_input("keyboard.log").map(Keyboard::Fake)
+    }
+    /// GNOME draws a cursor's faint shadow its own way (lighter, or for
+    /// the text cursor, darker and lighter by up to 17 levels; not a plain
+    /// blend, nor one in linear light), its solid pixels exactly.
+    fn compares_shadows(&self) -> bool {
+        false
+    }
+    /// And Adwaita's text cursor a pixel below its hotspot (its crosshair
+    /// exactly there).
+    fn hotspot_slack(&self) -> usize {
+        1
+    }
+    /// Its "Allow inhibiting shortcuts" dialog, once it shows, answered
+    /// Allow (its button clicked, as assistive technology does).
+    fn allow_shortcuts(&self) -> Result<(), String> {
+        let press = "(() => { const find = (a, f) => f(a) ? a : a.get_children().reduce((got, c) => got ?? find(c, f), null); \
+            for (const d of Main.layoutManager.modalDialogGroup.get_children()) { \
+              if (!d.visible || !find(d, a => a instanceof imports.gi.St.Label && a.text === 'Allow inhibiting shortcuts')) continue; \
+              const allow = find(d, a => a instanceof imports.gi.St.Button && a.label === 'Allow'); \
+              if (allow) { allow.emit('clicked', 1); return true; } } \
+            return false; })()";
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if self.eval(press).as_deref() == Some("true") {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("GNOME never asked to allow inhibiting its shortcuts".into())
+    }
+    /// The shell's own clipboard (St's): GNOME has no data control.
+    fn paste(&self) -> Option<String> {
+        self.eval(
+            "globalThis.waymorePaste = null; imports.gi.St.Clipboard.get_default().get_text(imports.gi.St.ClipboardType.CLIPBOARD, \
+             (c, text) => { globalThis.waymorePaste = text ?? ''; }); true",
+        )?;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Some(text) = self.eval_json("globalThis.waymorePaste").and_then(|v| v.as_str().map(Into::into)) {
+                return Some(text);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+    fn copy(&self, text: &str) {
+        let text = serde_json::to_string(text).unwrap_or_default();
+        self.eval(&format!("imports.gi.St.Clipboard.get_default().set_text(imports.gi.St.ClipboardType.CLIPBOARD, {text}); true"));
+    }
+}
+
 /// Which compositor a test runs on.
 #[derive(Clone, Copy)]
 enum Compositor {
     Sway,
     Kwin,
+    Gnome,
+}
+
+/// A test's own settings for each desktop ([`Compositor::start_with`]).
+#[derive(Default)]
+struct Setup<'a> {
+    /// Sway's config lines (it tiles, unless they say otherwise).
+    sway: &'a str,
+    /// KWin's settings, each a file and text added to its own.
+    kwin: &'a [(&'a str, &'a str)],
+    /// JavaScript GNOME Shell runs once started (through its Eval).
+    gnome: &'a str,
 }
 
 impl Compositor {
@@ -941,16 +1291,15 @@ impl Compositor {
     /// stacking window manager) has them: each opens at its own size and
     /// tests place them, nothing tiled moving as others come and go.
     fn start(self, dir: &Path) -> Option<Box<dyn Desktop>> {
-        self.start_with(dir, "for_window [title=\".*\"] floating enable", &[])
+        self.start_with(dir, &Setup { sway: "for_window [title=\".*\"] floating enable", ..Setup::default() })
     }
 
-    /// As [`Compositor::start`], sway configured by `sway` (tiling, unless
-    /// it says otherwise), KWin with `kwin`'s settings (file and text)
-    /// added to its own.
-    fn start_with(self, dir: &Path, sway: &str, kwin: &[(&str, &str)]) -> Option<Box<dyn Desktop>> {
+    /// As [`Compositor::start`], with the test's own settings.
+    fn start_with(self, dir: &Path, setup: &Setup) -> Option<Box<dyn Desktop>> {
         let desk: Option<Box<dyn Desktop>> = match self {
-            Compositor::Sway => Sway::start(dir, sway).map(|s| Box::new(s) as Box<dyn Desktop>),
-            Compositor::Kwin => Kwin::start(dir, kwin).map(|k| Box::new(k) as Box<dyn Desktop>),
+            Compositor::Sway => Sway::start(dir, setup.sway).map(|s| Box::new(s) as Box<dyn Desktop>),
+            Compositor::Kwin => Kwin::start(dir, setup.kwin).map(|k| Box::new(k) as Box<dyn Desktop>),
+            Compositor::Gnome => Gnome::start(dir, setup.gnome).map(|g| Box::new(g) as Box<dyn Desktop>),
         };
         if desk.is_none() {
             match self {
@@ -958,6 +1307,7 @@ impl Compositor {
                 Compositor::Kwin => {
                     println!("coexisting: KWin isn't installed, or didn't start or read its screen headless (it needs a GPU): skipped")
                 }
+                Compositor::Gnome => println!("coexisting: GNOME Shell isn't installed or didn't start headless: skipped"),
             }
         }
         desk
@@ -967,13 +1317,18 @@ impl Compositor {
 /// A window rule for windows of `app_id`, as each desktop has them (what
 /// [`DeskWindow::ruled`] reads): sway's marks them "ruled" and floats
 /// them, KWin's (`kwinrulesrc`, matching the window's class, which is its
-/// app id) keeps them above others.
-fn ruling(app_id: &str) -> (String, String) {
+/// app id) keeps them above others, and GNOME's (it has no rules of its
+/// own: a handler in the shell, as an extension's would be) does too.
+fn ruling(app_id: &str) -> (String, String, String) {
     let sway = format!("for_window [app_id=\"{app_id}\"] mark ruled, floating enable");
     let kwin = format!(
         "[General]\ncount=1\nrules=1\n\n[1]\nDescription=waymore's test rule\nwmclass={app_id}\nwmclassmatch=1\nwmclasscomplete=false\nabove=true\naboverule=2\n"
     );
-    (sway, kwin)
+    let gnome = format!(
+        "const rule = w => {{ if (w.get_wm_class() === \"{app_id}\" && !w.is_above()) w.make_above(); }}; \
+         global.display.connect('window-created', (d, w) => {{ rule(w); w.connect('notify::wm-class', () => rule(w)); }});"
+    );
+    (sway, kwin, gnome)
 }
 
 /// A key or keys typed on a [`Keyboard`].
@@ -1129,6 +1484,12 @@ fn on_sway_drags_with_the_pointer_cross_every_way() {
 #[test]
 fn on_kwin_drags_with_the_pointer_cross_every_way() {
     drags_with_the_pointer(Compositor::Kwin);
+}
+
+/// As [`on_sway_drags_with_the_pointer_cross_every_way`], on GNOME Shell.
+#[test]
+fn on_gnome_drags_with_the_pointer_cross_every_way() {
+    drags_with_the_pointer(Compositor::Gnome);
 }
 
 fn drags_with_the_pointer(compositor: Compositor) {
@@ -1304,6 +1665,12 @@ fn on_kwin_pointer_locks_and_confines_reach_the_app() {
     pointer_locks(Compositor::Kwin);
 }
 
+/// As [`on_sway_pointer_locks_and_confines_reach_the_app`], on GNOME Shell.
+#[test]
+fn on_gnome_pointer_locks_and_confines_reach_the_app() {
+    pointer_locks(Compositor::Gnome);
+}
+
 fn pointer_locks(compositor: Compositor) {
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
@@ -1414,7 +1781,7 @@ fn pointer_locks(compositor: Compositor) {
             })
             .collect();
         // An absolute move (a tablet's, say) is relative motion on sway, and
-        // nothing on KWin; never a place on either.
+        // nothing on KWin or GNOME; never a place on any.
         let absolute = matches!(compositor, Compositor::Sway);
         if moves.iter().filter(|&&m| m == (7.0, -3.0)).count() != 3 || moves.contains(&(150.0, 100.0)) != absolute {
             return Err(format!(
@@ -1520,6 +1887,12 @@ fn on_kwin_window_rules_match_the_apps_id_and_typing_reaches_it() {
     rules_and_typing(Compositor::Kwin);
 }
 
+/// As [`on_sway_window_rules_match_the_apps_id_and_typing_reaches_it`], on GNOME Shell.
+#[test]
+fn on_gnome_window_rules_match_the_apps_id_and_typing_reaches_it() {
+    rules_and_typing(Compositor::Gnome);
+}
+
 fn rules_and_typing(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
@@ -1528,8 +1901,9 @@ fn rules_and_typing(compositor: Compositor) {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsr");
-    let (sway, kwin) = ruling("org.waymore.EntryTest");
-    let Some(desk) = compositor.start_with(&dir, &sway, &[("kwinrulesrc", &kwin)]) else { return };
+    let (sway, kwin, gnome) = ruling("org.waymore.EntryTest");
+    let setup = Setup { sway: &sway, kwin: &[("kwinrulesrc", &kwin)], gnome: &gnome };
+    let Some(desk) = compositor.start_with(&dir, &setup) else { return };
     let Some(mut keyboard) = desk.keyboard(false) else {
         return println!("coexisting: wtype isn't installed: skipped");
     };
@@ -1592,6 +1966,18 @@ fn on_kwin_with_repeat_off_keys_arrive_and_dont_repeat() {
     held_key(Compositor::Kwin, false);
 }
 
+/// As [`on_sway_a_held_key_repeats_and_stops`], on GNOME Shell.
+#[test]
+fn on_gnome_a_held_key_repeats_and_stops() {
+    held_key(Compositor::Gnome, true);
+}
+
+/// As [`on_sway_with_repeat_off_keys_arrive_and_dont_repeat`], on GNOME Shell.
+#[test]
+fn on_gnome_with_repeat_off_keys_arrive_and_dont_repeat() {
+    held_key(Compositor::Gnome, false);
+}
+
 /// On a real compositor: Ctrl+A from a virtual keyboard, which says Ctrl is
 /// down with no Ctrl key pressed, selects all in the bridged entry (the
 /// bridge holds the modifiers a key comes with), and BackSpace empties it.
@@ -1607,6 +1993,12 @@ fn on_kwin_a_shortcut_reaches_the_app() {
     ctrl_a(Compositor::Kwin);
 }
 
+/// As [`on_kwin_a_shortcut_reaches_the_app`], on GNOME Shell.
+#[test]
+fn on_gnome_a_shortcut_reaches_the_app() {
+    ctrl_a(Compositor::Gnome);
+}
+
 fn ctrl_a(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
@@ -1615,7 +2007,7 @@ fn ctrl_a(compositor: Compositor) {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsm");
-    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
     let Some(mut keyboard) = desk.keyboard(false) else {
         return println!("coexisting: wtype isn't installed: skipped");
     };
@@ -1659,12 +2051,20 @@ fn held_key(compositor: Compositor, repeats: bool) {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsk");
-    let (sway, kwin) = if repeats {
-        ("", "[Keyboard]\nKeyRepeat=repeat\nRepeatDelay=600\nRepeatRate=25\n")
+    let keyboard = "const keyboard = new imports.gi.Gio.Settings({ schema_id: 'org.gnome.desktop.peripherals.keyboard' });";
+    let (sway, kwin, gnome) = if repeats {
+        (
+            "",
+            "[Keyboard]\nKeyRepeat=repeat\nRepeatDelay=600\nRepeatRate=25\n",
+            format!(
+                "{keyboard} keyboard.set_boolean('repeat', true); keyboard.set_uint('delay', 600); keyboard.set_uint('repeat-interval', 40);"
+            ),
+        )
     } else {
-        ("input * repeat_rate 0", "[Keyboard]\nKeyRepeat=nothing\n")
+        ("input * repeat_rate 0", "[Keyboard]\nKeyRepeat=nothing\n", format!("{keyboard} keyboard.set_boolean('repeat', false);"))
     };
-    let Some(desk) = compositor.start_with(&dir, sway, &[("kcminputrc", kwin)]) else { return };
+    let setup = Setup { sway, kwin: &[("kcminputrc", kwin)], gnome: &gnome };
+    let Some(desk) = compositor.start_with(&dir, &setup) else { return };
     let Some(mut keyboard) = desk.keyboard(false) else {
         return println!("coexisting: wtype isn't installed: skipped");
     };
@@ -1732,6 +2132,12 @@ fn on_kwin_popups_are_placed_and_dialogs_are_their_windows_children() {
     popups_and_dialogs(Compositor::Kwin);
 }
 
+/// As [`on_kwin_popups_are_placed_and_dialogs_are_their_windows_children`], on GNOME Shell.
+#[test]
+fn on_gnome_popups_are_placed_and_dialogs_are_their_windows_children() {
+    popups_and_dialogs(Compositor::Gnome);
+}
+
 fn popups_and_dialogs(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
@@ -1740,7 +2146,7 @@ fn popups_and_dialogs(compositor: Compositor) {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsp");
-    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "popups");
     let log = dir.join("bridge-app.log");
@@ -1753,7 +2159,7 @@ fn popups_and_dialogs(compositor: Compositor) {
         let Some(dialog) = ws.iter().find(|w| w.title == "A dialog") else { return false };
         match compositor {
             Compositor::Sway => !window.floating && dialog.floating,
-            Compositor::Kwin => dialog.parent.as_ref() == Some(&window.title),
+            Compositor::Kwin | Compositor::Gnome => dialog.parent.as_ref() == Some(&window.title),
         }
     };
     let windows = desk.wait_windows(&|ws| placed() && found(ws));
@@ -1792,7 +2198,7 @@ fn a_scripted_screen_reader_reads_a_bridged_app(compositor: Compositor, x11: boo
     if bus_for(&dir).is_none() {
         return println!("coexisting: dbus-daemon isn't installed: skipped");
     }
-    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
     let Some(mut keyboard) = desk.keyboard(false) else {
         return println!("coexisting: wtype isn't installed: skipped");
     };
@@ -1898,6 +2304,18 @@ fn on_kwin_a_scripted_screen_reader_reads_a_bridged_x11_app() {
     a_scripted_screen_reader_reads_a_bridged_app(Compositor::Kwin, true);
 }
 
+/// As [`a_scripted_screen_reader_reads_a_bridged_app`], on GNOME Shell.
+#[test]
+fn on_gnome_a_scripted_screen_reader_reads_a_bridged_gtk_app() {
+    a_scripted_screen_reader_reads_a_bridged_app(Compositor::Gnome, false);
+}
+
+/// As [`a_scripted_screen_reader_reads_a_bridged_app`], on GNOME Shell.
+#[test]
+fn on_gnome_a_scripted_screen_reader_reads_a_bridged_x11_app() {
+    a_scripted_screen_reader_reads_a_bridged_app(Compositor::Gnome, true);
+}
+
 /// The permission prompt, read and answered through a screen reader on the
 /// device (Stage 3: Orca reads and operates every first-party app). An app
 /// asks for the microphone; the host's prompt (the real `pw-prompt`) shows
@@ -1918,6 +2336,12 @@ fn on_kwin_a_scripted_screen_reader_answers_the_permission_prompt() {
     screen_reader_answers_the_prompt(Compositor::Kwin);
 }
 
+/// As [`on_sway_a_scripted_screen_reader_answers_the_permission_prompt`], on GNOME Shell.
+#[test]
+fn on_gnome_a_scripted_screen_reader_answers_the_permission_prompt() {
+    screen_reader_answers_the_prompt(Compositor::Gnome);
+}
+
 fn screen_reader_answers_the_prompt(compositor: Compositor) {
     use pw_proto::common::Capability;
     let (Some(prompt), Some(viewer)) = (binary("pw-prompt"), binary("pw-viewer")) else {
@@ -1931,7 +2355,7 @@ fn screen_reader_answers_the_prompt(compositor: Compositor) {
     if bus_for(&dir).is_none() {
         return println!("coexisting: dbus-daemon isn't installed: skipped");
     }
-    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
     let heard = dir.join("reader.log");
     let said = |line: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim() == line);
     let has = |part: &str| std::fs::read_to_string(&heard).unwrap_or_default().contains(part);
@@ -2024,21 +2448,29 @@ fn on_kwin_the_clipboard_crosses_both_ways() {
     clipboard_on(Compositor::Kwin);
 }
 
+/// As [`on_sway_the_clipboard_crosses_both_ways`], on GNOME Shell.
+#[test]
+fn on_gnome_the_clipboard_crosses_both_ways() {
+    clipboard_on(Compositor::Gnome);
+}
+
 fn clipboard_on(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
-    if !gtk4_python() || Command::new("wl-copy").arg("--version").output().is_err() {
-        return println!("coexisting: GTK 4's Python bindings or wl-clipboard aren't installed: skipped");
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    if !matches!(compositor, Compositor::Gnome) && Command::new("wl-copy").arg("--version").output().is_err() {
+        return println!("coexisting: wl-clipboard isn't installed: skipped");
     }
     let dir = private_dir("pwsc");
-    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "clipboard");
     let log = dir.join("bridge-app.log");
     let said = |s: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(s);
     desk.wait_windows(&|ws| ws.iter().any(|w| w.app_id == "org.waymore.ClipboardTest"));
-    let paste = || desk.command("wl-paste").arg("-n").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     let Some(keyboard) = desk.keyboard(true) else {
         return println!("coexisting: wtype isn't installed: skipped");
     };
@@ -2046,7 +2478,7 @@ fn clipboard_on(compositor: Compositor) {
     let mut desk_has = None;
     while started.elapsed() < GIVE_UP {
         std::thread::sleep(Duration::from_millis(200));
-        desk_has = paste();
+        desk_has = desk.paste();
         if desk_has.as_deref() == Some("copied in the session") {
             break;
         }
@@ -2054,13 +2486,10 @@ fn clipboard_on(compositor: Compositor) {
     let outcome = if desk_has.as_deref() != Some("copied in the session") {
         Err(format!("{}'s clipboard has {desk_has:?}, not the app's copy (copied: {})", desk.name(), said("copied")))
     } else {
-        let copy = desk.command("wl-copy").arg("from the desk").spawn();
+        desk.copy("from the desk");
         let started = Instant::now();
         while !said("pasted: from the desk") && started.elapsed() < GIVE_UP {
             std::thread::sleep(Duration::from_millis(50));
-        }
-        if let Ok(mut c) = copy {
-            let _ = c.wait();
         }
         if !said("pasted: from the desk") {
             Err(format!("the app never pasted {}'s copy", desk.name()))
@@ -3126,6 +3555,12 @@ fn on_kwin_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
     predicted_scroll(Compositor::Kwin);
 }
 
+/// As [`on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls`], on GNOME Shell.
+#[test]
+fn on_gnome_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
+    predicted_scroll(Compositor::Gnome);
+}
+
 fn predicted_scroll(compositor: Compositor) {
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
@@ -3134,7 +3569,7 @@ fn predicted_scroll(compositor: Compositor) {
         return println!("coexisting: grim isn't installed: skipped");
     }
     let dir = private_dir("pwds");
-    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
     // The pointer, there before the viewer is.
     let Some(mut pointer) = desk.pointer() else {
         return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
@@ -3199,6 +3634,8 @@ fn predicted_scroll(compositor: Compositor) {
         }
     };
     let outcome = (|| {
+        // Desktop mode grabs the keyboard, which GNOME asks the user about first.
+        desk.allow_shortcuts()?;
         // The app's first picture is stretched over its tile until it draws at the tile's size.
         let started = Instant::now();
         while !unscaled() {
@@ -3291,6 +3728,18 @@ fn on_kwin_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer() {
     pointer_on(Compositor::Kwin, true);
 }
 
+/// As [`on_sway_clicks_and_cursors_are_the_windows_under_the_pointer`], on GNOME Shell.
+#[test]
+fn on_gnome_clicks_and_cursors_are_the_windows_under_the_pointer() {
+    pointer_on(Compositor::Gnome, false);
+}
+
+/// As [`on_sway_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer`], on GNOME Shell.
+#[test]
+fn on_gnome_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer() {
+    pointer_on(Compositor::Gnome, true);
+}
+
 fn pointer_on(compositor: Compositor, desktop: bool) {
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
@@ -3362,6 +3811,10 @@ fn pointer_on(compositor: Compositor, desktop: bool) {
         Err(format!("the app never heard {what}; it heard {heard:?}"))
     };
     let outcome = (|| {
+        // Desktop mode grabs the keyboard, which GNOME asks the user about first.
+        if desktop {
+            desk.allow_shortcuts()?;
+        }
         // Both windows on the screen, and a point in each.
         let (points, corners) = side_by_side(&*desk, desktop, [rgb(0), rgb(1)])?;
         println!(
@@ -3445,6 +3898,18 @@ fn on_kwin_desktop_mode_cursor_shapes_are_the_desktops_themes() {
     shapes_on(Compositor::Kwin, true);
 }
 
+/// As [`on_sway_cursor_shapes_are_the_desktops_themes`], on GNOME Shell.
+#[test]
+fn on_gnome_cursor_shapes_are_the_desktops_themes() {
+    shapes_on(Compositor::Gnome, false);
+}
+
+/// As [`on_sway_desktop_mode_cursor_shapes_are_the_desktops_themes`], on GNOME Shell.
+#[test]
+fn on_gnome_desktop_mode_cursor_shapes_are_the_desktops_themes() {
+    shapes_on(Compositor::Gnome, true);
+}
+
 /// A cursor theme's picture: width, height, hotspot and premultiplied
 /// BGRA (XCursor's ARGB32, little-endian).
 type ThemePicture = (usize, usize, (usize, usize), Vec<u8>);
@@ -3510,7 +3975,9 @@ fn shapes_on(compositor: Compositor, desktop: bool) {
     let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
     let rgb = |k: usize| [COLOURS[k][2], COLOURS[k][1], COLOURS[k][0]];
     // How many of the picture's pixels the screen, its cursor at
-    // `(x, y)`, shows otherwise than drawn there over window k's colour.
+    // `(x, y)`, shows otherwise than drawn there over window k's colour
+    // (only its solid ones, on a desktop that draws shadows its own way).
+    let shadows = desk.compares_shadows();
     let off = |px: &[u8], (x, y): (usize, usize), (w, h, (hx, hy), bgra): &ThemePicture, k: usize| {
         let mut off = 0;
         for j in 0..*h {
@@ -3521,7 +3988,7 @@ fn shapes_on(compositor: Compositor, desktop: bool) {
                 let want = [p[2], p[1], p[0]].map(u32::from);
                 let want: [u32; 3] = std::array::from_fn(|c| want[c] + u32::from(under[c]) * (255 - a) / 255);
                 let got = at(px, (x + i - hx, y + j - hy)).map(u32::from);
-                if (0..3).any(|c| got[c].abs_diff(want[c]) > 2) {
+                if (a >= 128 || shadows) && (0..3).any(|c| got[c].abs_diff(want[c]) > 2) {
                     off += 1;
                 }
             }
@@ -3529,6 +3996,10 @@ fn shapes_on(compositor: Compositor, desktop: bool) {
         off
     };
     let outcome = (|| {
+        // Desktop mode grabs the keyboard, which GNOME asks the user about first.
+        if desktop {
+            desk.allow_shortcuts()?;
+        }
         // Both windows on the screen, and a point in each.
         let (points, _) = side_by_side(&*desk, desktop, [rgb(0), rgb(1)])?;
         for (k, name, picture) in [(0, "crosshair", &crosshair), (1, "text", &text), (0, "crosshair again", &crosshair)] {
@@ -3538,7 +4009,10 @@ fn shapes_on(compositor: Compositor, desktop: bool) {
             let mut last = usize::MAX;
             while started.elapsed() < Duration::from_secs(5) {
                 let px = desk.screen(true).ok_or("the screen wasn't read")?;
-                last = off(&px, (x, y), picture, k);
+                // At its hotspot, or as near as the desktop draws it.
+                let slack = desk.hotspot_slack() as i64;
+                let near = (-slack..=slack).flat_map(|dy| (-slack..=slack).map(move |dx| (dx, dy)));
+                last = near.map(|(dx, dy)| off(&px, ((x as i64 + dx) as usize, (y as i64 + dy) as usize), picture, k)).min().unwrap_or(0);
                 if last == 0 {
                     break;
                 }

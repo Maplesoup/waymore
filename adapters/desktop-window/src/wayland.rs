@@ -210,6 +210,14 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         screen_reader: false,
         exit: false,
     };
+    // The clipboard's devices at once, for the seats there already (later
+    // ones at `new_seat`), before a seat has any device: a desktop (GNOME's
+    // Mutter) that focused the window before then never tells a data device
+    // made later of its selections, until the keyboard moves.
+    let qh = state.qh.clone();
+    for seat in state.seats.seats().collect::<Vec<_>>() {
+        state.clipboard.seat(&qh, &seat);
+    }
     tracing::info!(
         fractional = state.viewporter.is_some(),
         cursor_shapes = state.shapes.is_some(),
@@ -1278,7 +1286,10 @@ impl SeatHandler for State {
         &mut self.seats
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+    /// The clipboard's devices at once (see `run`).
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        self.clipboard.seat(qh, &seat);
+    }
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
         let first = self.seat.is_none();

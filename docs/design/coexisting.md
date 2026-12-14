@@ -204,6 +204,17 @@ Every test above runs on KWin as well as sway (2026-12-14), the same test on eac
 - **Timing:** KWin's screenshots take about 170 ms each against grim's few, so the predicted scroll shows on KWin's screen about 365 ms after the wheel by the test's reckoning (two screenshots), against sway's 120.
 - **Mutation-checked** with KWin's screenshots leaving the cursor out (all four cursor tests fail, at the app's picture and at Adwaita's), with the rule not applied (`aboverule=1`) and with repeat left on in the repeat-off test.
 
+## A third: GNOME Shell (Mutter), headless (2026-12-14)
+
+Every test above runs on GNOME Shell 51 too, through the same `Desktop` trait.
+- **GNOME Shell:** `gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800`, with its own home, runtime directory and the test's private bus, and its settings from a keyfile (`GSETTINGS_BACKEND=keyfile`: Adwaita at 24, no animations, hot corners, edge tiling, banners, lock or idle, two fixed workspaces). An automation script (`--automation-script`) turns on its unsafe mode, which opens `org.gnome.Shell.Eval` and its screenshots to the test, and hides the overview it starts in. Its screen comes from `org.gnome.Shell.Screenshot` (a PNG, with the cursor or without), and everything else from JavaScript run through Eval: its windows (`list_all_windows`), placing them (`move_resize_frame`), workspaces and focus.
+- **Its pointer and keyboard:** GNOME has no virtual pointer, virtual keyboard or fake input for clients, so `pointer.py` makes Clutter virtual devices inside the shell through Eval when the shell answers it: absolute and relative motion, the wheel, buttons (Clutter's numbers: 1 left, 2 middle, 3 right; it rejects evdev's) and keys by evdev code. A move is taken once the shell's pointer is there, as its input runs on a thread of its own.
+- **Its settings for the tests:** the window rule is a `window-created` handler keeping windows of the app's id above others; the key repeat comes from `org.gnome.desktop.peripherals.keyboard`. It has no data control, so the clipboard test reads and sets GNOME's clipboard through the shell's own (`St.Clipboard`). Desktop mode's keyboard grab (inhibiting shortcuts) makes GNOME ask the user first, "Allow inhibiting shortcuts"; the test presses its Allow button, as assistive technology would (`Desktop::allow_shortcuts`; others grant it unasked).
+- **Differences found:** like KWin, GNOME gives a locked pointer's absolute moves to no one, and knows the popup test's dialog as its window's child. It draws a cursor's faint shadow its own way (neither a plain blend nor one in linear light, up to 17 levels off) and Adwaita's text cursor a pixel below its hotspot (the crosshair exactly), so its cursor tests compare the solid pixels, within a pixel of the hotspot.
+- **Found:** the viewer's clipboard never heard GNOME's selections. It made its data device when the seat first had a keyboard, after Mutter had focused its window, and Mutter tells only the data devices a client had when it got the keyboard, until the focus moves (sway and KWin tell later ones too). The viewer now makes its clipboard's devices when it learns of the seat, before it has any device; the GNOME clipboard test failed before the change.
+- **Timing:** GNOME's screenshots are slow too (about 200 ms each, by the two the scroll test waits for), so the predicted scroll shows on its screen 350 to 420 ms after the wheel by the test's reckoning.
+- **Mutation-checked** with GNOME's screenshots leaving the cursor out (all four cursor tests fail), the rule not applied, repeat left on in the repeat-off test, and the shortcuts dialog left unanswered (the desktop-mode tests never see their windows).
+
 Headless sway has no pointer device, and its `seat cursor` commands move a cursor no client hears. `testkit/apps/pointer.py` gives it one: a virtual pointer (`zwlr_virtual_pointer_v1`), spoken by hand over the Wayland socket with Python's standard library, since the testkit takes no Wayland crates (the Wayland-free gate). It moves, turns a wheel and presses and releases buttons, a line on its stdin each (`Desktop::pointer` in the tests). It must be there before the viewer, which binds a pointer only once the seat has one: a pointer added for one action and gone after it is gone before the viewer has bound it.
 
 ### Keyboard focus (AP/VP draft 37)
@@ -217,6 +228,5 @@ The desktop's keyboard focus on a viewer's window reaches its app as input: `Inp
 ## What's left for coexisting
 
 In order:
-1. **Nested-compositor CI, further:** Mutter's headless mode.
-2. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
-3. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.
+1. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+2. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.
