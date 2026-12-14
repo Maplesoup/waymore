@@ -656,6 +656,43 @@ pub unsafe extern "C" fn pw_ap_commit_buffer(
     c.commit_buffer(window, width, height, scale, whole, &damage, input_serial).map_or_else(fail, |()| 0)
 }
 
+/// As `pw_ap_commit_buffer`, the buffer in pixel format `format` (0 BGRX,
+/// 1 premultiplied BGRA: a picture with transparent parts, which viewers
+/// show transparent there). 0, or -1 on failure.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `damage` points to `n_damage`
+/// rectangles (or is NULL with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_commit_buffer_format(
+    conn: *mut PwApConnection,
+    window: u32,
+    buffer: u32,
+    offset: u64,
+    stride: u32,
+    width: u32,
+    height: u32,
+    scale: f64,
+    format: u32,
+    damage: *const PwApRect,
+    n_damage: usize,
+    input_serial: u64,
+) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let Some(format) = pixel_format(format) else { return fail("no such pixel format") };
+    if damage.is_null() && n_damage > 0 {
+        return fail("null damage");
+    }
+    // SAFETY: the caller promises `n_damage` rectangles.
+    let damage = unsafe { rects(damage, n_damage) };
+    let whole = crate::Source::Shared { buffer, offset, stride };
+    c.commit_buffer_with_format(window, width, height, scale, format, whole, &damage, input_serial).map_or_else(fail, |()| 0)
+}
+
 /// `n` rectangles at `rects` (none if 0).
 ///
 /// # Safety

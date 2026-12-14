@@ -44,13 +44,21 @@ struct Picture {
     width: u32,
     height: u32,
     pixels: Arc<Vec<u8>>,
+    /// Premultiplied BGRA: blended over what's under it (else copied).
+    alpha: bool,
     scroll: Option<Scroll>,
 }
 
 impl Picture {
     /// `w`'s picture, if it has one, with its predicted scroll.
     fn of(w: &RemoteWindow) -> Option<Picture> {
-        w.picture.as_ref().map(|p| Picture { width: p.width, height: p.height, pixels: p.pixels.clone(), scroll: Scroll::of(w) })
+        w.picture.as_ref().map(|p| Picture {
+            width: p.width,
+            height: p.height,
+            pixels: p.pixels.clone(),
+            alpha: p.alpha(),
+            scroll: Scroll::of(w),
+        })
     }
 }
 
@@ -299,6 +307,8 @@ impl Canvas {
             height: b.size.1,
             scale: self.core.desk_scale(),
             pixels: b.pixels.clone(),
+            // Opaque: translucent windows are blended into it.
+            alpha: false,
             text: self.echo_on_canvas(),
             scroll: None,
             damage,
@@ -354,7 +364,16 @@ impl Canvas {
                 let dst_row = &mut pixels[y as usize * width as usize * 4..][..width as usize * 4];
                 for x in ox0..ox1 {
                     let sx = (((x - x0) * i64::from(pw)) / dw) as usize;
-                    dst_row[x as usize * 4..][..4].copy_from_slice(&src_row[sx * 4..][..4]);
+                    let (src, dst) = (&src_row[sx * 4..][..4], &mut dst_row[x as usize * 4..][..4]);
+                    if picture.alpha {
+                        // Premultiplied, over the (opaque) canvas.
+                        let a = u32::from(src[3]);
+                        for c in 0..3 {
+                            dst[c] = (u32::from(src[c]) + (u32::from(dst[c]) * (255 - a) + 127) / 255).min(255) as u8;
+                        }
+                    } else {
+                        dst.copy_from_slice(src);
+                    }
                 }
             }
         }
@@ -432,6 +451,7 @@ impl DesktopMode {
             role: WindowRole::Toplevel,
             parent: 0,
             positioner: None,
+            rules: 0,
             grab: false,
         }));
         inner.sink.send(Command::Fullscreen(CANVAS));
@@ -516,7 +536,15 @@ impl Presenter for DesktopMode {
     }
 
     fn window_added(&mut self, w: &RemoteWindow) {
-        let info = desktop::Shown { id: w.id, width: w.width, height: w.height, role: w.role, parent: w.parent, positioner: w.positioner };
+        let info = desktop::Shown {
+            id: w.id,
+            width: w.width,
+            height: w.height,
+            role: w.role,
+            parent: w.parent,
+            positioner: w.positioner,
+            rules: w.rules,
+        };
         self.canvas.lock().unwrap().pictures.insert(w.id, Picture::of(w));
         self.with(|c| c.window_added(info));
     }
@@ -582,7 +610,7 @@ impl Presenter for DesktopMode {
     }
 
     fn repositioned(&mut self, w: &RemoteWindow) {
-        self.with(|c| c.repositioned(w.id, w.positioner));
+        self.with(|c| c.repositioned(w.id, w.positioner, w.rules));
     }
 
     fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
@@ -653,11 +681,11 @@ mod tests {
 
     /// A picture with nothing predicted over it.
     fn plain(width: u32, height: u32, pixels: Vec<u8>) -> Picture {
-        Picture { width, height, pixels: Arc::new(pixels), scroll: None }
+        Picture { width, height, pixels: Arc::new(pixels), alpha: false, scroll: None }
     }
 
     fn toplevel(id: WindowId, width: u32, height: u32) -> desktop::Shown {
-        desktop::Shown { id, width, height, role: WindowRole::Toplevel, parent: 0, positioner: None }
+        desktop::Shown { id, width, height, role: WindowRole::Toplevel, parent: 0, positioner: None, rules: 0 }
     }
 
     #[test]
@@ -773,6 +801,31 @@ mod tests {
         assert_eq!(told(), [Cursor::default()], "over no window");
     }
 
+    /// A window with transparent parts (premultiplied BGRA) is blended over
+    /// what's under it; an opaque one covers it.
+    #[test]
+    fn a_translucent_window_shows_what_is_under_it() {
+        let dialog = desktop::Shown { id: 3, width: 300, height: 50, role: WindowRole::Dialog, parent: 1, positioner: None, rules: 0 };
+        let shared = shared((400, 200), &[toplevel(1, 10, 10), toplevel(2, 10, 10), dialog]);
+        let mut c = shared.lock().unwrap();
+        let middle = ((100 * 400 + 200) * 4) as usize;
+        // Window 1 white, opaque; the dialog over it half-transparent black
+        // (premultiplied 0, 0, 0, 128): grey, half of white.
+        c.pictures.insert(1, Some(plain(10, 10, vec![255; 10 * 10 * 4])));
+        let half: Vec<u8> = [0, 0, 0, 128].repeat(300 * 50);
+        c.pictures.insert(3, Some(Picture { alpha: true, ..plain(300, 50, half.clone()) }));
+        let shown = c.compose();
+        assert_eq!(shown.pixels[middle - 4 * 10..][..3], [127, 127, 127], "over window 1");
+        assert!(!shown.alpha, "the canvas itself is opaque");
+        // Clear (all zero) shows window 1 as it is; opaque covers it.
+        c.pictures.insert(3, Some(Picture { alpha: true, ..plain(300, 50, vec![0; 300 * 50 * 4]) }));
+        c.buffers = Default::default();
+        assert_eq!(c.compose().pixels[middle - 4 * 10..][..3], [255, 255, 255]);
+        c.pictures.insert(3, Some(plain(300, 50, half)));
+        c.buffers = Default::default();
+        assert_eq!(c.compose().pixels[middle - 4 * 10..][..3], [0, 0, 0], "the same pixels said opaque: black");
+    }
+
     #[test]
     fn a_mirror_is_letterboxed() {
         let shared = shared((1000, 400), &[toplevel(1, 640, 800), toplevel(2, 640, 800)]);
@@ -800,7 +853,7 @@ mod tests {
     #[test]
     fn a_windows_new_picture_recomposes_its_place_as_a_full_compose_would() {
         // A dialog of window 1, centred on it and wide enough to cover both tiles' edge.
-        let dialog = desktop::Shown { id: 3, width: 300, height: 50, role: WindowRole::Dialog, parent: 1, positioner: None };
+        let dialog = desktop::Shown { id: 3, width: 300, height: 50, role: WindowRole::Dialog, parent: 1, positioner: None, rules: 0 };
         let shared = shared((400, 200), &[toplevel(1, 10, 10), toplevel(2, 10, 10), dialog]);
         let mut c = shared.lock().unwrap();
         let before = c.compose();

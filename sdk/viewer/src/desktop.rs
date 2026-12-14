@@ -33,6 +33,8 @@ pub struct Shown {
     pub role: WindowRole,
     pub parent: WindowId,
     pub positioner: Option<Positioner>,
+    /// Which of its rules `positioner` is (draft 41; RemoteWindow::rules).
+    pub rules: u32,
 }
 
 /// A window's place on the screen, in logical pixels.
@@ -195,7 +197,7 @@ mod tests {
     use pw_proto::vp::{FloatingWindow, Split, Workspace};
 
     fn window(id: WindowId, width: u32, height: u32) -> Shown {
-        Shown { id, width, height, role: WindowRole::Toplevel, parent: 0, positioner: None }
+        Shown { id, width, height, role: WindowRole::Toplevel, parent: 0, positioner: None, rules: 0 }
     }
 
     fn leaf(id: WindowId) -> LayoutNode {
@@ -250,8 +252,8 @@ mod tests {
             window(1, 10, 10),
             window(2, 10, 10),
             window(3, 400, 300),
-            Shown { id: 4, width: 100, height: 50, role: WindowRole::Popup, parent: 2, positioner: Some(positioner) },
-            Shown { id: 5, width: 200, height: 100, role: WindowRole::Dialog, parent: 1, positioner: None },
+            Shown { id: 4, width: 100, height: 50, role: WindowRole::Popup, parent: 2, positioner: Some(positioner), rules: 1 },
+            Shown { id: 5, width: 200, height: 100, role: WindowRole::Dialog, parent: 1, positioner: None, rules: 0 },
         ];
         let s = scene(&record(tree, floating), &windows, (1000.0, 600.0));
         let ids: Vec<WindowId> = s.iter().map(|p| p.id).collect();

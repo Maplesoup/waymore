@@ -582,8 +582,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if self.windows.get(id).is_some_and(|w| w.positioner.is_none()) {
                     return Err(format!("window {window} isn't a popup: it has no positioner to change"));
                 }
-                self.windows.update(app, window, |w| w.positioner = Some(positioner)).map_err(|e| e.to_string())?;
-                self.to_viewers_of(id, out, |_| vp::HostMessage::WindowPositioner { window: id, positioner });
+                self.windows.update(app, window, |w| w.new_rules(positioner)).map_err(|e| e.to_string())?;
+                let rules = self.windows.get(id).map_or(0, |w| w.rules);
+                self.to_viewers_of(id, out, |_| vp::HostMessage::WindowPositioner { window: id, positioner, rules });
             }
             other => unreachable!("handled in on_app: {other:?}"),
         }
@@ -607,8 +608,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     out.push(Effect::ToApp(w.app, msg));
                 }
             }
-            vp::ViewerMessage::PopupPlaced { window, geometry } => {
-                if let Some(w) = self.windows.get(window).filter(|w| driving && w.positioner.is_some()) {
+            // A placement by rules since replaced crossed the new ones (it
+            // would move the popup back, and GTK closes a popup told so);
+            // the viewer places it again by them.
+            vp::ViewerMessage::PopupPlaced { window, geometry, rules } => {
+                let current = |w: &&Window| rules == 0 || rules == w.rules;
+                if let Some(w) = self.windows.get(window).filter(|w| driving && w.positioner.is_some()).filter(current) {
                     out.push(Effect::ToApp(w.app, ap::HostMessage::PopupConfigured { window: w.local, geometry }));
                 }
             }

@@ -310,7 +310,7 @@ impl Canvas {
                 && let Some(parent) = self.scene.iter().find(|q| q.id == k.info.parent)
             {
                 let geometry = Rect { x: p.rect.x - parent.rect.x, y: p.rect.y - parent.rect.y, ..p.rect };
-                self.sent.push(UiEvent::PopupPlaced { window: p.id, geometry });
+                self.sent.push(UiEvent::PopupPlaced { window: p.id, geometry, rules: k.info.rules });
             }
         }
     }
@@ -411,10 +411,10 @@ impl Canvas {
         }
     }
 
-    /// A popup's new rules: laid out again.
-    pub fn repositioned(&mut self, id: WindowId, positioner: Option<pw_proto::common::Positioner>) {
+    /// A popup's new rules (numbered `rules`, draft 41): laid out again.
+    pub fn repositioned(&mut self, id: WindowId, positioner: Option<pw_proto::common::Positioner>, rules: u32) {
         if let Some(k) = self.windows.get_mut(&id) {
-            k.info.positioner = positioner;
+            (k.info.positioner, k.info.rules) = (positioner, rules);
         }
         self.relayout();
     }
@@ -952,7 +952,7 @@ mod tests {
     use pw_proto::common::{InputEvent as E, Key, Modifiers};
 
     fn shown(id: WindowId, width: u32, height: u32) -> desktop::Shown {
-        desktop::Shown { id, width, height, role: WindowRole::Toplevel, parent: 0, positioner: None }
+        desktop::Shown { id, width, height, role: WindowRole::Toplevel, parent: 0, positioner: None, rules: 0 }
     }
 
     /// An authority's canvas of `size` with toplevels `(id, width, height)`,

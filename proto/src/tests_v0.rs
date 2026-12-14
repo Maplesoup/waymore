@@ -155,7 +155,7 @@ fn every_viewer_protocol_addition_round_trips() {
     };
     for m in [
         vp::ViewerMessage::MenuChoice { window: 1, menu: 7, item: 0 },
-        vp::ViewerMessage::PopupPlaced { window: 3, geometry: rect() },
+        vp::ViewerMessage::PopupPlaced { window: 3, geometry: rect(), rules: 4 },
         vp::ViewerMessage::ConstraintChanged { window: 1, active: true },
         vp::ViewerMessage::KeyboardLayout(KeyboardLayout::default()),
         vp::ViewerMessage::ClipboardOffer { selection: Selection::Clipboard, types: vec!["text/plain".into()] },
@@ -177,6 +177,7 @@ fn every_viewer_protocol_addition_round_trips() {
         role: WindowRole::Popup,
         parent: 1,
         positioner: Some(positioner()),
+        rules: 3,
         grab: true,
         ..Default::default()
     };
@@ -385,7 +386,7 @@ fn draft_10_popups_get_new_rules() {
         ..Default::default()
     };
     rt(ap::AppMessage::SetPositioner { window: 2, positioner: rules });
-    rt(vp::HostMessage::WindowPositioner { window: 3, positioner: rules });
+    rt(vp::HostMessage::WindowPositioner { window: 3, positioner: rules, rules: 2 });
     let set = |p: Option<Positioner>| app(w::app_message::Msg::SetPositioner(w::SetPositioner { window: 2, positioner: p }));
     assert!(set(None).is_err(), "no rules");
     assert!(set(Some(Positioner { width: 0.0, ..rules })).is_err(), "an empty popup");

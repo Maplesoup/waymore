@@ -72,7 +72,6 @@ use bytes::BytesMut;
 use pw_proto::{
     Deframer, Message, VERSION,
     ap::{self, AppMessage, Commit, HostMessage},
-    common::PixelFormat,
 };
 /// The C ABI (`include/pw_ap.h`).
 pub mod capi;
@@ -83,6 +82,7 @@ pub use pw_proto::{
         MAX_SEATS, NewWindow, PendingCapability, Region, Seat, Source,
     },
     common::GrantScope,
+    common::PixelFormat,
     common::{A11yAction, A11yNode, A11yNodeChange, A11yProperty, A11yTextSelection, A11yUpdate, InputEvent, Key, Modifiers, TextEdit},
     common::{
         AccessibilitySettings, Capability, ColorScheme, ConstraintKind, KeyboardLayout, Menu, MenuItem, MenuItemKind, Positioner,
@@ -909,8 +909,27 @@ impl Connection {
         damage: &[Rect],
         input_serial: u64,
     ) -> Result<(), Error> {
+        self.commit_buffer_with_format(window, width, height, scale, PixelFormat::Bgrx8888, whole, damage, input_serial)
+    }
+
+    /// As [`Connection::commit_buffer`], the buffer in `format`:
+    /// [`PixelFormat::Bgra8888Premultiplied`] for a picture with
+    /// transparent parts (its fourth byte alpha, its colours premultiplied
+    /// by it), which viewers show transparent there. A GPU buffer's must be
+    /// the format it was added in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_buffer_with_format(
+        &mut self,
+        window: Window,
+        width: u32,
+        height: u32,
+        scale: f64,
+        format: PixelFormat,
+        whole: Source,
+        damage: &[Rect],
+        input_serial: u64,
+    ) -> Result<(), Error> {
         check_scale(scale)?;
-        let format = PixelFormat::Bgrx8888;
         let damage = damage.iter().filter_map(|r| r.clip(width, height)).map(|r| [r.x, r.y, r.width, r.height]);
         let damage: Vec<[u32; 4]> = damage.collect();
         let regions = Commit::whole_regions(&whole, format, width, height, damage.into_iter())

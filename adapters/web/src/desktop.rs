@@ -351,7 +351,15 @@ impl Presenter for WebDesktop {
             let window = Window { picture, group, mirror: Mirror::new(), focus: 0 };
             d.windows.insert(w.id, window);
         }
-        let info = desktop::Shown { id: w.id, width: w.width, height: w.height, role: w.role, parent: w.parent, positioner: w.positioner };
+        let info = desktop::Shown {
+            id: w.id,
+            width: w.width,
+            height: w.height,
+            role: w.role,
+            parent: w.parent,
+            positioner: w.positioner,
+            rules: w.rules,
+        };
         self.with(|c| c.window_added(info));
         self.present(w);
     }
@@ -409,7 +417,7 @@ impl Presenter for WebDesktop {
     }
 
     fn repositioned(&mut self, w: &RemoteWindow) {
-        self.with(|c| c.repositioned(w.id, w.positioner));
+        self.with(|c| c.repositioned(w.id, w.positioner, w.rules));
     }
 
     fn state_requested(&mut self, w: &RemoteWindow, state: WindowState, on: bool) {

@@ -88,9 +88,11 @@ pub enum ViewerMessage {
         menu: u32,
         item: u32,
     },
+    /// `rules`: which it was placed by (draft 41; 0: not said).
     PopupPlaced {
         window: WindowId,
         geometry: Rect,
+        rules: u32,
     },
     ConstraintChanged {
         window: WindowId,
@@ -278,10 +280,11 @@ pub enum HostMessage {
         window: WindowId,
         cursor: common::Cursor,
     },
-    /// A popup's new placement rules.
+    /// A popup's new placement rules, numbered `rules` (draft 41).
     WindowPositioner {
         window: WindowId,
         positioner: Positioner,
+        rules: u32,
     },
     /// Capture the microphone, for these apps (draft 17), or stop.
     MicrophoneWanted {
@@ -434,6 +437,8 @@ pub struct AddedWindow {
     pub parent: WindowId,
     pub offset: Option<(f64, f64)>,
     pub positioner: Option<Positioner>,
+    /// Which of its rules `positioner` is (draft 41).
+    pub rules: u32,
     pub grab: bool,
     /// Made by the host itself: present it distinctly ("System: ...").
     pub system: bool,
@@ -833,7 +838,9 @@ impl Message for ViewerMessage {
             Msg::ScreenReader(s) => ViewerMessage::ScreenReader { active: s.active },
             Msg::AudioPreference(p) => ViewerMessage::AudioPreference { always: p.always },
             Msg::MenuChoice(m) => ViewerMessage::MenuChoice { window: m.window, menu: m.menu, item: m.item },
-            Msg::PopupPlaced(p) => ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")? },
+            Msg::PopupPlaced(p) => {
+                ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")?, rules: p.rules }
+            }
             Msg::ConstraintChanged(c) => ViewerMessage::ConstraintChanged { window: c.window, active: c.active },
             Msg::KeyboardLayout(k) => ViewerMessage::KeyboardLayout(k),
             Msg::ClipboardOffer(o) => {
@@ -950,8 +957,8 @@ impl ViewerMessage {
             ViewerMessage::MenuChoice { window, menu, item } => {
                 Msg::MenuChoice(w::MenuChoice { window: *window, menu: *menu, item: *item })
             }
-            ViewerMessage::PopupPlaced { window, geometry } => {
-                Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry) })
+            ViewerMessage::PopupPlaced { window, geometry, rules } => {
+                Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry), rules: *rules })
             }
             ViewerMessage::ConstraintChanged { window, active } => {
                 Msg::ConstraintChanged(w::ConstraintChanged { window: *window, active: *active })
@@ -1016,6 +1023,7 @@ impl Message for HostMessage {
                     parent: a.parent,
                     offset,
                     positioner: a.positioner,
+                    rules: a.rules,
                     grab: a.grab,
                     system: a.system,
                     app_id: records::name(a.app_id, "app id")?,
@@ -1104,7 +1112,7 @@ impl Message for HostMessage {
             Msg::WindowPositioner(p) => {
                 let positioner = p.positioner.ok_or(DecodeError::Missing("positioner"))?;
                 records::positioner(&positioner)?;
-                HostMessage::WindowPositioner { window: p.window, positioner }
+                HostMessage::WindowPositioner { window: p.window, positioner, rules: p.rules }
             }
             Msg::Notification(n) => {
                 if n.summary.len() > crate::ap::MAX_SUMMARY || n.body.len() > crate::ap::MAX_BODY || n.urgency > 2 {
@@ -1214,6 +1222,7 @@ impl HostMessage {
                 grab: a.grab,
                 system: a.system,
                 app_id: a.app_id.clone(),
+                rules: a.rules,
             }),
             HostMessage::WindowRemoved { window } => Msg::WindowRemoved(w::WindowRemoved { window: *window }),
             HostMessage::WindowTitle { window, title } => Msg::WindowTitle(w::WindowTitle { window: *window, title: title.clone() }),
@@ -1278,8 +1287,8 @@ impl HostMessage {
             HostMessage::WindowCursor { window, cursor } => {
                 Msg::WindowCursor(w::WindowCursor { window: *window, cursor: Some(cursor.clone()) })
             }
-            HostMessage::WindowPositioner { window, positioner } => {
-                Msg::WindowPositioner(w::WindowPositioner { window: *window, positioner: Some(*positioner) })
+            HostMessage::WindowPositioner { window, positioner, rules } => {
+                Msg::WindowPositioner(w::WindowPositioner { window: *window, positioner: Some(*positioner), rules: *rules })
             }
             HostMessage::MicrophoneWanted { on, apps } => Msg::MicrophoneWanted(w::MicrophoneWanted { on: *on, apps: apps.clone() }),
             HostMessage::AppsInControl { apps } => Msg::AppsInControl(w::AppsInControl { apps: apps.clone() }),

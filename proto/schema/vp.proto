@@ -90,6 +90,11 @@ message MenuChoice {
 message PopupPlaced {
   uint64 window = 1;
   common.v0.Rect geometry = 2;
+  // The rules it was placed by (draft 41: WindowAdded.rules,
+  // WindowPositioner.rules). A placement by rules since replaced crossed
+  // them on the way and is dropped: the viewer places the popup again by
+  // the new ones. 0: not said, taken as the latest.
+  uint32 rules = 3;
 }
 
 // This viewer engaged or released a window's pointer constraint (the
@@ -934,6 +939,10 @@ message WindowAdded {
   // the window (a bridged app's, a web app's). Per-window viewers give it to
   // their native window (Wayland's app id, X11's class).
   string app_id = 12;
+  // Which of a popup's rules `positioner` is (draft 41): 1 when it's made,
+  // one more each time they change (WindowPositioner). PopupPlaced says
+  // which it answers.
+  uint32 rules = 13;
 }
 
 // A window's app id changed.
@@ -954,6 +963,8 @@ message WindowCursor {
 message WindowPositioner {
   uint64 window = 1;
   common.v0.Positioner positioner = 2;
+  // Which rules these are (draft 41; see WindowAdded.rules).
+  uint32 rules = 3;
 }
 
 // Show this notification on the device (draft 23), for the app named: only

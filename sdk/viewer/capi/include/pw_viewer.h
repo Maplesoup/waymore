@@ -257,9 +257,10 @@ void pw_viewer_disconnect(struct PwViewer *viewer);
 int pw_viewer_next_event(struct PwViewer *viewer, struct PwViewerEvent *out, int timeout_ms);
 
 // The window's latest picture: packed BGRX, `*width` x `*height` (stride
-// `*width` * 4). The pixels stay valid until the window's next picture
-// event, its removal or the viewer's end. Getting it means showing it
-// (draft 38: it ends a GPU buffer's use before it).
+// `*width` * 4), or premultiplied BGRA if `pw_viewer_picture_format`
+// says so. The pixels stay valid until the window's next picture event,
+// its removal or the viewer's end. Getting it means showing it (draft 38:
+// it ends a GPU buffer's use before it).
 //
 // # Safety
 // `viewer` is from `pw_viewer_connect`; the out pointers point to writable
@@ -269,6 +270,15 @@ int pw_viewer_picture(struct PwViewer *viewer,
                       const uint8_t **pixels,
                       uint32_t *width,
                       uint32_t *height);
+
+// The format of the window's latest picture (`pw_viewer_picture`'s), as a
+// DRM fourcc: `XR24` (BGRX, opaque), or `AR24` (premultiplied BGRA: its
+// transparent parts, such as a menu's rounded corners, show what's behind
+// the window); 0 if it has no picture.
+//
+// # Safety
+// `viewer` is from `pw_viewer_connect`.
+uint32_t pw_viewer_picture_format(const struct PwViewer *viewer, uint64_t window);
 
 // Where the window's latest picture is in its GPU buffers (draft 38), into
 // `out`. Get it when showing it: from then on the window shows it, and

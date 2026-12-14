@@ -13,7 +13,9 @@
 //!
 //! Pixels are 32-bit words with red in bits 16 to 23, green 8 to 15 and
 //! blue 0 to 7 (BGRX bytes read little-endian, softbuffer's and
-//! XRGB8888's layout); the top byte is cleared. Fixed point, no allocation.
+//! XRGB8888's layout); the top byte is cleared, except by
+//! [`Filter::premultiplied`], for pictures with transparent parts, whose
+//! top byte is alpha. Fixed point, no allocation.
 
 use pw_proto::common::ColorFilter;
 
@@ -65,6 +67,31 @@ impl Filter {
     pub fn apply(&self, row: &mut [u32]) {
         for p in row {
             *p = self.pixel(*p);
+        }
+    }
+
+    /// One premultiplied pixel, alpha in the top byte: the filter applied
+    /// to its colour as seen (unpremultiplied), then premultiplied again,
+    /// its alpha kept, so a transparent part stays as transparent (an
+    /// inverted clear corner stays clear, not white).
+    pub fn premultiplied(&self, p: u32) -> u32 {
+        let a = p >> 24;
+        match a {
+            0 => 0,
+            255 => self.pixel(p) | 0xff00_0000,
+            _ => {
+                let straight = |shift: u32| ((((p >> shift) & 0xff) * 255 + a / 2) / a).min(255);
+                let f = self.pixel((straight(16) << 16) | (straight(8) << 8) | straight(0));
+                let pre = |shift: u32| (((f >> shift) & 0xff) * a + 127) / 255;
+                (a << 24) | (pre(16) << 16) | (pre(8) << 8) | pre(0)
+            }
+        }
+    }
+
+    /// Every premultiplied pixel of `row`, in place ([`Filter::premultiplied`]).
+    pub fn apply_premultiplied(&self, row: &mut [u32]) {
+        for p in row {
+            *p = self.premultiplied(*p);
         }
     }
 
@@ -152,6 +179,34 @@ mod tests {
         let mut row = [0x0010_2030, 0x00ff_ffff];
         invert.apply(&mut row);
         assert_eq!(row, [0x00ef_dfcf, 0]);
+    }
+
+    #[test]
+    fn premultiplied_pixels_keep_their_alpha() {
+        let invert = Filter::new(ColorFilter::Invert).unwrap();
+        assert_eq!(invert.premultiplied(0), 0, "clear stays clear, not white");
+        assert_eq!(invert.premultiplied(0xff10_2030), 0xffef_dfcf, "opaque: as an opaque pixel, alpha kept");
+        // Half-transparent black: inverted, half-transparent white.
+        assert_eq!(invert.premultiplied(0x8000_0000), 0x8080_8080);
+        let mut row = [0x8000_0000, 0];
+        invert.apply_premultiplied(&mut row);
+        assert_eq!(row, [0x8080_8080, 0]);
+    }
+
+    proptest! {
+        /// Whatever the filter and pixel, the result is a premultiplied
+        /// pixel (no channel over its alpha) with the same alpha.
+        #[test]
+        fn filtered_premultiplied_pixels_stay_premultiplied(f in 0usize..5, a in 0u32..=255, c in any::<[u8; 3]>()) {
+            let f = Filter::new(ALL[f]).unwrap();
+            let channel = |v: u8| u32::from(v) * a / 255;
+            let p = (a << 24) | (channel(c[0]) << 16) | (channel(c[1]) << 8) | channel(c[2]);
+            let out = f.premultiplied(p);
+            prop_assert_eq!(out >> 24, a);
+            for shift in [16, 8, 0] {
+                prop_assert!((out >> shift) & 0xff <= a, "{:08x} -> {:08x}", p, out);
+            }
+        }
     }
 
     #[test]

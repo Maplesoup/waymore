@@ -610,7 +610,10 @@ fn popup_rules(h: &mut Harness) -> Verdict {
         return Err(format!("no WindowAdded: {out:?}"));
     };
     let out = h.app_msg(app, ap::AppMessage::SetPositioner { window: 2, positioner: rules(3.0) });
-    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowPositioner { window: id, positioner: rules(3.0) }], "new rules: {out:?}");
+    check!(
+        to_viewer(&out, v) == [&vp::HostMessage::WindowPositioner { window: id, positioner: rules(3.0), rules: 2 }],
+        "new rules: {out:?}"
+    );
     let (late, out) = h.attach(2);
     let announced = to_viewer(&out, late).iter().find_map(|m| match m {
         vp::HostMessage::WindowAdded(a) if a.window == id => a.positioner,
@@ -1230,9 +1233,18 @@ fn popups(h: &mut Harness) -> Verdict {
     };
     let out = h.app_msg(app, ap::AppMessage::CreateWindow(popup));
     let Some(vp::HostMessage::WindowAdded(added)) = to_viewer(&out, v).first().copied() else { return Err(format!("no popup: {out:?}")) };
+    check!(added.rules == 1, "its first rules: {added:?}");
     let geometry = Rect { x: 0.0, y: 2.0, width: 3.0, height: 3.0 };
-    let out = h.viewer_msg(v, vp::ViewerMessage::PopupPlaced { window: added.window, geometry });
+    let out = h.viewer_msg(v, vp::ViewerMessage::PopupPlaced { window: added.window, geometry, rules: 1 });
     check!(to_app(&out, app) == [&ap::HostMessage::PopupConfigured { window: 2, geometry }], "placed: {out:?}");
+    // New rules cross a placement by the old ones (draft 41): it's dropped,
+    // and the placement by the new ones reaches the app.
+    h.app_msg(app, ap::AppMessage::SetPositioner { window: 2, positioner: Positioner { width: 5.0, ..positioner } });
+    let out = h.viewer_msg(v, vp::ViewerMessage::PopupPlaced { window: added.window, geometry, rules: 1 });
+    check!(to_app(&out, app).is_empty(), "a placement by replaced rules dropped: {out:?}");
+    let wider = Rect { width: 5.0, ..geometry };
+    let out = h.viewer_msg(v, vp::ViewerMessage::PopupPlaced { window: added.window, geometry: wider, rules: 2 });
+    check!(to_app(&out, app) == [&ap::HostMessage::PopupConfigured { window: 2, geometry: wider }], "placed again: {out:?}");
     Ok(())
 }
 

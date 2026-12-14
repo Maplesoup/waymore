@@ -1,12 +1,14 @@
-//! Drawing a picture into a window's buffer (XRGB, one u32 a pixel), shared
-//! by both backends: nearest neighbour from picture pixels to buffer pixels
-//! through logical pixels, a predicted scroll's shifted rows, and predicted
-//! text over it.
+//! Drawing a picture into a window's buffer (premultiplied ARGB, one u32 a
+//! pixel), shared by both backends: nearest neighbour from picture pixels to
+//! buffer pixels through logical pixels, a predicted scroll's shifted rows,
+//! and predicted text over it. An opaque picture's pixels are opaque (alpha
+//! 255, for a surface that reads it; XRGB surfaces ignore it); one with
+//! transparent parts keeps its alpha.
 
 use crate::{Shown, echo::Fonts};
 
 /// What shows where there's no picture (yet, or past its edge).
-pub const BACKGROUND: u32 = 0x00_30_30_30;
+pub const BACKGROUND: u32 = 0xff_30_30_30;
 
 /// Draws `shown` (or the background) into `buffer`, `width` x `height`
 /// pixels at `scale` buffer pixels per logical pixel. `columns` is scratch
@@ -59,6 +61,8 @@ pub fn paint_rows(
     columns.clear();
     columns.extend((0..width).map(|x| Some((x as f64 * ratio) as usize).filter(|&sx| sx < shown.width as usize)));
     let stride = shown.width as usize * 4;
+    // An opaque picture's fourth byte is unused: made opaque.
+    let (keep, opaque) = if shown.alpha { (u32::MAX, 0) } else { (0x00ff_ffff, 0xff00_0000) };
     // A picture row, or (a predicted scroll) the row shifted into its place.
     let source = |sy: usize| -> Option<&[u8]> {
         let picture = |r: usize| shown.pixels.get(r * stride..(r + 1) * stride);
@@ -76,7 +80,7 @@ pub fn paint_rows(
         };
         for (dst, sx) in row.iter_mut().zip(columns[rx0..rx1].iter()) {
             *dst = match sx {
-                Some(sx) => u32::from_le_bytes(src[sx * 4..sx * 4 + 4].try_into().expect("4 bytes")) & 0x00ff_ffff,
+                Some(sx) => u32::from_le_bytes(src[sx * 4..sx * 4 + 4].try_into().expect("4 bytes")) & keep | opaque,
                 None => BACKGROUND,
             };
         }
@@ -84,10 +88,11 @@ pub fn paint_rows(
     if let Some(text) = &shown.text {
         fonts.draw(buffer, width, height, scale, text);
     }
-    // The colour filter over what was painted (text overlays force a whole paint).
+    // The colour filter over what was painted (text overlays force a whole
+    // paint), transparent parts kept so.
     if let Some(filter) = shown.filter {
         for y in ry0..ry1 {
-            filter.apply(&mut buffer[y * width..][rx0..rx1]);
+            filter.apply_premultiplied(&mut buffer[y * width..][rx0..rx1]);
         }
     }
 }
@@ -102,12 +107,21 @@ mod tests {
     fn a_picture_at_twice_the_windows_scale_is_halved_and_the_rest_is_background() {
         // 4 x 2 picture at scale 2 (2 x 1 logical), drawn into 3 x 2 at scale 1.
         let pixels: Vec<u8> = (0..8u8).flat_map(|i| [i, 0, 0, 0xff]).collect();
-        let shown =
-            Shown { width: 4, height: 2, scale: 2.0, pixels: Arc::new(pixels), text: None, scroll: None, damage: None, filter: None };
+        let shown = Shown {
+            width: 4,
+            height: 2,
+            scale: 2.0,
+            pixels: Arc::new(pixels),
+            alpha: false,
+            text: None,
+            scroll: None,
+            damage: None,
+            filter: None,
+        };
         let mut buffer = vec![0; 6];
         paint(&mut buffer, 3, 2, 1.0, Some(&shown), &Fonts::default(), &mut Vec::new());
-        // Columns 0, 2 of row 0; the third column and the second row are past the picture.
-        assert_eq!(buffer, [0, 2, BACKGROUND, BACKGROUND, BACKGROUND, BACKGROUND]);
+        // Columns 0, 2 of row 0 (opaque); the third column and the second row are past the picture.
+        assert_eq!(buffer, [0xff00_0000, 0xff00_0002, BACKGROUND, BACKGROUND, BACKGROUND, BACKGROUND]);
         paint(&mut buffer, 3, 2, 1.0, None, &Fonts::default(), &mut Vec::new());
         assert!(buffer.iter().all(|&p| p == BACKGROUND));
     }
@@ -129,6 +143,7 @@ mod tests {
                 height: 30,
                 scale: 1.0,
                 pixels: Arc::new(pixels),
+                alpha: false,
                 text: None,
                 scroll: None,
                 damage: Some([5, 10, 20, 10]),
@@ -157,6 +172,7 @@ mod tests {
             height: 10,
             scale: 1.0,
             pixels: Arc::new(pixels.clone()),
+            alpha: false,
             text: None,
             scroll: None,
             damage,
@@ -166,12 +182,44 @@ mod tests {
         let (mut plain, mut filtered) = (vec![0; 200], vec![0; 200]);
         paint(&mut plain, 20, 10, 1.0, Some(&shown(None, None)), &fonts, &mut columns);
         paint(&mut filtered, 20, 10, 1.0, Some(&shown(invert, None)), &fonts, &mut columns);
-        assert!(plain.iter().zip(&filtered).all(|(p, f)| *f == !p & 0x00ff_ffff), "every pixel inverted");
+        assert!(plain.iter().zip(&filtered).all(|(p, f)| *f == (!p & 0x00ff_ffff) | 0xff00_0000), "every pixel inverted, opaque");
         // A damaged region repainted through the filter matches a whole paint.
         let mut kept = filtered.clone();
         let part = shown(invert, Some([2, 3, 5, 4]));
         let region = damaged(&part, part.damage, 20, 10, 1.0);
         paint_rows(&mut kept, 20, 10, 1.0, Some(&part), &fonts, &mut columns, region);
         assert_eq!(kept, filtered, "a part repainted isn't filtered twice");
+    }
+
+    /// A picture with transparent parts keeps them (premultiplied, as
+    /// drawn), through a colour filter too; an opaque one's unused fourth
+    /// byte is made opaque.
+    #[test]
+    fn transparent_parts_are_kept_and_opaque_pictures_made_opaque() {
+        use pw_viewer_sdk::visual::Filter;
+        // Clear, half-transparent red, opaque blue, and an opaque picture's
+        // pixel with junk in its fourth byte.
+        let pixels = vec![0, 0, 0, 0, 0, 0, 128, 128, 255, 0, 0, 255, 1, 2, 3, 7];
+        let shown = |alpha, filter| Shown {
+            width: 4,
+            height: 1,
+            scale: 1.0,
+            pixels: Arc::new(pixels.clone()),
+            alpha,
+            text: None,
+            scroll: None,
+            damage: None,
+            filter,
+        };
+        let (fonts, mut columns, mut buffer) = (Fonts::default(), Vec::new(), vec![0; 4]);
+        paint(&mut buffer, 4, 1, 1.0, Some(&shown(true, None)), &fonts, &mut columns);
+        assert_eq!(buffer, [0, 0x8080_0000, 0xff00_00ff, 0x0703_0201]);
+        paint(&mut buffer, 4, 1, 1.0, Some(&shown(false, None)), &fonts, &mut columns);
+        assert_eq!(buffer, [0xff00_0000, 0xff80_0000, 0xff00_00ff, 0xff03_0201]);
+        // Inverted: the clear pixel stays clear, the half-transparent one
+        // half-transparent cyan.
+        let invert = Filter::new(pw_proto::common::ColorFilter::Invert);
+        paint(&mut buffer, 4, 1, 1.0, Some(&shown(true, invert)), &fonts, &mut columns);
+        assert_eq!(buffer[..3], [0, 0x8000_8080, 0xffff_ff00]);
     }
 }

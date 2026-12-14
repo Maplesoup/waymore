@@ -63,6 +63,10 @@ pub struct Window {
     pub offset: Option<(f64, f64)>,
     /// A popup's placement rules.
     pub positioner: Option<Positioner>,
+    /// Which of its rules `positioner` is (draft 41): 1 when it's made, one
+    /// more each time the app changes them ([`Window::new_rules`]); 0 for a
+    /// window without rules.
+    pub rules: u32,
     pub grab: bool,
     /// What viewers show besides pixels: the menu bar, the focused text field
     /// (with the input serial it reflects), scroll areas, a pointer
@@ -114,6 +118,15 @@ pub enum Damage {
     /// Bound: HELD_DAMAGE rectangles `[x, y, width, height]`; another makes it [`Damage::All`].
     Rects([[u32; 4]; HELD_DAMAGE], usize),
     All,
+}
+
+impl Window {
+    /// The app's new placement rules: numbered one more (never 0, which
+    /// viewers' placements use for "not said").
+    pub fn new_rules(&mut self, positioner: Positioner) {
+        self.positioner = Some(positioner);
+        self.rules = self.rules.wrapping_add(1).max(1);
+    }
 }
 
 impl Damage {
@@ -336,6 +349,8 @@ impl Windows {
                 role,
                 parent,
                 offset,
+                // A popup's first rules are 1; other windows have none.
+                rules: u32::from(positioner.is_some()),
                 positioner,
                 grab,
                 menu_bar: Menu::default(),

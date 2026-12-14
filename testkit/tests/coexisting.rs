@@ -2192,31 +2192,35 @@ fn held_key(compositor: Compositor, repeats: bool) {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
-/// On a real compositor: sway places the app's popup itself and the app
-/// hears where, and its dialog, a child of its window, floats there.
+/// On a real compositor: sway places the app's menu itself (an
+/// `xdg_popup`, under the window's button) and places it again when the app
+/// widens it, the app hears where, and sway shows it there, its
+/// transparent parts (rounded corners) showing the window under them; and
+/// its dialog, a child of its window, floats there.
 #[test]
 fn on_sway_popups_are_placed_and_dialogs_float() {
-    popups_and_dialogs(Compositor::Sway);
+    shown_popups_and_dialogs(Compositor::Sway, false);
 }
 
 /// On KWin: it places the app's popup itself and the app hears where, and
 /// KWin knows its dialog as its window's child.
 #[test]
 fn on_kwin_popups_are_placed_and_dialogs_are_their_windows_children() {
-    popups_and_dialogs(Compositor::Kwin);
+    shown_popups_and_dialogs(Compositor::Kwin, false);
 }
 
 /// As [`on_kwin_popups_are_placed_and_dialogs_are_their_windows_children`], on GNOME Shell.
 #[test]
 fn on_gnome_popups_are_placed_and_dialogs_are_their_windows_children() {
-    popups_and_dialogs(Compositor::Gnome);
+    shown_popups_and_dialogs(Compositor::Gnome, false);
 }
 
 /// On a real X11 desktop (sway's Xwayland and its X11 window manager): the
-/// viewer's winit backend, an X11 client, places the app's popover itself
-/// (an override-redirect window, under the window's button) and moves it
-/// when the app widens it, and the desktop shows it there; and its dialog,
-/// its window's transient, floats.
+/// viewer's winit backend, an X11 client, places the app's menu and popover
+/// itself (override-redirect windows, under the window's button) and moves
+/// them when the app widens them, and the desktop shows them there, their
+/// transparent parts showing the window under them; and its dialog, its
+/// window's transient, floats.
 #[test]
 fn on_sway_x11_popups_are_placed_and_dialogs_float() {
     x11_popups_and_dialogs(Compositor::Sway);
@@ -2254,6 +2258,13 @@ fn popups_placed(log: &str) -> Vec<(i64, i64, i64, i64)> {
 }
 
 fn x11_popups_and_dialogs(compositor: Compositor) {
+    shown_popups_and_dialogs(compositor, true);
+}
+
+/// The viewer (on winit, an X11 client, if `x11`; else on Wayland) shows
+/// the app's menu, then a popover and a dialog, as in
+/// [`on_sway_x11_popups_are_placed_and_dialogs_float`].
+fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -2261,8 +2272,8 @@ fn x11_popups_and_dialogs(compositor: Compositor) {
         return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsp");
-    let Some(desk) = compositor.start_with(&dir, &Setup { x11: true, ..Setup::default() }) else { return };
-    if desk.x11().is_none() {
+    let Some(desk) = compositor.start_with(&dir, &Setup { x11, ..Setup::default() }) else { return };
+    if x11 && desk.x11().is_none() {
         let log = desk.log();
         drop(desk);
         return finish(Err("the desktop never said its X display".into()), &dir, &[log]);
@@ -2275,10 +2286,16 @@ fn x11_popups_and_dialogs(compositor: Compositor) {
         let mut command = vec!["python3".into(), root().join("testkit/apps/popups.py").into_os_string(), "--magenta".into()];
         command.extend(args.iter().map(Into::into));
         let app = bridged_command(&bridge, &dir, name, &command);
-        let mut cmd = desk.x11_command(viewer.to_str().expect("a path")).expect("said above");
+        let program = viewer.to_str().expect("a path");
+        let mut cmd = if x11 { desk.x11_command(program).expect("said above") } else { desk.command(program) };
         cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join(format!("{name}.der")));
         cmd.args(["--audio", "off", "--no-notifications"]);
-        cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env("PW_VIEWER_BACKEND", "winit");
+        cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug");
+        if x11 {
+            cmd.env("PW_VIEWER_BACKEND", "winit");
+        } else {
+            cmd.env_remove("PW_VIEWER_BACKEND");
+        }
         vec![app, spawn(cmd, &dir.join(format!("viewer-{name}.log")))]
     };
     let magenta = |px: &[u8]| -> Option<(i64, i64, i64, i64)> {
@@ -2310,7 +2327,19 @@ fn x11_popups_and_dialogs(compositor: Compositor) {
         let inside = x0 >= ex - 1 && y0 >= ey - 1 && x1 <= ex + w && y1 <= ey + h;
         let filled = x1 - x0 + 1 >= w - 4 && y1 - y0 + 1 >= h - 8;
         let said = format!("shown at ({x0}, {y0}) to ({x1}, {y1}), told ({x}, {y}) {w} x {h} in the window at {:?}", window.rect);
-        if inside && filled { Ok(said) } else { Err(format!("the popover isn't where the app was told: {said}")) }
+        if !(inside && filled) {
+            return Err(format!("the popover isn't where the app was told: {said}"));
+        }
+        // Its transparent parts (its rounded corners, beside its arrow)
+        // show what's under them, not black.
+        let black = (ey.max(0)..(ey + h).min(800))
+            .flat_map(|y| (ex.max(0)..(ex + w).min(1280)).map(move |x| (x, y)))
+            .filter(|&(x, y)| px[(y * 1280 + x) as usize * 3..][..3].iter().all(|&c| c < 8))
+            .count();
+        if black > 0 {
+            return Err(format!("{black} black pixels where the popover is transparent: {said}"));
+        }
+        Ok(said)
     };
     let shown = |name: &str| {
         let started = Instant::now();
@@ -2324,12 +2353,16 @@ fn x11_popups_and_dialogs(compositor: Compositor) {
     // A menu (with a grab, as the app's own popover) stays open where it's
     // placed: nothing takes its window's focus, which would dismiss it.
     let menu = run("menu", &["--no-dialog"]);
-    let outcome = shown("menu").map(|said| println!("coexisting: on {}'s X11, the menu {said}", desk.name()));
+    let on = format!("{}{}", desk.name(), if x11 { "'s X11" } else { "" });
+    let outcome = shown("menu").map(|said| println!("coexisting: on {on}, the menu {said}"));
     drop(menu);
     desk.wait_windows(&|ws| ws.is_empty());
-    // A popover without a grab, and a dialog: the window's transient, so
-    // floated on sway and the window's child on KWin and GNOME. (A dialog
-    // taking the keyboard would dismiss a menu, as on any desktop.)
+    // A popover without a grab, and a dialog: the window's transient (on
+    // Wayland its child), so floated on sway and the window's child on KWin
+    // and GNOME. (A dialog taking the keyboard would dismiss a menu, as on
+    // any desktop.) On X11 the popover floats over everything, so it shows
+    // as the menu did; on Wayland it's in its window's place in the stack,
+    // under the dialog.
     let outcome = outcome.and_then(|()| {
         let _app = run("app", &["--no-grab"]);
         let found = |ws: &[DeskWindow]| -> bool {
@@ -2341,53 +2374,16 @@ fn x11_popups_and_dialogs(compositor: Compositor) {
             }
         };
         let windows = desk.wait_windows(&|ws| found(ws));
-        let said = shown("app")?;
+        let said = if x11 { format!("the popover {}, and ", shown("app")?) } else { String::new() };
         if !found(&windows) {
             return Err(format!("not a window and its dialog: {windows:?}"));
         }
-        println!("coexisting: on {}'s X11, the popover {said}, and the dialog is the window's", desk.name());
+        println!("coexisting: on {on}, {said}the dialog is the window's");
         Ok(())
     });
     let log = desk.log();
     drop(desk);
     finish(outcome, &dir, &["viewer-menu.log", "bridge-menu.log", "viewer-app.log", "bridge-app.log", log]);
-}
-
-fn popups_and_dialogs(compositor: Compositor) {
-    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
-        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
-    };
-    if !gtk4_python() {
-        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
-    }
-    let dir = private_dir("pwsp");
-    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "popups");
-    let log = dir.join("bridge-app.log");
-    let placed = || std::fs::read_to_string(&log).unwrap_or_default().contains("popup placed");
-    // The app's window, and its dialog: tiled and floating on sway, the
-    // dialog the window's child on KWin. (GTK gives a plain window, the
-    // dialog, its program's name as app id.)
-    let found = |ws: &[DeskWindow]| -> bool {
-        let Some(window) = ws.iter().find(|w| w.app_id == "org.waymore.PopupTest") else { return false };
-        let Some(dialog) = ws.iter().find(|w| w.title == "A dialog") else { return false };
-        match compositor {
-            Compositor::Sway => !window.floating && dialog.floating,
-            Compositor::Kwin | Compositor::Gnome => dialog.parent.as_ref() == Some(&window.title),
-        }
-    };
-    let windows = desk.wait_windows(&|ws| placed() && found(ws));
-    let outcome = if !placed() {
-        Err(format!("{}'s placement of the popup never reached the app", desk.name()))
-    } else if found(&windows) {
-        Ok(())
-    } else {
-        Err(format!("not a window and its dialog: {windows:?}"))
-    };
-    let log = desk.log();
-    drop(desk);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
 /// Stage 2's screen-reader criterion, with a scripted reader standing in
@@ -3368,8 +3364,8 @@ fn popups_and_dialogs_are_windows_of_their_parent() {
             // Once the popup has a picture: say where it went (3 px right of
             // where its rules ask), then dismiss it.
             if let Some(id) = popup_shown(viewer, seen).filter(|_| !placed) {
-                let p = viewer.window(id).and_then(|w| w.positioner).unwrap_or_default();
-                out.push(viewer.popup_placed(id, Rect { x: 3.0, y: 0.0, width: p.width, height: p.height }));
+                let (p, rules) = viewer.window(id).map(|w| (w.positioner.unwrap_or_default(), w.rules)).unwrap_or_default();
+                out.push(viewer.popup_placed(id, Rect { x: 3.0, y: 0.0, width: p.width, height: p.height }, rules));
                 out.push(viewer.close(id));
                 placed = true;
             }

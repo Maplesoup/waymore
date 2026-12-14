@@ -335,7 +335,7 @@ impl Dispatch {
             UiEvent::ScreenReader { active } => viewer.screen_reader(active),
             UiEvent::AudioPreference { always } => viewer.audio_preference(always),
             UiEvent::MenuChoice { window, menu, item } => viewer.menu_choice(window, menu, item),
-            UiEvent::PopupPlaced { window, geometry } => viewer.popup_placed(window, geometry),
+            UiEvent::PopupPlaced { window, geometry, rules } => viewer.popup_placed(window, geometry, rules),
             UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
             UiEvent::WindowShown { window, shown } => viewer.window_shown(window, shown),
             UiEvent::Appearance { dark } => viewer.device_appearance(dark),

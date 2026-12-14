@@ -51,12 +51,15 @@ use tokio::sync::mpsc;
 const LINE_PIXELS: f64 = 40.0;
 
 /// A picture to show: packed BGRX at `scale` buffer pixels per logical
-/// pixel, with what's predicted over it.
+/// pixel (premultiplied BGRA if `alpha`), with what's predicted over it.
 struct Shown {
     width: u32,
     height: u32,
     scale: f64,
     pixels: Arc<Vec<u8>>,
+    /// Its fourth byte is alpha: the window has transparent parts (a menu's
+    /// rounded corners), shown so where the backend can.
+    alpha: bool,
     text: Option<pw_viewer_sdk::predict::TextOverlay>,
     scroll: Option<Scroll>,
     /// What changed since the picture before it, in picture pixels (x, y,
@@ -109,6 +112,8 @@ struct NewNative {
     role: WindowRole,
     parent: WindowId,
     positioner: Option<Positioner>,
+    /// Which of its rules `positioner` is (draft 41): said with where it went.
+    rules: u32,
     grab: bool,
 }
 
@@ -129,8 +134,8 @@ enum A11yRequest {
 enum Command {
     Add(NewNative),
     Cursor(WindowId, pw_proto::common::Cursor),
-    /// A popup's new placement rules.
-    Reposition(WindowId, Positioner),
+    /// A popup's new placement rules, and which they are (draft 41).
+    Reposition(WindowId, Positioner, u32),
     /// The session's selection changed (its types).
     ClipboardOffered(Selection, Vec<String>),
     /// The host wants a type the device offered.
@@ -284,6 +289,7 @@ impl Presenter for DesktopPresenter {
             role: w.role,
             parent: w.parent,
             positioner: w.positioner,
+            rules: w.rules,
             grab: w.grab,
         }));
         self.present(w);
@@ -342,6 +348,7 @@ impl Presenter for DesktopPresenter {
                 height: p.height,
                 scale: p.scale,
                 pixels: p.pixels.clone(),
+                alpha: p.alpha(),
                 text: w.text_prediction.clone(),
                 scroll,
                 // The frame's changed rows (a repeat for a prediction-only redraw: harmless).
@@ -421,7 +428,7 @@ impl Presenter for DesktopPresenter {
 
     fn repositioned(&mut self, w: &RemoteWindow) {
         if let Some(positioner) = w.positioner {
-            self.sink.send(Command::Reposition(w.id, positioner));
+            self.sink.send(Command::Reposition(w.id, positioner, w.rules));
         }
     }
 }

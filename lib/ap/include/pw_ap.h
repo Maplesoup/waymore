@@ -358,6 +358,26 @@ int pw_ap_commit_buffer(struct PwApConnection *conn,
                         uintptr_t n_damage,
                         uint64_t input_serial);
 
+// As `pw_ap_commit_buffer`, the buffer in pixel format `format` (0 BGRX,
+// 1 premultiplied BGRA: a picture with transparent parts, which viewers
+// show transparent there). 0, or -1 on failure.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `damage` points to `n_damage`
+// rectangles (or is NULL with 0).
+int pw_ap_commit_buffer_format(struct PwApConnection *conn,
+                               uint32_t window,
+                               uint32_t buffer,
+                               uint64_t offset,
+                               uint32_t stride,
+                               uint32_t width,
+                               uint32_t height,
+                               double scale,
+                               uint32_t format,
+                               const struct PwApRect *damage,
+                               uintptr_t n_damage,
+                               uint64_t input_serial);
+
 // The host forgets buffer `buffer` once it has handled the commits before
 // this. 0, or -1 on failure.
 //

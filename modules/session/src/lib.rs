@@ -1727,8 +1727,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
                 scratch.set_video_room(video_encoders < limits.video_encoders);
                 let had_video = vw.encoder.has_video_encoder();
-                // Lossy only for a viewer that decodes it.
-                let mode = if state.lossy { *mode } else { CodecMode::Lossless };
+                // Lossy only for a viewer that decodes it, and a picture
+                // without transparent parts (video has no alpha).
+                let mode = if state.lossy && picture.format != pw_proto::common::PixelFormat::Bgra8888Premultiplied {
+                    *mode
+                } else {
+                    CodecMode::Lossless
+                };
                 let update =
                     vw.encoder.encode_for_in(scratch, &picture.pixels, compressor, video, mode, &state.path, now, state.tiles.as_mut());
                 video_encoders = video_encoders + usize::from(vw.encoder.has_video_encoder()) - usize::from(had_video);
@@ -2166,6 +2171,7 @@ fn window_added(w: &Window, system: bool) -> vp::HostMessage {
         parent: w.parent,
         offset: w.offset,
         positioner: w.positioner,
+        rules: w.rules,
         grab: w.grab,
         system,
         app_id: w.app_id.clone(),

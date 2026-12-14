@@ -9,6 +9,9 @@
 //! another of the session's windows, or its toplevel losing focus (a click
 //! anywhere else).
 //!
+//! Windows are transparent where their pictures are (premultiplied BGRA,
+//! painted as is; softbuffer passes alpha on a 32-bit X11 visual).
+//!
 //! A dialog (a window with a parent that isn't a popup) is its window's on
 //! X11, `WM_TRANSIENT_FOR` (`crate::x11`, as winit can't say so) and the
 //! dialog window type, so the window manager keeps it over its window.
@@ -177,9 +180,13 @@ impl App {
             return;
         }
         // Invisible until AccessKit's adapter is attached (it must come first).
+        // Transparent (on X11 a 32-bit visual), as a window may have
+        // transparent parts, a menu's rounded corners; an opaque picture is
+        // painted opaque (paint).
         let mut attrs = Window::default_attributes()
             .with_title(new.title.clone())
             .with_inner_size(LogicalSize::new(new.width, new.height))
+            .with_transparent(true)
             .with_visible(false);
         let placed = new.positioner.as_ref().filter(|_| new.is_popup()).and_then(|rules| self.place(new.parent, rules));
         if let Some((rect, at)) = placed {
@@ -229,7 +236,7 @@ impl App {
             Err(e) => return tracing::error!(error = %e, "making a surface"),
         };
         if let Some((rect, _)) = placed {
-            self.send(UiEvent::PopupPlaced { window: new.id, geometry: rect });
+            self.send(UiEvent::PopupPlaced { window: new.id, geometry: rect, rules: new.rules });
             if new.grab {
                 self.menus.push(new.id);
             }
@@ -440,13 +447,13 @@ impl ApplicationHandler<Command> for App {
                 }
             }
             // A popup's new rules: placed again and moved there.
-            Command::Reposition(id, rules) => {
+            Command::Reposition(id, positioner, rules) => {
                 let Some(parent) = self.native(id).filter(|n| n.popup).map(|n| n.parent) else { return };
-                let Some((rect, at)) = self.place(parent, &rules) else { return };
+                let Some((rect, at)) = self.place(parent, &positioner) else { return };
                 let native = self.native(id).expect("found");
                 native.window.set_outer_position(at);
                 let _ = native.window.request_inner_size(LogicalSize::new(rect.width, rect.height));
-                self.send(UiEvent::PopupPlaced { window: id, geometry: rect });
+                self.send(UiEvent::PopupPlaced { window: id, geometry: rect, rules });
             }
             Command::Remove(id) => {
                 self.menus.retain(|&m| m != id);

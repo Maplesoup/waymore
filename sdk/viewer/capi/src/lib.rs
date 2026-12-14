@@ -52,8 +52,9 @@ pub struct PwViewer {
     contents: Option<(u32, Vec<u8>)>,
 }
 
-/// A picture handed to C: width, height, pixels, and its frame.
-type Handed = (u32, u32, Arc<Vec<u8>>, u64);
+/// A picture handed to C: width, height, pixels, its frame, and its
+/// format's DRM fourcc.
+type Handed = (u32, u32, Arc<Vec<u8>>, u64, u32);
 
 /// What the viewer's thread reports.
 enum Happened {
@@ -62,7 +63,7 @@ enum Happened {
     Cursor(WindowId, pw_proto::common::Cursor),
     Removed(WindowId),
     Title(WindowId, String),
-    Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>>, seq: u64 },
+    Picture { window: WindowId, width: u32, height: u32, scale: f64, input_seq: u64, pixels: Arc<Vec<u8>>, seq: u64, fourcc: u32 },
     GpuBuffer { window: WindowId, slot: u32, desc: pw_proto::vp::GpuBuffer, fds: Vec<OwnedFd> },
     GpuBufferGone { window: WindowId, slot: u32 },
     GpuPicture { window: WindowId, picture: PwViewerGpuPicture, seq: u64 },
@@ -375,6 +376,7 @@ impl Presenter for Reporter {
             input_seq: p.input_seq,
             pixels: p.pixels.clone(),
             seq: p.seq,
+            fourcc: fourcc(p.format),
         };
         let _ = self.0.send(picture);
     }
@@ -864,9 +866,9 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
                     (e.kind, e.window) = (K::PwViewerEventTitle, window);
                     copy_into(&title, &mut e.title);
                 }
-                Happened::Picture { window, width, height, scale, input_seq, pixels, seq } => {
+                Happened::Picture { window, width, height, scale, input_seq, pixels, seq, fourcc } => {
                     // The previous picture goes back to the SDK (to change in place).
-                    v.pictures.insert(window, (width, height, pixels, seq));
+                    v.pictures.insert(window, (width, height, pixels, seq, fourcc));
                     v.gpu_pictures.remove(&window);
                     (e.kind, e.window, e.width, e.height, e.scale, e.input_seq) =
                         (K::PwViewerEventPicture, window, width, height, scale, input_seq);
@@ -940,9 +942,10 @@ pub unsafe extern "C" fn pw_viewer_next_event(viewer: *mut PwViewer, out: *mut P
 }
 
 /// The window's latest picture: packed BGRX, `*width` x `*height` (stride
-/// `*width` * 4). The pixels stay valid until the window's next picture
-/// event, its removal or the viewer's end. Getting it means showing it
-/// (draft 38: it ends a GPU buffer's use before it).
+/// `*width` * 4), or premultiplied BGRA if `pw_viewer_picture_format`
+/// says so. The pixels stay valid until the window's next picture event,
+/// its removal or the viewer's end. Getting it means showing it (draft 38:
+/// it ends a GPU buffer's use before it).
 ///
 /// # Safety
 /// `viewer` is from `pw_viewer_connect`; the out pointers point to writable
@@ -962,13 +965,27 @@ pub unsafe extern "C" fn pw_viewer_picture(
         return fail("null argument");
     };
     match v.pictures.get(&window) {
-        Some((w, h, p, seq)) => {
+        Some((w, h, p, seq, _)) => {
             (*pixels, *width, *height) = (p.as_ptr(), *w, *h);
             let _ = v.ui.send(UiEvent::Shown { window, seq: *seq });
             0
         }
         None => fail("no picture for that window yet"),
     }
+}
+
+/// The format of the window's latest picture (`pw_viewer_picture`'s), as a
+/// DRM fourcc: `XR24` (BGRX, opaque), or `AR24` (premultiplied BGRA: its
+/// transparent parts, such as a menu's rounded corners, show what's behind
+/// the window); 0 if it has no picture.
+///
+/// # Safety
+/// `viewer` is from `pw_viewer_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_viewer_picture_format(viewer: *const PwViewer, window: u64) -> u32 {
+    // SAFETY: as documented.
+    let Some(v) = (unsafe { viewer.as_ref() }) else { return 0 };
+    v.pictures.get(&window).map_or(0, |&(.., fourcc)| fourcc)
 }
 
 /// Where the window's latest picture is in its GPU buffers (draft 38), into

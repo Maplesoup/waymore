@@ -114,6 +114,9 @@ pub struct RemoteWindow {
     pub parent: WindowId,
     pub offset: Option<(f64, f64)>,
     pub positioner: Option<Positioner>,
+    /// Which of its rules `positioner` is (draft 41): a presenter says the
+    /// rules it placed by in [`UiEvent::PopupPlaced`].
+    pub rules: u32,
     pub grab: bool,
     /// What it shows besides pixels: its menu bar as data, its focused text
     /// field and caret (on the driving viewer, with the input it reflects),
@@ -182,6 +185,7 @@ impl RemoteWindow {
             parent: a.parent,
             offset: a.offset,
             positioner: a.positioner,
+            rules: a.rules,
             grab: a.grab,
             menu_bar: Menu::default(),
             text_field: None,
@@ -307,6 +311,18 @@ pub struct Picture {
     /// it is (`pixels` is then empty). Getting it means showing it: tell the
     /// viewer with [`Viewer::shown`] once it's on screen.
     pub gpu: Option<GpuPicture>,
+    /// Its pixels' format: BGRX (opaque), or premultiplied BGRA, whose
+    /// transparent parts (a menu's rounded corners) should show what's
+    /// behind the window ([`Picture::alpha`]).
+    pub format: pw_proto::common::PixelFormat,
+}
+
+impl Picture {
+    /// Whether its fourth byte is alpha (premultiplied BGRA), so the window
+    /// has transparent parts.
+    pub fn alpha(&self) -> bool {
+        self.format == pw_proto::common::PixelFormat::Bgra8888Premultiplied
+    }
 }
 
 /// Where a picture is in a passed GPU buffer (draft 38): the window's
@@ -575,10 +591,14 @@ pub enum UiEvent {
         menu: u32,
         item: u32,
     },
-    /// Where the platform put a popup, in its parent's logical pixels.
+    /// Where the platform put a popup, in its parent's logical pixels, by
+    /// which of its rules ([`RemoteWindow::rules`] when it placed it: the
+    /// platform may answer rules that have since changed, and the host drops
+    /// that answer).
     PopupPlaced {
         window: WindowId,
         geometry: Rect,
+        rules: u32,
     },
     /// The device's light or dark preference (now, or changed).
     Appearance {
@@ -1354,9 +1374,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                     out.push(Effect::Cursor { window, cursor });
                 }
             }
-            HostMessage::WindowPositioner { window, positioner } => {
+            HostMessage::WindowPositioner { window, positioner, rules } => {
                 if let Some(w) = self.windows.get_mut(&window).filter(|w| w.positioner.is_some()) {
-                    w.positioner = Some(positioner);
+                    (w.positioner, w.rules) = (Some(positioner), rules);
                     out.push(Effect::Repositioned(window));
                 }
             }
@@ -1587,9 +1607,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         ViewerMessage::MenuChoice { window, menu, item }
     }
 
-    /// Where this viewer put a popup, in its parent's logical pixels.
-    pub fn popup_placed(&self, window: WindowId, geometry: Rect) -> ViewerMessage {
-        ViewerMessage::PopupPlaced { window, geometry }
+    /// Where this viewer put a popup, in its parent's logical pixels, by
+    /// which of its rules ([`RemoteWindow::rules`]).
+    pub fn popup_placed(&self, window: WindowId, geometry: Rect, rules: u32) -> ViewerMessage {
+        ViewerMessage::PopupPlaced { window, geometry, rules }
     }
 
     /// The pointer constraint was engaged or released (the escape combination).
@@ -2160,8 +2181,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         // picture, so from a GPU frame on, frames are acknowledged as the
         // presenter shows them, until it shows one of ours (Viewer::shown).
         window.awaiting_shown |= gpu.is_some();
-        window.picture =
-            Some(Picture { width, height, scale: frame.scale, seq: frame.seq, input_seq: frame.input_seq, pixels, damage, gpu });
+        window.picture = Some(Picture {
+            width,
+            height,
+            scale: frame.scale,
+            seq: frame.seq,
+            input_seq: frame.input_seq,
+            pixels,
+            damage,
+            gpu,
+            format: frame.format,
+        });
         window.predict.scroll.frame(frame.input_seq, scrolled);
         window.show_caret(measure.as_ref());
         window.predict(measure.as_ref());
@@ -2786,12 +2816,13 @@ mod tests {
         v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 1, width: 9, height: 9, ..Default::default() })).unwrap();
         let popup = vp::AddedWindow { window: 2, width: 5, height: 5, parent: 1, positioner: Some(rules(1.0)), ..Default::default() };
         v.handle(HostMessage::WindowAdded(popup)).unwrap();
-        let out = v.handle(HostMessage::WindowPositioner { window: 2, positioner: rules(3.0) }).unwrap();
-        assert_eq!((out, v.window(2).unwrap().positioner), (vec![Effect::Repositioned(2)], Some(rules(3.0))));
+        let out = v.handle(HostMessage::WindowPositioner { window: 2, positioner: rules(3.0), rules: 2 }).unwrap();
+        let w = v.window(2).unwrap();
+        assert_eq!((out, w.positioner, w.rules), (vec![Effect::Repositioned(2)], Some(rules(3.0)), 2));
         // Not for a window that wasn't a popup, nor one that's gone.
-        assert!(v.handle(HostMessage::WindowPositioner { window: 1, positioner: rules(3.0) }).unwrap().is_empty());
+        assert!(v.handle(HostMessage::WindowPositioner { window: 1, positioner: rules(3.0), rules: 2 }).unwrap().is_empty());
         assert_eq!(v.window(1).unwrap().positioner, None);
-        assert!(v.handle(HostMessage::WindowPositioner { window: 9, positioner: rules(3.0) }).unwrap().is_empty());
+        assert!(v.handle(HostMessage::WindowPositioner { window: 9, positioner: rules(3.0), rules: 2 }).unwrap().is_empty());
     }
 
     #[test]

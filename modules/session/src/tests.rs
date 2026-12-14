@@ -1093,6 +1093,37 @@ fn a_viewer_that_cant_decode_video_is_sent_lossless_frames() {
     }
 }
 
+/// A picture with transparent parts (premultiplied BGRA) is never sent
+/// lossy, which has no alpha, however slow the path or set the host: its
+/// window stays lossless while an opaque one goes lossy, and the frames
+/// say its format.
+#[test]
+fn pictures_with_transparent_parts_stay_lossless() {
+    use pw_proto::common::PixelFormat;
+    let translucent = |window, value| {
+        let AppMessage::Commit(mut c) = commit_to(window, value) else { unreachable!() };
+        c.format = PixelFormat::Bgra8888Premultiplied;
+        AppMessage::Commit(c)
+    };
+    for mode in [CodecMode::Auto, CodecMode::Lossy] {
+        let (mut s, ids) = session_for(Limits::default(), mode, true);
+        for (n, now) in [(1, 1_000), (2, 2_000), (3, 3_000)] {
+            let out = s.handle_at(Event::FromApp(APP, translucent(1, n)), now);
+            let frames: Vec<&vp::Frame> =
+                out.iter().filter_map(|e| if let Effect::ToViewer(_, V::Frame(f)) = e { Some(f) } else { None }).collect();
+            assert!(!frames.is_empty(), "{mode:?}: frame {n}");
+            for f in frames {
+                assert!(f.window == ids[0] && f.format == PixelFormat::Bgra8888Premultiplied, "{mode:?}: {f:?}");
+                assert!(!matches!(f.update, Update::Lossy { .. }), "{mode:?}: frame {n} went lossy");
+                s.handle_at(Event::FromViewer(VIEWER, ViewerMessage::FrameAck { window: f.window, seq: f.seq }), now);
+            }
+        }
+        // The other window, opaque, on the same path goes lossy.
+        let f = handle_acked(&mut s, Event::FromApp(APP, commit_to(2, 1)), 4_000);
+        assert!(f.iter().any(|(w, u)| *w == ids[1] && matches!(u, Update::Lossy { .. })), "{mode:?}: {f:?}");
+    }
+}
+
 #[test]
 fn video_encoders_are_limited_and_let_go_once_a_window_is_lossless() {
     let (mut s, ids) = lossy_session(Limits { video_encoders: 1, ..Limits::default() });
@@ -1312,6 +1343,46 @@ fn cursors_reach_viewers_and_are_kept_within_the_limit() {
     assert_eq!(kept(&mut s, ViewerId(4)), [(1, picture(4)), (3, text)]);
 }
 
+/// A viewer's placement by rules the app has since replaced (it crossed
+/// them on the way) is dropped: told to the app, it would move the popup
+/// back (and GTK closes a popup told so). The placement by the new rules,
+/// and one that doesn't say (0), reach the app.
+#[test]
+fn a_placement_by_replaced_rules_is_dropped() {
+    use pw_proto::common::{Positioner, Rect, WindowRole};
+    let rules = |w: f64| Positioner {
+        anchor: Some(Rect { x: 1.0, y: 0.0, width: 10.0, height: 10.0 }),
+        width: w,
+        height: 30.0,
+        ..Default::default()
+    };
+    let mut s = session();
+    app_with_window(&mut s);
+    attach(&mut s, VIEWER);
+    let popup = ap::NewWindow {
+        window: 2,
+        width: 20,
+        height: 30,
+        role: WindowRole::Popup,
+        parent: 1,
+        positioner: Some(rules(20.0)),
+        ..Default::default()
+    };
+    let out = s.handle(Event::FromApp(APP, AppMessage::CreateWindow(popup)));
+    let added = to_viewer(&out, VIEWER).into_iter().find_map(|m| if let V::WindowAdded(a) = m { Some(a.rules) } else { None });
+    assert_eq!(added, Some(1), "its first rules");
+    s.handle(Event::FromApp(APP, AppMessage::SetPositioner { window: 2, positioner: rules(50.0) }));
+    let mut placed = |width: f64, rules: u32| {
+        let geometry = Rect { x: 1.0, y: 10.0, width, height: 30.0 };
+        let out = s.handle(Event::FromViewer(VIEWER, ViewerMessage::PopupPlaced { window: 2, geometry, rules }));
+        out.contains(&Effect::ToApp(APP, ap::HostMessage::PopupConfigured { window: 2, geometry }))
+    };
+    assert!(!placed(20.0, 1), "by the replaced rules: dropped");
+    assert!(placed(50.0, 2), "by the new ones");
+    assert!(placed(50.0, 0), "not said: taken");
+    assert!(!placed(50.0, 3), "by rules not given yet: dropped");
+}
+
 #[test]
 fn popups_get_new_rules_and_late_viewers_the_latest() {
     use pw_proto::common::{Positioner, Rect, WindowRole};
@@ -1335,13 +1406,13 @@ fn popups_get_new_rules_and_late_viewers_the_latest() {
     s.handle(Event::FromApp(APP, AppMessage::CreateWindow(popup)));
     attach(&mut s, VIEWER);
     let out = s.handle(Event::FromApp(APP, AppMessage::SetPositioner { window: 2, positioner: rules(5.0) }));
-    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowPositioner { window: 2, positioner: rules(5.0) }]);
+    assert_eq!(to_viewer(&out, VIEWER), [&V::WindowPositioner { window: 2, positioner: rules(5.0), rules: 2 }]);
     let out = attach(&mut s, ViewerId(2));
     let announced = to_viewer(&out, ViewerId(2)).into_iter().find_map(|m| match m {
-        V::WindowAdded(a) if a.window == 2 => a.positioner,
+        V::WindowAdded(a) if a.window == 2 => Some((a.positioner, a.rules)),
         _ => None,
     });
-    assert_eq!(announced, Some(rules(5.0)), "a late viewer gets the latest rules");
+    assert_eq!(announced, Some((Some(rules(5.0)), 2)), "a late viewer gets the latest rules");
     // A window made without rules can't be given some: the app's error.
     let out = s.handle(Event::FromApp(APP, AppMessage::SetPositioner { window: 1, positioner: rules(1.0) }));
     assert!(out.iter().any(|e| matches!(e, Effect::CloseApp(APP, _))), "{out:?}");

@@ -125,6 +125,8 @@ impl Fonts {
         let clip = |v: i64, max: usize| v.clamp(0, max as i64) as usize;
         let (fg, bg) =
             colours(buffer, width, (clip(px(overlay.from_x), width), clip(y, height), caret_w as usize, h as usize), overlay.color);
+        // Drawn opaque, over a picture with transparent parts too.
+        let (fg, bg) = (fg | 0xff00_0000, bg | 0xff00_0000);
         let fill = |buffer: &mut [u32], x: i64, w: i64, colour: u32| {
             for row in clip(y, height)..clip(y + h, height) {
                 let line = &mut buffer[row * width..(row + 1) * width];
@@ -170,7 +172,7 @@ impl Fonts {
                     }
                     let a = u32::from(coverage[gy * metrics.width + gx]);
                     let mix = |s: u32| ((((fg >> s) & 0xff) * a + ((bg >> s) & 0xff) * (255 - a)) / 255) << s;
-                    buffer[row as usize * width + col as usize] = mix(16) | mix(8) | mix(0);
+                    buffer[row as usize * width + col as usize] = 0xff00_0000 | mix(16) | mix(8) | mix(0);
                 }
             }
         }
@@ -190,7 +192,8 @@ mod tests {
     #[test]
     fn predicted_cells_are_drawn_in_the_frames_colours() {
         let (w, h) = (120usize, 40usize);
-        let (bg, fg) = (0x00_20_20_20u32, 0x00_e0_e0_e0u32);
+        // As painted: opaque.
+        let (bg, fg) = (0xff_20_20_20u32, 0xff_e0_e0_e0u32);
         let mut buffer = vec![bg; w * h];
         // The frame's block caret at x 10 (cells 8 x 16 logical, scale 1.5).
         for y in 15..39 {

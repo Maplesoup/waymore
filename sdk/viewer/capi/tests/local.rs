@@ -15,7 +15,7 @@ use std::{
 use pw_viewer_capi::{
     PwViewerEvent, PwViewerEventKind, PwViewerGpuBuffer, PwViewerGpuFormat, PwViewerGpuPicture, pw_viewer_button, pw_viewer_connect_local,
     pw_viewer_connect_local_importing, pw_viewer_disconnect, pw_viewer_gpu_buffer, pw_viewer_gpu_picture, pw_viewer_next_event,
-    pw_viewer_pointer,
+    pw_viewer_picture, pw_viewer_picture_format, pw_viewer_pointer,
 };
 
 fn host(runtime: &tokio::runtime::Runtime, dir: &Path) {
@@ -180,6 +180,56 @@ fn the_c_viewer_shows_apps_gpu_buffers_as_they_are() {
     assert_eq!((p.slot, p.x, p.y, p.width, p.height, p.damage_y, p.damage_height), (second, 0, 0, 4, 4, 0, 4));
     assert!(released(&mut app, Duration::from_secs(5)), "shown: the first is the app's again");
     // SAFETY: from pw_viewer_connect_local_importing, not used again.
+    unsafe { pw_viewer_disconnect(viewer) };
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picture with transparent parts (an app's premultiplied BGRA buffer)
+/// reaches the C viewer so: `AR24`, its alpha bytes as the app drew them,
+/// beside an opaque window's `XR24`.
+#[test]
+fn the_c_viewer_is_told_which_pictures_have_transparent_parts() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("pwca{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    host(&runtime, &dir);
+    let mut app = pw_libap::Connection::connect_to(&dir.join("host.sock"), "org.waymore.CAlpha").unwrap();
+    let opaque = app.create_window("Opaque", 2, 2).unwrap();
+    app.commit(opaque, 2, 2, 1.0, &[9; 16], &[], 0).unwrap();
+    // Half-transparent red, then clear, transparent pixels (premultiplied).
+    let translucent = app.create_window("Translucent", 2, 2).unwrap();
+    let drawn: [u8; 16] = [0, 0, 128, 128, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0];
+    let file = dir.join("buffer");
+    std::fs::write(&file, drawn).unwrap();
+    let fd = std::fs::File::open(&file).unwrap();
+    let buffer = app.add_buffer(std::os::fd::AsFd::as_fd(&fd)).unwrap();
+    let whole = pw_libap::Source::Shared { buffer, offset: 0, stride: 8 };
+    app.commit_buffer_with_format(translucent, 2, 2, 1.0, pw_libap::PixelFormat::Bgra8888Premultiplied, whole, &[], 0).unwrap();
+
+    let socket = CString::new(dir.join("viewer.sock").to_str().unwrap()).unwrap();
+    let name = CString::new("c-alpha").unwrap();
+    // SAFETY: NUL-terminated strings.
+    let viewer = unsafe { pw_viewer_connect_local(socket.as_ptr(), name.as_ptr()) };
+    assert!(!viewer.is_null(), "connected");
+    let mut seen = std::collections::BTreeMap::new();
+    let started = Instant::now();
+    while seen.len() < 2 && started.elapsed() < Duration::from_secs(5) {
+        let Some(e) = wait_for(viewer, PwViewerEventKind::PwViewerEventPicture) else { break };
+        let (mut pixels, mut width, mut height) = (std::ptr::null(), 0, 0);
+        // SAFETY: `viewer` is live; the out pointers are writable.
+        assert_eq!(unsafe { pw_viewer_picture(viewer, e.window, &mut pixels, &mut width, &mut height) }, 0);
+        // SAFETY: the SDK's picture, `width` x `height` pixels of 4 bytes.
+        let pixels = unsafe { std::slice::from_raw_parts(pixels, (width * height * 4) as usize) }.to_vec();
+        // SAFETY: `viewer` is live.
+        let format = unsafe { pw_viewer_picture_format(viewer, e.window) };
+        seen.insert(format.to_le_bytes(), pixels);
+    }
+    assert_eq!(seen.get(b"XR24"), Some(&vec![9; 16]), "the opaque window: {seen:?}");
+    assert_eq!(seen.get(b"AR24"), Some(&drawn.to_vec()), "the translucent one, its alpha kept: {seen:?}");
+    // SAFETY: `viewer` is live.
+    assert_eq!(unsafe { pw_viewer_picture_format(viewer, 999) }, 0, "no picture, no format");
+    // SAFETY: from pw_viewer_connect_local, not used again.
     unsafe { pw_viewer_disconnect(viewer) };
     let _ = std::fs::remove_dir_all(&dir);
 }

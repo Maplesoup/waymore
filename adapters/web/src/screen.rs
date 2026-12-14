@@ -183,19 +183,20 @@ impl Painted {
         if rows.is_empty() {
             return Some(resized);
         }
-        // BGRX to RGBA, the damaged rows only.
+        // BGRX (or premultiplied BGRA) to RGBA, the damaged rows only.
         let stride = width as usize * 4;
+        let alpha = picture.alpha();
         let span = rows.start as usize * stride..rows.end as usize * stride;
         if window.scroll_prediction.is_some() {
             for (y, out) in (rows.start..rows.end).zip(self.rgba[span.clone()].chunks_exact_mut(stride)) {
                 match window.predicted_row(y) {
-                    Some(row) => to_rgba(out, row),
+                    Some(row) => to_rgba(out, row, alpha),
                     // Uncovered and never seen: the page's background.
                     None => out.as_chunks_mut::<4>().0.fill(UNKNOWN),
                 }
             }
         } else {
-            to_rgba(&mut self.rgba[span.clone()], &picture.pixels[span.clone()]);
+            to_rgba(&mut self.rgba[span.clone()], &picture.pixels[span.clone()], alpha);
         }
         match ImageData::new_with_u8_clamped_array_and_sh(Clamped(&self.rgba[span]), width, rows.end - rows.start) {
             Ok(image) => {
@@ -228,10 +229,20 @@ struct Panel {
 /// What a predicted scroll uncovers that was never seen (RGBA).
 const UNKNOWN: [u8; 4] = [0x30, 0x30, 0x30, 0xff];
 
-/// Picture pixels (BGRX) as the canvas takes them (RGBA).
-fn to_rgba(out: &mut [u8], bgrx: &[u8]) {
+/// Picture pixels (BGRX, or with `alpha` premultiplied BGRA) as the
+/// canvas takes them (RGBA, not premultiplied): a window's transparent parts
+/// show what's under its canvas.
+fn to_rgba(out: &mut [u8], bgrx: &[u8], alpha: bool) {
     for (out, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(bgrx.as_chunks::<4>().0) {
-        *out = [p[2], p[1], p[0], 0xff];
+        *out = match p[3] {
+            _ if !alpha => [p[2], p[1], p[0], 0xff],
+            0 => [0; 4],
+            0xff => [p[2], p[1], p[0], 0xff],
+            a => {
+                let straight = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                [straight(p[2]), straight(p[1]), straight(p[0]), a]
+            }
+        };
     }
 }
 
@@ -698,6 +709,18 @@ impl Presenter for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_parts_reach_the_canvas_unpremultiplied() {
+        // Clear, half-transparent red, opaque blue; then the same pixels
+        // said opaque (the fourth byte unused).
+        let picture = [0, 0, 0, 0, 0, 0, 128, 128, 255, 0, 0, 255];
+        let mut out = [0; 12];
+        to_rgba(&mut out, &picture, true);
+        assert_eq!(out, [0, 0, 0, 0, 255, 0, 0, 128, 0, 0, 255, 255]);
+        to_rgba(&mut out, &picture, false);
+        assert_eq!(out, [0, 0, 0, 255, 128, 0, 0, 255, 0, 0, 255, 255]);
+    }
 
     #[test]
     fn a_refused_microphone_says_why_and_for_whom() {

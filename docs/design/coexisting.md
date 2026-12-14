@@ -73,6 +73,13 @@ GTK moves a popover after it's shown, with `xdg_popup.reposition`: when its wind
 
 Checked: proto round trips and refusals, a session test (the latest rules for late viewers, refused for a window that isn't a popup), the SDK, a conformance case (the suite now covers 104 messages), and both end-to-end tests. In those, the GTK app widens its popover from 133 to 302 px after showing it. The new rules reach the watcher through the bridge, and through bridge, viewer (its own `xdg_popup.reposition`) and the stand-in desktop.
 
+### Numbered rules (VP draft 41, 2026-12-14)
+
+Under load, and on any slow path, the viewer's placement of a popup can cross the app's new rules. GTK widens a popover about 300 ms after drawing it; when the viewer's placement by the old rules reached the bridge after that, the bridge told GTK the old place and size, and GTK closed the popover. CI caught it on GNOME's Wayland and KWin's X11. Now the host numbers each popup's rules: 1 when it's made, one more for each `SetPositioner`. `WindowAdded.rules` and `WindowPositioner.rules` carry the number, and `PopupPlaced.rules` says which rules a placement was made by. The session drops a placement by rules since replaced; the viewer places the popup again by the new ones. 0 means not said, and is taken as before.
+- **Viewers.** The SDK keeps `RemoteWindow::rules`, and `UiEvent::PopupPlaced` and `Viewer::popup_placed` carry the number the presenter placed by: a backend may answer rules the SDK has since replaced. The reference viewer's Wayland backend knows by the `repositioned` token which rules a configure answers; winit places synchronously with the number it was given; desktop mode's canvas (`desktop::Shown::rules`, `Canvas::repositioned`) the same, for both the reference viewer and the web page.
+- **Checked:** a session test (dropped by replaced rules, or by rules not yet given; taken by the latest, or unsaid), the conformance case (the same through the harness), proto round trips; mutation-checked (without the session's filter, both fail).
+- **Seen once, not explained:** on GNOME's Wayland, under the suite's load, the viewer got the desktop's configure for the new rules, yet the screen kept the popover where it was before (and once on KWin before this draft). The viewer acks every configure (SCTK does), so the move shows with its next commit; the configure's log line now says whether the popup was waiting for a frame then.
+
 ## The clipboard across the boundary (2026-12-03)
 
 The host's broker (decision 27) has had the clipboard and the primary selection since draft 6, but nothing on either side was connected to it: the bridge offered nothing, and the viewer answered the host's requests empty.
@@ -232,10 +239,20 @@ The reference viewer's winit backend runs as an X11 client of each headless desk
 - **Found:** winit gives a dialog no parent on X11, so KWin and GNOME knew it as a window of its own. The viewer now says `WM_TRANSIENT_FOR` itself, before winit maps the window, and gives it the dialog type (sway floats it by its type alone). A grabbed menu is dismissed when the app's dialog takes the keyboard, as desktops dismiss one, so the test opens the dialog beside a popover without a grab.
 - **Harness:** sway lists X11 views (no app id: their class instead), and GNOME gives an X11 window's content inside the frame it draws (a Wayland window's frame is already its content).
 - **Mutation-checked:** without the transient (KWin and GNOME fail), placing popups without the window's position, and new rules not moving the popup (all three fail).
-- **Seen, not fixed:** popups' transparent pixels show black (below).
+- **Seen then:** popups' transparent pixels showed black (next).
+
+## Translucent windows (2026-12-14)
+
+A GTK menu's rounded corners and the row beside its arrow were black on every desktop and either backend: the bridge sent every commit as BGRX, even from ARGB buffers, and the viewers painted windows opaque. Now a window's transparent parts show what's under it, end to end, with no schema change (`BGRA8888_PREMULTIPLIED` was there):
+- **Apps:** libap's `commit_buffer_with_format` (C: `pw_ap_commit_buffer_format`, 0 BGRX, 1 premultiplied BGRA) says a buffer's format; `commit_buffer` stays BGRX. The bridge says premultiplied BGRA for `wl_shm` ARGB8888 buffers (premultiplied, as Wayland's are) and a dmabuf's own format for GPU ones.
+- **Host:** pictures keep their four bytes through the lossless codec; a translucent picture is never sent lossy (H.264 has no alpha), whatever the window's mode (`pictures_with_transparent_parts_stay_lossless`).
+- **Viewer SDK:** `Picture::alpha`; the C SDK's `pw_viewer_picture_format` (a DRM fourcc, XR24 or AR24). Colour filters go through unpremultiplied colours and keep alpha (`Filter::apply_premultiplied`, a proptest that the result stays premultiplied).
+- **Reference viewer:** painting keeps a translucent picture's alpha and makes an opaque one's unused byte 255 (predicted text is drawn opaque). On Wayland such windows get ARGB8888 buffers (XRGB8888 otherwise, so the desktop knows they're opaque); winit windows are transparent (a 32-bit visual on X11, which softbuffer takes). Desktop mode blends translucent windows over what's under them on its opaque canvas.
+- **Web page:** a translucent picture reaches its canvas unpremultiplied (the canvas takes straight alpha), and the desktop's `drawImage` blends it.
+- **The test:** the six popup tests (Wayland and X11 on sway, KWin and GNOME; the Wayland ones now check the menu on the screen too) find no black pixel in the popover's placed rectangle.
+- **Mutation-checked:** the bridge saying BGRX (all six fail), XRGB8888 buffers on Wayland (the three Wayland ones), opaque winit windows (the three X11 ones).
 
 ## What's left for coexisting
 
 In order:
-1. **Translucent windows.** The bridge sends every commit as BGRX, even from ARGB buffers, and both viewer backends paint windows opaque, so a GTK menu's rounded corners and the row beside its arrow show black, on every desktop and either backend. Needs: the bridge to send ARGB buffers as `BGRA8888_PREMULTIPLIED` (the schema has it), the host to keep alpha through its lossless codec (H.264 has none: lossy windows stay opaque), and the viewers to paint such windows with alpha: `wl_shm`'s ARGB8888, and a 32-bit visual through winit and softbuffer on X11 (softbuffer takes depth 32), the colour filter applied to unpremultiplied colours.
-2. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.
+1. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.

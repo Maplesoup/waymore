@@ -82,7 +82,7 @@ use smithay_client_toolkit::{
         WaylandSurface,
         xdg::{
             XdgPositioner, XdgShell, XdgSurface,
-            popup::{Popup, PopupConfigure, PopupHandler},
+            popup::{ConfigureKind, Popup, PopupConfigure, PopupHandler},
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
@@ -236,6 +236,11 @@ enum Shell {
 
 struct Native {
     remote: WindowId,
+    /// A popup's rules (draft 41) its last configure answered, and the last
+    /// reposition asked (its token and rules): a configure for that token
+    /// answers them, one for an earlier token rules since replaced.
+    rules: u32,
+    asked: Option<(u32, u32)>,
     /// The scale's objects come first: destroyed before the surface.
     viewport: Option<WpViewport>,
     fractional: Option<WpFractionalScaleV1>,
@@ -283,6 +288,9 @@ struct Native {
     /// The colour filter the kept buffer was painted through (a flash's,
     /// while flashing).
     drawn_filter: Option<pw_viewer_sdk::visual::Filter>,
+    /// Its buffer is ARGB8888, for a picture with transparent parts (else
+    /// XRGB8888, which the desktop knows is opaque).
+    drawn_alpha: bool,
     /// A visual alert is showing (draft 36), and which: a later flash's
     /// timer ends it, not an earlier one's.
     flashing: bool,
@@ -460,7 +468,7 @@ impl State {
                     self.apply_cursor(id);
                 }
             }
-            Command::Reposition(id, rules) => self.reposition(id, rules),
+            Command::Reposition(id, positioner, rules) => self.reposition(id, positioner, rules),
             Command::ClipboardOffered(selection, types) => self.session_selection(selection, types),
             Command::ClipboardRequest(request, selection, mime) => self.read_desktop_selection(request, selection, mime),
             Command::ClipboardContents(request, data) => self.paste_contents(request, data),
@@ -661,6 +669,8 @@ impl State {
             new.id,
             Native {
                 remote: new.id,
+                rules: new.rules,
+                asked: None,
                 viewport,
                 fractional,
                 shell,
@@ -685,6 +695,7 @@ impl State {
                 states: Default::default(),
                 told: ((new.width.max(1), new.height.max(1)), Default::default(), 1f64.to_bits()),
                 drawn_filter: None,
+                drawn_alpha: false,
                 flashing: false,
                 flashes: 0,
                 overlaid: false,
@@ -731,9 +742,9 @@ impl State {
 
     /// A popup's new rules: the desktop places it again (xdg_popup.reposition,
     /// xdg-shell 3) and its configure says where, as for a new popup.
-    fn reposition(&mut self, id: WindowId, rules: Positioner) {
+    fn reposition(&mut self, id: WindowId, rules: Positioner, number: u32) {
         if let Some(p) = self.pending.iter_mut().find(|p| p.new.id == id) {
-            p.new.positioner = Some(rules);
+            (p.new.positioner, p.new.rules) = (Some(rules), number);
             return;
         }
         let Some(Shell::Popup(popup)) = self.natives.get(&id).map(|n| &n.shell) else { return };
@@ -743,6 +754,9 @@ impl State {
         let Some(positioner) = self.positioner(&rules) else { return };
         self.reposition_token = self.reposition_token.wrapping_add(1);
         popup.reposition(&positioner, self.reposition_token);
+        if let Some(n) = self.natives.get_mut(&id) {
+            n.asked = Some((self.reposition_token, number));
+        }
     }
 
     /// Makes the popups that were waiting for `parent` to be mapped.
@@ -812,7 +826,9 @@ impl State {
         };
         let (bw, bh, stride) = (bw.max(1) as i32, bh.max(1) as i32, bw.max(1) as i32 * 4);
         let pool = &mut self.pool;
-        if n.buffer.as_ref().is_some_and(|b| (b.height(), b.stride()) != (bh, stride) || b.canvas(pool).is_none()) {
+        let alpha = n.shown.as_ref().is_some_and(|s| s.alpha);
+        if n.buffer.as_ref().is_some_and(|b| (b.height(), b.stride()) != (bh, stride) || b.canvas(pool).is_none() || n.drawn_alpha != alpha)
+        {
             n.buffer = None;
         }
         // The buffer kept (free again, the compositor done with it) holds the
@@ -828,8 +844,9 @@ impl State {
         n.drawn_at = (bw, bh, scale.to_bits());
         n.overlaid = n.shown.as_ref().is_some_and(|s| s.text.is_some() || s.scroll.is_some());
         if n.buffer.is_none() {
-            match pool.create_buffer(bw, bh, stride, wl_shm::Format::Xrgb8888) {
-                Ok((b, _)) => n.buffer = Some(b),
+            let format = if alpha { wl_shm::Format::Argb8888 } else { wl_shm::Format::Xrgb8888 };
+            match pool.create_buffer(bw, bh, stride, format) {
+                Ok((b, _)) => (n.buffer, n.drawn_alpha) = (Some(b), alpha),
                 Err(e) => return tracing::warn!(error = %e, "a window buffer"),
             }
         }
@@ -1261,14 +1278,24 @@ impl PopupHandler for State {
         n.size = (config.width.max(1) as u32, config.height.max(1) as u32);
         n.configured = true;
         n.dirty = true;
+        // The rules it answers: the last reposition's, once the desktop says
+        // so; else those it answered before (so the host drops it, if they
+        // were replaced since).
+        if let (ConfigureKind::Reposition { token }, Some((asked, rules))) = (&config.kind, n.asked)
+            && *token == asked
+        {
+            (n.rules, n.asked) = (rules, None);
+        }
+        let rules = n.rules;
         let geometry = Rect {
             x: f64::from(config.position.0),
             y: f64::from(config.position.1),
             width: f64::from(n.size.0),
             height: f64::from(n.size.1),
         };
-        tracing::debug!(window = id, ?geometry, "popup placed by the desktop");
-        self.send(UiEvent::PopupPlaced { window: id, geometry });
+        // Whether it waits for a frame: the move shows with its next commit.
+        tracing::debug!(window = id, ?geometry, rules, waiting = n.waiting, "popup placed by the desktop");
+        self.send(UiEvent::PopupPlaced { window: id, geometry, rules });
         self.draw(id);
     }
 

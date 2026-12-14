@@ -39,8 +39,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use pw_libap::{
-    BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, Positioner, Region, Source,
-    TextCaret, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
+    BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, PixelFormat, Positioner,
+    Region, Source, TextCaret, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
 };
 
 use crate::{
@@ -166,6 +166,9 @@ struct Shown {
     id: BufferId,
     place: Place,
     crop: Crop,
+    /// Its pixels' format: premultiplied BGRA from an ARGB buffer, so
+    /// viewers show its transparent parts (a menu's rounded corners) so.
+    format: PixelFormat,
 }
 
 /// Where a buffer's pixels are for the host.
@@ -2005,7 +2008,7 @@ impl Bridge {
         };
         let (ratio, client) = (self.windows[index].ratio, self.windows[index].client.clone());
         let Some(app) = self.apps.get_mut(&client) else { return };
-        if let Err(e) = app.conn.commit_buffer(ap, width, height, ratio, source, &damage, app.input_serial) {
+        if let Err(e) = app.conn.commit_buffer_with_format(ap, width, height, ratio, shown.format, source, &damage, app.input_serial) {
             return self.app_failed(&client, e);
         }
         if let Some(s) = app.shared.get_mut(&shown.id) {
@@ -2211,10 +2214,10 @@ impl Bridge {
     /// Shares `buffer` with the host if it isn't yet, and marks it the latest
     /// on its surface. Returns where its pixels are, or None for buffers we
     /// can't share.
-    fn share(&mut self, client: &AppKey, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize))> {
+    fn share(&mut self, client: &AppKey, buffer: &WlBuffer) -> Option<(BufferId, Place, (usize, usize), PixelFormat)> {
         if let Ok(dmabuf) = get_dmabuf(buffer) {
             let desc = self.gpu.describe(dmabuf)?;
-            let size = (desc.width as usize, desc.height as usize);
+            let (size, format) = ((desc.width as usize, desc.height as usize), desc.format);
             let app = self.apps.get_mut(client)?;
             let id = match app.buffer_ids.get(&buffer.id()) {
                 Some(&id) => id,
@@ -2233,7 +2236,7 @@ impl Bridge {
                 }
             };
             app.mark_latest(id);
-            return Some((id, Place::Gpu, size));
+            return Some((id, Place::Gpu, size, format));
         }
         let (fd, data) = match with_buffer_fd(buffer, |fd, data| (fd.try_clone_to_owned(), data)) {
             Ok(r) => r,
@@ -2267,7 +2270,8 @@ impl Bridge {
         };
         app.mark_latest(id);
         let layout = Layout { offset: data.offset as u64, stride: data.stride as u32 };
-        Some((id, Place::Memory(layout), (data.width as usize, data.height as usize)))
+        let format = if data.format == wl_shm::Format::Argb8888 { PixelFormat::Bgra8888Premultiplied } else { PixelFormat::Bgrx8888 };
+        Some((id, Place::Memory(layout), (data.width as usize, data.height as usize), format))
     }
 
     /// A buffer stopped being the latest on its surface.
@@ -2442,7 +2446,7 @@ impl CompositorHandler for Bridge {
         let client = self.windows[i].client.clone();
         let app_id = self.window_app_id(i);
         let shared = if self.ensure_app(&client, &app_id) { self.share(&client, &buffer) } else { None };
-        let Some((id, place, (w, h))) = shared else {
+        let Some((id, place, (w, h), format)) = shared else {
             buffer.release();
             self.idle_frame(surface);
             return;
@@ -2451,7 +2455,7 @@ impl CompositorHandler for Bridge {
         let ratio = dst.map_or(f64::from(buffer_scale), |d| w as f64 / f64::from(d.w.max(1)));
         let geometry = geometry.map(|g| (g.loc.x, g.loc.y, g.size.w, g.size.h));
         let crop = Crop::new(geometry, ratio, w, h);
-        let shown = Shown { id, place, crop };
+        let shown = Shown { id, place, crop, format };
         let rects: Vec<Rect> = damage
             .iter()
             .filter_map(|d| {
