@@ -736,7 +736,17 @@ fn echo(desktop: bool) {
 /// back by the page; the shape by its CSS name.
 #[test]
 fn the_pages_cursors_are_the_windows() {
-    cursors(false);
+    cursors(false, false);
+}
+
+/// As [`the_pages_cursors_are_the_windows`], with large cursors (the
+/// settings' `cursor_size` 48, twice the browser's 24): the crosshair is
+/// the SDK's drawing, as SVG, 48 pixels with its hotspot in the middle,
+/// falling back to the browser's own; the picture shown twice the size, 8
+/// × 4 with its hotspot (6, 2).
+#[test]
+fn the_pages_large_cursors_are_drawn_at_the_settings_size() {
+    cursors(false, true);
 }
 
 /// As [`the_pages_cursors_are_the_windows`], in desktop mode: the canvas
@@ -744,13 +754,24 @@ fn the_pages_cursors_are_the_windows() {
 /// first, and the default once the pointer leaves.
 #[test]
 fn the_desktops_cursor_is_the_windows_under_the_pointer() {
-    cursors(true);
+    cursors(true, false);
 }
 
-fn cursors(desktop: bool) {
+/// The desktop's, with large cursors.
+#[test]
+fn the_desktops_large_cursors_are_drawn_at_the_settings_size() {
+    cursors(true, true);
+}
+
+fn cursors(desktop: bool, large: bool) {
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
-    let dir = std::env::temp_dir().join(format!("pwwebcursor{}{}", if desktop { "desk" } else { "" }, std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "pwwebcursor{}{}{}",
+        if desktop { "desk" } else { "" },
+        if large { "large" } else { "" },
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
@@ -766,8 +787,10 @@ fn cursors(desktop: bool) {
         let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
         tokio::spawn(accept_apps);
         tokio::spawn(viewers.accept);
-        let session =
-            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        let settings = pw_proto::common::AccessibilitySettings { cursor_size: if large { 48.0 } else { 0.0 }, ..Default::default() };
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_identity(identity)
+            .with_records(Default::default(), settings);
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });
@@ -806,16 +829,34 @@ fn cursors(desktop: bool) {
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     let shown = reports.next("cursors");
-    assert_eq!(shown["shape"], "crosshair", "Shape's cursor, by its CSS name");
+    let shape = &shown["shape"];
+    if large {
+        // The SDK's crosshair: black bars outlined white, its middle open.
+        assert_eq!(
+            (&shape["width"], &shape["height"], &shape["hotspot"], &shape["fallback"]),
+            (&serde_json::json!(48), &serde_json::json!(48), &serde_json::json!([24, 24]), &serde_json::json!("crosshair")),
+            "Shape's drawn at the settings' size"
+        );
+        let px: Vec<i64> = shape["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+        let px = px.as_chunks::<4>().0;
+        let (black, white) = (px.iter().filter(|p| **p == [0, 0, 0, 255]).count(), px.iter().filter(|p| **p == [255; 4]).count());
+        assert!(black > 100 && white > 100, "{black} black and {white} white pixels");
+        assert_eq!(px[24 * 48 + 24][3], 0, "the crosshair's middle open");
+    } else {
+        assert_eq!(*shape, "crosshair", "Shape's cursor, by its CSS name");
+    }
+    // Twice the size with large cursors.
+    let k = if large { 2 } else { 1 };
     let picture = &shown["picture"];
     assert_eq!(
         (&picture["width"], &picture["height"], &picture["hotspot"]),
-        (&serde_json::json!(4), &serde_json::json!(2), &serde_json::json!([3, 1])),
+        (&serde_json::json!(4 * k), &serde_json::json!(2 * k), &serde_json::json!([3 * k, k])),
         "Picture's at its logical size, its hotspot with it: {picture}"
     );
     let pixels: Vec<i64> = picture["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
-    let row = [[255, 0, 0, 128], [255, 0, 0, 128], [0, 0, 255, 255], [0, 0, 255, 255]].concat();
-    let off = pixels.iter().zip(row.repeat(2)).filter(|(a, b)| (**a - b).abs() > 1).count();
+    let (red, blue) = ([255, 0, 0, 128], [0, 0, 255, 255]);
+    let row = [vec![red; 2 * k], vec![blue; 2 * k]].concat().concat();
+    let off = pixels.iter().zip(row.repeat(2 * k)).filter(|(a, b)| (**a - b).abs() > 1).count();
     assert_eq!(off, 0, "the picture straight RGBA, as the app drew it: {pixels:?}");
     if desktop {
         assert_eq!(shown["back"], true, "Picture's again back over it");

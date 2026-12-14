@@ -68,10 +68,14 @@ Checked by:
 
 The settings record's `cursor_size` (0: the desktop's own) sets the size cursors are shown at. A magnified screen's cursor is magnified with it. `visual::cursor_size` is the rule: the setting, else the desktop's size, times the zoom, within 8 to 256 logical pixels. It returns None when that is just the desktop's own size, unmagnified, which the desktop then draws as it likes.
 
+`pw_viewer_sdk::cursor::sized` turns a cursor at such a size into a picture, so a viewer's picture path shows it: an app's own picture enlarged by the size over the desktop's (lowering its scale), a named shape drawn. The SDK has a set of its own (2026-12-14): every shape drawn high contrast, black with a white outline, from outlines defined once on a 32-unit grid, about a dozen designs for the 35 shapes (arrows with badges for help, progress, copy, alias, no-drop and the context menu; one double arrow turned for every resize). `cursor::svg` gives a shape as SVG, which browsers draw sharp at any size; `cursor::drawn` as pixels (anti-aliased scanlines, the outline the fill grown), for desktops without a theme.
+
 In the reference viewer, `cursor::sized` turns a cursor at such a size into a picture, so both backends' picture paths show it:
 - A named shape is drawn from the XCursor theme (`XCURSOR_THEME`), by its CSS name or its older names. It takes the theme's nearest size to the pixels wanted, and its picture's scale makes it stand for the size asked. Up to 16 drawn shapes are kept.
 - An app's own picture is enlarged by the size over the desktop's (`XCURSOR_SIZE`, else 24) by lowering its scale. winit's picture path now enlarges, up to 256 pixels.
-- Without a theme, shapes stay the desktop's.
+- Without a theme, or a shape the theme lacks (Windows and macOS have no XCursor themes), the SDK's drawing.
+
+In the web viewer (`adapters/web/src/cursor.rs`), browsers can't enlarge their named cursors, so at a size of the settings' a shape is the SDK's SVG as a data URL, falling back to its keyword, and an app's picture is enlarged; the browser's own size is taken as 24. Browsers show at most 128 pixels a side, so larger sizes show at 128. Panels apply the setting; desktop mode the setting times the magnifier's zoom. Every window's cursor is redone when the setting changes.
 
 Desktop mode applies the setting, since the canvas is the screen. On a desktop of its own, the desktop's own cursor size applies, as its magnifier does.
 
@@ -112,7 +116,6 @@ Checked by:
 
 - More layouts for the on-screen keyboard than US QWERTY, following the device's keyboard layout; word suggestions; scanning of its own for switch users without a screen reader.
 - Animated themed cursors (the first frame is shown).
-- Large cursors on winit's own shapes off Linux: Windows and macOS have no XCursor themes, so their shapes stay the system's size.
 - The magnifier redraws the whole canvas when the view moves, once for each pointer motion. Coalescing to the desktop's frames would save work at high pointer rates.
 - Viewer-local settings: today the aids follow the session's record, which a controlling viewer sets. A device that needs aids that others in the session don't (an own-seat viewer, draft 29) would want its own.
 - Mouse keys and sticky keys feedback (a sound or an on-screen indicator of latched modifiers), which presenters would show.

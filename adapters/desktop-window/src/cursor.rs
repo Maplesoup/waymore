@@ -42,24 +42,18 @@ pub fn desktop_size() -> f64 {
 }
 
 /// `cursor` shown at `size` logical pixels (None: as the desktop likes) on
-/// a desktop at `scale`: a shape drawn from the theme, or an app's picture
-/// enlarged by `size` over the desktop's own. Hidden cursors, and shapes
-/// the theme lacks, stay as they are.
+/// a desktop at `scale`: a shape drawn from the theme, else as the SDK
+/// draws it (no theme installed, or the shape not in it: Windows and macOS
+/// have none), or an app's picture enlarged by `size` over the desktop's
+/// own (`pw_viewer_sdk::cursor::sized`). Hidden cursors stay as they are.
 pub fn sized(cursor: &Cursor, size: Option<f64>, scale: f64, themed: &mut Themed) -> Cursor {
     let Some(size) = size else { return cursor.clone() };
-    match &cursor.cursor {
-        Some(CursorKind::Image(image)) => {
-            let factor = size / desktop_size();
-            Cursor { cursor: Some(CursorKind::Image(CursorImage { scale: image.scale / factor, ..image.clone() })) }
-        }
-        _ => match look(cursor) {
-            Look::Shape(icon) => match themed.get(icon, size, scale) {
-                Some(image) => Cursor { cursor: Some(CursorKind::Image(image)) },
-                None => cursor.clone(),
-            },
-            _ => cursor.clone(),
-        },
+    if let Look::Shape(icon) = look(cursor)
+        && let Some(image) = themed.get(icon, size, scale)
+    {
+        return Cursor { cursor: Some(CursorKind::Image(image)) };
     }
+    pw_viewer_sdk::cursor::sized(cursor, Some(size), desktop_size(), scale)
 }
 
 /// Shapes drawn from the XCursor theme (`XCURSOR_THEME`, else the

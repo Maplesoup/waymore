@@ -78,8 +78,10 @@ struct Desk {
     /// The on-screen keyboard's tree, mirrored, while it's shown.
     keyboard: Option<(A11yTree, Mirror, HtmlElement)>,
     /// Bound: one per session window, removed with it; each window's
-    /// cursor as CSS has it, if it set one.
-    cursors: BTreeMap<WindowId, String>,
+    /// cursor, if it set one, and as CSS has it at `cursor_size`.
+    cursors: BTreeMap<WindowId, (pw_proto::common::Cursor, String)>,
+    /// Large cursors: the size to show cursors at (None: the browser's).
+    cursor_size: Option<f64>,
     /// The window whose cursor the canvas shows (outer None: none yet).
     cursor_of: Option<Option<WindowId>>,
 }
@@ -105,7 +107,7 @@ impl Desk {
             return;
         }
         self.cursor_of = Some(under);
-        let css = under.and_then(|w| self.cursors.get(&w)).map_or("default", String::as_str);
+        let css = under.and_then(|w| self.cursors.get(&w)).map_or("default", |(_, css)| css.as_str());
         let _ = self.canvas.style().set_property("cursor", css);
     }
 
@@ -290,6 +292,7 @@ impl WebDesktop {
             windows: BTreeMap::new(),
             keyboard: None,
             cursors: BTreeMap::new(),
+            cursor_size: None,
             cursor_of: None,
         }));
         let translator = desk.clone();
@@ -425,6 +428,19 @@ impl Presenter for WebDesktop {
             c.set_magnifier(settings.magnifier);
             c.set_osk(settings.on_screen_keyboard);
         });
+        // Large cursors, magnified with the screen: every window's cursor
+        // again at the new size, and the one shown.
+        let mut d = self.desk.borrow_mut();
+        let size = crate::cursor::size(settings.cursor_size, d.core.zoom());
+        if size != d.cursor_size {
+            d.cursor_size = size;
+            let document = d.document.clone();
+            for (cursor, css) in d.cursors.values_mut() {
+                *css = crate::cursor::css(&document, cursor, size);
+            }
+            d.cursor_of = None;
+            d.show_cursor(None);
+        }
     }
 
     /// The page's word on the microphone (the panels' screen's).
@@ -455,8 +471,8 @@ impl Presenter for WebDesktop {
     /// Kept for when the pointer is over the window.
     fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
         let mut d = self.desk.borrow_mut();
-        let css = crate::cursor::css(&d.document, cursor);
-        d.cursors.insert(w.id, css);
+        let css = crate::cursor::css(&d.document, cursor, d.cursor_size);
+        d.cursors.insert(w.id, (cursor.clone(), css));
         d.show_cursor(Some(w.id));
     }
 }

@@ -127,8 +127,10 @@ reference viewer is:
   browsers ignore larger cursors, and falling back to the default. In
   desktop mode the canvas has the cursor of the window under the pointer
   (`Canvas::pointer`), the default over none, as `pw-viewer --desktop`
-  does. Not yet: large cursors (the setting's size) and pictures sharp at
-  the device's pixel density (`image-set()`).
+  does. Large cursors (the setting's size; `docs/design/input-aids.md`):
+  a shape is the SDK's own drawing as SVG, sharp at any size, falling back
+  to its keyword; an app's picture is enlarged; at most 128 pixels. Not
+  yet: apps' pictures sharp at the device's pixel density (`image-set()`).
 - Desktop mode (`&desktop` in the link; `adapters/web/src/desktop.rs`): the
   session as one desktop on a canvas filling the page, as `pw-viewer
   --desktop` shows it. The window manager and input are the viewer SDK's
@@ -314,7 +316,12 @@ so it must be one the person trusts.
   window, the crosshair over the other, the picture again back over the
   first, and the default once the pointer leaves. Checked against panels
   that set no cursor and a desktop showing the window that set one last:
-  both fail.
+  both fail. Both run again with large cursors (the setting 48, twice the
+  browser's 24): the crosshair is the SDK's SVG, decoded back 48 pixels
+  with its hotspot in the middle, black outlined white with its middle
+  open, falling back to `crosshair`; the picture 8 × 4, its hotspot
+  (6, 2). Checked against a page that ignores the setting and a desktop
+  that never takes it: both fail.
 - The browser tests take turns with Chromium (one at a time: the page's
   audio is real time, and several browsers at once starve it); the five
   take about 5 s. Pitches (the tone the page plays, the microphone the

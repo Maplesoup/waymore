@@ -221,6 +221,8 @@ struct Panel {
     /// The accessibility tree's mirror, inside the canvas (its fallback
     /// content, which browsers give screen readers).
     mirror: Mirror,
+    /// The window's cursor, as the app set it.
+    cursor: pw_proto::common::Cursor,
 }
 
 /// What a predicted scroll uncovers that was never seen (RGBA).
@@ -246,6 +248,8 @@ pub struct Screen {
     /// for which apps (decision 8); a status, so screen readers say it too.
     microphone: MicrophoneStatus,
     clipboard: Rc<RefCell<Clipboard>>,
+    /// Large cursors: the size to show cursors at (None: the browser's).
+    cursor_size: Option<f64>,
     /// The page's own listeners (its focus), kept alive with it.
     _page: Vec<Listener>,
 }
@@ -368,7 +372,7 @@ impl Screen {
                 }
             });
         });
-        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live, microphone, clipboard, _page: page })
+        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live, microphone, clipboard, cursor_size: None, _page: page })
     }
 
     /// Where a new window goes: beside its parent if it has one, else the
@@ -591,6 +595,7 @@ impl Presenter for Screen {
                 _listeners: listeners,
                 resize: (resize, observer),
                 mirror: BTreeMap::new(),
+                cursor: Default::default(),
             },
         );
     }
@@ -670,8 +675,22 @@ impl Presenter for Screen {
 
     /// The pointer over the window's canvas looks as the app says.
     fn cursor(&mut self, window: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
-        if let Some(panel) = self.panels.get(&window.id) {
-            let _ = panel.picture.canvas.style().set_property("cursor", &crate::cursor::css(&self.document, cursor));
+        if let Some(panel) = self.panels.get_mut(&window.id) {
+            panel.cursor = cursor.clone();
+            let _ = panel.picture.canvas.style().set_property("cursor", &crate::cursor::css(&self.document, cursor, self.cursor_size));
+        }
+    }
+
+    /// Large cursors: every window's cursor again at the new size.
+    fn settings_changed(&mut self, settings: &pw_proto::common::AccessibilitySettings) {
+        let size = crate::cursor::size(settings.cursor_size, 1.0);
+        if size == self.cursor_size {
+            return;
+        }
+        self.cursor_size = size;
+        for panel in self.panels.values() {
+            let css = crate::cursor::css(&self.document, &panel.cursor, size);
+            let _ = panel.picture.canvas.style().set_property("cursor", &css);
         }
     }
 }
