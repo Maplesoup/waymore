@@ -2028,6 +2028,179 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 
+/// On a real compositor: a wheel turned over a window in desktop mode
+/// scrolls it at once, predicted, before the app has. Headless sway runs
+/// `pw-viewer --desktop`; the app (in this process, on libap) shows a
+/// document whose every row is a colour of its own and scrolls it 60 rows
+/// a notch: two notches down at once (the viewer learns how far a notch
+/// goes, then sees it confirmed) and one back up only after 3 s. Within
+/// those 3 s the screen (grim) shows the rows scrolled back, as the app
+/// then draws them: the rows the region showed before, shifted into place.
+#[test]
+fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
+    let Some(viewer) = binary("pw-viewer") else {
+        return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    if Command::new("grim").arg("-h").output().is_err() {
+        return println!("coexisting: grim isn't installed: skipped");
+    }
+    let dir = private_dir("pwds");
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    // The pointer, there before the viewer is.
+    let mut cmd = sway.command("python3");
+    cmd.arg(root().join("testkit/apps/wheel.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    cmd.stderr(std::fs::File::create(dir.join("wheel.log")).unwrap());
+    let mut pointer = Running::spawn(cmd).unwrap();
+    let mut turns = pointer.stdin().expect("piped");
+    let mut answers = std::io::BufRead::lines(std::io::BufReader::new(pointer.stdout().expect("piped")));
+    if !answers.next().is_some_and(|l| l.is_ok_and(|l| l == "ready")) {
+        drop(pointer);
+        finish(Err("wheel.py found no virtual pointer".into()), &dir, &["wheel.log", "sway.log"]);
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    // Document row r: blue its low byte, green its high one (by 36s), red 0x80.
+    let colour = |row: u32| [(row % 256) as u8, (row / 256 * 36) as u8, 0x80, 0xff];
+    let (committed, commits) = std::sync::mpsc::channel::<u32>();
+    let socket = dir.join("app.sock");
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.ScrollTest").unwrap();
+        let window = conn.create_window("Scrolls", 640, 400).unwrap();
+        let draw = |conn: &mut pw_libap::Connection, (w, h): (u32, u32), top: u32, serial: u64| {
+            let pixels: Vec<u8> = (0..h).flat_map(|y| colour(top + y).repeat(w as usize)).collect();
+            conn.commit(window, w, h, 1.0, &pixels, &[], serial)
+        };
+        let (mut size, mut top) = ((640, 400), 0);
+        let _ = draw(&mut conn, size, top, 0);
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(pw_libap::Event::Configure { width, height, .. }) => {
+                    size = (width, height);
+                    let _ = draw(&mut conn, size, top, 0);
+                }
+                Some(pw_libap::Event::Input { serial, event: InputEvent::Scroll { dy, .. }, .. }) if dy != 0.0 => {
+                    if dy > 0.0 {
+                        top += 60;
+                    } else {
+                        std::thread::sleep(Duration::from_secs(3));
+                        top = top.saturating_sub(60);
+                    }
+                    let _ = draw(&mut conn, size, top, serial);
+                    let _ = committed.send(top);
+                }
+                Some(pw_libap::Event::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
+    cmd.args(["--audio", "off", "--no-notifications", "--desktop"]);
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+    // The document row the screen shows at (640, y), from grim's picture.
+    let shown = |y: usize| -> Option<u32> {
+        let out = sway.command("grim").args(["-t", "ppm", "-"]).output().ok()?;
+        let (width, pixels) = ppm(&out.stdout)?;
+        let px = pixels.get((y * width + 640) * 3..)?.get(..3)?;
+        (px[0] == 0x80 && px[1] % 36 == 0).then(|| u32::from(px[2]) + 256 * u32::from(px[1] / 36))
+    };
+    // Drawn one to one: next screen rows, next document rows.
+    let unscaled = || matches!((shown(400), shown(401)), (Some(a), Some(b)) if b == a + 1);
+    let wait_shown = |want: &dyn Fn(Option<u32>) -> bool| -> Option<u32> {
+        let started = Instant::now();
+        loop {
+            let row = shown(400);
+            if want(row) || started.elapsed() > GIVE_UP {
+                return row;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut wheel = |notches: i32| -> Result<(), String> {
+        use std::io::Write;
+        writeln!(turns, "640 400 {notches}").map_err(|e| format!("wheel.py: {e}"))?;
+        match answers.next() {
+            Some(Ok(answer)) if answer == "ok" => Ok(()),
+            answer => Err(format!("wheel.py answered {answer:?}")),
+        }
+    };
+    let outcome = (|| {
+        // The app's first picture is stretched over its tile until it draws at the tile's size.
+        let started = Instant::now();
+        while !unscaled() {
+            if started.elapsed() > GIVE_UP {
+                return Err(format!("the document never showed one to one (row {:?} at 400)", shown(400)));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let base = shown(400).ok_or("the document went")?;
+        // The pointer over the window first, as a hand would be.
+        wheel(0)?;
+        // Two notches down, scrolled at once by the app.
+        for (k, top) in [(1, 60), (2, 120)] {
+            wheel(1)?;
+            let got = commits.recv_timeout(GIVE_UP).map_err(|_| format!("notch {k} never reached the app"))?;
+            if got != top {
+                return Err(format!("the app scrolled to {got}, not {top}"));
+            }
+            let row = wait_shown(&|r| r == Some(base + top));
+            if row != Some(base + top) {
+                return Err(format!("after notch {k} the screen showed row {row:?}, not {}", base + top));
+            }
+        }
+        // One back up: the app takes 3 s; the viewer shows it before.
+        let turned = Instant::now();
+        wheel(-1)?;
+        let mut predicted = None;
+        while turned.elapsed() < Duration::from_millis(2500) {
+            let row = shown(400);
+            if row != Some(base + 120) {
+                predicted = Some(row);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let app_scrolled = commits.try_recv().is_ok();
+        let Some(predicted) = predicted else { return Err("nothing moved before the app scrolled".into()) };
+        if app_scrolled || turned.elapsed() >= Duration::from_secs(3) {
+            return Err(format!("the screen moved (to {predicted:?}) only once the app had scrolled"));
+        }
+        println!("coexisting: scrolled back predicted {:?} after the wheel", turned.elapsed());
+        commits.recv_timeout(GIVE_UP).map_err(|_| "the app never scrolled back")?;
+        let real = wait_shown(&|r| r == Some(base + 60));
+        if predicted != real || real != Some(base + 60) {
+            return Err(format!("predicted row {predicted:?}, the app's {real:?}, expected {}", base + 60));
+        }
+        Ok(())
+    })();
+    drop(_viewer);
+    drop(pointer);
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "wheel.log", "sway.log"]);
+}
+
+/// A binary PPM's width and RGB pixels (grim's `-t ppm`).
+fn ppm(data: &[u8]) -> Option<(usize, &[u8])> {
+    let mut at = 0;
+    let mut fields = Vec::new();
+    while fields.len() < 4 {
+        while data.get(at)?.is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !data.get(at)?.is_ascii_whitespace() {
+            at += 1;
+        }
+        fields.push(std::str::from_utf8(&data[start..at]).ok()?);
+    }
+    let width = fields[1].parse().ok()?;
+    (fields[0] == "P6").then_some((width, &data[at + 1..]))
+}
+
 /// A WAV file of `secs` seconds of `hz` at 48 kHz, mono 16-bit.
 fn tone_wav(path: &Path, hz: f32, secs: u32) {
     let n = 48_000 * secs;

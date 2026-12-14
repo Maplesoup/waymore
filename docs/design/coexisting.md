@@ -182,7 +182,9 @@ The stand-in desktop (a second bridge) covers the protocol. A real compositor al
 - **Typing:** a virtual keyboard (wtype's, as on-screen keyboards' are) types "Hi!" into a GTK entry behind the bridge. A virtual keyboard's keymap numbers keys its own way, from 9 in the order it needs them, so reading its keycodes as evdev's typed digits. The viewer now asks the keymap whether it numbers keys as evdev does (`<AC01>` = 38, `pw_keymap::evdev_keycodes`). If not, it reads each key from its symbol, with Shift around it where a US keyboard needs it (`code_for_symbol`).
 - **Clipboard and focus:** given sway's keyboard, the app shows itself active and copies; `wl-paste` reads it, and a `wl-copy` reaches the app. Moved to another workspace, the app shows itself inactive. This needed draft 37, keyboard focus (below). Before it, a bridged app became active only at its first key or click.
 
-Headless sway has no pointer device. Its `seat cursor` commands move a cursor no client hears, so clicks and cursors aren't checked there.
+- **Predicted scrolls in desktop mode** (2026-12-14): `pw-viewer --desktop` on sway, an app (on libap, in the test's process) showing a document whose every row is a colour of its own and scrolling it 60 rows a notch. Two notches down, answered at once, teach the viewer how far a notch goes and confirm it. A notch back up, answered only after 3 s, shows on sway's screen (read with grim) about 120 ms after the wheel, the rows the region showed before shifted into place, and equal to what the app then draws. With desktop mode ignoring the prediction, nothing moves before the app does.
+
+Headless sway has no pointer device, and its `seat cursor` commands move a cursor no client hears. `testkit/apps/wheel.py` gives it one: a virtual pointer (`zwlr_virtual_pointer_v1`), spoken by hand over the Wayland socket with Python's standard library, since the testkit takes no Wayland crates (the Wayland-free gate). It moves and turns a wheel, a line on its stdin each. It must be there before the viewer, which binds a pointer only once the seat has one: a pointer added for one turn and gone after it is gone before the viewer has bound it. Clicks and cursors aren't checked yet.
 
 ### Keyboard focus (AP/VP draft 37)
 
@@ -195,6 +197,6 @@ The desktop's keyboard focus on a viewer's window reaches its app as input: `Inp
 ## What's left for coexisting
 
 In order:
-1. **Nested-compositor CI, further:** clicks and cursors need a pointer device sway can be given headless (a virtual pointer client, none installed here); other compositors (KWin's and Mutter's headless modes).
+1. **Nested-compositor CI, further:** clicks and cursors, through `wheel.py`'s virtual pointer (its `button` request is a few lines more); other compositors (KWin's and Mutter's headless modes).
 2. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
 3. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.

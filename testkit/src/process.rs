@@ -52,6 +52,11 @@ impl Running {
         self.0.stdout.take()
     }
 
+    /// The head's stdin, if it was piped (once).
+    pub fn stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.0.stdin.take()
+    }
+
     /// Kills the head alone, without a word (SIGKILL), and waits for it:
     /// what it started is left as a crash would leave it (until the drop).
     pub fn kill_head(&mut self) {
