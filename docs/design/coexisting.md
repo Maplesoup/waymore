@@ -191,6 +191,8 @@ The stand-in desktop (a second bridge) covers the protocol. A real compositor al
 
 - **Pointer locks and confinement** (2026-12-14): an app (on libap, in the test's process) whose window a rule floats at 400 × 300 asks for them, and sway's pointer moves over it (`pointer.py`'s `nudge` moving it as a mouse does). Locked once a click gives the window sway's focus, the app hears the lock and the pointer's motion as relative motion, exactly the mouse's (three nudges of (7, −3), and an absolute move's (150, 100)), and no places. Sway on another workspace lets the lock go and the app hears so; back, sway locks it again (the lock lasts until the app lets go). Let go by the app, places come back and relative motion stops. Confined and pushed far past the window's corner, the pointer slides to the window's last pixel and the app hears it there, never leaving. Mutation-checked with the viewer passing on no relative motion, never asking sway to confine, and not passing on sway's letting go: each fails at its step.
 
+- **Cursor shapes from the desktop's theme** (2026-12-14), windowed and in desktop mode: sway's seat on Adwaita at 24 (sway's XCursor path the system's alone), an app's two windows asking for a crosshair and a text cursor. Pointed at, each shows on sway's screen (`grim -c`) as Adwaita's own 24-pixel picture of it (read from the theme's file with the `xcursor` crate), at its hotspot, blended over the window's colour, every pixel within 2; and the crosshair again back over the first. Mutation-checked with the viewer asking sway for the default arrow whatever the shape.
+
 Headless sway has no pointer device, and its `seat cursor` commands move a cursor no client hears. `testkit/apps/pointer.py` gives it one: a virtual pointer (`zwlr_virtual_pointer_v1`), spoken by hand over the Wayland socket with Python's standard library, since the testkit takes no Wayland crates (the Wayland-free gate). It moves, turns a wheel and presses and releases buttons, a line on its stdin each (`Sway::pointer` in the tests). It must be there before the viewer, which binds a pointer only once the seat has one: a pointer added for one action and gone after it is gone before the viewer has bound it.
 
 ### Keyboard focus (AP/VP draft 37)
@@ -204,6 +206,6 @@ The desktop's keyboard focus on a viewer's window reaches its app as input: `Inp
 ## What's left for coexisting
 
 In order:
-1. **Nested-compositor CI, further:** cursor shapes from the desktop's theme (cursor-shape-v1; only an app's picture and a hidden cursor are checked); other compositors (KWin's and Mutter's headless modes).
+1. **Nested-compositor CI, further:** other compositors (KWin's and Mutter's headless modes).
 2. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
 3. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.

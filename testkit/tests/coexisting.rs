@@ -434,6 +434,8 @@ impl Sway {
             .env("WLR_BACKENDS", "headless")
             .env("WLR_RENDERER", "pixman")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            // Cursor themes from the system's alone, never the user's own.
+            .env("XCURSOR_PATH", "/usr/share/icons")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE");
@@ -459,6 +461,16 @@ impl Sway {
         let mut cmd = Command::new(program);
         cmd.env("WAYLAND_DISPLAY", &self.display).env("XDG_RUNTIME_DIR", &self.dir).env("SWAYSOCK", self.dir.join("sway.sock"));
         cmd
+    }
+
+    /// Sway's screen (RGB, 1280 wide), with its cursor or without (grim).
+    fn screen(&self, cursor: bool) -> Option<Vec<u8>> {
+        let mut cmd = self.command("grim");
+        if cursor {
+            cmd.arg("-c");
+        }
+        let out = cmd.args(["-t", "ppm", "-"]).output().ok()?;
+        ppm(&out.stdout).filter(|(w, _)| *w == 1280).map(|(_, px)| px.to_vec())
     }
 
     /// swaymsg's answer.
@@ -2618,15 +2630,7 @@ fn pointer_on_sway(desktop: bool) {
     }
     cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
     let _viewer = spawn(cmd, &dir.join("viewer.log"));
-    // Sway's screen (RGB, 1280 wide), with its cursor or without.
-    let screen = |cursor: bool| -> Option<Vec<u8>> {
-        let mut cmd = sway.command("grim");
-        if cursor {
-            cmd.arg("-c");
-        }
-        let out = cmd.args(["-t", "ppm", "-"]).output().ok()?;
-        ppm(&out.stdout).filter(|(w, _)| *w == 1280).map(|(_, px)| px.to_vec())
-    };
+    let screen = |cursor: bool| sway.screen(cursor);
     let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
     // Window k's colour as grim reads it (RGB).
     let rgb = |k: usize| [COLOURS[k][2], COLOURS[k][1], COLOURS[k][0]];
@@ -2706,6 +2710,147 @@ fn pointer_on_sway(desktop: bool) {
         let (x, y) = (points[0].0 + 7, points[0].1 + 5);
         pointer.act(&format!("move {x} {y}"))?;
         cursor_at((x, y), [0xff, 0, 0xff]).map_err(|e| format!("back over A: {e}"))
+    })();
+    drop(_viewer);
+    drop(pointer);
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "pointer.log", "sway.log"]);
+}
+
+/// Shapes drawn by the desktop's theme (cursor-shape-v1), windowed: sway's
+/// seat on Adwaita at 24, an app's two windows side by side, A asking for
+/// a crosshair and B for a text cursor. Pointed at, each shows on sway's
+/// screen (grim -c) as Adwaita's own picture of it, at its hotspot, over
+/// the window's colour.
+#[test]
+fn on_sway_cursor_shapes_are_the_desktops_themes() {
+    shapes_on_sway(false);
+}
+
+/// As [`on_sway_cursor_shapes_are_the_desktops_themes`], in desktop mode.
+#[test]
+fn on_sway_desktop_mode_cursor_shapes_are_the_desktops_themes() {
+    shapes_on_sway(true);
+}
+
+/// A cursor theme's picture: width, height, hotspot and premultiplied
+/// BGRA (XCursor's ARGB32, little-endian).
+type ThemePicture = (usize, usize, (usize, usize), Vec<u8>);
+
+fn shapes_on_sway(desktop: bool) {
+    use pw_proto::common::CursorShape;
+    let Some(viewer) = binary("pw-viewer") else {
+        return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    if Command::new("grim").arg("-h").output().is_err() {
+        return println!("coexisting: grim isn't installed: skipped");
+    }
+    // Adwaita's 24-pixel picture of a shape.
+    let theirs = |name: &str| -> Option<ThemePicture> {
+        let file = std::fs::read(format!("/usr/share/icons/Adwaita/cursors/{name}")).ok()?;
+        let i = xcursor::parser::parse_xcursor(&file)?.into_iter().find(|i| i.size == 24)?;
+        Some((i.width as usize, i.height as usize, (i.xhot as usize, i.yhot as usize), i.pixels_rgba))
+    };
+    let (Some(crosshair), Some(text)) = (theirs("crosshair"), theirs("text")) else {
+        return println!("coexisting: Adwaita's cursors aren't installed: skipped");
+    };
+    let dir = private_dir("pwcs");
+    let Some(sway) = Sway::start(&dir, "seat seat0 xcursor_theme Adwaita 24") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let Some(mut pointer) = sway.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    // A grey, B green (BGRX).
+    const COLOURS: [[u8; 4]; 2] = [[0x40, 0x40, 0x40, 0xff], [0x40, 0x90, 0x40, 0xff]];
+    let socket = dir.join("app.sock");
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.ShapeTest").unwrap();
+        let windows = [conn.create_window("A", 400, 300).unwrap(), conn.create_window("B", 400, 300).unwrap()];
+        let draw = |conn: &mut pw_libap::Connection, k: usize, w: u32, h: u32| {
+            let _ = conn.commit(windows[k], w, h, 1.0, &COLOURS[k].repeat((w * h) as usize), &[], 0);
+        };
+        for k in 0..2 {
+            draw(&mut conn, k, 400, 300);
+        }
+        conn.set_cursor_shape(windows[0], CursorShape::Crosshair).unwrap();
+        conn.set_cursor_shape(windows[1], CursorShape::Text).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(pw_libap::Event::Configure { window, width, height, .. }) => {
+                    if let Some(k) = windows.iter().position(|&w| w == window) {
+                        draw(&mut conn, k, width, height);
+                    }
+                }
+                Some(pw_libap::Event::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
+    cmd.args(["--audio", "off", "--no-notifications"]);
+    if desktop {
+        cmd.arg("--desktop");
+    }
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+    let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
+    let rgb = |k: usize| [COLOURS[k][2], COLOURS[k][1], COLOURS[k][0]];
+    // How many of the picture's pixels sway's screen, its cursor at
+    // `(x, y)`, shows otherwise than drawn there over window k's colour.
+    let off = |px: &[u8], (x, y): (usize, usize), (w, h, (hx, hy), bgra): &ThemePicture, k: usize| {
+        let mut off = 0;
+        for j in 0..*h {
+            for i in 0..*w {
+                let p = &bgra[(j * w + i) * 4..][..4];
+                let under = rgb(k);
+                let a = u32::from(p[3]);
+                let want = [p[2], p[1], p[0]].map(u32::from);
+                let want: [u32; 3] = std::array::from_fn(|c| want[c] + u32::from(under[c]) * (255 - a) / 255);
+                let got = at(px, (x + i - hx, y + j - hy)).map(u32::from);
+                if (0..3).any(|c| got[c].abs_diff(want[c]) > 2) {
+                    off += 1;
+                }
+            }
+        }
+        off
+    };
+    let outcome = (|| {
+        // Both windows on the screen: where, from their colours.
+        let started = Instant::now();
+        let points = loop {
+            let px = sway.screen(false).ok_or("grim read no screen")?;
+            let find = |k: usize| [(320, 400), (960, 400)].into_iter().find(|&p| at(&px, p) == rgb(k));
+            if let (Some(a), Some(b)) = (find(0), find(1)) {
+                break [a, b];
+            }
+            if started.elapsed() > GIVE_UP {
+                return Err(format!("the windows never showed side by side: {:?} and {:?}", at(&px, (320, 400)), at(&px, (960, 400))));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        for (k, name, picture) in [(0, "crosshair", &crosshair), (1, "text", &text), (0, "crosshair again", &crosshair)] {
+            let (x, y) = (points[k].0 + 7, points[k].1 + 5);
+            pointer.act(&format!("move {x} {y}"))?;
+            let started = Instant::now();
+            let mut last = usize::MAX;
+            while started.elapsed() < Duration::from_secs(5) {
+                let px = sway.screen(true).ok_or("grim read no screen")?;
+                last = off(&px, (x, y), picture, k);
+                if last == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if last != 0 {
+                return Err(format!("over window {k}, {last} of the {name}'s {} pixels weren't Adwaita's", picture.0 * picture.1));
+            }
+            println!("coexisting: on sway{}, over window {k} Adwaita's {name}", if desktop { " in desktop mode" } else { "" });
+        }
+        Ok(())
     })();
     drop(_viewer);
     drop(pointer);
