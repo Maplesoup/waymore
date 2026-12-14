@@ -500,18 +500,6 @@ impl Sway {
         out
     }
 
-    /// Waits until `done` holds of sway's views, or gives up.
-    fn wait_views(&self, mut done: impl FnMut(&[serde_json::Value]) -> bool) -> Vec<serde_json::Value> {
-        let started = Instant::now();
-        loop {
-            let views = self.views();
-            if done(&views) || started.elapsed() > GIVE_UP {
-                return views;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     /// A keyboard on sway's seat until dropped (headless sway has none, so
     /// nothing has the keyboard): a virtual one, wtype's, held open by a
     /// long pause before it types a Shift.
@@ -522,12 +510,21 @@ impl Sway {
     }
 }
 
-/// A window on a [`Desktop`]: its title, and its content's rectangle on
-/// the screen (x, y, width, height; not its frame).
+/// A window on a [`Desktop`]: its title, its app's id, and its content's
+/// rectangle on the screen (x, y, width, height; not its frame).
 #[derive(Debug, Clone)]
 struct DeskWindow {
     title: String,
+    app_id: String,
     rect: (i64, i64, i64, i64),
+    /// Floating (on sway; every window on KWin, which stacks them).
+    floating: bool,
+    /// The title of the window it's a child of, as the desktop says (KWin
+    /// does; sway's tree doesn't).
+    parent: Option<String>,
+    /// Taken by the test's window rule ([`ruling`]): marked
+    /// "ruled" and floated on sway, kept above others on KWin.
+    ruled: bool,
 }
 
 /// A real compositor, headless, for the viewer to run on: sway or KWin.
@@ -551,20 +548,43 @@ trait Desktop {
     fn place(&self, title: &str, rect: (i64, i64, i64, i64));
     /// Shows another workspace (`away`), or the first again.
     fn away(&self, away: bool);
+    /// Gives the window titled `title` the keyboard.
+    fn focus(&self, title: &str);
+    /// A keyboard on its seat ([`Keyboard`]); `held`, one there throughout
+    /// (sway's are there only while typing). None if there's no way to
+    /// type (sway's needs wtype).
+    fn keyboard(&self, held: bool) -> Option<Keyboard>;
 
     /// A pointer on its seat until dropped (headless compositors have
     /// none): `testkit/apps/pointer.py`'s virtual one; None if it found no
     /// way to make one. Make it before the clients it's for, which bind a
     /// pointer only once the seat has one.
     fn pointer(&self) -> Option<Pointer> {
+        self.virtual_input("pointer.log")
+    }
+
+    /// `testkit/apps/pointer.py` on its display, logging to `log`.
+    fn virtual_input(&self, log: &str) -> Option<Pointer> {
         let mut cmd = self.command("python3");
         cmd.arg(root().join("testkit/apps/pointer.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
-        cmd.stderr(std::fs::File::create(self.dir().join("pointer.log")).ok()?);
+        cmd.stderr(std::fs::File::create(self.dir().join(log)).ok()?);
         let mut running = Running::spawn(cmd).ok()?;
         let actions = running.stdin()?;
         let mut answers = std::io::BufRead::lines(std::io::BufReader::new(running.stdout()?));
         answers.next()?.ok().filter(|l| l == "ready")?;
         Some(Pointer { actions, answers, _running: running })
+    }
+
+    /// Waits until `done` holds of its windows, or gives up.
+    fn wait_windows(&self, done: &dyn Fn(&[DeskWindow]) -> bool) -> Vec<DeskWindow> {
+        let started = Instant::now();
+        loop {
+            let windows = self.windows();
+            if done(&windows) || started.elapsed() > GIVE_UP {
+                return windows;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Places the window titled `title` ([`Desktop::place`]) once it shows,
@@ -621,9 +641,14 @@ impl Desktop for Sway {
             .map(|v| {
                 let n = |r: &serde_json::Value, k: &str| r[k].as_i64().unwrap_or(0);
                 let (r, w) = (&v["rect"], &v["window_rect"]);
+                let floating = v["type"] == "floating_con";
                 DeskWindow {
                     title: v["name"].as_str().unwrap_or_default().into(),
+                    app_id: v["app_id"].as_str().unwrap_or_default().into(),
                     rect: (n(r, "x") + n(w, "x"), n(r, "y") + n(w, "y"), n(w, "width"), n(w, "height")),
+                    floating,
+                    parent: None,
+                    ruled: floating && v["marks"].as_array().is_some_and(|m| m.iter().any(|m| m == "ruled")),
                 }
             })
             .collect()
@@ -634,6 +659,14 @@ impl Desktop for Sway {
     }
     fn away(&self, away: bool) {
         let _ = self.command("swaymsg").arg(if away { "workspace 2" } else { "workspace 1" }).output();
+    }
+    fn focus(&self, title: &str) {
+        let _ = self.command("swaymsg").arg(format!("[title=\"^{title}$\"] focus")).output();
+    }
+    fn keyboard(&self, held: bool) -> Option<Keyboard> {
+        Command::new("wtype").output().ok()?;
+        let held = held.then(|| Sway::keyboard(self, &self.dir.join("wtype.log")));
+        Some(Keyboard::Wtype { display: self.display.clone(), dir: self.dir.clone(), _held: held })
     }
 }
 
@@ -656,14 +689,14 @@ impl Kwin {
     /// KWin with one 1280 x 800 output, two virtual desktops, Adwaita's
     /// cursors at 24, no screen-edge actions, animations or screen locker;
     /// None if it isn't installed, doesn't start or can't read its screen.
-    fn start(dir: &Path) -> Option<Kwin> {
+    fn start(dir: &Path, extra: &[(&str, &str)]) -> Option<Kwin> {
         Command::new("kwin_wayland").arg("--version").output().ok().filter(|o| o.status.success())?;
         let home = dir.join("kwin-home");
         let config = home.join(".config");
         std::fs::create_dir_all(&config).ok()?;
         let edges =
             ["Top", "TopRight", "Right", "BottomRight", "Bottom", "BottomLeft", "Left", "TopLeft"].map(|e| format!("{e}=None\n")).concat();
-        let files = [
+        let mut files = vec![
             (
                 "kwinrc",
                 format!(
@@ -674,6 +707,13 @@ impl Kwin {
             ("kcminputrc", "[Mouse]\ncursorTheme=Adwaita\ncursorSize=24\n".into()),
             ("kscreenlockerrc", "[Daemon]\nAutolock=false\nLockOnResume=false\n".into()),
         ];
+        // The test's own, added to its file.
+        for &(name, text) in extra {
+            match files.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, base)) => *base = format!("{base}\n{text}"),
+                None => files.push((name, text.to_string())),
+            }
+        }
         for (name, text) in files {
             std::fs::write(config.join(name), text).ok()?;
         }
@@ -690,7 +730,20 @@ impl Kwin {
             // Its log (and scripts' print) to its stderr, not the journal.
             .env("QT_FORCE_STDERR_LOGGING", "1")
             .env("QT_LOGGING_RULES", "kwin_scripting.debug=true");
-        for name in ["WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "QT_QPA_PLATFORM", "XCURSOR_THEME", "XCURSOR_SIZE"] {
+        // Nothing of the user's desktop: its display, cursors, compose
+        // file and input method.
+        for name in [
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "QT_QPA_PLATFORM",
+            "QT_QPA_PLATFORMTHEME",
+            "QT_IM_MODULE",
+            "XMODIFIERS",
+            "XCOMPOSEFILE",
+            "XCURSOR_THEME",
+            "XCURSOR_SIZE",
+        ] {
             cmd.env_remove(name);
         }
         let running = spawn(cmd, &dir.join("kwin.log"));
@@ -834,15 +887,23 @@ impl Desktop for Kwin {
     }
     fn windows(&self) -> Vec<DeskWindow> {
         let script = "print(\"MARK\" + JSON.stringify(workspace.windowList().filter(w => w.normalWindow || w.dialog).map(w => \
-            ({ title: w.caption, x: w.clientGeometry.x, y: w.clientGeometry.y, \
-               width: w.clientGeometry.width, height: w.clientGeometry.height }))));";
+            ({ title: w.caption, app_id: w.resourceClass, x: w.clientGeometry.x, y: w.clientGeometry.y, \
+               width: w.clientGeometry.width, height: w.clientGeometry.height, \
+               parent: w.transientFor ? w.transientFor.caption : null, above: w.keepAbove }))));";
         let Some(said) = self.script(script) else { return Vec::new() };
         let windows: Vec<serde_json::Value> = serde_json::from_str(&said).unwrap_or_default();
         windows
             .iter()
             .map(|w| {
                 let n = |k: &str| w[k].as_f64().unwrap_or(0.0).round() as i64;
-                DeskWindow { title: w["title"].as_str().unwrap_or_default().into(), rect: (n("x"), n("y"), n("width"), n("height")) }
+                DeskWindow {
+                    title: w["title"].as_str().unwrap_or_default().into(),
+                    app_id: w["app_id"].as_str().unwrap_or_default().into(),
+                    rect: (n("x"), n("y"), n("width"), n("height")),
+                    floating: true,
+                    parent: w["parent"].as_str().map(Into::into),
+                    ruled: w["above"] == true,
+                }
             })
             .collect()
     }
@@ -855,6 +916,15 @@ impl Desktop for Kwin {
     }
     fn away(&self, away: bool) {
         self.script(&format!("workspace.currentDesktop = workspace.desktops[{}]; print(\"MARK\");", u8::from(away)));
+    }
+    fn focus(&self, title: &str) {
+        let title = serde_json::to_string(title).unwrap_or_default();
+        self.script(&format!(
+            "for (const w of workspace.windowList()) if (w.caption === {title}) workspace.activeWindow = w; print(\"MARK\");"
+        ));
+    }
+    fn keyboard(&self, _held: bool) -> Option<Keyboard> {
+        self.virtual_input("keyboard.log").map(Keyboard::Fake)
     }
 }
 
@@ -871,9 +941,16 @@ impl Compositor {
     /// stacking window manager) has them: each opens at its own size and
     /// tests place them, nothing tiled moving as others come and go.
     fn start(self, dir: &Path) -> Option<Box<dyn Desktop>> {
+        self.start_with(dir, "for_window [title=\".*\"] floating enable", &[])
+    }
+
+    /// As [`Compositor::start`], sway configured by `sway` (tiling, unless
+    /// it says otherwise), KWin with `kwin`'s settings (file and text)
+    /// added to its own.
+    fn start_with(self, dir: &Path, sway: &str, kwin: &[(&str, &str)]) -> Option<Box<dyn Desktop>> {
         let desk: Option<Box<dyn Desktop>> = match self {
-            Compositor::Sway => Sway::start(dir, "for_window [title=\".*\"] floating enable").map(|s| Box::new(s) as Box<dyn Desktop>),
-            Compositor::Kwin => Kwin::start(dir).map(|k| Box::new(k) as Box<dyn Desktop>),
+            Compositor::Sway => Sway::start(dir, sway).map(|s| Box::new(s) as Box<dyn Desktop>),
+            Compositor::Kwin => Kwin::start(dir, kwin).map(|k| Box::new(k) as Box<dyn Desktop>),
         };
         if desk.is_none() {
             match self {
@@ -884,6 +961,126 @@ impl Compositor {
             }
         }
         desk
+    }
+}
+
+/// A window rule for windows of `app_id`, as each desktop has them (what
+/// [`DeskWindow::ruled`] reads): sway's marks them "ruled" and floats
+/// them, KWin's (`kwinrulesrc`, matching the window's class, which is its
+/// app id) keeps them above others.
+fn ruling(app_id: &str) -> (String, String) {
+    let sway = format!("for_window [app_id=\"{app_id}\"] mark ruled, floating enable");
+    let kwin = format!(
+        "[General]\ncount=1\nrules=1\n\n[1]\nDescription=waymore's test rule\nwmclass={app_id}\nwmclassmatch=1\nwmclasscomplete=false\nabove=true\naboverule=2\n"
+    );
+    (sway, kwin)
+}
+
+/// A key or keys typed on a [`Keyboard`].
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    /// Text, a character at a time (letters, digits, space and `!`).
+    Text(&'a str),
+    /// A key (its keysym's name: `a`, `BackSpace`, `Control_L`) pressed, or let go.
+    Down(&'a str),
+    Up(&'a str),
+    /// Pressed and let go.
+    Tap(&'a str),
+    /// Ctrl said to be down (or up again): on sway with no key pressed (a
+    /// virtual keyboard can say so), on KWin by its key.
+    Ctrl(bool),
+    /// A pause, in milliseconds.
+    Pause(u64),
+}
+
+/// A keyboard on a desktop ([`Desktop::keyboard`]).
+enum Keyboard {
+    /// Sway's: wtype, a virtual keyboard of its own for each call to
+    /// [`Keyboard::keys`] (`_held`: one more, open until dropped).
+    Wtype { display: String, dir: PathBuf, _held: Option<Running> },
+    /// KWin's fake input, through `pointer.py` (its keys evdev's).
+    Fake(Pointer),
+}
+
+impl Keyboard {
+    /// Types `keys`, returning once they're typed.
+    fn keys(&mut self, keys: &[Key]) -> Result<(), String> {
+        match self {
+            Keyboard::Wtype { display, dir, .. } => {
+                let mut cmd = Command::new("wtype");
+                cmd.env("WAYLAND_DISPLAY", display).env("XDG_RUNTIME_DIR", dir).args(["-d", "50"]);
+                for key in keys {
+                    match *key {
+                        Key::Text(text) => cmd.arg(text),
+                        Key::Down(k) => cmd.args(["-P", k]),
+                        Key::Up(k) => cmd.args(["-p", k]),
+                        Key::Tap(k) => cmd.args(["-k", k]),
+                        Key::Ctrl(down) => cmd.args([if down { "-M" } else { "-m" }, "ctrl"]),
+                        Key::Pause(ms) => cmd.args(["-s", &ms.to_string()]),
+                    };
+                }
+                cmd.output().map(drop).map_err(|e| format!("wtype: {e}"))
+            }
+            Keyboard::Fake(keyboard) => {
+                let code = |k: &str| evdev(k).ok_or_else(|| format!("no evdev key for {k}"));
+                for key in keys {
+                    match *key {
+                        Key::Text(text) => {
+                            for c in text.chars() {
+                                let (shift, name) = match c {
+                                    '!' => (true, "1".to_string()),
+                                    ' ' => (false, "space".to_string()),
+                                    c => (c.is_ascii_uppercase(), c.to_ascii_lowercase().to_string()),
+                                };
+                                let k = code(&name)?;
+                                if shift {
+                                    keyboard.act("keydown 42")?;
+                                }
+                                keyboard.act(&format!("keydown {k}"))?;
+                                keyboard.act(&format!("keyup {k}"))?;
+                                if shift {
+                                    keyboard.act("keyup 42")?;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        Key::Down(k) => keyboard.act(&format!("keydown {}", code(k)?))?,
+                        Key::Up(k) => keyboard.act(&format!("keyup {}", code(k)?))?,
+                        Key::Tap(k) => {
+                            keyboard.act(&format!("keydown {}", code(k)?))?;
+                            keyboard.act(&format!("keyup {}", code(k)?))?;
+                        }
+                        Key::Ctrl(down) => keyboard.act(&format!("{} 29", if down { "keydown" } else { "keyup" }))?,
+                        Key::Pause(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A key's evdev code on a US keyboard, by its keysym's name.
+fn evdev(name: &str) -> Option<u32> {
+    const LETTERS: &str = "qwertyuiop....asdfghjkl.....zxcvbnm";
+    let named = match name {
+        "BackSpace" => 14,
+        "Return" => 28,
+        "space" => 57,
+        "Shift_L" => 42,
+        "Control_L" => 29,
+        "0" => 11,
+        _ => 0,
+    };
+    if named != 0 {
+        return Some(named);
+    }
+    let mut chars = name.chars();
+    let c = chars.next().filter(|_| chars.next().is_none())?;
+    match c {
+        '1'..='9' => Some(c as u32 - '1' as u32 + 2),
+        'a'..='z' => LETTERS.find(c).map(|at| at as u32 + 16),
+        _ => None,
     }
 }
 
@@ -947,7 +1144,7 @@ fn drags_with_the_pointer(compositor: Compositor) {
         return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &*desk, "drag");
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "drag");
     let mut native = desk.command("python3");
     native.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("GDK_BACKEND", "wayland").env("PYTHONUNBUFFERED", "1");
     let _native = spawn(native, &dir.join("desk-drag.log"));
@@ -1287,18 +1484,18 @@ fn pointer_locks(compositor: Compositor) {
 }
 
 /// The session's app (`command`) behind the bridge, and the reference
-/// viewer on `sway` (or any [`Desktop`]); the app host's viewer address.
-fn on_sway(
+/// viewer on a desktop; the app host's viewer address.
+fn on_desktop(
     runtime: &tokio::runtime::Runtime,
     dir: &Path,
     bridge: &Path,
     viewer: &Path,
-    sway: &dyn Desktop,
+    desk: &dyn Desktop,
     app: &str,
 ) -> (Vec<Running>, SocketAddr) {
     let addr = host(runtime, dir, "app");
     let running = vec![bridged_app(bridge, dir, "app", app)];
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
     cmd.env("XDG_CONFIG_HOME", dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
     let mut running = running;
@@ -1312,6 +1509,18 @@ fn on_sway(
 /// whose keymap numbers keys its own way, typing "Hi!".
 #[test]
 fn on_sway_window_rules_match_the_apps_id_and_typing_reaches_it() {
+    rules_and_typing(Compositor::Sway);
+}
+
+/// As [`on_sway_window_rules_match_the_apps_id_and_typing_reaches_it`], on
+/// KWin: its rule (`kwinrulesrc`, by window class) keeps the window above,
+/// and its fake input's keys type.
+#[test]
+fn on_kwin_window_rules_match_the_apps_id_and_typing_reaches_it() {
+    rules_and_typing(Compositor::Kwin);
+}
+
+fn rules_and_typing(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -1319,25 +1528,23 @@ fn on_sway_window_rules_match_the_apps_id_and_typing_reaches_it() {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsr");
-    let Some(sway) = Sway::start(&dir, "for_window [app_id=\"org.waymore.EntryTest\"] mark ruled, floating enable") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    let (sway, kwin) = ruling("org.waymore.EntryTest");
+    let Some(desk) = compositor.start_with(&dir, &sway, &[("kwinrulesrc", &kwin)]) else { return };
+    let Some(mut keyboard) = desk.keyboard(false) else {
+        return println!("coexisting: wtype isn't installed: skipped");
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "entry");
-    let ruled = |v: &serde_json::Value| {
-        v["app_id"] == "org.waymore.EntryTest"
-            && v["marks"].as_array().is_some_and(|m| m.iter().any(|m| m == "ruled"))
-            && v["type"] == "floating_con"
-    };
-    let views = sway.wait_views(|views| views.iter().any(ruled));
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "entry");
+    let ruled = |w: &DeskWindow| w.app_id == "org.waymore.EntryTest" && w.ruled;
+    let windows = desk.wait_windows(&|ws| ws.iter().any(ruled));
     let log = dir.join("bridge-app.log");
     let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
-    let outcome = if !views.iter().any(ruled) {
-        Err(format!("no view matched the rule: {:?}", views.iter().map(|v| (&v["app_id"], &v["marks"], &v["type"])).collect::<Vec<_>>()))
+    let outcome = if !windows.iter().any(ruled) {
+        Err(format!("no window matched the rule: {windows:?}"))
     } else {
         let started = Instant::now();
         while !printed("text: Hi!") && started.elapsed() < GIVE_UP {
-            let _ = sway.command("wtype").args(["-s", "800", "Hi!"]).output();
+            let _ = keyboard.keys(&[Key::Pause(800), Key::Text("Hi!")]);
             std::thread::sleep(Duration::from_millis(500));
             if printed("text: Hi!") || std::fs::read_to_string(&log).unwrap_or_default().contains("text: H") {
                 break;
@@ -1347,10 +1554,12 @@ fn on_sway_window_rules_match_the_apps_id_and_typing_reaches_it() {
         while !printed("text: Hi!") && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if printed("text: Hi!") { Ok(()) } else { Err("sway's typing never reached the entry as \"Hi!\"".into()) }
+        if printed("text: Hi!") { Ok(()) } else { Err(format!("{}'s typing never reached the entry as \"Hi!\"", desk.name())) }
     };
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+    let log = desk.log();
+    drop(keyboard);
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
 /// On a real compositor: a key held on sway's virtual keyboard repeats in
@@ -1359,7 +1568,7 @@ fn on_sway_window_rules_match_the_apps_id_and_typing_reaches_it() {
 /// in the reference viewer pace the SDK's, `pw_viewer_sdk::aids`).
 #[test]
 fn on_sway_a_held_key_repeats_and_stops() {
-    held_key_on_sway("", true);
+    held_key(Compositor::Sway, true);
 }
 
 /// With the desktop's repeat off, keys still arrive (smithay-client-toolkit
@@ -1367,7 +1576,20 @@ fn on_sway_a_held_key_repeats_and_stops() {
 /// one character.
 #[test]
 fn on_sway_with_repeat_off_keys_arrive_and_dont_repeat() {
-    held_key_on_sway("input * repeat_rate 0", false);
+    held_key(Compositor::Sway, false);
+}
+
+/// As [`on_sway_a_held_key_repeats_and_stops`], on KWin (its repeat set
+/// alike: after 600 ms, 25 a second).
+#[test]
+fn on_kwin_a_held_key_repeats_and_stops() {
+    held_key(Compositor::Kwin, true);
+}
+
+/// As [`on_sway_with_repeat_off_keys_arrive_and_dont_repeat`], on KWin.
+#[test]
+fn on_kwin_with_repeat_off_keys_arrive_and_dont_repeat() {
+    held_key(Compositor::Kwin, false);
 }
 
 /// On a real compositor: Ctrl+A from a virtual keyboard, which says Ctrl is
@@ -1375,19 +1597,31 @@ fn on_sway_with_repeat_off_keys_arrive_and_dont_repeat() {
 /// bridge holds the modifiers a key comes with), and BackSpace empties it.
 #[test]
 fn on_sway_modifiers_without_their_keys_reach_the_app() {
+    ctrl_a(Compositor::Sway);
+}
+
+/// Ctrl+A on KWin, Ctrl by its key (KWin's fake input sends keys alone),
+/// selects all in the bridged entry, and BackSpace empties it.
+#[test]
+fn on_kwin_a_shortcut_reaches_the_app() {
+    ctrl_a(Compositor::Kwin);
+}
+
+fn ctrl_a(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
-    if !gtk4_python() || Command::new("wtype").output().is_err() {
-        return println!("coexisting: GTK 4's Python bindings or wtype aren't installed: skipped");
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsm");
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(mut keyboard) = desk.keyboard(false) else {
+        return println!("coexisting: wtype isn't installed: skipped");
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "entry");
-    sway.wait_views(|views| views.iter().any(|v| v["app_id"] == "org.waymore.EntryTest"));
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "entry");
+    desk.wait_windows(&|ws| ws.iter().any(|w| w.app_id == "org.waymore.EntryTest"));
     let log = dir.join("bridge-app.log");
     let said = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect::<Vec<_>>();
     let wait_for = |line: &str| {
@@ -1397,38 +1631,46 @@ fn on_sway_modifiers_without_their_keys_reach_the_app() {
         }
         said().iter().any(|l| l == line)
     };
-    let _ = sway.command("wtype").args(["-s", "800", "Hi"]).output();
+    let _ = keyboard.keys(&[Key::Pause(800), Key::Text("Hi")]);
     let outcome = if !wait_for("text: Hi") {
         Err("typing never reached the entry".to_string())
     } else {
-        let _ = sway.command("wtype").args(["-s", "400", "-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"]).output();
+        let _ = keyboard.keys(&[Key::Pause(400), Key::Ctrl(true), Key::Tap("a"), Key::Ctrl(false), Key::Tap("BackSpace")]);
         if wait_for("text:") {
             Ok(())
         } else {
             Err(format!("Ctrl+A then BackSpace didn't empty the entry: {:?}", said().iter().rev().take(4).collect::<Vec<_>>()))
         }
     };
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+    let log = desk.log();
+    drop(keyboard);
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
-/// Holds A for 1.5 s on sway (configured with `config`) and checks the
-/// entry's run of a's: repeated at sway's rate and stopped on release, or
-/// (`repeats` false) one.
-fn held_key_on_sway(config: &str, repeats: bool) {
+/// Holds A for 3 s and checks the entry's run of a's: repeated at the
+/// desktop's rate (after 600 ms, 25 a second) and stopped on release, or
+/// (`repeats` false: the desktop's repeat off) one.
+fn held_key(compositor: Compositor, repeats: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
-    if !gtk4_python() || Command::new("wtype").output().is_err() {
-        return println!("coexisting: GTK 4's Python bindings or wtype aren't installed: skipped");
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsk");
-    let Some(sway) = Sway::start(&dir, config) else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    let (sway, kwin) = if repeats {
+        ("", "[Keyboard]\nKeyRepeat=repeat\nRepeatDelay=600\nRepeatRate=25\n")
+    } else {
+        ("input * repeat_rate 0", "[Keyboard]\nKeyRepeat=nothing\n")
+    };
+    let Some(desk) = compositor.start_with(&dir, sway, &[("kcminputrc", kwin)]) else { return };
+    let Some(mut keyboard) = desk.keyboard(false) else {
+        return println!("coexisting: wtype isn't installed: skipped");
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "entry");
-    sway.wait_views(|views| views.iter().any(|v| v["app_id"] == "org.waymore.EntryTest"));
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "entry");
+    desk.wait_windows(&|ws| ws.iter().any(|w| w.app_id == "org.waymore.EntryTest"));
     let log = dir.join("bridge-app.log");
     // The longest run of "a" the entry has said.
     let longest = || {
@@ -1441,10 +1683,10 @@ fn held_key_on_sway(config: &str, repeats: bool) {
             .max()
             .unwrap_or(0)
     };
-    // Held 3 s: sway repeats after 600 ms at 25 a second, about 60 a's.
+    // Held 3 s: repeated after 600 ms at 25 a second, about 60 a's.
     // (Long enough that a viewer starved for a while on a loaded machine
     // still repeats a few times.)
-    let _ = sway.command("wtype").args(["-s", "800", "-P", "a", "-s", "3000", "-p", "a"]).output();
+    let _ = keyboard.keys(&[Key::Pause(800), Key::Down("a"), Key::Pause(3000), Key::Up("a")]);
     // What the hold typed, once the entry has caught up (unchanged for a
     // second: a loaded machine can stall it for half of one); then whether
     // anything runs on (a stuck repeat adds 25 a second).
@@ -1463,21 +1705,34 @@ fn held_key_on_sway(config: &str, repeats: bool) {
     } else if held < 5 {
         Err(format!("held 3 s, the key gave {held} a's: it didn't repeat"))
     } else if held > 70 {
-        Err(format!("held 3 s, the key gave {held} a's: more than sway's rate allows"))
+        Err(format!("held 3 s, the key gave {held} a's: more than {}'s rate allows", desk.name()))
     } else if after != held {
         Err(format!("it ran on after the release: {held} then {after}"))
     } else {
-        println!("coexisting: held 3 s, {held} a's");
+        println!("coexisting: on {}, held 3 s, {held} a's", desk.name());
         Ok(())
     };
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+    let log = desk.log();
+    drop(keyboard);
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
 /// On a real compositor: sway places the app's popup itself and the app
 /// hears where, and its dialog, a child of its window, floats there.
 #[test]
 fn on_sway_popups_are_placed_and_dialogs_float() {
+    popups_and_dialogs(Compositor::Sway);
+}
+
+/// On KWin: it places the app's popup itself and the app hears where, and
+/// KWin knows its dialog as its window's child.
+#[test]
+fn on_kwin_popups_are_placed_and_dialogs_are_their_windows_children() {
+    popups_and_dialogs(Compositor::Kwin);
+}
+
+fn popups_and_dialogs(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -1485,46 +1740,50 @@ fn on_sway_popups_are_placed_and_dialogs_float() {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsp");
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
+    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "popups");
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "popups");
     let log = dir.join("bridge-app.log");
     let placed = || std::fs::read_to_string(&log).unwrap_or_default().contains("popup placed");
-    // GTK gives a plain window (the dialog) its program's name as app id.
-    let window = |v: &&serde_json::Value| v["app_id"] == "org.waymore.PopupTest" && v["type"] == "con";
-    let dialog = |v: &&serde_json::Value| v["name"] == "A dialog" && v["type"] == "floating_con";
-    let views = sway.wait_views(|views| placed() && views.iter().any(|v| window(&v)) && views.iter().any(|v| dialog(&v)));
+    // The app's window, and its dialog: tiled and floating on sway, the
+    // dialog the window's child on KWin. (GTK gives a plain window, the
+    // dialog, its program's name as app id.)
+    let found = |ws: &[DeskWindow]| -> bool {
+        let Some(window) = ws.iter().find(|w| w.app_id == "org.waymore.PopupTest") else { return false };
+        let Some(dialog) = ws.iter().find(|w| w.title == "A dialog") else { return false };
+        match compositor {
+            Compositor::Sway => !window.floating && dialog.floating,
+            Compositor::Kwin => dialog.parent.as_ref() == Some(&window.title),
+        }
+    };
+    let windows = desk.wait_windows(&|ws| placed() && found(ws));
     let outcome = if !placed() {
-        Err("sway's placement of the popup never reached the app".into())
-    } else if views.iter().any(|v| window(&v)) && views.iter().any(|v| dialog(&v)) {
+        Err(format!("{}'s placement of the popup never reached the app", desk.name()))
+    } else if found(&windows) {
         Ok(())
     } else {
-        Err(format!(
-            "not a tiled window and a floating dialog: {:?}",
-            views.iter().map(|v| (&v["app_id"], &v["name"], &v["type"])).collect::<Vec<_>>()
-        ))
+        Err(format!("not a window and its dialog: {windows:?}"))
     };
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
 /// Stage 2's screen-reader criterion, with a scripted reader standing in
 /// for Orca (`testkit/apps/screen_reader.py`, which also plays the
 /// accessibility bus launcher on the test's bus, saying a screen reader
-/// runs): the viewer on sway shows a bridged GTK entry, as a Wayland app or
+/// runs): the viewer on sway (or KWin) shows a bridged GTK entry, as a Wayland app or
 /// (`x11`) an X11 app through the bridge's Xwayland, and the reader finds its
 /// window and entry on the viewer's tree, hears focus reach the entry, and
-/// as sway's keyboard types hears each character inserted (key echo), the
+/// as the desktop's keyboard types hears each character inserted (key echo), the
 /// text and the caret after it.
-fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
+fn a_scripted_screen_reader_reads_a_bridged_app(compositor: Compositor, x11: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
     let atspi = Command::new("python3").args(["-c", "import gi; gi.require_version('Atspi', '2.0')"]).status().is_ok_and(|s| s.success());
-    if !gtk4_python() || !atspi || Command::new("wtype").output().is_err() {
-        return println!("coexisting: GTK 4's or AT-SPI's Python bindings, or wtype, aren't installed: skipped");
+    if !gtk4_python() || !atspi {
+        return println!("coexisting: GTK 4's or AT-SPI's Python bindings aren't installed: skipped");
     }
     if x11 && !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
         return println!("coexisting: Xwayland isn't installed: skipped");
@@ -1533,8 +1792,9 @@ fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
     if bus_for(&dir).is_none() {
         return println!("coexisting: dbus-daemon isn't installed: skipped");
     }
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
+    let Some(mut keyboard) = desk.keyboard(false) else {
+        return println!("coexisting: wtype isn't installed: skipped");
     };
     let heard = dir.join("reader.log");
     let said = |line: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim() == line);
@@ -1562,7 +1822,7 @@ fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
         app.envs([("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo")]);
     }
     let _app = spawn(app, &dir.join("bridge-app.log"));
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
     cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
     let _viewer = spawn(cmd, &dir.join("viewer.log"));
@@ -1577,11 +1837,11 @@ fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
     } else if !said("window: Entry") {
         Err("the reader never found the entry's window on the viewer's tree".into())
     } else {
-        sway.wait_views(|views| views.iter().any(|v| v["name"] == "Entry"));
-        let _ = sway.command("swaymsg").arg("[title=\"Entry\"] focus").output();
+        desk.wait_windows(&|ws| ws.iter().any(|w| w.title == "Entry"));
+        desk.focus("Entry");
         let started = Instant::now();
         while !heard_hi() && started.elapsed() < GIVE_UP {
-            let _ = sway.command("wtype").args(["-s", "800", "-d", "50", "Hi"]).output();
+            let _ = keyboard.keys(&[Key::Pause(800), Key::Text("Hi")]);
             let wait = Instant::now();
             while wait.elapsed() < Duration::from_secs(3) && !heard_hi() {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1609,20 +1869,33 @@ fn a_scripted_screen_reader_reads_a_bridged_app(x11: bool) {
             Ok(())
         }
     };
-    drop(sway);
+    drop(keyboard);
+    drop(desk);
     finish(outcome, &dir, &["reader.log", "viewer.log", "bridge-app.log"]);
 }
 
 /// [`a_scripted_screen_reader_reads_a_bridged_app`], a Wayland app.
 #[test]
 fn on_sway_a_scripted_screen_reader_reads_a_bridged_gtk_app() {
-    a_scripted_screen_reader_reads_a_bridged_app(false);
+    a_scripted_screen_reader_reads_a_bridged_app(Compositor::Sway, false);
 }
 
 /// [`a_scripted_screen_reader_reads_a_bridged_app`], an X11 app.
 #[test]
 fn on_sway_a_scripted_screen_reader_reads_a_bridged_x11_app() {
-    a_scripted_screen_reader_reads_a_bridged_app(true);
+    a_scripted_screen_reader_reads_a_bridged_app(Compositor::Sway, true);
+}
+
+/// [`a_scripted_screen_reader_reads_a_bridged_app`], a Wayland app, on KWin.
+#[test]
+fn on_kwin_a_scripted_screen_reader_reads_a_bridged_gtk_app() {
+    a_scripted_screen_reader_reads_a_bridged_app(Compositor::Kwin, false);
+}
+
+/// [`a_scripted_screen_reader_reads_a_bridged_app`], an X11 app, on KWin.
+#[test]
+fn on_kwin_a_scripted_screen_reader_reads_a_bridged_x11_app() {
+    a_scripted_screen_reader_reads_a_bridged_app(Compositor::Kwin, true);
 }
 
 /// The permission prompt, read and answered through a screen reader on the
@@ -1635,6 +1908,17 @@ fn on_sway_a_scripted_screen_reader_reads_a_bridged_x11_app() {
 /// session's tests hold that.)
 #[test]
 fn on_sway_a_scripted_screen_reader_answers_the_permission_prompt() {
+    screen_reader_answers_the_prompt(Compositor::Sway);
+}
+
+/// As [`on_sway_a_scripted_screen_reader_answers_the_permission_prompt`],
+/// the viewer on KWin.
+#[test]
+fn on_kwin_a_scripted_screen_reader_answers_the_permission_prompt() {
+    screen_reader_answers_the_prompt(Compositor::Kwin);
+}
+
+fn screen_reader_answers_the_prompt(compositor: Compositor) {
     use pw_proto::common::Capability;
     let (Some(prompt), Some(viewer)) = (binary("pw-prompt"), binary("pw-viewer")) else {
         return println!("coexisting: pw-prompt or the viewer isn't built (cargo build -p pw-prompt -p pw-viewer-linux): skipped");
@@ -1647,9 +1931,7 @@ fn on_sway_a_scripted_screen_reader_answers_the_permission_prompt() {
     if bus_for(&dir).is_none() {
         return println!("coexisting: dbus-daemon isn't installed: skipped");
     }
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
+    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
     let heard = dir.join("reader.log");
     let said = |line: &str| std::fs::read_to_string(&heard).unwrap_or_default().lines().any(|l| l.trim() == line);
     let has = |part: &str| std::fs::read_to_string(&heard).unwrap_or_default().contains(part);
@@ -1676,7 +1958,7 @@ fn on_sway_a_scripted_screen_reader_answers_the_permission_prompt() {
         tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
         viewers.local_addr
     });
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(&cert).args(["--audio", "off", "--no-notifications"]);
     cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
     let _viewer = spawn(cmd, &dir.join("viewer.log"));
@@ -1731,36 +2013,48 @@ fn on_sway_a_scripted_screen_reader_answers_the_permission_prompt() {
 /// workspace, the app shows itself inactive (draft 37).
 #[test]
 fn on_sway_the_clipboard_crosses_both_ways() {
+    clipboard_on(Compositor::Sway);
+}
+
+/// As [`on_sway_the_clipboard_crosses_both_ways`], on KWin (wl-clipboard
+/// through its ext-data-control; its keyboard fake input's, there
+/// throughout; the other workspace its other virtual desktop).
+#[test]
+fn on_kwin_the_clipboard_crosses_both_ways() {
+    clipboard_on(Compositor::Kwin);
+}
+
+fn clipboard_on(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
-    if !gtk4_python() || Command::new("wl-copy").arg("--version").output().is_err() || Command::new("wtype").output().is_err() {
-        return println!("coexisting: GTK 4's Python bindings, wl-clipboard or wtype aren't installed: skipped");
+    if !gtk4_python() || Command::new("wl-copy").arg("--version").output().is_err() {
+        return println!("coexisting: GTK 4's Python bindings or wl-clipboard aren't installed: skipped");
     }
     let dir = private_dir("pwsc");
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
+    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "clipboard");
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "clipboard");
     let log = dir.join("bridge-app.log");
     let said = |s: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(s);
-    sway.wait_views(|views| views.iter().any(|v| v["app_id"] == "org.waymore.ClipboardTest"));
-    let paste = || sway.command("wl-paste").arg("-n").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let _keyboard = sway.keyboard(&dir.join("wtype.log"));
+    desk.wait_windows(&|ws| ws.iter().any(|w| w.app_id == "org.waymore.ClipboardTest"));
+    let paste = || desk.command("wl-paste").arg("-n").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let Some(keyboard) = desk.keyboard(true) else {
+        return println!("coexisting: wtype isn't installed: skipped");
+    };
     let started = Instant::now();
-    let mut desk = None;
+    let mut desk_has = None;
     while started.elapsed() < GIVE_UP {
         std::thread::sleep(Duration::from_millis(200));
-        desk = paste();
-        if desk.as_deref() == Some("copied in the session") {
+        desk_has = paste();
+        if desk_has.as_deref() == Some("copied in the session") {
             break;
         }
     }
-    let outcome = if desk.as_deref() != Some("copied in the session") {
-        Err(format!("sway's clipboard has {desk:?}, not the app's copy (copied: {})", said("copied")))
+    let outcome = if desk_has.as_deref() != Some("copied in the session") {
+        Err(format!("{}'s clipboard has {desk_has:?}, not the app's copy (copied: {})", desk.name(), said("copied")))
     } else {
-        let copy = sway.command("wl-copy").arg("from the desk").spawn();
+        let copy = desk.command("wl-copy").arg("from the desk").spawn();
         let started = Instant::now();
         while !said("pasted: from the desk") && started.elapsed() < GIVE_UP {
             std::thread::sleep(Duration::from_millis(50));
@@ -1769,18 +2063,24 @@ fn on_sway_the_clipboard_crosses_both_ways() {
             let _ = c.wait();
         }
         if !said("pasted: from the desk") {
-            Err("the app never pasted sway's copy".into())
+            Err(format!("the app never pasted {}'s copy", desk.name()))
         } else {
-            let _ = sway.command("swaymsg").arg("workspace 2").output();
+            desk.away(true);
             let started = Instant::now();
             while !said("active: False") && started.elapsed() < GIVE_UP {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            if said("active: False") { Ok(()) } else { Err("the app still shows itself active with sway's keyboard elsewhere".into()) }
+            if said("active: False") {
+                Ok(())
+            } else {
+                Err(format!("the app still shows itself active with {}'s keyboard elsewhere", desk.name()))
+            }
         }
     };
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "sway.log"]);
+    let log = desk.log();
+    drop(keyboard);
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
 /// The clipboard both ways, watched at `addr`: click the window, read what
@@ -2816,19 +3116,28 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
 /// then draws them: the rows the region showed before, shifted into place.
 #[test]
 fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
+    predicted_scroll(Compositor::Sway);
+}
+
+/// As [`on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls`],
+/// on KWin.
+#[test]
+fn on_kwin_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
+    predicted_scroll(Compositor::Kwin);
+}
+
+fn predicted_scroll(compositor: Compositor) {
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
     };
-    if Command::new("grim").arg("-h").output().is_err() {
+    if matches!(compositor, Compositor::Sway) && Command::new("grim").arg("-h").output().is_err() {
         return println!("coexisting: grim isn't installed: skipped");
     }
     let dir = private_dir("pwds");
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
+    let Some(desk) = compositor.start_with(&dir, "", &[]) else { return };
     // The pointer, there before the viewer is.
-    let Some(mut pointer) = sway.pointer() else {
-        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    let Some(mut pointer) = desk.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
@@ -2866,16 +3175,15 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
             }
         }
     });
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
     cmd.args(["--audio", "off", "--no-notifications", "--desktop"]);
     cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
     let _viewer = spawn(cmd, &dir.join("viewer.log"));
-    // The document row the screen shows at (640, y), from grim's picture.
+    // The document row the screen shows at (640, y).
     let shown = |y: usize| -> Option<u32> {
-        let out = sway.command("grim").args(["-t", "ppm", "-"]).output().ok()?;
-        let (width, pixels) = ppm(&out.stdout)?;
-        let px = pixels.get((y * width + 640) * 3..)?.get(..3)?;
+        let pixels = desk.screen(false)?;
+        let px = pixels.get((y * 1280 + 640) * 3..)?.get(..3)?;
         (px[0] == 0x80 && px[1] % 36 == 0).then(|| u32::from(px[2]) + 256 * u32::from(px[1] / 36))
     };
     // Drawn one to one: next screen rows, next document rows.
@@ -2941,8 +3249,9 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
     })();
     drop(_viewer);
     drop(pointer);
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "pointer.log", "sway.log"]);
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "pointer.log", log]);
 }
 
 /// On a real compositor: clicks reach the window under the pointer, where

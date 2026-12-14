@@ -272,6 +272,20 @@ impl Canvas {
         // A window come or gone may change which has the keyboard.
         let told = self.tell_focus();
         self.sent.extend(told);
+        // And which is under a pointer that hasn't moved (a desktop's
+        // pointer is often over the canvas before any window is): the one
+        // now under it hears it there, and the one it left that it left, so
+        // a wheel or click goes where it shows.
+        if !self.over_osk
+            && let Some((x, y)) = self.native_pointer
+        {
+            let (x, y) = self.to_layout(x, y);
+            if desktop::hit(&self.scene, x, y).map(|u| u.0) != self.pointer {
+                self.at = (x, y);
+                let heard = self.pointer_at(x, y);
+                self.sent.extend(heard);
+            }
+        }
         // A mirror asks nothing of windows: the authority sizes and places them.
         if self.mirroring() {
             return;
@@ -1182,6 +1196,42 @@ mod tests {
         // A window gone: laid out again, the pointer and keys no longer its.
         c.window_removed(1);
         assert!(c.focus.is_none() && c.scene.iter().all(|p| p.id != 1));
+    }
+
+    #[test]
+    fn windows_coming_and_going_under_a_still_pointer_hear_it() {
+        // The pointer on the canvas before any window is.
+        let mut c = authority((200, 100), &[]);
+        assert_eq!(c.translate(canvas_input(E::PointerMotion { x: 150.0, y: 20.0 })), []);
+        // A window comes under it: it hears the pointer there, and a wheel goes to it.
+        c.window_added(shown(1, 10, 10));
+        let heard: Vec<_> = c.take_sent().into_iter().filter(|e| matches!(e, UiEvent::Input { .. })).collect();
+        assert!(heard.contains(&UiEvent::Input { window: 1, event: E::PointerMotion { x: 150.0, y: 20.0 } }), "{heard:?}");
+        let wheel = E::Scroll { dx: 0.0, dy: 15.0 };
+        assert_eq!(c.translate(canvas_input(wheel.clone())), [UiEvent::Input { window: 1, event: wheel.clone() }]);
+        // A second tiles to the right, under the pointer: 1 hears it leave, 2 come.
+        c.window_added(shown(2, 10, 10));
+        let pointer: Vec<_> = c
+            .take_sent()
+            .into_iter()
+            .filter(|e| matches!(e, UiEvent::Input { event: E::PointerMotion { .. } | E::PointerLeave, .. }))
+            .collect();
+        assert_eq!(
+            pointer,
+            [
+                UiEvent::Input { window: 1, event: E::PointerLeave },
+                UiEvent::Input { window: 2, event: E::PointerMotion { x: 50.0, y: 20.0 } }
+            ]
+        );
+        assert_eq!(c.translate(canvas_input(wheel.clone())), [UiEvent::Input { window: 2, event: wheel }]);
+        // Another layout with the same window under it tells nothing again.
+        c.relayout();
+        assert!(!c.take_sent().iter().any(|e| matches!(e, UiEvent::Input { event: E::PointerMotion { .. }, .. })));
+        // Gone from under it (1 keeps its half): the gone window hears
+        // nothing, and a wheel goes nowhere.
+        c.window_removed(2);
+        assert!(!c.take_sent().iter().any(|e| matches!(e, UiEvent::Input { event: E::PointerMotion { .. } | E::PointerLeave, .. })));
+        assert_eq!(c.translate(canvas_input(E::Scroll { dx: 0.0, dy: 15.0 })), []);
     }
 
     #[test]
