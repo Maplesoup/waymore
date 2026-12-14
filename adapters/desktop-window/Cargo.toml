@@ -28,7 +28,7 @@ winit.workspace = true
 xcursor.workspace = true
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["xfixes"] }
 
 [dev-dependencies]
 accesskit_consumer = "0.39"

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """A GTK 4 window for testkit/tests/coexisting.rs: once it's active (it has
 the keyboard), it copies "copied in the session"; whenever the clipboard
-changes to something else, it reads it and prints "pasted: <text>"."""
+changes to something else, it reads it and prints "pasted: <text>".
+
+With --large it copies a 1 MiB text instead (LARGE below), and says what it
+pastes by its length when that's long: "pasted: <n> bytes"."""
 
 import sys
 
@@ -11,7 +14,9 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-OURS = "copied in the session"
+# Mirrored in coexisting.rs (large_copy).
+LARGE = ("0123456789abcdef" * 64 + "\n") * 1024
+OURS = LARGE if "--large" in sys.argv else "copied in the session"
 # Not unique on the session bus: tests run several at once.
 app = Gtk.Application(application_id="org.waymore.ClipboardTest", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
@@ -37,7 +42,7 @@ def activate(app):
             print(f"paste failed: {e.message}", flush=True)
             return
         if text and text != OURS:
-            print(f"pasted: {text}", flush=True)
+            print(f"pasted: {len(text.encode())} bytes" if len(text) > 1000 else f"pasted: {text}", flush=True)
 
     def on_changed(clipboard):
         if not clipboard.is_local():

@@ -37,6 +37,8 @@ mod wayland;
 mod winit_app;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod x11;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod x11_clipboard;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -196,14 +198,15 @@ impl From<accesskit_winit::Event> for Command {
 /// Where the presenter posts: the running backend's event loop.
 #[derive(Clone)]
 enum Sink {
-    Winit(winit::event_loop::EventLoopProxy<Command>),
+    /// winit's, and whether it has the device's clipboard (an X display's).
+    Winit(winit::event_loop::EventLoopProxy<Command>, bool),
     Wayland(wayland::Sender),
 }
 
 impl Sink {
     fn send(&self, command: Command) {
         match self {
-            Sink::Winit(proxy) => {
+            Sink::Winit(proxy, _) => {
                 let _ = proxy.send_event(command);
             }
             Sink::Wayland(sender) => {
@@ -399,10 +402,11 @@ impl Presenter for DesktopPresenter {
         self.sink.send(Command::ClipboardOffered(selection, types.to_vec()));
     }
 
-    /// The Wayland backend has the desktop's clipboard; winit has none, but
-    /// answers for files dragged in from the desktop.
+    /// The Wayland backend has the desktop's clipboard, and winit an X
+    /// display's; winit elsewhere has none, but answers for files dragged
+    /// in from the desktop.
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
-        let answers = matches!(self.sink, Sink::Wayland(_)) || selection == Selection::Drag;
+        let answers = matches!(self.sink, Sink::Wayland(_) | Sink::Winit(_, true)) || selection == Selection::Drag;
         if answers {
             self.sink.send(Command::ClipboardRequest(request, selection, mime.to_string()));
         }

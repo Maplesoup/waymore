@@ -95,7 +95,7 @@ The host's broker (decision 27) has had the clipboard and the primary selection 
   - **No echo:** the viewer's own selection coming back as an offer is ignored.
   - **Transfers:** reads from the desktop and writes to it run on threads, with the same limits as the bridge.
   - **Drag and drop** isn't carried yet.
-- **winit backend:** no clipboard (winit has none). The shell answers the host empty, as before.
+- **winit backend:** no clipboard of winit's own. On an X display it has the X display's (below, 2026-12-14); elsewhere the shell answers the host empty, as before.
 
 Checked (`testkit/tests/coexisting.rs`, with `testkit/apps/clipboard.py`, a GTK 4 window that copies once it has the keyboard and prints what it pastes):
 - **Through the bridge:** the watcher clicks the window and the app copies. The watcher reads "copied in the session", then copies "from the device", which the app pastes.
@@ -252,7 +252,18 @@ A GTK menu's rounded corners and the row beside its arrow were black on every de
 - **The test:** the six popup tests (Wayland and X11 on sway, KWin and GNOME; the Wayland ones now check the menu on the screen too) find no black pixel in the popover's placed rectangle.
 - **Mutation-checked:** the bridge saying BGRX (all six fail), XRGB8888 buffers on Wayland (the three Wayland ones), opaque winit windows (the three X11 ones).
 
+## The clipboard under winit on X11 (2026-12-14)
+
+The reference viewer's winit backend, which it uses on X11 desktops, had no clipboard: the session's copies never reached the desktop's programs, nor theirs the session. Now, on an X display, its clipboard and primary selection are the session's both ways, as the Wayland backend's are (`adapters/desktop-window/src/x11_clipboard.rs`: X11's selections by the ICCCM, on an x11rb connection and window of its own, run on a thread the winit thread wakes with a client message to its window, so it waits on the display alone).
+- **Session to desktop.** The viewer owns `CLIPBOARD` or `PRIMARY` at a time the server gave it. A program's paste asks the host for the type (`TARGETS` and `TIMESTAMP` answered at once; X's text targets, `UTF8_STRING`, `STRING` and `TEXT`, mean the session's text), and the answer is written to its property: at once up to the server's largest request (about 16 MiB with BIG-REQUESTS, past the host's limit), as toolkits do, else in chunks (`INCR`).
+- **Desktop to session.** XFixes says when another program owns a selection; its `TARGETS` are read and offered (text as `text/plain;charset=utf-8`, other MIME types as named), and a type the host asks for is converted into a property of the viewer's window and read, in chunks if the owner sends it so. The viewer's own ownership coming back is ignored.
+- **Bounded:** pastes waiting on the host (64), chunked answers (16), reads at once (16, a property each), types (64), 16 MiB a type; anything nobody answers in 10 seconds is given up.
+- **The tests** (`on_*_x11_the_clipboard_crosses_both_ways`, `on_*_x11_large_copies_cross_in_chunks`): the clipboard test's GTK app copies in the session and the desktop's own clipboard has it (`wl-paste`, GNOME's `St.Clipboard`), through each desktop's bridging of its Xwayland's selections; the desktop copies and the app pastes it; then 1 MiB from the app and 300 KiB back (sway's and KWin's Xwayland bridges send that in chunks). On sway, KWin and GNOME.
+- **Mutation-checked:** without the X clipboard (all six fail), and without chunked reads (sway's and KWin's large ones).
+- **Found:** GNOME's mutter never finishes reading a chunked answer (its read is dropped: "GTask meta_x11_selection_input_stream_read_async finalized without ever returning"), so answers up to a request's size go at once, as GTK's do; chunks are left for servers without BIG-REQUESTS.
+- **Not yet:** X11's drag and drop (XDND) under winit; the primary selection is carried as the clipboard is, but no test copies to it.
+
 ## What's left for coexisting
 
 In order:
-1. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.
+1. **The clipboard for X11 apps in the bridge**, and drag and drop on both sides (X11's, XDND, under winit and for the bridge's X11 apps).

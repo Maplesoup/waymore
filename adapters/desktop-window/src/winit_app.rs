@@ -48,8 +48,20 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
     let proxy = event_loop.create_proxy();
     let fonts = echo::Fonts::default();
     let focus = crate::Focus::default();
+    // On an X display, its clipboard and primary selection are the session's
+    // (x11_clipboard).
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    let clipboard = {
+        use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        let x11 = event_loop.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)));
+        x11.then(|| crate::x11_clipboard::Clipboard::start(ui.clone())).flatten()
+    };
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    let has_clipboard = clipboard.is_some();
+    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+    let has_clipboard = false;
     start(DesktopPresenter {
-        sink: Sink::Winit(proxy.clone()),
+        sink: Sink::Winit(proxy.clone(), has_clipboard),
         fonts: fonts.clone(),
         microphone: Default::default(),
         in_control: Default::default(),
@@ -74,6 +86,8 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         themed: Default::default(),
         #[cfg(all(unix, not(target_vendor = "apple")))]
         x11: Default::default(),
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        clipboard,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -130,6 +144,9 @@ struct App {
     /// What's said to X11's window manager beside winit.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     x11: crate::x11::X11,
+    /// The X display's clipboard, if winit is on one.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    clipboard: Option<crate::x11_clipboard::Clipboard>,
 }
 
 impl App {
@@ -549,21 +566,42 @@ impl ApplicationHandler<Command> for App {
                 };
                 self.accessibility(event.window_id, request);
             }
-            // Only a drag's reads come here: the files dragged in.
-            Command::ClipboardRequest(request, _, mime) => {
+            // A drag's reads: the files dragged in.
+            Command::ClipboardRequest(request, pw_proto::common::Selection::Drag, mime) => {
                 let data = self.files.read(&mime).map(bytes::Bytes::from);
                 self.send(UiEvent::ClipboardData { request, data });
             }
+            // The clipboard's and primary selection's: the X display's
+            // (asked only when there's one: DesktopPresenter::clipboard_request).
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            Command::ClipboardRequest(request, selection, mime) => match &self.clipboard {
+                Some(c) => c.request(request, selection, mime),
+                None => self.send(UiEvent::ClipboardData { request, data: None }),
+            },
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            Command::ClipboardOffered(selection, types) => {
+                if let Some(c) = &self.clipboard {
+                    c.offered(selection, types);
+                }
+            }
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            Command::ClipboardContents(request, data) => {
+                if let Some(c) = &self.clipboard {
+                    c.contents(request, data);
+                }
+            }
             Command::DragStatus(window, _, _, true) => self.files.finished(window),
-            // winit has no clipboard: the session's isn't carried to the device.
             // winit has no keyboard grab: the desktop keeps its shortcuts.
             Command::Grab(..)
             | Command::Constrain(..)
             | Command::Accessibility(..)
-            | Command::ClipboardOffered(..)
-            | Command::ClipboardContents(..)
             | Command::DragStarted(..)
             | Command::DragStatus(..) => {}
+            // Elsewhere winit has no clipboard: the session's isn't carried to the device.
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            Command::ClipboardRequest(request, ..) => self.send(UiEvent::ClipboardData { request, data: None }),
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            Command::ClipboardOffered(..) | Command::ClipboardContents(..) => {}
             Command::Present(id, shown) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.shown = Some(shown);

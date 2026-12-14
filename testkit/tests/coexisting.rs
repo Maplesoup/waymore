@@ -633,7 +633,12 @@ trait Desktop {
     /// Copies `text` to its clipboard, as a program of its own does
     /// (wl-copy, which stays to serve it).
     fn copy(&self, text: &str) {
-        let _ = self.command("wl-copy").arg(text).status();
+        // On its input: an argument can't be longer than 128 KiB.
+        let Ok(mut child) = self.command("wl-copy").stdin(Stdio::piped()).spawn() else { return };
+        if let Some(mut input) = child.stdin.take() {
+            let _ = std::io::Write::write_all(&mut input, text.as_bytes());
+        }
+        let _ = child.wait();
     }
 
     /// A pointer on its seat until dropped (headless compositors have
@@ -1934,11 +1939,35 @@ fn on_desktop(
     desk: &dyn Desktop,
     app: &str,
 ) -> (Vec<Running>, SocketAddr) {
+    on_desktop_as(runtime, dir, bridge, viewer, desk, app, false)
+}
+
+/// As [`on_desktop`], the viewer on winit as an X11 client of the
+/// desktop's Xwayland if `x11` (its `Setup::x11`); `app` may be followed by
+/// its arguments.
+fn on_desktop_as(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    bridge: &Path,
+    viewer: &Path,
+    desk: &dyn Desktop,
+    app: &str,
+    x11: bool,
+) -> (Vec<Running>, SocketAddr) {
     let addr = host(runtime, dir, "app");
-    let running = vec![bridged_app(bridge, dir, "app", app)];
-    let mut cmd = desk.command(viewer.to_str().expect("a path"));
+    let mut words = app.split(' ');
+    let script = root().join(format!("testkit/apps/{}.py", words.next().unwrap_or_default()));
+    let command: Vec<std::ffi::OsString> = ["python3".into(), script.into_os_string()].into_iter().chain(words.map(Into::into)).collect();
+    let running = vec![bridged_command(bridge, dir, "app", &command)];
+    let program = viewer.to_str().expect("a path");
+    let mut cmd = if x11 { desk.x11_command(program).expect("an X display") } else { desk.command(program) };
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
-    cmd.env("XDG_CONFIG_HOME", dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    cmd.env("XDG_CONFIG_HOME", dir).env("RUST_LOG", "debug");
+    if x11 {
+        cmd.env("PW_VIEWER_BACKEND", "winit");
+    } else {
+        cmd.env_remove("PW_VIEWER_BACKEND");
+    }
     let mut running = running;
     running.push(spawn(cmd, &dir.join("viewer.log")));
     (running, addr)
@@ -2665,7 +2694,58 @@ fn on_gnome_the_clipboard_crosses_both_ways() {
     clipboard_on(Compositor::Gnome);
 }
 
+/// As [`on_sway_the_clipboard_crosses_both_ways`], the viewer on winit as an
+/// X11 client of sway's Xwayland: its clipboard is the X display's
+/// selections, which sway carries to and from its own (`wl-paste`,
+/// `wl-copy`).
+#[test]
+fn on_sway_x11_the_clipboard_crosses_both_ways() {
+    clipboard_on_as(Compositor::Sway, true, false);
+}
+
+/// As [`on_sway_x11_the_clipboard_crosses_both_ways`], on KWin's X11.
+#[test]
+fn on_kwin_x11_the_clipboard_crosses_both_ways() {
+    clipboard_on_as(Compositor::Kwin, true, false);
+}
+
+/// As [`on_sway_x11_the_clipboard_crosses_both_ways`], on GNOME's X11.
+#[test]
+fn on_gnome_x11_the_clipboard_crosses_both_ways() {
+    clipboard_on_as(Compositor::Gnome, true, false);
+}
+
+/// As [`on_sway_x11_the_clipboard_crosses_both_ways`], with large texts:
+/// the app's 1 MiB to sway (written at once: the server takes requests that
+/// large), and sway's 300 KiB to the app, which sway's Xwayland sends in
+/// chunks (`INCR`, anything over 64 KiB).
+#[test]
+fn on_sway_x11_large_copies_cross_in_chunks() {
+    clipboard_on_as(Compositor::Sway, true, true);
+}
+
+/// As [`on_sway_x11_large_copies_cross_in_chunks`], on KWin's X11.
+#[test]
+fn on_kwin_x11_large_copies_cross_in_chunks() {
+    clipboard_on_as(Compositor::Kwin, true, true);
+}
+
+/// As [`on_sway_x11_large_copies_cross_in_chunks`], on GNOME's X11.
+#[test]
+fn on_gnome_x11_large_copies_cross_in_chunks() {
+    clipboard_on_as(Compositor::Gnome, true, true);
+}
+
+/// `testkit/apps/clipboard.py --large`'s copy, and the desktop's in return.
+fn large_copy() -> (String, String) {
+    (format!("{}\n", "0123456789abcdef".repeat(64)).repeat(1024), format!("{}\n", "fedcba9876543210".repeat(64)).repeat(300))
+}
+
 fn clipboard_on(compositor: Compositor) {
+    clipboard_on_as(compositor, false, false);
+}
+
+fn clipboard_on_as(compositor: Compositor, x11: bool, large: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -2676,9 +2756,15 @@ fn clipboard_on(compositor: Compositor) {
         return println!("coexisting: wl-clipboard isn't installed: skipped");
     }
     let dir = private_dir("pwsc");
-    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup { x11, ..Setup::default() }) else { return };
+    if x11 && desk.x11().is_none() {
+        panic!("{} started no Xwayland", desk.name());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "clipboard");
+    let app = if large { "clipboard --large" } else { "clipboard" };
+    let (_running, _) = on_desktop_as(&runtime, &dir, &bridge, &viewer, &*desk, app, x11);
+    let (ours, theirs) = if large { large_copy() } else { ("copied in the session".into(), "from the desk".into()) };
+    let pasted = if large { format!("pasted: {} bytes", theirs.len()) } else { format!("pasted: {theirs}") };
     let log = dir.join("bridge-app.log");
     let said = |s: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(s);
     desk.wait_windows(&|ws| ws.iter().any(|w| w.app_id == "org.waymore.ClipboardTest"));
@@ -2690,19 +2776,20 @@ fn clipboard_on(compositor: Compositor) {
     while started.elapsed() < GIVE_UP {
         std::thread::sleep(Duration::from_millis(200));
         desk_has = desk.paste();
-        if desk_has.as_deref() == Some("copied in the session") {
+        if desk_has.as_deref() == Some(ours.as_str()) {
             break;
         }
     }
-    let outcome = if desk_has.as_deref() != Some("copied in the session") {
-        Err(format!("{}'s clipboard has {desk_has:?}, not the app's copy (copied: {})", desk.name(), said("copied")))
+    let outcome = if desk_has.as_deref() != Some(ours.as_str()) {
+        let has = desk_has.map(|h| if h.len() > 100 { format!("{} bytes", h.len()) } else { format!("{h:?}") });
+        Err(format!("{}'s clipboard has {has:?}, not the app's copy of {} bytes (copied: {})", desk.name(), ours.len(), said("copied")))
     } else {
-        desk.copy("from the desk");
+        desk.copy(&theirs);
         let started = Instant::now();
-        while !said("pasted: from the desk") && started.elapsed() < GIVE_UP {
+        while !said(&pasted) && started.elapsed() < GIVE_UP {
             std::thread::sleep(Duration::from_millis(50));
         }
-        if !said("pasted: from the desk") {
+        if !said(&pasted) {
             Err(format!("the app never pasted {}'s copy", desk.name()))
         } else {
             desk.away(true);
