@@ -728,6 +728,103 @@ fn echo(desktop: bool) {
     drop(runtime);
 }
 
+/// Windows' cursors in the page: an app's two windows, "Picture" with its
+/// own picture (8 × 4 at scale 2: half-transparent red, then opaque blue;
+/// its hotspot at (6, 2)) and "Shape" with the crosshair. Each panel's
+/// canvas has its window's cursor: the picture as the browser shows it,
+/// straight RGBA at its logical size (4 × 2, the hotspot (3, 1)), decoded
+/// back by the page; the shape by its CSS name.
+#[test]
+fn the_pages_cursors_are_the_windows() {
+    cursors(false);
+}
+
+/// As [`the_pages_cursors_are_the_windows`], in desktop mode: the canvas
+/// has the cursor of the window under the pointer, back again over the
+/// first, and the default once the pointer leaves.
+#[test]
+fn the_desktops_cursor_is_the_windows_under_the_pointer() {
+    cursors(true);
+}
+
+fn cursors(desktop: bool) {
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebcursor{}{}", if desktop { "desk" } else { "" }, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebCursorTest").unwrap();
+        let mut windows = Vec::new();
+        for (title, colour) in [("Picture", [0, 0, 0xc0, 0xff]), ("Shape", [0, 0xc0, 0, 0xff])] {
+            let window = conn.create_window(title, 100, 100).unwrap();
+            conn.commit(window, 100, 100, 1.0, &colour.repeat(100 * 100), &[], 0).unwrap();
+            windows.push((window, colour));
+        }
+        // Premultiplied BGRA: the left half half-transparent red, the right opaque blue.
+        let picture: Vec<u8> = (0..8 * 4).flat_map(|i| if i % 8 < 4 { [0, 0, 128, 128] } else { [255, 0, 0, 255] }).collect();
+        conn.set_cursor_image(windows[0].0, 8, 4, 2.0, (6, 2), &picture).unwrap();
+        conn.set_cursor_shape(windows[1].0, pw_proto::common::CursorShape::Crosshair).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Configure { window, width, height, scale, .. }) => {
+                    let Some(&(_, colour)) = windows.iter().find(|w| w.0 == window) else { continue };
+                    let (w, h) = ((f64::from(width) * scale).round() as u32, (f64::from(height) * scale).round() as u32);
+                    conn.commit(window, w, h, scale, &colour.repeat((w * h) as usize), &[], 0).unwrap();
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium{}&selftest=cursors",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let shown = reports.next("cursors");
+    assert_eq!(shown["shape"], "crosshair", "Shape's cursor, by its CSS name");
+    let picture = &shown["picture"];
+    assert_eq!(
+        (&picture["width"], &picture["height"], &picture["hotspot"]),
+        (&serde_json::json!(4), &serde_json::json!(2), &serde_json::json!([3, 1])),
+        "Picture's at its logical size, its hotspot with it: {picture}"
+    );
+    let pixels: Vec<i64> = picture["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+    let row = [[255, 0, 0, 128], [255, 0, 0, 128], [0, 0, 255, 255], [0, 0, 255, 255]].concat();
+    let off = pixels.iter().zip(row.repeat(2)).filter(|(a, b)| (**a - b).abs() > 1).count();
+    assert_eq!(off, 0, "the picture straight RGBA, as the app drew it: {pixels:?}");
+    if desktop {
+        assert_eq!(shown["back"], true, "Picture's again back over it");
+        assert_eq!(shown["left"], "default", "the default once the pointer left");
+    }
+    drop(_browser);
+    drop(runtime);
+}
+
 /// Desktop mode in the page (`&desktop`): the session as one desktop on a
 /// canvas filling the page, laid out by the viewer SDK's window manager. An
 /// app's two windows, driven, tile side by side at half the page each (the

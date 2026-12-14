@@ -261,7 +261,69 @@ async function runReconnect() {
   if (shown(false)) type(shown(false), "KeyG", "g");
 }
 
+// With #selftest=cursors: the windows' cursors, "Picture"'s an app's
+// picture and "Shape"'s a crosshair. In panels each window's canvas has its
+// own; on the desktop (&desktop) the canvas has the cursor of the window
+// under the pointer, and the default over none.
+async function runCursors() {
+  // The picture behind a CSS url(...) cursor: its size, hotspot and pixels.
+  const decode = async (css) => {
+    const m = /^url\("(.*)"\) (\d+) (\d+), default$/.exec(css);
+    if (!m) return { css: css.slice(0, 60) };
+    const image = new Image();
+    image.src = m[1];
+    await image.decode();
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [image.width, image.height];
+    const x = c.getContext("2d");
+    x.drawImage(image, 0, 0);
+    const pixels = Array.from(x.getImageData(0, 0, image.width, image.height).data);
+    return { width: image.width, height: image.height, hotspot: [Number(m[2]), Number(m[3])], pixels };
+  };
+  if (!location.hash.includes("&desktop")) {
+    const cursorOf = (title) =>
+      Array.from(document.querySelectorAll("#root .window"))
+        .find((w) => w.querySelector("header span")?.textContent === title)
+        ?.querySelector("canvas")?.style.cursor ?? "";
+    await waitFor(
+      () => cursorOf("Picture").startsWith("url(") && cursorOf("Shape") === "crosshair",
+      () => `Picture's ${cursorOf("Picture").slice(0, 40)}, Shape's ${cursorOf("Shape")}`,
+    );
+    await report({ step: "cursors", picture: await decode(cursorOf("Picture")), shape: cursorOf("Shape") });
+    return;
+  }
+  await waitFor(() => document.querySelector("canvas.desktop"), () => "no desktop canvas");
+  const canvas = document.querySelector("canvas.desktop");
+  const context = canvas.getContext("2d");
+  const pixel = (x, y) => Array.from(context.getImageData(Math.round(x), Math.round(y), 1, 1).data);
+  const at = (type, x, y) => {
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + x, clientY: rect.top + y, bubbles: true, pointerId: 1 }));
+  };
+  const { width, height } = canvas.getBoundingClientRect();
+  // Driven, tiled: Picture's red on the left, Shape's green on the right.
+  await waitFor(
+    () => {
+      at("pointermove", 5, 5);
+      return pixel(canvas.width / 4, canvas.height / 2)[0] === 0xc0 && pixel((3 * canvas.width) / 4, canvas.height / 2)[1] === 0xc0;
+    },
+    () => "not tiled",
+  );
+  const cursor = () => canvas.style.cursor;
+  const over = async (x, done, what) => {
+    at("pointermove", x, height / 2);
+    return (await waitFor(done, () => `over ${what}: ${cursor().slice(0, 40)}`)) ? cursor() : null;
+  };
+  const picture = await over(width / 4, () => cursor().startsWith("url("), "Picture");
+  const shape = await over((3 * width) / 4, () => cursor() === "crosshair", "Shape");
+  const back = (await over(width / 4, () => cursor().startsWith("url("), "Picture again")) !== null;
+  canvas.dispatchEvent(new PointerEvent("pointerleave", { bubbles: false, pointerId: 1 }));
+  await waitFor(() => cursor() === "default", () => `left: ${cursor().slice(0, 40)}`);
+  await report({ step: "cursors", picture: await decode(picture ?? ""), shape, back, left: cursor() });
+}
+
 export async function run(mode) {
+  if (mode === "cursors") return runCursors();
   if (mode === "reconnect") return runReconnect();
   if (mode === "pair") return runPair();
   if (mode === "desktop") return runDesktop();

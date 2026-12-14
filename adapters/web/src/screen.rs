@@ -667,6 +667,13 @@ impl Presenter for Screen {
             let _ = panel.picture.canvas.focus();
         }
     }
+
+    /// The pointer over the window's canvas looks as the app says.
+    fn cursor(&mut self, window: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
+        if let Some(panel) = self.panels.get(&window.id) {
+            let _ = panel.picture.canvas.style().set_property("cursor", &crate::cursor::css(&self.document, cursor));
+        }
+    }
 }
 
 #[cfg(test)]

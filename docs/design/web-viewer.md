@@ -117,6 +117,18 @@ reference viewer is:
   `docs/design/prediction.md`.
 - Each remote window is a panel in the page with chrome the viewer draws
   (title, close, moved and resized by the pointer), its picture on a canvas.
+- Cursors (2026-12-14; `adapters/web/src/cursor.rs`): a window's cursor is
+  its canvas's CSS `cursor`. Shapes by their CSS names, which the
+  protocol's are (`none` hides it); an app's picture as a PNG data URL (the
+  policy's `img-src` allows `data:`) with its hotspot, at one pixel per CSS
+  pixel, un-premultiplied and brought to its logical size by the SDK
+  (`pw_viewer_sdk::cursor::picture`, shared with the reference viewer's
+  winit cursors), shrunk to fit 128 pixels a side where it's larger, as
+  browsers ignore larger cursors, and falling back to the default. In
+  desktop mode the canvas has the cursor of the window under the pointer
+  (`Canvas::pointer`), the default over none, as `pw-viewer --desktop`
+  does. Not yet: large cursors (the setting's size) and pictures sharp at
+  the device's pixel density (`image-set()`).
 - Desktop mode (`&desktop` in the link; `adapters/web/src/desktop.rs`): the
   session as one desktop on a canvas filling the page, as `pw-viewer
   --desktop` shows it. The window manager and input are the viewer SDK's
@@ -292,6 +304,17 @@ so it must be one the person trusts.
   leaving unlocks, shows the button again and says so. Checked against a
   page that locks before asking for full screen (which browsers refuse):
   it fails.
+- Cursors in headless Chromium (`#selftest=cursors`), in panels and on
+  the desktop (`&desktop`): an app's two windows, one with its own picture
+  (8 × 4 at scale 2, half-transparent red beside opaque blue) and one with
+  the crosshair. In panels each canvas has its window's cursor: the
+  crosshair by name, and the picture, decoded back by the page from its
+  data URL, 4 × 2 with the hotspot (3, 1), straight RGBA as the app drew
+  it. On the desktop, the canvas has the picture with the pointer over its
+  window, the crosshair over the other, the picture again back over the
+  first, and the default once the pointer leaves. Checked against panels
+  that set no cursor and a desktop showing the window that set one last:
+  both fail.
 - The browser tests take turns with Chromium (one at a time: the page's
   audio is real time, and several browsers at once starve it); the five
   take about 5 s. Pitches (the tone the page plays, the microphone the
@@ -419,6 +442,6 @@ hears the offer before the shortcut and reads the browser's text).
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
-lossy windows through WebCodecs, predictive echo, desktop mode, and the
+lossy windows through WebCodecs, predictive echo, desktop mode, cursors, and the
 page served by the host with pairing links, and full screen with the
 keyboard locked in desktop mode (above).

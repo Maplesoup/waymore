@@ -10,7 +10,9 @@
 //!   shown), drawn onto the desktop's canvas where the SDK places it,
 //!   bottom to top, without smoothing; a new picture redraws only its place.
 //! - The page's input on the desktop canvas is the canvas window's
-//!   (`CANVAS`), translated by the SDK before it reaches the shell.
+//!   (`CANVAS`), translated by the SDK before it reaches the shell. The
+//!   canvas's cursor is the window's under the pointer, the default over
+//!   none.
 //! - The on-screen keyboard is drawn across the canvas's foot.
 //! - A button (top left, hidden while full screen) makes the page full
 //!   screen and locks the keyboard where the browser can (Keyboard Lock),
@@ -75,6 +77,11 @@ struct Desk {
     windows: BTreeMap<WindowId, Window>,
     /// The on-screen keyboard's tree, mirrored, while it's shown.
     keyboard: Option<(A11yTree, Mirror, HtmlElement)>,
+    /// Bound: one per session window, removed with it; each window's
+    /// cursor as CSS has it, if it set one.
+    cursors: BTreeMap<WindowId, String>,
+    /// The window whose cursor the canvas shows (outer None: none yet).
+    cursor_of: Option<Option<WindowId>>,
 }
 
 impl Desk {
@@ -85,6 +92,21 @@ impl Desk {
             let _ = self.ui.send(event);
         }
         self.draw();
+        // A window come, gone or moved under the pointer.
+        self.show_cursor(None);
+    }
+
+    /// Shows the cursor of the window under the pointer (the default over
+    /// none), if that's another window's than shown, or `changed`'s, whose
+    /// cursor changed.
+    fn show_cursor(&mut self, changed: Option<WindowId>) {
+        let under = self.core.pointer();
+        if self.cursor_of == Some(under) && (changed.is_none() || changed != under) {
+            return;
+        }
+        self.cursor_of = Some(under);
+        let css = under.and_then(|w| self.cursors.get(&w)).map_or("default", String::as_str);
+        let _ = self.canvas.style().set_property("cursor", css);
     }
 
     fn draw(&mut self) {
@@ -267,6 +289,8 @@ impl WebDesktop {
             context,
             windows: BTreeMap::new(),
             keyboard: None,
+            cursors: BTreeMap::new(),
+            cursor_of: None,
         }));
         let translator = desk.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -277,6 +301,7 @@ impl WebDesktop {
                     let _ = d.ui.send(event);
                 }
                 d.draw();
+                d.show_cursor(None);
             }
         });
         let mut listeners = Vec::new();
@@ -329,7 +354,11 @@ impl Presenter for WebDesktop {
     }
 
     fn window_removed(&mut self, id: WindowId) {
-        self.desk.borrow_mut().windows.remove(&id);
+        {
+            let mut d = self.desk.borrow_mut();
+            d.windows.remove(&id);
+            d.cursors.remove(&id);
+        }
         self.with(|c| c.window_removed(id));
     }
 
@@ -421,5 +450,13 @@ impl Presenter for WebDesktop {
 
     fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {
         self.inner.announce(w, text, assertive);
+    }
+
+    /// Kept for when the pointer is over the window.
+    fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
+        let mut d = self.desk.borrow_mut();
+        let css = crate::cursor::css(&d.document, cursor);
+        d.cursors.insert(w.id, css);
+        d.show_cursor(Some(w.id));
     }
 }

@@ -6,6 +6,7 @@
 
 pub mod aria;
 pub mod clipboard;
+pub mod cursor;
 pub mod desktop;
 pub mod device;
 pub mod echo;
