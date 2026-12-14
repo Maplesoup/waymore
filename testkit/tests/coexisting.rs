@@ -420,12 +420,14 @@ struct Sway {
 }
 
 impl Sway {
-    /// Sway with `rules` added to a config of one 1280 x 800 output and no
-    /// Xwayland; None if sway isn't installed or doesn't start.
+    /// Sway with `rules` added to a config of one 1280 x 800 output, no
+    /// Xwayland and Adwaita's cursors at 24; None if sway isn't installed or
+    /// doesn't start.
     fn start(dir: &Path, rules: &str) -> Option<Sway> {
         Command::new("sway").arg("--version").output().ok().filter(|o| o.status.success())?;
         let config = dir.join("sway.config");
-        std::fs::write(&config, format!("output HEADLESS-1 resolution 1280x800\nxwayland disable\n{rules}\n")).ok()?;
+        let base = "output HEADLESS-1 resolution 1280x800\nxwayland disable\nseat seat0 xcursor_theme Adwaita 24";
+        std::fs::write(&config, format!("{base}\n{rules}\n")).ok()?;
         let mut cmd = Command::new("sway");
         cmd.arg("-c")
             .arg(&config)
@@ -510,21 +512,6 @@ impl Sway {
         }
     }
 
-    /// A pointer on sway's seat until dropped (headless sway has none):
-    /// `testkit/apps/pointer.py`'s virtual one; None if it found no way to
-    /// make one. Make it before the clients it's for, which bind a pointer
-    /// only once the seat has one.
-    fn pointer(&self) -> Option<Pointer> {
-        let mut cmd = self.command("python3");
-        cmd.arg(root().join("testkit/apps/pointer.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
-        cmd.stderr(std::fs::File::create(self.dir.join("pointer.log")).ok()?);
-        let mut running = Running::spawn(cmd).ok()?;
-        let actions = running.stdin()?;
-        let mut answers = std::io::BufRead::lines(std::io::BufReader::new(running.stdout()?));
-        answers.next()?.ok().filter(|l| l == "ready")?;
-        Some(Pointer { actions, answers, _running: running })
-    }
-
     /// A keyboard on sway's seat until dropped (headless sway has none, so
     /// nothing has the keyboard): a virtual one, wtype's, held open by a
     /// long pause before it types a Shift.
@@ -535,7 +522,372 @@ impl Sway {
     }
 }
 
-/// A virtual pointer on sway ([`Sway::pointer`]).
+/// A window on a [`Desktop`]: its title, and its content's rectangle on
+/// the screen (x, y, width, height; not its frame).
+#[derive(Debug, Clone)]
+struct DeskWindow {
+    title: String,
+    rect: (i64, i64, i64, i64),
+}
+
+/// A real compositor, headless, for the viewer to run on: sway or KWin.
+/// Each has one 1280 x 800 output, Adwaita's cursors at 24, and its
+/// runtime directory and settings in the test's own directory.
+trait Desktop {
+    /// Its name, for messages.
+    fn name(&self) -> &'static str;
+    /// The test's directory (its runtime directory).
+    fn dir(&self) -> &Path;
+    /// Its log's file name, in the test's directory.
+    fn log(&self) -> &'static str;
+    /// A program on its display.
+    fn command(&self, program: &str) -> Command;
+    /// Its screen (RGB, 1280 x 800), with its cursor or without.
+    fn screen(&self, cursor: bool) -> Option<Vec<u8>>;
+    /// Its windows.
+    fn windows(&self) -> Vec<DeskWindow>;
+    /// Floats the window titled `title` and puts its frame at `rect` (x, y,
+    /// width, height; its content a little smaller: see [`Desktop::windows`]).
+    fn place(&self, title: &str, rect: (i64, i64, i64, i64));
+    /// Shows another workspace (`away`), or the first again.
+    fn away(&self, away: bool);
+
+    /// A pointer on its seat until dropped (headless compositors have
+    /// none): `testkit/apps/pointer.py`'s virtual one; None if it found no
+    /// way to make one. Make it before the clients it's for, which bind a
+    /// pointer only once the seat has one.
+    fn pointer(&self) -> Option<Pointer> {
+        let mut cmd = self.command("python3");
+        cmd.arg(root().join("testkit/apps/pointer.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stderr(std::fs::File::create(self.dir().join("pointer.log")).ok()?);
+        let mut running = Running::spawn(cmd).ok()?;
+        let actions = running.stdin()?;
+        let mut answers = std::io::BufRead::lines(std::io::BufReader::new(running.stdout()?));
+        answers.next()?.ok().filter(|l| l == "ready")?;
+        Some(Pointer { actions, answers, _running: running })
+    }
+
+    /// Places the window titled `title` ([`Desktop::place`]) once it shows,
+    /// until its content is there (within its frame's border and title
+    /// bar) and stays; where it is then.
+    fn place_and_wait(&self, title: &str, rect: (i64, i64, i64, i64)) -> Result<DeskWindow, String> {
+        let there = |w: &DeskWindow| {
+            w.title == title && (rect.0..rect.0 + 20).contains(&w.rect.0) && (rect.1..rect.1 + 60).contains(&w.rect.1) && w.rect.2 <= rect.2
+        };
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        while started.elapsed() < GIVE_UP {
+            if self.windows().iter().any(|w| w.title == title) {
+                self.place(title, rect);
+                let placed = Instant::now();
+                // There, and still there a moment later (sway's tree can
+                // show a window's content at its frame's top for a moment).
+                let mut was = None;
+                while placed.elapsed() < Duration::from_secs(2) {
+                    seen = self.windows();
+                    let now = seen.iter().find(|w| there(w)).map(|w| w.rect);
+                    if now.is_some() && now == was {
+                        return Ok(seen.into_iter().find(|w| there(w)).expect("there"));
+                    }
+                    was = now;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(format!("{} never put {title} at {rect:?}: {seen:?}", self.name()))
+    }
+}
+
+impl Desktop for Sway {
+    fn name(&self) -> &'static str {
+        "sway"
+    }
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+    fn log(&self) -> &'static str {
+        "sway.log"
+    }
+    fn command(&self, program: &str) -> Command {
+        Sway::command(self, program)
+    }
+    fn screen(&self, cursor: bool) -> Option<Vec<u8>> {
+        Sway::screen(self, cursor)
+    }
+    fn windows(&self) -> Vec<DeskWindow> {
+        self.views()
+            .iter()
+            .map(|v| {
+                let n = |r: &serde_json::Value, k: &str| r[k].as_i64().unwrap_or(0);
+                let (r, w) = (&v["rect"], &v["window_rect"]);
+                DeskWindow {
+                    title: v["name"].as_str().unwrap_or_default().into(),
+                    rect: (n(r, "x") + n(w, "x"), n(r, "y") + n(w, "y"), n(w, "width"), n(w, "height")),
+                }
+            })
+            .collect()
+    }
+    fn place(&self, title: &str, (x, y, w, h): (i64, i64, i64, i64)) {
+        let criteria = format!("[title=\"^{title}$\"] floating enable, resize set {w} {h}, move position {x} {y}");
+        let _ = self.command("swaymsg").arg(criteria).output();
+    }
+    fn away(&self, away: bool) {
+        let _ = self.command("swaymsg").arg(if away { "workspace 2" } else { "workspace 1" }).output();
+    }
+}
+
+/// KWin, headless (`kwin_wayland --virtual`), for the same tests as sway:
+/// its settings, data and runtime directory in the test's own directory, on
+/// the test's own session bus (`bus_for`), which it reads the screen and
+/// runs scripts through. Its screenshots need OpenGL, so a GPU's render
+/// node (6.8.3 crashes taking one with QPainter). Stopped when dropped.
+struct Kwin {
+    _running: Running,
+    dir: PathBuf,
+    /// Its session bus, and a runtime to call it on.
+    bus: zbus::Connection,
+    runtime: tokio::runtime::Runtime,
+    /// Scripts run so far (each its own name and marker).
+    scripts: std::cell::Cell<u32>,
+}
+
+impl Kwin {
+    /// KWin with one 1280 x 800 output, two virtual desktops, Adwaita's
+    /// cursors at 24, no screen-edge actions, animations or screen locker;
+    /// None if it isn't installed, doesn't start or can't read its screen.
+    fn start(dir: &Path) -> Option<Kwin> {
+        Command::new("kwin_wayland").arg("--version").output().ok().filter(|o| o.status.success())?;
+        let home = dir.join("kwin-home");
+        let config = home.join(".config");
+        std::fs::create_dir_all(&config).ok()?;
+        let edges =
+            ["Top", "TopRight", "Right", "BottomRight", "Bottom", "BottomLeft", "Left", "TopLeft"].map(|e| format!("{e}=None\n")).concat();
+        let files = [
+            (
+                "kwinrc",
+                format!(
+                    "[Desktops]\nNumber=2\nRows=1\n\n[ElectricBorders]\n{edges}\n[Effect-overview]\nBorderActivate=9\n\n[Windows]\nFocusStealingPreventionLevel=0\n"
+                ),
+            ),
+            ("kdeglobals", "[KDE]\nAnimationDurationFactor=0\n".into()),
+            ("kcminputrc", "[Mouse]\ncursorTheme=Adwaita\ncursorSize=24\n".into()),
+            ("kscreenlockerrc", "[Daemon]\nAutolock=false\nLockOnResume=false\n".into()),
+        ];
+        for (name, text) in files {
+            std::fs::write(config.join(name), text).ok()?;
+        }
+        let mut cmd = Command::new("kwin_wayland");
+        cmd.args(["--virtual", "--width", "1280", "--height", "800", "--socket", "kw-0"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_RUNTIME_DIR", dir)
+            // Cursor themes from the system's alone, never the user's own.
+            .env("XCURSOR_PATH", "/usr/share/icons")
+            // Its log (and scripts' print) to its stderr, not the journal.
+            .env("QT_FORCE_STDERR_LOGGING", "1")
+            .env("QT_LOGGING_RULES", "kwin_scripting.debug=true");
+        for name in ["WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "QT_QPA_PLATFORM", "XCURSOR_THEME", "XCURSOR_SIZE"] {
+            cmd.env_remove(name);
+        }
+        let running = spawn(cmd, &dir.join("kwin.log"));
+        let started = Instant::now();
+        while !dir.join("kw-0").exists() {
+            if started.elapsed() > GIVE_UP {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        let address = bus_for(dir)?;
+        let bus = runtime.block_on(async { zbus::connection::Builder::address(address.as_str())?.build().await }).ok()?;
+        let kwin = Kwin { _running: running, dir: dir.to_path_buf(), bus, runtime, scripts: std::cell::Cell::new(0) };
+        // Ready once it reads its screen.
+        while kwin.screen(false).is_none() {
+            if started.elapsed() > GIVE_UP {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Some(kwin)
+    }
+
+    /// Runs `script` (KWin's JavaScript) and returns what it printed after
+    /// `MARK` (the script's own marker, which it must print once).
+    fn script(&self, script: &str) -> Option<String> {
+        let n = self.scripts.get() + 1;
+        self.scripts.set(n);
+        let (name, mark) = (format!("waymore-{n}"), format!("WAYMORE-{n} "));
+        let path = self.dir.join(format!("kwin-script-{n}.js"));
+        std::fs::write(&path, script.replace("MARK", &mark)).ok()?;
+        let path = path.to_str()?.to_string();
+        let id: i32 = self
+            .runtime
+            .block_on(async {
+                let reply = self
+                    .bus
+                    .call_method(
+                        Some("org.kde.KWin"),
+                        "/Scripting",
+                        Some("org.kde.kwin.Scripting"),
+                        "loadScript",
+                        &(path.as_str(), name.as_str()),
+                    )
+                    .await?;
+                reply.body().deserialize::<i32>()
+            })
+            .ok()?;
+        let _ = self.runtime.block_on(self.bus.call_method(
+            Some("org.kde.KWin"),
+            format!("/Scripting/Script{id}").as_str(),
+            Some("org.kde.kwin.Script"),
+            "run",
+            &(),
+        ));
+        let started = Instant::now();
+        let said = loop {
+            let log = std::fs::read_to_string(self.dir.join("kwin.log")).unwrap_or_default();
+            if let Some(line) = log.lines().find_map(|l| l.split_once(&mark).map(|(_, said)| said.to_string())) {
+                break Some(line);
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = self.runtime.block_on(self.bus.call_method(
+            Some("org.kde.KWin"),
+            "/Scripting",
+            Some("org.kde.kwin.Scripting"),
+            "unloadScript",
+            &(name.as_str(),),
+        ));
+        said
+    }
+}
+
+impl Desktop for Kwin {
+    fn name(&self) -> &'static str {
+        "KWin"
+    }
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+    fn log(&self) -> &'static str {
+        "kwin.log"
+    }
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("WAYLAND_DISPLAY", "kw-0").env("XDG_RUNTIME_DIR", &self.dir);
+        cmd
+    }
+    /// KWin's `org.kde.KWin.ScreenShot2.CaptureWorkspace`, its picture
+    /// written to a pipe.
+    fn screen(&self, cursor: bool) -> Option<Vec<u8>> {
+        use std::collections::HashMap;
+        use std::io::Read;
+        use zbus::zvariant::{Fd, OwnedValue, Value};
+        let (mut reader, writer) = std::io::pipe().ok()?;
+        let options: HashMap<&str, Value> =
+            HashMap::from([("include-cursor", Value::from(cursor)), ("native-resolution", Value::from(true))]);
+        let said: HashMap<String, OwnedValue> = self
+            .runtime
+            .block_on(async {
+                let reply = self
+                    .bus
+                    .call_method(
+                        Some("org.kde.KWin"),
+                        "/org/kde/KWin/ScreenShot2",
+                        Some("org.kde.KWin.ScreenShot2"),
+                        "CaptureWorkspace",
+                        &(options, Fd::from(&writer)),
+                    )
+                    .await?;
+                reply.body().deserialize::<HashMap<String, OwnedValue>>()
+            })
+            .ok()?;
+        drop(writer);
+        let field = |k: &str| said.get(k).and_then(|v| u32::try_from(v).ok()).map(|v| v as usize);
+        let (width, height, stride, format) = (field("width")?, field("height")?, field("stride")?, field("format")?);
+        let mut data = vec![0; stride * height];
+        reader.read_exact(&mut data).ok()?;
+        if (width, height) != (1280, 800) {
+            return None;
+        }
+        // QImage's formats: RGBX8888 and RGBA8888 (16 to 18) in byte order;
+        // RGB32 and ARGB32 (4 to 6) as little-endian words, so BGRA.
+        let order: [usize; 3] = match format {
+            16..=18 => [0, 1, 2],
+            4..=6 => [2, 1, 0],
+            _ => return None,
+        };
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for row in data.chunks(stride) {
+            for p in row[..width * 4].chunks(4) {
+                rgb.extend(order.map(|c| p[c]));
+            }
+        }
+        Some(rgb)
+    }
+    fn windows(&self) -> Vec<DeskWindow> {
+        let script = "print(\"MARK\" + JSON.stringify(workspace.windowList().filter(w => w.normalWindow || w.dialog).map(w => \
+            ({ title: w.caption, x: w.clientGeometry.x, y: w.clientGeometry.y, \
+               width: w.clientGeometry.width, height: w.clientGeometry.height }))));";
+        let Some(said) = self.script(script) else { return Vec::new() };
+        let windows: Vec<serde_json::Value> = serde_json::from_str(&said).unwrap_or_default();
+        windows
+            .iter()
+            .map(|w| {
+                let n = |k: &str| w[k].as_f64().unwrap_or(0.0).round() as i64;
+                DeskWindow { title: w["title"].as_str().unwrap_or_default().into(), rect: (n("x"), n("y"), n("width"), n("height")) }
+            })
+            .collect()
+    }
+    fn place(&self, title: &str, (x, y, w, h): (i64, i64, i64, i64)) {
+        let title = serde_json::to_string(title).unwrap_or_default();
+        self.script(&format!(
+            "for (const w of workspace.windowList()) if (w.caption === {title}) \
+             w.frameGeometry = {{ x: {x}, y: {y}, width: {w}, height: {h} }}; print(\"MARK\");"
+        ));
+    }
+    fn away(&self, away: bool) {
+        self.script(&format!("workspace.currentDesktop = workspace.desktops[{}]; print(\"MARK\");", u8::from(away)));
+    }
+}
+
+/// Which compositor a test runs on.
+#[derive(Clone, Copy)]
+enum Compositor {
+    Sway,
+    Kwin,
+}
+
+impl Compositor {
+    /// It, started in `dir`; None (the test skips, saying so) if it isn't
+    /// installed or doesn't start. Sway floats every window, as KWin (a
+    /// stacking window manager) has them: each opens at its own size and
+    /// tests place them, nothing tiled moving as others come and go.
+    fn start(self, dir: &Path) -> Option<Box<dyn Desktop>> {
+        let desk: Option<Box<dyn Desktop>> = match self {
+            Compositor::Sway => Sway::start(dir, "for_window [title=\".*\"] floating enable").map(|s| Box::new(s) as Box<dyn Desktop>),
+            Compositor::Kwin => Kwin::start(dir).map(|k| Box::new(k) as Box<dyn Desktop>),
+        };
+        if desk.is_none() {
+            match self {
+                Compositor::Sway => println!("coexisting: sway isn't installed or didn't start headless: skipped"),
+                Compositor::Kwin => {
+                    println!("coexisting: KWin isn't installed, or didn't start or read its screen headless (it needs a GPU): skipped")
+                }
+            }
+        }
+        desk
+    }
+}
+
+/// A virtual pointer on a desktop ([`Desktop::pointer`]).
 struct Pointer {
     actions: std::process::ChildStdin,
     answers: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
@@ -543,8 +895,9 @@ struct Pointer {
 }
 
 impl Pointer {
-    /// Does `action` (`move X Y`, `wheel N`, `press B`, `release B`; see
-    /// `pointer.py`) and returns once sway has taken it.
+    /// Does `action` (`move X Y`, `nudge DX DY`, `wheel N`, `press B`,
+    /// `release B`, on KWin `keydown K` and `keyup K`; see `pointer.py`) and
+    /// returns once the compositor has taken it.
     fn act(&mut self, action: &str) -> Result<(), String> {
         use std::io::Write;
         writeln!(self.actions, "{action}").map_err(|e| format!("pointer.py: {e}"))?;
@@ -572,6 +925,16 @@ impl Pointer {
 /// before it's there).
 #[test]
 fn on_sway_drags_with_the_pointer_cross_every_way() {
+    drags_with_the_pointer(Compositor::Sway);
+}
+
+/// As [`on_sway_drags_with_the_pointer_cross_every_way`], on KWin.
+#[test]
+fn on_kwin_drags_with_the_pointer_cross_every_way() {
+    drags_with_the_pointer(Compositor::Kwin);
+}
+
+fn drags_with_the_pointer(compositor: Compositor) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -579,30 +942,34 @@ fn on_sway_drags_with_the_pointer_cross_every_way() {
         return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwdr");
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
-    let Some(mut pointer) = sway.pointer() else {
-        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    let Some(desk) = compositor.start(&dir) else { return };
+    let Some(mut pointer) = desk.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "drag");
-    let mut desk = sway.command("python3");
-    desk.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("GDK_BACKEND", "wayland").env("PYTHONUNBUFFERED", "1");
-    let _desk = spawn(desk, &dir.join("desk-drag.log"));
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &*desk, "drag");
+    let mut native = desk.command("python3");
+    native.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("GDK_BACKEND", "wayland").env("PYTHONUNBUFFERED", "1");
+    let _native = spawn(native, &dir.join("desk-drag.log"));
     let (session_log, desk_log) = (dir.join("bridge-app.log"), dir.join("desk-drag.log"));
     let count = |log: &Path, what: &str| std::fs::read_to_string(log).unwrap_or_default().matches(what).count();
     let titles = ["Source", "Target", "Desk Source", "Desk Target"];
-    sway.wait_views(|views| titles.iter().all(|t| views.iter().any(|v| v["name"] == *t)));
-    // Where to press or drop on a window, by its title, as sway has it now:
-    // in its body near its top left (below GTK's header bar), which is the
-    // window's before and after it takes its tiled size.
+    // Laid out two by two, the session's above, Sources on the left.
+    let placed: Result<Vec<_>, String> = titles
+        .iter()
+        .enumerate()
+        .map(|(k, title)| desk.place_and_wait(title, (40 + 620 * (k as i64 % 2), 90 + 360 * (k as i64 / 2), 580, 330)))
+        .collect();
+    if let Err(e) = placed {
+        return finish(Err(e), &dir, &["viewer.log", "bridge-app.log", "desk-drag.log", desk.log()]);
+    }
+    // Where to press or drop on a window, by its title, as the desktop has
+    // it now: in its body near its top left (below GTK's header bar), which
+    // is the window's before and after it takes its new size.
     let place = |title: &str| -> Result<(i64, i64), String> {
-        let views = sway.views();
-        let v = views.iter().find(|v| v["name"] == title).ok_or_else(|| format!("sway never showed {title}"))?;
-        let r = &v["rect"];
-        let n = |k: &str| r[k].as_i64().unwrap_or(0);
-        Ok((n("x") + 60, n("y") + 120))
+        let windows = desk.windows();
+        let w = windows.iter().find(|w| w.title == title).ok_or_else(|| format!("{} never showed {title}", desk.name()))?;
+        Ok((w.rect.0 + 60, w.rect.1 + 120))
     };
     // The pointer over `title`, its app (logging to `log`) saying so.
     let hover = |pointer: &mut Pointer, title: &str, log: &Path| -> Result<(i64, i64), String> {
@@ -619,8 +986,8 @@ fn on_sway_drags_with_the_pointer_cross_every_way() {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // Out and in again, wherever it is now.
-            pointer.act("move 0 799")?;
+            // Out and in again (above the windows), wherever it is now.
+            pointer.act("move 640 40")?;
         }
         Err(format!("{title} never said the pointer came in"))
     };
@@ -691,18 +1058,19 @@ fn on_sway_drags_with_the_pointer_cross_every_way() {
             ));
         }
         println!("coexisting: the desktop's drag was dropped on the session's Target");
-        // 3. The session's Source to its Target, through sway.
+        // 3. The session's Source to its Target, through the desktop.
         drag(("Source", &session_log), "Target", &|| count(&session_log, "drag-begin") >= 2, "the session's Source to its Target")?;
         if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 2) {
-            return Err("the session's Target never took its Source's drag through sway".into());
+            return Err(format!("the session's Target never took its Source's drag through {}", desk.name()));
         }
         if count(&session_log, "drag-cancel") > 0 || count(&desk_log, "drag-cancel") > 0 {
             return Err("a drag was cancelled".into());
         }
         Ok(())
     })();
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "desk-drag.log", "sway.log"]);
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "desk-drag.log", log]);
 }
 
 /// What [`on_sway_pointer_locks_and_confines_reach_the_app`]'s app heard.
@@ -719,25 +1087,34 @@ enum Heard {
 /// moves over it:
 /// 1. locked once its window has sway's focus (a click): the app hears it
 ///    lock, and the pointer's motion as relative motion (the mouse's own,
-///    unaccelerated), never as a place;
+///    unaccelerated), never as a place (an absolute move, as a tablet's,
+///    sway gives as relative motion too, KWin not at all);
 /// 2. sway on another workspace lets it go and the app hears so; back, it
 ///    locks again (the lock lasts until the app lets go);
 /// 3. let go by the app: places again, no relative motion;
 /// 4. confined: pushed far past the window's corner, the pointer slides
-///    to it (wlroots keeps it at the nearest point inside) and the app
-///    hears it there, its last pixel, never leaving.
+///    to it (the compositor keeps it at the nearest point inside) and the
+///    app hears it there, its last pixel, never leaving.
 #[test]
 fn on_sway_pointer_locks_and_confines_reach_the_app() {
+    pointer_locks(Compositor::Sway);
+}
+
+/// As [`on_sway_pointer_locks_and_confines_reach_the_app`], on KWin (its
+/// other virtual desktop the other workspace).
+#[test]
+fn on_kwin_pointer_locks_and_confines_reach_the_app() {
+    pointer_locks(Compositor::Kwin);
+}
+
+fn pointer_locks(compositor: Compositor) {
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
     };
     let dir = private_dir("pwlk");
-    let rule = r#"for_window [app_id="org.waymore.LockTest"] floating enable, resize set 400 300, move position 100 100"#;
-    let Some(sway) = Sway::start(&dir, rule) else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
-    let Some(mut pointer) = sway.pointer() else {
-        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    let Some(desk) = compositor.start(&dir) else { return };
+    let Some(mut pointer) = desk.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
@@ -772,7 +1149,7 @@ fn on_sway_pointer_locks_and_confines_reach_the_app() {
             }
         }
     });
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
     cmd.args(["--audio", "off", "--no-notifications"]);
     cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
@@ -813,14 +1190,15 @@ fn on_sway_pointer_locks_and_confines_reach_the_app() {
         }
     };
     let outcome = (|| {
-        let views = sway.wait_views(|views| views.iter().any(|v| v["name"] == "Game" && v["rect"]["width"].as_i64() <= Some(420)));
-        let v = views.iter().find(|v| v["name"] == "Game").ok_or("sway never showed the window")?;
-        let n = |k: &str| v["rect"][k].as_i64().unwrap_or(0);
-        let (x, y) = (n("x") + n("width") / 2, n("y") + n("height") / 2);
-        println!("coexisting: on sway, the window at {:?}, its middle {:?}", (n("x"), n("y"), n("width"), n("height")), (x, y));
+        // Floated at 400 x 300, from (100, 100).
+        let (wx, wy, ww, wh) = desk.place_and_wait("Game", (100, 100, 400, 300))?.rect;
+        // Its content's size (KWin takes its title bar from the 300).
+        size.set((ww as f64, wh as f64));
+        let (x, y) = (wx + ww / 2, wy + wh / 2);
+        println!("coexisting: on {}, the window at {:?}, its middle {:?}", desk.name(), (wx, wy, ww, wh), (x, y));
         pointer.act(&format!("move {x} {y}"))?;
         saw(&listen(&place, "the pointer over its window")?);
-        // A click: the window has sway's focus, so sway constrains it.
+        // A click: the window has the desktop's focus, so it constrains it.
         pointer.act("press 272")?;
         pointer.act("release 272")?;
         // 1. Locked.
@@ -838,17 +1216,23 @@ fn on_sway_pointer_locks_and_confines_reach_the_app() {
                 _ => None,
             })
             .collect();
-        if moves.iter().filter(|&&m| m == (7.0, -3.0)).count() != 3 || !moves.contains(&(150.0, 100.0)) {
-            return Err(format!("locked, the app heard relative motion {moves:?}, not three (7, -3) and the move's (150, 100)"));
+        // An absolute move (a tablet's, say) is relative motion on sway, and
+        // nothing on KWin; never a place on either.
+        let absolute = matches!(compositor, Compositor::Sway);
+        if moves.iter().filter(|&&m| m == (7.0, -3.0)).count() != 3 || moves.contains(&(150.0, 100.0)) != absolute {
+            return Err(format!(
+                "locked, the app heard relative motion {moves:?}, not three (7, -3){}",
+                if absolute { " and the move's (150, 100)" } else { " alone" }
+            ));
         }
         if let Some(h) = locked.iter().find(|h| place(h)) {
             return Err(format!("locked, the app heard the pointer's place: {h:?}"));
         }
         println!("coexisting: locked, the app heard relative motion {moves:?} and no places");
-        // 2. Sway lets it go, and locks it again.
-        sway.command("swaymsg").arg("workspace 2").output().map_err(|e| e.to_string())?;
+        // 2. The desktop lets it go, and locks it again.
+        desk.away(true);
         listen(&|h| matches!(h, Heard::Constraint(false)), "the lock let go with its window on another workspace")?;
-        sway.command("swaymsg").arg("workspace 1").output().map_err(|e| e.to_string())?;
+        desk.away(false);
         listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer locked again with its window back")?;
         // 3. The app lets go.
         let _ = ask.send(ConstraintKind::None);
@@ -858,12 +1242,21 @@ fn on_sway_pointer_locks_and_confines_reach_the_app() {
         if !free.iter().any(place) || free.iter().any(relative) {
             return Err(format!("let go, the app heard {free:?}, not the pointer's place alone"));
         }
-        // 4. Confined, then pushed past the corner.
+        // 4. Confined, then pushed past the corner (as a mouse moves: an
+        // absolute move KWin ignores while the pointer's constrained).
         pointer.act(&format!("move {x} {y}"))?;
         let _ = ask.send(ConstraintKind::Confine);
         saw(&listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer confined")?);
         saw(&drain(Duration::from_millis(200)));
-        pointer.act("move 1200 780")?;
+        // KWin keeps a confined pointer still rather than leave on both
+        // axes at once (it slides along an edge on one), so steps, finer
+        // near the corner.
+        for _ in 0..24 {
+            pointer.act("nudge 40 30")?;
+        }
+        for _ in 0..60 {
+            pointer.act("nudge 1 1")?;
+        }
         let pushed = drain(Duration::from_millis(500));
         saw(&pushed);
         if pushed.iter().any(|h| matches!(h, Heard::Input(InputEvent::PointerLeave))) {
@@ -877,7 +1270,7 @@ fn on_sway_pointer_locks_and_confines_reach_the_app() {
                 _ => None,
             })
             .ok_or_else(|| format!("confined and pushed, the app heard no place: {pushed:?}"))?;
-        // The window's last pixel (sway's window is larger: its border and title).
+        // The window's last pixel (the desktop's window is larger: its border and title).
         let (w, h) = size.get();
         if !((last.0 - (w - 1.0)).abs() <= 1.0 && (last.1 - (h - 1.0)).abs() <= 1.0) {
             return Err(format!(
@@ -888,18 +1281,19 @@ fn on_sway_pointer_locks_and_confines_reach_the_app() {
         let _ = ask.send(ConstraintKind::None);
         Ok(())
     })();
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "sway.log", "pointer.log"]);
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", log, "pointer.log"]);
 }
 
 /// The session's app (`command`) behind the bridge, and the reference
-/// viewer on `sway`; the app host's viewer address.
+/// viewer on `sway` (or any [`Desktop`]); the app host's viewer address.
 fn on_sway(
     runtime: &tokio::runtime::Runtime,
     dir: &Path,
     bridge: &Path,
     viewer: &Path,
-    sway: &Sway,
+    sway: &dyn Desktop,
     app: &str,
 ) -> (Vec<Running>, SocketAddr) {
     let addr = host(runtime, dir, "app");
@@ -2562,7 +2956,7 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
 /// over A.
 #[test]
 fn on_sway_clicks_and_cursors_are_the_windows_under_the_pointer() {
-    pointer_on_sway(false);
+    pointer_on(Compositor::Sway, false);
 }
 
 /// As [`on_sway_clicks_and_cursors_are_the_windows_under_the_pointer`], in
@@ -2571,22 +2965,34 @@ fn on_sway_clicks_and_cursors_are_the_windows_under_the_pointer() {
 /// coordinates and shows its cursor.
 #[test]
 fn on_sway_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer() {
-    pointer_on_sway(true);
+    pointer_on(Compositor::Sway, true);
 }
 
-fn pointer_on_sway(desktop: bool) {
+/// As [`on_sway_clicks_and_cursors_are_the_windows_under_the_pointer`], on
+/// KWin.
+#[test]
+fn on_kwin_clicks_and_cursors_are_the_windows_under_the_pointer() {
+    pointer_on(Compositor::Kwin, false);
+}
+
+/// As [`on_sway_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer`],
+/// on KWin.
+#[test]
+fn on_kwin_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer() {
+    pointer_on(Compositor::Kwin, true);
+}
+
+fn pointer_on(compositor: Compositor, desktop: bool) {
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
     };
-    if Command::new("grim").arg("-h").output().is_err() {
+    if matches!(compositor, Compositor::Sway) && Command::new("grim").arg("-h").output().is_err() {
         return println!("coexisting: grim isn't installed: skipped");
     }
     let dir = private_dir("pwpt");
-    let Some(sway) = Sway::start(&dir, "") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
-    let Some(mut pointer) = sway.pointer() else {
-        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    let Some(desk) = compositor.start(&dir) else { return };
+    let Some(mut pointer) = desk.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
@@ -2622,7 +3028,7 @@ fn pointer_on_sway(desktop: bool) {
             }
         }
     });
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
     cmd.args(["--audio", "off", "--no-notifications"]);
     if desktop {
@@ -2630,9 +3036,9 @@ fn pointer_on_sway(desktop: bool) {
     }
     cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
     let _viewer = spawn(cmd, &dir.join("viewer.log"));
-    let screen = |cursor: bool| sway.screen(cursor);
+    let screen = |cursor: bool| desk.screen(cursor);
     let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
-    // Window k's colour as grim reads it (RGB).
+    // Window k's colour as the screen reads it (RGB).
     let rgb = |k: usize| [COLOURS[k][2], COLOURS[k][1], COLOURS[k][0]];
     let listen = |want: &dyn Fn(usize, &InputEvent) -> bool, what: &str| -> Result<(), String> {
         let started = Instant::now();
@@ -2647,28 +3053,11 @@ fn pointer_on_sway(desktop: bool) {
         Err(format!("the app never heard {what}; it heard {heard:?}"))
     };
     let outcome = (|| {
-        // Both windows on the screen: where, from their colours.
-        let started = Instant::now();
-        let (px, points) = loop {
-            let px = screen(false).ok_or("grim read no screen")?;
-            let find = |k: usize| [(320, 400), (960, 400)].into_iter().find(|&p| at(&px, p) == rgb(k));
-            if let (Some(a), Some(b)) = (find(0), find(1)) {
-                break (px, [a, b]);
-            }
-            if started.elapsed() > GIVE_UP {
-                return Err(format!("the windows never showed side by side: {:?} and {:?}", at(&px, (320, 400)), at(&px, (960, 400))));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        // A window's top left corner on the screen: as far as its colour goes.
-        let corner = |k: usize, (x, y): (usize, usize)| {
-            let left = (0..=x).rev().take_while(|&x| at(&px, (x, y)) == rgb(k)).last().unwrap();
-            let top = (0..=y).rev().take_while(|&y| at(&px, (x, y)) == rgb(k)).last().unwrap();
-            (left, top)
-        };
-        let corners = [corner(0, points[0]), corner(1, points[1])];
+        // Both windows on the screen, and a point in each.
+        let (points, corners) = side_by_side(&*desk, desktop, [rgb(0), rgb(1)])?;
         println!(
-            "coexisting: on sway{}, A's corner at {:?}, B's at {:?}",
+            "coexisting: on {}{}, A's corner at {:?}, B's at {:?}",
+            desk.name(),
             if desktop { " in desktop mode" } else { "" },
             corners[0],
             corners[1]
@@ -2676,7 +3065,7 @@ fn pointer_on_sway(desktop: bool) {
         let cursor_at = |(x, y): (usize, usize), want: [u8; 3]| -> Result<(), String> {
             let started = Instant::now();
             loop {
-                let px = screen(true).ok_or("grim read no screen")?;
+                let px = screen(true).ok_or("the screen wasn't read")?;
                 let got = at(&px, (x + 3, y + 3));
                 if got == want {
                     return Ok(());
@@ -2713,8 +3102,9 @@ fn pointer_on_sway(desktop: bool) {
     })();
     drop(_viewer);
     drop(pointer);
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "pointer.log", "sway.log"]);
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "pointer.log", log]);
 }
 
 /// Shapes drawn by the desktop's theme (cursor-shape-v1), windowed: sway's
@@ -2724,25 +3114,38 @@ fn pointer_on_sway(desktop: bool) {
 /// the window's colour.
 #[test]
 fn on_sway_cursor_shapes_are_the_desktops_themes() {
-    shapes_on_sway(false);
+    shapes_on(Compositor::Sway, false);
 }
 
 /// As [`on_sway_cursor_shapes_are_the_desktops_themes`], in desktop mode.
 #[test]
 fn on_sway_desktop_mode_cursor_shapes_are_the_desktops_themes() {
-    shapes_on_sway(true);
+    shapes_on(Compositor::Sway, true);
+}
+
+/// As [`on_sway_cursor_shapes_are_the_desktops_themes`], on KWin (its
+/// cursors Adwaita's at 24 too).
+#[test]
+fn on_kwin_cursor_shapes_are_the_desktops_themes() {
+    shapes_on(Compositor::Kwin, false);
+}
+
+/// As [`on_kwin_cursor_shapes_are_the_desktops_themes`], in desktop mode.
+#[test]
+fn on_kwin_desktop_mode_cursor_shapes_are_the_desktops_themes() {
+    shapes_on(Compositor::Kwin, true);
 }
 
 /// A cursor theme's picture: width, height, hotspot and premultiplied
 /// BGRA (XCursor's ARGB32, little-endian).
 type ThemePicture = (usize, usize, (usize, usize), Vec<u8>);
 
-fn shapes_on_sway(desktop: bool) {
+fn shapes_on(compositor: Compositor, desktop: bool) {
     use pw_proto::common::CursorShape;
     let Some(viewer) = binary("pw-viewer") else {
         return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
     };
-    if Command::new("grim").arg("-h").output().is_err() {
+    if matches!(compositor, Compositor::Sway) && Command::new("grim").arg("-h").output().is_err() {
         return println!("coexisting: grim isn't installed: skipped");
     }
     // Adwaita's 24-pixel picture of a shape.
@@ -2755,11 +3158,9 @@ fn shapes_on_sway(desktop: bool) {
         return println!("coexisting: Adwaita's cursors aren't installed: skipped");
     };
     let dir = private_dir("pwcs");
-    let Some(sway) = Sway::start(&dir, "seat seat0 xcursor_theme Adwaita 24") else {
-        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
-    };
-    let Some(mut pointer) = sway.pointer() else {
-        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    let Some(desk) = compositor.start(&dir) else { return };
+    let Some(mut pointer) = desk.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
@@ -2789,7 +3190,7 @@ fn shapes_on_sway(desktop: bool) {
             }
         }
     });
-    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
     cmd.args(["--audio", "off", "--no-notifications"]);
     if desktop {
@@ -2799,7 +3200,7 @@ fn shapes_on_sway(desktop: bool) {
     let _viewer = spawn(cmd, &dir.join("viewer.log"));
     let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
     let rgb = |k: usize| [COLOURS[k][2], COLOURS[k][1], COLOURS[k][0]];
-    // How many of the picture's pixels sway's screen, its cursor at
+    // How many of the picture's pixels the screen, its cursor at
     // `(x, y)`, shows otherwise than drawn there over window k's colour.
     let off = |px: &[u8], (x, y): (usize, usize), (w, h, (hx, hy), bgra): &ThemePicture, k: usize| {
         let mut off = 0;
@@ -2819,26 +3220,15 @@ fn shapes_on_sway(desktop: bool) {
         off
     };
     let outcome = (|| {
-        // Both windows on the screen: where, from their colours.
-        let started = Instant::now();
-        let points = loop {
-            let px = sway.screen(false).ok_or("grim read no screen")?;
-            let find = |k: usize| [(320, 400), (960, 400)].into_iter().find(|&p| at(&px, p) == rgb(k));
-            if let (Some(a), Some(b)) = (find(0), find(1)) {
-                break [a, b];
-            }
-            if started.elapsed() > GIVE_UP {
-                return Err(format!("the windows never showed side by side: {:?} and {:?}", at(&px, (320, 400)), at(&px, (960, 400))));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        // Both windows on the screen, and a point in each.
+        let (points, _) = side_by_side(&*desk, desktop, [rgb(0), rgb(1)])?;
         for (k, name, picture) in [(0, "crosshair", &crosshair), (1, "text", &text), (0, "crosshair again", &crosshair)] {
             let (x, y) = (points[k].0 + 7, points[k].1 + 5);
             pointer.act(&format!("move {x} {y}"))?;
             let started = Instant::now();
             let mut last = usize::MAX;
             while started.elapsed() < Duration::from_secs(5) {
-                let px = sway.screen(true).ok_or("grim read no screen")?;
+                let px = desk.screen(true).ok_or("the screen wasn't read")?;
                 last = off(&px, (x, y), picture, k);
                 if last == 0 {
                     break;
@@ -2848,14 +3238,67 @@ fn shapes_on_sway(desktop: bool) {
             if last != 0 {
                 return Err(format!("over window {k}, {last} of the {name}'s {} pixels weren't Adwaita's", picture.0 * picture.1));
             }
-            println!("coexisting: on sway{}, over window {k} Adwaita's {name}", if desktop { " in desktop mode" } else { "" });
+            println!("coexisting: on {}{}, over window {k} Adwaita's {name}", desk.name(), if desktop { " in desktop mode" } else { "" });
         }
         Ok(())
     })();
     drop(_viewer);
     drop(pointer);
-    drop(sway);
-    finish(outcome, &dir, &["viewer.log", "pointer.log", "sway.log"]);
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "pointer.log", log]);
+}
+
+/// Two windows on the screen: a point inside each, and each one's top
+/// left corner.
+type SideBySide = ([(usize, usize); 2], [(usize, usize); 2]);
+
+/// The two windows of the pointer tests' app, A and B, side by side on
+/// `desk`, drawn in their colours (`rgb`, as the screen reads them): placed
+/// so (windowed, once the screen shows them painted at their new sizes), or
+/// as desktop mode tiles them. Their corners are as far as their colours go.
+fn side_by_side(desk: &dyn Desktop, desktop: bool, rgb: [[u8; 3]; 2]) -> Result<SideBySide, String> {
+    let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
+    let placed = if desktop {
+        None
+    } else {
+        let rect = |w: DeskWindow| (w.rect.0 as usize, w.rect.1 as usize, w.rect.2 as usize, w.rect.3 as usize);
+        Some([rect(desk.place_and_wait("A", (40, 100, 560, 520))?), rect(desk.place_and_wait("B", (680, 100, 560, 520))?)])
+    };
+    let probes = match placed {
+        None => [(320, 400), (960, 400)],
+        Some(r) => r.map(|(x, y, w, h)| (x + w / 2, y + h / 2)),
+    };
+    // Window k's colour from its probe: left, top, right and bottom (inclusive).
+    let extent = |px: &[u8], k: usize| {
+        let (x, y) = probes[k];
+        let ours = |p| at(px, p) == rgb[k];
+        let left = (0..=x).rev().take_while(|&x| ours((x, y))).last().unwrap_or(x);
+        let top = (0..=y).rev().take_while(|&y| ours((x, y))).last().unwrap_or(y);
+        let right = (x..1280).take_while(|&x| ours((x, y))).last().unwrap_or(x);
+        let bottom = (y..800).take_while(|&y| ours((x, y))).last().unwrap_or(y);
+        (left, top, right, bottom)
+    };
+    let started = Instant::now();
+    loop {
+        let px = desk.screen(false).ok_or_else(|| format!("{} read no screen", desk.name()))?;
+        let extents = [extent(&px, 0), extent(&px, 1)];
+        let shown = |k: usize| {
+            let (l, t, r, b) = extents[k];
+            at(&px, probes[k]) == rgb[k] && placed.is_none_or(|p| (r + 1 - l).abs_diff(p[k].2) <= 2 && (b + 1 - t).abs_diff(p[k].3) <= 2)
+        };
+        if shown(0) && shown(1) {
+            return Ok((probes, extents.map(|(l, t, _, _)| (l, t))));
+        }
+        if started.elapsed() > GIVE_UP {
+            return Err(format!(
+                "the windows never showed side by side: {:?} and {:?} at their middles, painted over {extents:?} (placed {placed:?})",
+                at(&px, probes[0]),
+                at(&px, probes[1])
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// A binary PPM's width and RGB pixels (grim's `-t ppm`).
