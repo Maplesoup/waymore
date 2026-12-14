@@ -543,6 +543,156 @@ impl Pointer {
     }
 }
 
+/// Drags with sway's own pointer (draft 33; `docs/design/drag-and-drop.md`):
+/// `testkit/apps/drag.py` in the session, through the bridge and the
+/// reference viewer, and its copy on sway itself as the desktop's own
+/// program ("Desk Source", "Desk Target"); a virtual pointer presses,
+/// moves a step at a time (as a hand does) and lets go:
+/// 1. the session's Source dropped on the desktop's Target, which reads
+///    it: the viewer starts the desktop's drag with the press's serial;
+/// 2. the desktop's Source dropped on the session's Target, which reads
+///    it through the viewer;
+/// 3. the session's Source on its Target, two of the viewer's windows, a
+///    drag through sway between them.
+///
+/// Each press waits for its window to say the pointer came in (sway lays
+/// windows out again as each opens, and the tree may say where one will be
+/// before it's there).
+#[test]
+fn on_sway_drags_with_the_pointer_cross_every_way() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwdr");
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let Some(mut pointer) = sway.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_sway(&runtime, &dir, &bridge, &viewer, &sway, "drag");
+    let mut desk = sway.command("python3");
+    desk.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("GDK_BACKEND", "wayland").env("PYTHONUNBUFFERED", "1");
+    let _desk = spawn(desk, &dir.join("desk-drag.log"));
+    let (session_log, desk_log) = (dir.join("bridge-app.log"), dir.join("desk-drag.log"));
+    let count = |log: &Path, what: &str| std::fs::read_to_string(log).unwrap_or_default().matches(what).count();
+    let titles = ["Source", "Target", "Desk Source", "Desk Target"];
+    sway.wait_views(|views| titles.iter().all(|t| views.iter().any(|v| v["name"] == *t)));
+    // Where to press or drop on a window, by its title, as sway has it now:
+    // in its body near its top left (below GTK's header bar), which is the
+    // window's before and after it takes its tiled size.
+    let place = |title: &str| -> Result<(i64, i64), String> {
+        let views = sway.views();
+        let v = views.iter().find(|v| v["name"] == title).ok_or_else(|| format!("sway never showed {title}"))?;
+        let r = &v["rect"];
+        let n = |k: &str| r[k].as_i64().unwrap_or(0);
+        Ok((n("x") + 60, n("y") + 120))
+    };
+    // The pointer over `title`, its app (logging to `log`) saying so.
+    let hover = |pointer: &mut Pointer, title: &str, log: &Path| -> Result<(i64, i64), String> {
+        let said = format!("pointer-in {title}\n");
+        let before = count(log, &said);
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            let at = place(title)?;
+            pointer.act(&format!("move {} {}", at.0, at.1))?;
+            let moved = Instant::now();
+            while moved.elapsed() < Duration::from_millis(500) {
+                if count(log, &said) > before {
+                    return Ok(at);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Out and in again, wherever it is now.
+            pointer.act("move 0 799")?;
+        }
+        Err(format!("{title} never said the pointer came in"))
+    };
+    let outcome = (|| {
+        // Press on `from` (its app logging to `log`), move a step at a
+        // time until `began` (the source says its drag began), then on to
+        // `to`, and let go.
+        let mut drag = |from: (&str, &Path), to: &str, began: &dyn Fn() -> bool, what: &str| -> Result<(), String> {
+            let from = hover(&mut pointer, from.0, from.1)?;
+            let to = place(to)?;
+            println!("coexisting: {what}: from {from:?} to {to:?}");
+            pointer.act("press 272")?;
+            let started = Instant::now();
+            let mut step = 0;
+            while !began() {
+                if started.elapsed() > GIVE_UP {
+                    let _ = pointer.act("release 272");
+                    return Err(format!("{what}: the drag never began"));
+                }
+                step = (step + 1).min(10);
+                pointer.act(&format!("move {} {}", from.0 + 4 * step, from.1 + 2 * step))?;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            // Time for the drag to reach the desktop, still moving a little.
+            for k in 0..10 {
+                pointer.act(&format!("move {} {}", from.0 + 40 + k % 2, from.1 + 20))?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let start = (from.0 + 40, from.1 + 20);
+            for k in 1..=20 {
+                let at = |a: i64, b: i64| a + (b - a) * k / 20;
+                pointer.act(&format!("move {} {}", at(start.0, to.0), at(start.1, to.1)))?;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            for k in 0..10 {
+                pointer.act(&format!("move {} {}", to.0 + k % 2, to.1))?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            pointer.act("release 272")
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < GIVE_UP {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done()
+        };
+        // 1. The session's Source to the desktop's Target.
+        drag(("Source", &session_log), "Desk Target", &|| count(&session_log, "drag-begin") >= 1, "the session's Source to Desk Target")?;
+        if !wait(&|| count(&desk_log, "dropped: dragged from the session") >= 1) {
+            return Err(format!(
+                "Desk Target never took the session's drag (the session's Source: {} ended, {} cancelled)",
+                count(&session_log, "drag-end"),
+                count(&session_log, "drag-cancel")
+            ));
+        }
+        if !wait(&|| count(&session_log, "drag-end") >= 1) || count(&session_log, "drag-cancel") > 0 {
+            return Err("the session's Source never heard its drag end, or heard it cancelled".into());
+        }
+        println!("coexisting: the session's drag was dropped on the desktop's Target");
+        // 2. The desktop's Source to the session's Target.
+        drag(("Desk Source", &desk_log), "Target", &|| count(&desk_log, "drag-begin") >= 1, "Desk Source to the session's Target")?;
+        if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 1) {
+            return Err(format!(
+                "the session's Target never took the desktop's drag (Desk Source: {} ended, {} cancelled)",
+                count(&desk_log, "drag-end"),
+                count(&desk_log, "drag-cancel")
+            ));
+        }
+        println!("coexisting: the desktop's drag was dropped on the session's Target");
+        // 3. The session's Source to its Target, through sway.
+        drag(("Source", &session_log), "Target", &|| count(&session_log, "drag-begin") >= 2, "the session's Source to its Target")?;
+        if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 2) {
+            return Err("the session's Target never took its Source's drag through sway".into());
+        }
+        if count(&session_log, "drag-cancel") > 0 || count(&desk_log, "drag-cancel") > 0 {
+            return Err("a drag was cancelled".into());
+        }
+        Ok(())
+    })();
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "desk-drag.log", "sway.log"]);
+}
+
 /// The session's app (`command`) behind the bridge, and the reference
 /// viewer on `sway`; the app host's viewer address.
 fn on_sway(
