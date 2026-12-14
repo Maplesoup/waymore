@@ -325,7 +325,7 @@ The plan's desktop mode: the whole session as one desktop, full screen, mirrorin
   `hit` finds the window under a point, in its own coordinates.
 - **Authority.** A desktop-mode viewer claims the layout on every connection. While the user drives it, the session makes it the authority, and the authority follows the user from one desktop to another. Viewers that show windows natively never become it that way.
 - **The window manager and input** (`sdk/viewer/src/canvas.rs`, pure; moved into the viewer SDK from the reference viewer on 2026-12-12, so every viewer's desktop mode is the same):
-  - **Input.** A translator in front of the shell sends pointer events to the window under the pointer and keys to the window last clicked.
+  - **Input.** A translator in front of the shell sends pointer events to the window under the pointer and keys to the window last clicked. The canvas shows the cursor of the window under the pointer (`Canvas::pointer`), the default over none.
   - **Sizes and hiding.** The canvas's size gives tiled windows their tiles' sizes. Hiding the canvas hides every window.
   - **Window manager.** While it's the authority, new toplevels join the active workspace's tile row, a first window-manager policy. Popups are placed by their rules and told to the host.
   - **What it asks of the viewer.** What it sends the shell it queues for the viewer to take after each call, and what needs drawing again it says: everything, a window's place, or the on-screen keyboard.

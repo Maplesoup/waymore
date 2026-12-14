@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""A mouse wheel on a wlroots compositor, for tests: headless compositors
-have no pointer, and wtype only types. `wheel.py WIDTH HEIGHT` adds a
-virtual pointer (zwlr_virtual_pointer_v1) on an output WIDTH x HEIGHT and
-keeps it until stdin ends; each line `X Y NOTCHES` moves it to (X, Y) and
-turns the wheel NOTCHES notches (positive: down, scrolling the content
-up), answered by `ok` once the compositor has taken it. Start it before
-the clients it points at: a pointer that comes and goes with each turn
-would be gone before they had bound it.
+"""A mouse on a wlroots compositor, for tests: headless compositors have
+no pointer, and wtype only types. `pointer.py WIDTH HEIGHT` adds a virtual
+pointer (zwlr_virtual_pointer_v1) on an output WIDTH x HEIGHT and keeps it
+until stdin ends, doing a line of stdin at a time, each answered by `ok`
+once the compositor has taken it:
+
+- `move X Y`: to (X, Y) on the output;
+- `wheel N`: N notches (positive: down, scrolling the content up);
+- `press B`, `release B`: button B (evdev's: 272 left, 273 right).
+
+Start it before the clients it points at: a pointer that came and went
+with each action would be gone before they had bound it.
 
 Only the standard library: the Wayland wire protocol, by hand."""
 
@@ -41,11 +45,11 @@ class Display:
                 if len(self.buf) >= size:
                     payload, self.buf = self.buf[8:size], self.buf[size:]
                     if obj == 1 and word & 0xFFFF == 0:
-                        sys.exit(f"wheel.py: the compositor said: {string(payload, 8)[0]}")
+                        sys.exit(f"pointer.py: the compositor said: {string(payload, 8)[0]}")
                     return obj, word & 0xFFFF, payload
             data = self.sock.recv(65536)
             if not data:
-                sys.exit("wheel.py: the compositor hung up")
+                sys.exit("pointer.py: the compositor hung up")
             self.buf += data
 
     def roundtrip(self, on_event=lambda *_: None):
@@ -86,7 +90,7 @@ def main():
     d.roundtrip(on_global)
     manager = "zwlr_virtual_pointer_manager_v1"
     if manager not in globals_ or "wl_seat" not in globals_:
-        sys.exit(f"wheel.py: no {manager} or wl_seat")
+        sys.exit(f"pointer.py: no {manager} or wl_seat")
     bound = {}
     for interface in ("wl_seat", manager):
         bound[interface] = d.new_id()
@@ -101,16 +105,20 @@ def main():
         return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
     for line in sys.stdin:
-        x, y, notches = map(int, line.split())
-        d.send(pointer, 1, struct.pack("<IIIII", ms(), x, y, width, height))  # motion_absolute
-        d.send(pointer, 4)  # frame
-        d.roundtrip()
-        if notches:
+        action, *args = line.split()
+        args = list(map(int, args))
+        if action == "move":
+            d.send(pointer, 1, struct.pack("<IIIII", ms(), args[0], args[1], width, height))  # motion_absolute
+        elif action == "wheel":
             # A wheel's notches: its source, the distance (15 a notch, as libinput's) and the steps.
             d.send(pointer, 5, struct.pack("<I", 0))  # axis_source: wheel
-            d.send(pointer, 7, struct.pack("<IIii", ms(), 0, notches * 15 * 256, notches))  # axis_discrete, vertical
-            d.send(pointer, 4)  # frame
-            d.roundtrip()
+            d.send(pointer, 7, struct.pack("<IIii", ms(), 0, args[0] * 15 * 256, args[0]))  # axis_discrete, vertical
+        elif action in ("press", "release"):
+            d.send(pointer, 2, struct.pack("<III", ms(), args[0], action == "press"))  # button
+        else:
+            sys.exit(f"pointer.py: what's {action!r}?")
+        d.send(pointer, 4)  # frame
+        d.roundtrip()
         print("ok", flush=True)
 
 

@@ -184,7 +184,10 @@ The stand-in desktop (a second bridge) covers the protocol. A real compositor al
 
 - **Predicted scrolls in desktop mode** (2026-12-14): `pw-viewer --desktop` on sway, an app (on libap, in the test's process) showing a document whose every row is a colour of its own and scrolling it 60 rows a notch. Two notches down, answered at once, teach the viewer how far a notch goes and confirm it. A notch back up, answered only after 3 s, shows on sway's screen (read with grim) about 120 ms after the wheel, the rows the region showed before shifted into place, and equal to what the app then draws. With desktop mode ignoring the prediction, nothing moves before the app does.
 
-Headless sway has no pointer device, and its `seat cursor` commands move a cursor no client hears. `testkit/apps/wheel.py` gives it one: a virtual pointer (`zwlr_virtual_pointer_v1`), spoken by hand over the Wayland socket with Python's standard library, since the testkit takes no Wayland crates (the Wayland-free gate). It moves and turns a wheel, a line on its stdin each. It must be there before the viewer, which binds a pointer only once the seat has one: a pointer added for one turn and gone after it is gone before the viewer has bound it. Clicks and cursors aren't checked yet.
+- **Clicks and cursors** (2026-12-14), windowed and in desktop mode: one app (on libap) with two windows side by side, A drawing its own cursor (magenta), B hiding it. Each is found on sway's screen by its colour, pointed at and clicked, left on A and right on B. The app hears the place in the window's own coordinates (from the corner its colour shows) and the button. Sway's screen with its cursor (`grim -c`) shows A's picture over A, nothing over B, and A's again back over A. Mutation-checked with the right and middle buttons swapped, and with an app's cursor picture ignored (sway's default arrow shows instead).
+  - **Found:** desktop mode showed whichever window last set a cursor, wherever the pointer was. Both windows set theirs at start, so B's hid the pointer over A. It now keeps each window's cursor and shows that of the window under the pointer (`Canvas::pointer`, the SDK's), the default over none, told again when the pointer crosses into another window, when that window's cursor changes, and when windows come, go or move under it. Unit-tested on what the canvas is told.
+
+Headless sway has no pointer device, and its `seat cursor` commands move a cursor no client hears. `testkit/apps/pointer.py` gives it one: a virtual pointer (`zwlr_virtual_pointer_v1`), spoken by hand over the Wayland socket with Python's standard library, since the testkit takes no Wayland crates (the Wayland-free gate). It moves, turns a wheel and presses and releases buttons, a line on its stdin each (`Sway::pointer` in the tests). It must be there before the viewer, which binds a pointer only once the seat has one: a pointer added for one action and gone after it is gone before the viewer has bound it.
 
 ### Keyboard focus (AP/VP draft 37)
 
@@ -197,6 +200,6 @@ The desktop's keyboard focus on a viewer's window reaches its app as input: `Inp
 ## What's left for coexisting
 
 In order:
-1. **Nested-compositor CI, further:** clicks and cursors, through `wheel.py`'s virtual pointer (its `button` request is a few lines more); other compositors (KWin's and Mutter's headless modes).
+1. **Nested-compositor CI, further:** cursor shapes from the desktop's theme (cursor-shape-v1; only an app's picture and a hidden cursor are checked), drags with the pointer, pointer constraints; other compositors (KWin's and Mutter's headless modes).
 2. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
 3. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.

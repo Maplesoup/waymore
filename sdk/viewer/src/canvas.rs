@@ -211,6 +211,12 @@ impl Canvas {
         self.magnifier.view().zoom
     }
 
+    /// The window under the pointer (none over the on-screen keyboard, or
+    /// where no window is), whose cursor the canvas shows.
+    pub fn pointer(&self) -> Option<WindowId> {
+        self.pointer
+    }
+
     /// The window keys go to (the last clicked, or the topmost).
     pub fn focus(&self) -> Option<WindowId> {
         self.focus

@@ -498,6 +498,21 @@ impl Sway {
         }
     }
 
+    /// A pointer on sway's seat until dropped (headless sway has none):
+    /// `testkit/apps/pointer.py`'s virtual one; None if it found no way to
+    /// make one. Make it before the clients it's for, which bind a pointer
+    /// only once the seat has one.
+    fn pointer(&self) -> Option<Pointer> {
+        let mut cmd = self.command("python3");
+        cmd.arg(root().join("testkit/apps/pointer.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stderr(std::fs::File::create(self.dir.join("pointer.log")).ok()?);
+        let mut running = Running::spawn(cmd).ok()?;
+        let actions = running.stdin()?;
+        let mut answers = std::io::BufRead::lines(std::io::BufReader::new(running.stdout()?));
+        answers.next()?.ok().filter(|l| l == "ready")?;
+        Some(Pointer { actions, answers, _running: running })
+    }
+
     /// A keyboard on sway's seat until dropped (headless sway has none, so
     /// nothing has the keyboard): a virtual one, wtype's, held open by a
     /// long pause before it types a Shift.
@@ -505,6 +520,26 @@ impl Sway {
         let mut cmd = self.command("wtype");
         cmd.args(["-s", "600000", "-k", "Shift_L"]);
         spawn(cmd, log)
+    }
+}
+
+/// A virtual pointer on sway ([`Sway::pointer`]).
+struct Pointer {
+    actions: std::process::ChildStdin,
+    answers: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    _running: Running,
+}
+
+impl Pointer {
+    /// Does `action` (`move X Y`, `wheel N`, `press B`, `release B`; see
+    /// `pointer.py`) and returns once sway has taken it.
+    fn act(&mut self, action: &str) -> Result<(), String> {
+        use std::io::Write;
+        writeln!(self.actions, "{action}").map_err(|e| format!("pointer.py: {e}"))?;
+        match self.answers.next() {
+            Some(Ok(answer)) if answer == "ok" => Ok(()),
+            answer => Err(format!("pointer.py answered {answer:?} to {action}")),
+        }
     }
 }
 
@@ -2049,17 +2084,9 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
         return println!("coexisting: sway isn't installed or didn't start headless: skipped");
     };
     // The pointer, there before the viewer is.
-    let mut cmd = sway.command("python3");
-    cmd.arg(root().join("testkit/apps/wheel.py")).args(["1280", "800"]).stdin(Stdio::piped()).stdout(Stdio::piped());
-    cmd.stderr(std::fs::File::create(dir.join("wheel.log")).unwrap());
-    let mut pointer = Running::spawn(cmd).unwrap();
-    let mut turns = pointer.stdin().expect("piped");
-    let mut answers = std::io::BufRead::lines(std::io::BufReader::new(pointer.stdout().expect("piped")));
-    if !answers.next().is_some_and(|l| l.is_ok_and(|l| l == "ready")) {
-        drop(pointer);
-        finish(Err("wheel.py found no virtual pointer".into()), &dir, &["wheel.log", "sway.log"]);
-        return;
-    }
+    let Some(mut pointer) = sway.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
     // Document row r: blue its low byte, green its high one (by 36s), red 0x80.
@@ -2120,14 +2147,6 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let mut wheel = |notches: i32| -> Result<(), String> {
-        use std::io::Write;
-        writeln!(turns, "640 400 {notches}").map_err(|e| format!("wheel.py: {e}"))?;
-        match answers.next() {
-            Some(Ok(answer)) if answer == "ok" => Ok(()),
-            answer => Err(format!("wheel.py answered {answer:?}")),
-        }
-    };
     let outcome = (|| {
         // The app's first picture is stretched over its tile until it draws at the tile's size.
         let started = Instant::now();
@@ -2139,10 +2158,10 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
         }
         let base = shown(400).ok_or("the document went")?;
         // The pointer over the window first, as a hand would be.
-        wheel(0)?;
+        pointer.act("move 640 400")?;
         // Two notches down, scrolled at once by the app.
         for (k, top) in [(1, 60), (2, 120)] {
-            wheel(1)?;
+            pointer.act("wheel 1")?;
             let got = commits.recv_timeout(GIVE_UP).map_err(|_| format!("notch {k} never reached the app"))?;
             if got != top {
                 return Err(format!("the app scrolled to {got}, not {top}"));
@@ -2154,7 +2173,7 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
         }
         // One back up: the app takes 3 s; the viewer shows it before.
         let turned = Instant::now();
-        wheel(-1)?;
+        pointer.act("wheel -1")?;
         let mut predicted = None;
         while turned.elapsed() < Duration::from_millis(2500) {
             let row = shown(400);
@@ -2180,7 +2199,181 @@ fn on_sway_desktop_mode_shows_a_predicted_scroll_before_the_app_scrolls() {
     drop(_viewer);
     drop(pointer);
     drop(sway);
-    finish(outcome, &dir, &["viewer.log", "wheel.log", "sway.log"]);
+    finish(outcome, &dir, &["viewer.log", "pointer.log", "sway.log"]);
+}
+
+/// On a real compositor: clicks reach the window under the pointer, where
+/// they were, and the pointer looks as that window says. Headless sway,
+/// its pointer `pointer.py`'s; one app (on libap, in the test's process)
+/// with two windows side by side: A draws its own cursor (magenta), B hides
+/// it. Each is found on sway's screen by its colour, pointed at and
+/// clicked (left on A, right on B): the app hears the place in the
+/// window's own coordinates and the button. Sway's screen with its cursor
+/// (grim -c) shows A's picture over A, nothing over B, and A's again back
+/// over A.
+#[test]
+fn on_sway_clicks_and_cursors_are_the_windows_under_the_pointer() {
+    pointer_on_sway(false);
+}
+
+/// As [`on_sway_clicks_and_cursors_are_the_windows_under_the_pointer`], in
+/// desktop mode: the windows tiled on one canvas, so the viewer itself
+/// finds the window under the pointer, takes the place into its
+/// coordinates and shows its cursor.
+#[test]
+fn on_sway_desktop_mode_clicks_and_cursors_are_the_windows_under_the_pointer() {
+    pointer_on_sway(true);
+}
+
+fn pointer_on_sway(desktop: bool) {
+    let Some(viewer) = binary("pw-viewer") else {
+        return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    if Command::new("grim").arg("-h").output().is_err() {
+        return println!("coexisting: grim isn't installed: skipped");
+    }
+    let dir = private_dir("pwpt");
+    let Some(sway) = Sway::start(&dir, "") else {
+        return println!("coexisting: sway isn't installed or didn't start headless: skipped");
+    };
+    let Some(mut pointer) = sway.pointer() else {
+        return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", "sway.log"]);
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    // A grey, B green (BGRX); what the app hears, by window (0 A, 1 B).
+    const COLOURS: [[u8; 4]; 2] = [[0x40, 0x40, 0x40, 0xff], [0x40, 0x90, 0x40, 0xff]];
+    let (heard, hearing) = std::sync::mpsc::channel::<(usize, InputEvent)>();
+    let socket = dir.join("app.sock");
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.PointerTest").unwrap();
+        let windows = [conn.create_window("A", 400, 300).unwrap(), conn.create_window("B", 400, 300).unwrap()];
+        let draw = |conn: &mut pw_libap::Connection, k: usize, w: u32, h: u32| {
+            let _ = conn.commit(windows[k], w, h, 1.0, &COLOURS[k].repeat((w * h) as usize), &[], 0);
+        };
+        for k in 0..2 {
+            draw(&mut conn, k, 400, 300);
+        }
+        conn.set_cursor_image(windows[0], 16, 16, 1.0, (0, 0), &[0xff, 0, 0xff, 0xff].repeat(16 * 16)).unwrap();
+        conn.set_cursor_shape(windows[1], pw_proto::common::CursorShape::None).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(pw_libap::Event::Configure { window, width, height, .. }) => {
+                    if let Some(k) = windows.iter().position(|&w| w == window) {
+                        draw(&mut conn, k, width, height);
+                    }
+                }
+                Some(pw_libap::Event::Input { window, event, .. }) => {
+                    if let Some(k) = windows.iter().position(|&w| w == window) {
+                        let _ = heard.send((k, event));
+                    }
+                }
+                Some(pw_libap::Event::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let mut cmd = sway.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
+    cmd.args(["--audio", "off", "--no-notifications"]);
+    if desktop {
+        cmd.arg("--desktop");
+    }
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+    // Sway's screen (RGB, 1280 wide), with its cursor or without.
+    let screen = |cursor: bool| -> Option<Vec<u8>> {
+        let mut cmd = sway.command("grim");
+        if cursor {
+            cmd.arg("-c");
+        }
+        let out = cmd.args(["-t", "ppm", "-"]).output().ok()?;
+        ppm(&out.stdout).filter(|(w, _)| *w == 1280).map(|(_, px)| px.to_vec())
+    };
+    let at = |px: &[u8], (x, y): (usize, usize)| -> [u8; 3] { px[(y * 1280 + x) * 3..][..3].try_into().unwrap() };
+    // Window k's colour as grim reads it (RGB).
+    let rgb = |k: usize| [COLOURS[k][2], COLOURS[k][1], COLOURS[k][0]];
+    let listen = |want: &dyn Fn(usize, &InputEvent) -> bool, what: &str| -> Result<(), String> {
+        let started = Instant::now();
+        let mut heard = Vec::new();
+        while started.elapsed() < GIVE_UP {
+            match hearing.recv_timeout(Duration::from_millis(100)) {
+                Ok((k, event)) if want(k, &event) => return Ok(()),
+                Ok(other) => heard.push(other),
+                Err(_) => {}
+            }
+        }
+        Err(format!("the app never heard {what}; it heard {heard:?}"))
+    };
+    let outcome = (|| {
+        // Both windows on the screen: where, from their colours.
+        let started = Instant::now();
+        let (px, points) = loop {
+            let px = screen(false).ok_or("grim read no screen")?;
+            let find = |k: usize| [(320, 400), (960, 400)].into_iter().find(|&p| at(&px, p) == rgb(k));
+            if let (Some(a), Some(b)) = (find(0), find(1)) {
+                break (px, [a, b]);
+            }
+            if started.elapsed() > GIVE_UP {
+                return Err(format!("the windows never showed side by side: {:?} and {:?}", at(&px, (320, 400)), at(&px, (960, 400))));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        // A window's top left corner on the screen: as far as its colour goes.
+        let corner = |k: usize, (x, y): (usize, usize)| {
+            let left = (0..=x).rev().take_while(|&x| at(&px, (x, y)) == rgb(k)).last().unwrap();
+            let top = (0..=y).rev().take_while(|&y| at(&px, (x, y)) == rgb(k)).last().unwrap();
+            (left, top)
+        };
+        let corners = [corner(0, points[0]), corner(1, points[1])];
+        println!(
+            "coexisting: on sway{}, A's corner at {:?}, B's at {:?}",
+            if desktop { " in desktop mode" } else { "" },
+            corners[0],
+            corners[1]
+        );
+        let cursor_at = |(x, y): (usize, usize), want: [u8; 3]| -> Result<(), String> {
+            let started = Instant::now();
+            loop {
+                let px = screen(true).ok_or("grim read no screen")?;
+                let got = at(&px, (x + 3, y + 3));
+                if got == want {
+                    return Ok(());
+                }
+                if started.elapsed() > Duration::from_secs(5) {
+                    return Err(format!("at the pointer ({x}, {y}) the screen showed {got:?}, not {want:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        for (k, button, evdev) in [(0, 0, 272), (1, 2, 273)] {
+            let (x, y) = (points[k].0 + 7, points[k].1 + 5);
+            let local = ((x - corners[k].0) as f64, (y - corners[k].1) as f64);
+            pointer.act(&format!("move {x} {y}"))?;
+            let near = |p: f64, q: f64| (p - q).abs() <= 1.0;
+            listen(
+                &|w, e| w == k && matches!(*e, InputEvent::PointerMotion { x, y } if near(x, local.0) && near(y, local.1)),
+                &format!("the pointer over window {k} at {local:?}"),
+            )?;
+            for pressed in [true, false] {
+                pointer.act(&format!("{} {evdev}", if pressed { "press" } else { "release" }))?;
+                listen(
+                    &|w, e| w == k && *e == InputEvent::PointerButton { button, pressed },
+                    &format!("button {button} {} on window {k}", if pressed { "pressed" } else { "released" }),
+                )?;
+            }
+            // A's own picture, magenta; B's none, its window's colour.
+            cursor_at((x, y), if k == 0 { [0xff, 0, 0xff] } else { rgb(1) })?;
+        }
+        // Back over A: its cursor again.
+        let (x, y) = (points[0].0 + 7, points[0].1 + 5);
+        pointer.act(&format!("move {x} {y}"))?;
+        cursor_at((x, y), [0xff, 0, 0xff]).map_err(|e| format!("back over A: {e}"))
+    })();
+    drop(_viewer);
+    drop(pointer);
+    drop(sway);
+    finish(outcome, &dir, &["viewer.log", "pointer.log", "sway.log"]);
 }
 
 /// A binary PPM's width and RGB pixels (grim's `-t ppm`).

@@ -75,6 +75,11 @@ pub struct Canvas {
     /// drawing from) and the other, composed into next.
     buffers: [Composed; 2],
     current: usize,
+    /// Bound: one per session window, removed with it; each window's
+    /// cursor, if it set one.
+    cursors: BTreeMap<WindowId, pw_proto::common::Cursor>,
+    /// The window whose cursor the canvas shows (outer None: none told yet).
+    cursor_of: Option<Option<WindowId>>,
     /// Predictive echo: the text predicted in a window (only the one keys
     /// go to has any), and the window's logical size, drawn by the backend
     /// over the canvas where the window is.
@@ -117,6 +122,8 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         shell,
         buffers: Default::default(),
         current: 0,
+        cursors: BTreeMap::new(),
+        cursor_of: None,
         echo: None,
     }))
 }
@@ -135,7 +142,23 @@ impl Canvas {
         let mut sent = self.core.take_sent();
         sent.extend(out);
         self.draw();
+        self.show_cursor(None);
         sent
+    }
+
+    /// Shows the cursor of the window under the pointer (the default's over
+    /// none), if that's another window's than shown, or `changed`'s, whose
+    /// cursor changed.
+    fn show_cursor(&mut self, changed: Option<WindowId>) {
+        let under = self.core.pointer();
+        if self.cursor_of == Some(under) && (changed.is_none() || changed != under) {
+            return;
+        }
+        self.cursor_of = Some(under);
+        let cursor = under.and_then(|w| self.cursors.get(&w)).cloned().unwrap_or_default();
+        if let Some(sink) = &self.sink {
+            sink.send(Command::Cursor(CANVAS, cursor));
+        }
     }
 
     /// After the SDK's canvas was told something: what it sent goes to the
@@ -145,6 +168,8 @@ impl Canvas {
             let _ = self.shell.send(event);
         }
         self.draw();
+        // A window come, gone or moved under the pointer.
+        self.show_cursor(None);
     }
 
     /// Draws what the SDK's canvas asks.
@@ -502,6 +527,7 @@ impl Presenter for DesktopMode {
         {
             let mut c = self.canvas.lock().unwrap();
             c.pictures.remove(&id);
+            c.cursors.remove(&id);
             if c.echo.as_ref().is_some_and(|e| e.0 == id) {
                 c.echo = None;
             }
@@ -559,8 +585,11 @@ impl Presenter for DesktopMode {
         self.with(|c| c.repositioned(w.id, w.positioner));
     }
 
-    fn cursor(&mut self, _: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
-        self.inner.sink.send(Command::Cursor(CANVAS, cursor.clone()));
+    fn cursor(&mut self, w: &RemoteWindow, cursor: &pw_proto::common::Cursor) {
+        // The canvas shows the cursor of the window under the pointer.
+        let mut c = self.canvas.lock().unwrap();
+        c.cursors.insert(w.id, cursor.clone());
+        c.show_cursor(Some(w.id));
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
@@ -699,6 +728,49 @@ mod tests {
         // Composed whole, the same.
         c.buffers = Default::default();
         assert!(c.compose().pixels == shifted.pixels);
+    }
+
+    #[test]
+    fn the_cursor_is_the_windows_under_the_pointer() {
+        use pw_proto::common::{Cursor, CursorKind, CursorShape};
+        let shared = shared((200, 100), &[toplevel(1, 10, 10), toplevel(2, 10, 10)]);
+        let mut c = shared.lock().unwrap();
+        let (tx, commands) = smithay_client_toolkit::reexports::calloop::channel::channel();
+        c.sink = Some(Sink::Wayland(tx));
+        let shape = |s: CursorShape| Cursor { cursor: Some(CursorKind::Shape(s as i32)) };
+        // What the canvas was told to show since last asked.
+        let told = || -> Vec<Cursor> {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::Cursor(CANVAS, cursor) => Some(cursor),
+                    _ => None,
+                })
+                .collect()
+        };
+        let set = |c: &mut Canvas, id: WindowId, cursor: Cursor| {
+            c.cursors.insert(id, cursor);
+            c.show_cursor(Some(id));
+        };
+        let over = |c: &mut Canvas, x: f64| {
+            c.translate(UiEvent::Input { window: CANVAS, event: E::PointerMotion { x, y: 50.0 } });
+        };
+        // Window 1 (the left half) a crosshair, then 2 (the right) none: the
+        // pointer over neither yet, the default either way.
+        set(&mut c, 1, shape(CursorShape::Crosshair));
+        set(&mut c, 2, shape(CursorShape::None));
+        assert_eq!(told(), [Cursor::default()]);
+        over(&mut c, 150.0);
+        assert_eq!(told(), [shape(CursorShape::None)], "over 2");
+        over(&mut c, 160.0);
+        assert_eq!(told(), [], "still over 2: nothing new");
+        over(&mut c, 50.0);
+        assert_eq!(told(), [shape(CursorShape::Crosshair)], "over 1: its, though 2 set its last");
+        set(&mut c, 2, shape(CursorShape::Text));
+        assert_eq!(told(), [], "2 isn't under the pointer");
+        set(&mut c, 1, shape(CursorShape::Wait));
+        assert_eq!(told(), [shape(CursorShape::Wait)], "1 is");
+        c.translate(UiEvent::Input { window: CANVAS, event: E::PointerLeave });
+        assert_eq!(told(), [Cursor::default()], "over no window");
     }
 
     #[test]
