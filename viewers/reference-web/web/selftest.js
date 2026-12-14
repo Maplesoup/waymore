@@ -267,22 +267,31 @@ async function runReconnect() {
 // (&desktop) the canvas has the cursor of the window under the pointer,
 // and the default over none.
 async function runCursors() {
-  const isPicture = (css) => css.startsWith('url("data:image/png');
-  const isShape = (css) => css === "crosshair" || (css.startsWith('url("data:image/svg') && css.endsWith(", crosshair"));
-  // The picture behind a CSS url(...) cursor: its size, hotspot, fallback and pixels.
-  const decode = async (css) => {
-    if (!css.startsWith("url(")) return css;
-    const m = /^url\("(.*)"\) (\d+) (\d+), ([a-z-]+)$/.exec(css);
-    if (!m) return { css: css.slice(0, 60) };
+  const isPicture = (css) => css.includes('url("data:image/png');
+  const isShape = (css) => css === "crosshair" || (css.includes('url("data:image/svg') && css.endsWith(", crosshair"));
+  // A picture's size and pixels.
+  const look = async (url) => {
     const image = new Image();
-    image.src = m[1];
+    image.src = url;
     await image.decode();
     const c = document.createElement("canvas");
     [c.width, c.height] = [image.width, image.height];
     const x = c.getContext("2d");
     x.drawImage(image, 0, 0);
     const pixels = Array.from(x.getImageData(0, 0, image.width, image.height).data);
-    return { width: image.width, height: image.height, hotspot: [Number(m[2]), Number(m[3])], fallback: m[4], pixels };
+    return { width: image.width, height: image.height, pixels };
+  };
+  // The picture behind a CSS url(...) cursor (or image-set(...)'s first,
+  // with the others as "sharp"): its size, hotspot, fallback and pixels.
+  const decode = async (css) => {
+    if (!css.startsWith("url(") && !css.startsWith("image-set(")) return css;
+    const end = /\) (\d+) (\d+), ([a-z-]+)$/.exec(css);
+    if (!end) return { css: css.slice(0, 60) };
+    const urls = Array.from(css.matchAll(/url\("([^"]*)"\)(?:\s+([\d.]+)x)?/g));
+    const first = await look(urls[0][1]);
+    const sharp = [];
+    for (const [, url, density] of urls.slice(1)) sharp.push({ density: Number(density), ...(await look(url)) });
+    return { ...first, hotspot: [Number(end[1]), Number(end[2])], fallback: end[3], sharp, devicePixelRatio };
   };
   if (!location.hash.includes("&desktop")) {
     const cursorOf = (title) =>

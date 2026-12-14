@@ -8,6 +8,12 @@
 //! (sharp at any size), falling back to its keyword, and an app's picture
 //! is enlarged; browsers show at most 128 pixels a side, so larger sizes
 //! show at 128.
+//!
+//! On a screen denser than one pixel a CSS pixel, the picture is offered
+//! twice through `image-set()`, where the browser takes it in cursors: at
+//! one pixel a CSS pixel and at the screen's density (an app's picture at
+//! its own scale's pixels, the SDK's SVG declared at that many times its
+//! size), so the browser shows the sharp one; else the plain one alone.
 
 use pw_proto::common::{Cursor, CursorKind, CursorShape};
 use wasm_bindgen::{Clamped, JsCast};
@@ -26,7 +32,7 @@ pub fn size(setting: f64, zoom: f64) -> Option<f64> {
 }
 
 /// `cursor`'s CSS `cursor` value, at `size` CSS pixels (None: as the
-/// browser likes).
+/// browser likes), sharp at the screen's pixel density.
 pub fn css(document: &Document, cursor: &Cursor, size: Option<f64>) -> String {
     let shape = match &cursor.cursor {
         None => CursorShape::Default,
@@ -34,21 +40,40 @@ pub fn css(document: &Document, cursor: &Cursor, size: Option<f64>) -> String {
         Some(CursorKind::Image(_)) => CursorShape::Default,
     };
     let keyword = pw_viewer_sdk::cursor::css(shape);
+    let density = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
+    let dense = density > 1.0;
     if let (Some(size), false) = (size, matches!(cursor.cursor, Some(CursorKind::Image(_)))) {
-        let Some((svg, (x, y))) = pw_viewer_sdk::cursor::svg(shape, size.min(f64::from(LARGEST))) else { return keyword };
-        return format!("url(\"data:image/svg+xml,{}\") {} {}, {keyword}", escape(&svg), x.round(), y.round());
+        // The SDK's drawing, as SVG: at the size, and declared at the
+        // screen's density at that many times it.
+        let size = size.min(f64::from(LARGEST));
+        let url = |size| pw_viewer_sdk::cursor::svg(shape, size).map(|(svg, at)| (format!("data:image/svg+xml,{}", escape(&svg)), at));
+        let Some((plain, (x, y))) = url(size) else { return keyword };
+        let sharp = dense.then(|| url(size * density)).flatten().map(|(url, _)| url);
+        return value(&plain, sharp.as_deref(), density, (x.round(), y.round()), &keyword);
     }
-    let scale = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
-    match &pw_viewer_sdk::cursor::sized(cursor, size, BROWSER_SIZE, scale).cursor {
+    match &pw_viewer_sdk::cursor::sized(cursor, size, BROWSER_SIZE, density).cursor {
         Some(CursorKind::Image(image)) => {
             let p = pw_viewer_sdk::cursor::picture(image, LARGEST);
-            match png(document, &p) {
-                Some(url) => format!("url(\"{url}\") {} {}, default", p.hotspot.0, p.hotspot.1),
-                None => "default".into(),
-            }
+            let Some(plain) = png(document, &p) else { return "default".into() };
+            let sharp = dense.then(|| png(document, &pw_viewer_sdk::cursor::picture_at(image, density, LARGEST))).flatten();
+            value(&plain, sharp.as_deref(), density, (f64::from(p.hotspot.0), f64::from(p.hotspot.1)), "default")
         }
         _ => keyword,
     }
+}
+
+/// The CSS for a cursor picture at `plain` (one pixel a CSS pixel) and,
+/// on a denser screen, `sharp` (`density` pixels a CSS pixel) for the
+/// browser to choose (`image-set()`, where it takes it in cursors); its
+/// hotspot in CSS pixels, then `fallback`.
+fn value(plain: &str, sharp: Option<&str>, density: f64, (x, y): (f64, f64), fallback: &str) -> String {
+    if let Some(sharp) = sharp {
+        let set = format!("image-set(url(\"{plain}\") 1x, url(\"{sharp}\") {density}x) {x} {y}, {fallback}");
+        if web_sys::css::supports_with_value("cursor", &set).unwrap_or(false) {
+            return set;
+        }
+    }
+    format!("url(\"{plain}\") {x} {y}, {fallback}")
 }
 
 /// `text` as a URL's data: anything but letters, digits and a few safe

@@ -129,8 +129,12 @@ reference viewer is:
   (`Canvas::pointer`), the default over none, as `pw-viewer --desktop`
   does. Large cursors (the setting's size; `docs/design/input-aids.md`):
   a shape is the SDK's own drawing as SVG, sharp at any size, falling back
-  to its keyword; an app's picture is enlarged; at most 128 pixels. Not
-  yet: apps' pictures sharp at the device's pixel density (`image-set()`).
+  to its keyword; an app's picture is enlarged; at most 128 pixels. On a
+  screen denser than one pixel a CSS pixel, a picture is offered twice
+  through `image-set()` (where the browser takes it in cursors, asked by
+  `CSS.supports`): at one pixel a CSS pixel and at the screen's density
+  (an app's picture at scale 2 its own pixels on a 2x screen, the SDK's
+  SVG declared at that many times its size), its hotspot in CSS pixels.
 - Desktop mode (`&desktop` in the link; `adapters/web/src/desktop.rs`): the
   session as one desktop on a canvas filling the page, as `pw-viewer
   --desktop` shows it. The window manager and input are the viewer SDK's
@@ -321,7 +325,12 @@ so it must be one the person trusts.
   with its hotspot in the middle, black outlined white with its middle
   open, falling back to `crosshair`; the picture 8 × 4, its hotspot
   (6, 2). Checked against a page that ignores the setting and a desktop
-  that never takes it: both fail.
+  that never takes it: both fail. Panels again with Chromium at two pixels
+  a CSS pixel (`--force-device-scale-factor=2`), with and without large
+  cursors: beside each picture one at 2x, twice its pixels, the app's own
+  8 × 4 exactly (16 × 8 large), the crosshair's SVG at 96 with its middle
+  open, the hotspot unchanged. Checked against a page that never offers
+  the sharp one and one that makes it at one pixel a CSS pixel: both fail.
 - The browser tests take turns with Chromium (one at a time: the page's
   audio is real time, and several browsers at once starve it); the five
   take about 5 s. Pitches (the tone the page plays, the microphone the

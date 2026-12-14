@@ -736,7 +736,7 @@ fn echo(desktop: bool) {
 /// back by the page; the shape by its CSS name.
 #[test]
 fn the_pages_cursors_are_the_windows() {
-    cursors(false, false);
+    cursors(false, false, false);
 }
 
 /// As [`the_pages_cursors_are_the_windows`], with large cursors (the
@@ -746,7 +746,22 @@ fn the_pages_cursors_are_the_windows() {
 /// × 4 with its hotspot (6, 2).
 #[test]
 fn the_pages_large_cursors_are_drawn_at_the_settings_size() {
-    cursors(false, true);
+    cursors(false, true, false);
+}
+
+/// As [`the_pages_cursors_are_the_windows`], on a screen of two pixels a
+/// CSS pixel: the picture offered twice (`image-set()`), at 4 × 2 and at
+/// its own 8 × 4 pixels for 2x, the hotspot (3, 1) in CSS pixels.
+#[test]
+fn the_pages_cursor_pictures_are_sharp_on_a_dense_screen() {
+    cursors(false, false, true);
+}
+
+/// Large cursors on a screen of two pixels a CSS pixel: the crosshair's SVG
+/// and the enlarged picture offered at twice their pixels too.
+#[test]
+fn the_pages_large_cursors_are_sharp_on_a_dense_screen() {
+    cursors(false, true, true);
 }
 
 /// As [`the_pages_cursors_are_the_windows`], in desktop mode: the canvas
@@ -754,22 +769,23 @@ fn the_pages_large_cursors_are_drawn_at_the_settings_size() {
 /// first, and the default once the pointer leaves.
 #[test]
 fn the_desktops_cursor_is_the_windows_under_the_pointer() {
-    cursors(true, false);
+    cursors(true, false, false);
 }
 
 /// The desktop's, with large cursors.
 #[test]
 fn the_desktops_large_cursors_are_drawn_at_the_settings_size() {
-    cursors(true, true);
+    cursors(true, true, false);
 }
 
-fn cursors(desktop: bool, large: bool) {
+fn cursors(desktop: bool, large: bool, dense: bool) {
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
     let dir = std::env::temp_dir().join(format!(
-        "pwwebcursor{}{}{}",
+        "pwwebcursor{}{}{}{}",
         if desktop { "desk" } else { "" },
         if large { "large" } else { "" },
+        if dense { "dense" } else { "" },
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -827,8 +843,27 @@ fn cursors(desktop: bool, large: bool) {
         if desktop { "&desktop" } else { "" }
     );
     let mut reports = Reports { report, said: Vec::new() };
-    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let extra: &[&str] = if dense { &["--force-device-scale-factor=2"] } else { &[] };
+    let Some(_browser) = launch(&chromium, &dir, &url, extra) else { return println!("web_page: no dbus-daemon: skipped") };
     let shown = reports.next("cursors");
+    // Each picture once, or on a dense screen with one at twice its pixels
+    // too; their pixels as `pixels`' are at their own size.
+    let sharp = |p: &serde_json::Value| {
+        let sharp = p["sharp"].as_array().cloned().unwrap_or_default();
+        if !dense {
+            assert!(sharp.is_empty(), "one picture at one pixel a CSS pixel: {sharp:?}");
+            return None;
+        }
+        assert_eq!(p["devicePixelRatio"], 2, "Chromium two pixels a CSS pixel");
+        assert_eq!(sharp.len(), 1, "a sharp picture beside it");
+        let s = sharp[0].clone();
+        assert_eq!(s["density"], 2);
+        assert_eq!(
+            (&s["width"], &s["height"]),
+            (&serde_json::json!(p["width"].as_i64().unwrap() * 2), &serde_json::json!(p["height"].as_i64().unwrap() * 2))
+        );
+        Some(s)
+    };
     let shape = &shown["shape"];
     if large {
         // The SDK's crosshair: black bars outlined white, its middle open.
@@ -842,6 +877,10 @@ fn cursors(desktop: bool, large: bool) {
         let (black, white) = (px.iter().filter(|p| **p == [0, 0, 0, 255]).count(), px.iter().filter(|p| **p == [255; 4]).count());
         assert!(black > 100 && white > 100, "{black} black and {white} white pixels");
         assert_eq!(px[24 * 48 + 24][3], 0, "the crosshair's middle open");
+        if let Some(s) = sharp(shape) {
+            let px: Vec<i64> = s["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            assert_eq!(px.as_chunks::<4>().0[48 * 96 + 48][3], 0, "the sharp crosshair's middle open");
+        }
     } else {
         assert_eq!(*shape, "crosshair", "Shape's cursor, by its CSS name");
     }
@@ -853,11 +892,18 @@ fn cursors(desktop: bool, large: bool) {
         (&serde_json::json!(4 * k), &serde_json::json!(2 * k), &serde_json::json!([3 * k, k])),
         "Picture's at its logical size, its hotspot with it: {picture}"
     );
-    let pixels: Vec<i64> = picture["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
-    let (red, blue) = ([255, 0, 0, 128], [0, 0, 255, 255]);
-    let row = [vec![red; 2 * k], vec![blue; 2 * k]].concat().concat();
-    let off = pixels.iter().zip(row.repeat(2 * k)).filter(|(a, b)| (**a - b).abs() > 1).count();
-    assert_eq!(off, 0, "the picture straight RGBA, as the app drew it: {pixels:?}");
+    let as_drawn = |picture: &serde_json::Value, k: usize| {
+        let pixels: Vec<i64> = picture["pixels"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+        let (red, blue) = ([255, 0, 0, 128], [0, 0, 255, 255]);
+        let row = [vec![red; 2 * k], vec![blue; 2 * k]].concat().concat();
+        let off = pixels.iter().zip(row.repeat(2 * k)).filter(|(a, b)| (**a - b).abs() > 1).count();
+        assert_eq!(off, 0, "the picture straight RGBA, as the app drew it: {pixels:?}");
+    };
+    as_drawn(picture, k);
+    // At 2x, the app's own pixels (scale 2: 8 × 4), and large twice that.
+    if let Some(s) = sharp(picture) {
+        as_drawn(&s, 2 * k);
+    }
     if desktop {
         assert_eq!(shown["back"], true, "Picture's again back over it");
         assert_eq!(shown["left"], "default", "the default once the pointer left");

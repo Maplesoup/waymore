@@ -31,9 +31,18 @@ pub struct Picture {
 /// over 128 pixels), un-premultiplied and in RGBA order. The decoder
 /// checked its size, hotspot and scale.
 pub fn picture(i: &CursorImage, max: u32) -> Picture {
+    picture_at(i, 1.0, max)
+}
+
+/// As [`picture`], at `density` pixels a logical pixel (a screen's scale:
+/// an app's picture at scale 2 is its own pixels on a 2x screen), no side
+/// over `max` logical pixels; the hotspot in the picture's pixels.
+pub fn picture_at(i: &CursorImage, density: f64, max: u32) -> Picture {
+    let density = if density.is_finite() && density > 0.0 { density } else { 1.0 };
     let (logical_w, logical_h) = (f64::from(i.width) / i.scale, f64::from(i.height) / i.scale);
-    let fit = (f64::from(max) / logical_w.max(logical_h)).min(1.0);
-    let scaled = |n: f64| ((n * fit).round() as u32).clamp(1, max.max(1));
+    let fit = (f64::from(max) / logical_w.max(logical_h)).min(1.0) * density;
+    let largest = (f64::from(max.max(1)) * density).round() as u32;
+    let scaled = |n: f64| ((n * fit).round() as u32).clamp(1, largest.max(1));
     let (width, height) = (scaled(logical_w), scaled(logical_h));
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
@@ -389,6 +398,21 @@ mod tests {
         assert_eq!((p.width, p.height, p.hotspot), (8, 4, (6, 2)));
         // Fully transparent pixels stay black and clear.
         assert!(picture(&image(4, 2, 1.0, vec![0; 32]), 256).rgba.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn pictures_at_a_screens_density_keep_their_own_pixels() {
+        // 8 x 4 at scale 2 on a 2x screen: its own pixels, the hotspot as
+        // the app put it; at 1x, half the size.
+        let px: Vec<u8> = (0..32u8).flat_map(|i| [i, i, i, 255]).collect();
+        let sharp = picture_at(&image(8, 4, 2.0, px.clone()), 2.0, 128);
+        assert_eq!((sharp.width, sharp.height, sharp.hotspot), (8, 4, (3, 1)));
+        let straight: Vec<u8> = px.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        assert_eq!(sharp.rgba, straight, "the app's own pixels, straight RGBA");
+        assert_eq!(picture_at(&image(8, 4, 2.0, px.clone()), 1.0, 128), picture(&image(8, 4, 2.0, px), 128));
+        // The largest side is logical: 128 of them, 256 pixels at 2x.
+        let big = picture_at(&image(256, 64, 1.0, vec![255; 256 * 64 * 4]), 2.0, 128);
+        assert_eq!((big.width, big.height), (256, 64));
     }
 
     #[test]
