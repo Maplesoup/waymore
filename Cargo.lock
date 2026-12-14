@@ -3405,6 +3405,7 @@ dependencies = [
  "tokio",
  "tracing",
  "winit 0.30.13",
+ "x11rb 0.13.2",
  "xcursor",
  "zbus",
 ]

@@ -1,6 +1,6 @@
 [package]
 name = "pw-desktop-window"
-description = "Adapter: shows remote windows as native windows on a desktop (pw_viewer_sdk::Presenter): directly on Wayland (smithay-client-toolkit: popups as xdg_popups, dialogs as children), with winit and softbuffer elsewhere; turns user input into UI events."
+description = "Adapter: shows remote windows as native windows on a desktop (pw_viewer_sdk::Presenter): directly on Wayland (smithay-client-toolkit: popups as xdg_popups, dialogs as children), with winit and softbuffer elsewhere (on X11, dialogs as transients); turns user input into UI events."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -26,6 +26,9 @@ tokio.workspace = true
 tracing.workspace = true
 winit.workspace = true
 xcursor.workspace = true
+
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+x11rb.workspace = true
 
 [dev-dependencies]
 accesskit_consumer = "0.39"

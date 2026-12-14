@@ -9,6 +9,10 @@
 //! another of the session's windows, or its toplevel losing focus (a click
 //! anywhere else).
 //!
+//! A dialog (a window with a parent that isn't a popup) is its window's on
+//! X11, `WM_TRANSIENT_FOR` (`crate::x11`, as winit can't say so) and the
+//! dialog window type, so the window manager keeps it over its window.
+//!
 //! Files dragged in from the desktop (winit gives their paths) are the
 //! session's device drags of `text/uri-list` (`crate::files`).
 
@@ -65,6 +69,8 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         files: Default::default(),
         cursor_size: None,
         themed: Default::default(),
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        x11: Default::default(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -118,6 +124,9 @@ struct App {
     /// the theme's shapes drawn for it.
     cursor_size: Option<f64>,
     themed: cursor::Themed,
+    /// What's said to X11's window manager beside winit.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    x11: crate::x11::X11,
 }
 
 impl App {
@@ -154,6 +163,7 @@ impl App {
         };
         let rect = pw_viewer_sdk::place::place(rules, space);
         let o = origin.unwrap_or_default();
+        tracing::debug!(?rect, x = o.x + rect.x, y = o.y + rect.y, "popup placed on the screen");
         Some((rect, LogicalPosition::new(o.x + rect.x, o.y + rect.y)))
     }
 
@@ -181,6 +191,13 @@ impl App {
                 attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![kind]);
             }
         }
+        // A dialog: its window's (below, once it exists), of the dialog type.
+        let dialog_of = (placed.is_none() && new.parent != 0).then(|| self.root(new.parent)).filter(|&p| self.native(p).is_some());
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if dialog_of.is_some() {
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            attrs = attrs.with_x11_window_type(vec![WindowType::Dialog]);
+        }
         // The app's id, so the local window manager's rules match it as if it ran here.
         #[cfg(all(unix, not(target_vendor = "apple")))]
         if !new.app_id.is_empty() {
@@ -193,6 +210,12 @@ impl App {
             Err(e) => return tracing::error!(error = %e, "creating a window"),
         };
         let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(parent) = dialog_of.and_then(|p| self.native(p)).map(|n| n.window.clone()) {
+            self.x11.transient_for(&window, &parent);
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let _ = dialog_of;
         window.set_visible(true);
         let context = match &self.context {
             Some(c) => c,

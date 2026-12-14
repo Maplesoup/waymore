@@ -49,7 +49,7 @@ The bridge used to paint popups into their toplevel's picture, so a menu was cli
     - Pictures are drawn into shared memory at the compositor's preferred scale, fractional ones exactly (`wp_fractional_scale` with `wp_viewporter`).
     - Cursors use cursor-shape-v1, and an app's picture is a cursor surface (its premultiplied BGRA is `wl_shm`'s ARGB8888 as is).
     - Keys are W3C codes from evdev and names from XKB keysyms. There's an AccessKit (AT-SPI) adapter per toplevel.
-  - **winit** elsewhere (X11; Windows and macOS later). Popups are borderless windows placed with `place` against the parent's monitor, override-redirect on X11. Their toplevel passes keys to its newest menu, and a press in another window or the toplevel losing focus dismisses menus.
+  - **winit** elsewhere (X11; Windows and macOS later). Popups are borderless windows placed with `place` against the parent's monitor, override-redirect on X11. Their toplevel passes keys to its newest menu, and a press in another window or the toplevel losing focus dismisses menus. On X11, dialogs are their window's transients (`WM_TRANSIENT_FOR`, which winit can't set: said on an x11rb connection of the viewer's own, `adapters/desktop-window/src/x11.rs`) of the dialog window type.
 
 Checked:
 - **Bridge, end to end** (`testkit/tests/popups.rs`): a GTK 4 window opens a popover menu and a dialog by itself (`testkit/apps/popups.py`). A viewer core sees the popover as a popup of the window, with its rules (anchored under the button, gravity down, may slide and flip), its grab and the app's id, and sees the dialog as a dialog of the window. Its placement reaches GTK, and closing it closes the popover.
@@ -225,8 +225,17 @@ The desktop's keyboard focus on a viewer's window reaches its app as input: `Inp
 - **Apps:** the bridge gives the window the seat's keyboard, or takes it out if it's there. A late leave for one window after another took the keyboard changes nothing. Apps then show themselves active, as on any desktop. In libap the event is an input event; in its C ABI it's `PwApInputKeyboardFocus`, with `pressed` meaning focused. SDL's driver sets SDL's keyboard focus (`FOCUS_GAINED`/`LOST`), and pw-winit sends `Focused` and answers `has_focus`.
 - **Checked:** a conformance case covers the driver's focus reaching the app, earning no token, a non-driver's focus being dropped without taking over, and focus let go on handoff and on leaving. Also unit tests for desktop mode and pw-winit, SDL's checkers losing and regaining focus natively, and the sway test above. Each was mutation-checked.
 
+## The winit backend on real X11 desktops (2026-12-14)
+
+The reference viewer's winit backend runs as an X11 client of each headless desktop's Xwayland, under its X11 window manager: sway's (wlroots'), KWin's and Mutter's. `Setup::x11` starts Xwayland (sway `xwayland force`, `kwin_wayland --xwayland`, GNOME without `--no-x11`); sway and KWin run a script once it's there that writes its `DISPLAY` and `XAUTHORITY`, and GNOME says them through Eval. `Desktop::x11_command` runs a program as an X11 client of it (no Wayland display).
+- **The test** (`on_*_x11_popups_*`): `popups.py` with its popover painted magenta. First a menu (with a grab, no dialog): once GTK has widened it (new rules, so the viewer places and moves it again), the desktop's screen shows it exactly where the app was told it is (its window's content plus the placement the app heard, within a pixel: the viewer places at half pixels), so no window manager took the window's focus and dismissed it. Then a popover without a grab and a dialog: the popover the same, and the dialog floated on sway and its window's child on KWin and GNOME.
+- **Found:** winit gives a dialog no parent on X11, so KWin and GNOME knew it as a window of its own. The viewer now says `WM_TRANSIENT_FOR` itself, before winit maps the window, and gives it the dialog type (sway floats it by its type alone). A grabbed menu is dismissed when the app's dialog takes the keyboard, as desktops dismiss one, so the test opens the dialog beside a popover without a grab.
+- **Harness:** sway lists X11 views (no app id: their class instead), and GNOME gives an X11 window's content inside the frame it draws (a Wayland window's frame is already its content).
+- **Mutation-checked:** without the transient (KWin and GNOME fail), placing popups without the window's position, and new rules not moving the popup (all three fail).
+- **Seen, not fixed:** popups' transparent pixels show black (below).
+
 ## What's left for coexisting
 
 In order:
-1. **The winit backend's popups on a real X11 desktop**: written, not yet run there.
+1. **Translucent windows.** The bridge sends every commit as BGRX, even from ARGB buffers, and both viewer backends paint windows opaque, so a GTK menu's rounded corners and the row beside its arrow show black, on every desktop and either backend. Needs: the bridge to send ARGB buffers as `BGRA8888_PREMULTIPLIED` (the schema has it), the host to keep alpha through its lossless codec (H.264 has none: lossy windows stay opaque), and the viewers to paint such windows with alpha: `wl_shm`'s ARGB8888, and a 32-bit visual through winit and softbuffer on X11 (softbuffer takes depth 32), the colour filter applied to unpremultiplied colours.
 2. **The clipboard under winit** (X11) and for X11 apps in the bridge, and drag and drop on both sides.

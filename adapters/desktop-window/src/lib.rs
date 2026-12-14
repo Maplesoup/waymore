@@ -35,6 +35,8 @@ pub mod notify;
 mod paint;
 mod wayland;
 mod winit_app;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod x11;
 
 use std::{collections::HashMap, sync::Arc};
 

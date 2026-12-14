@@ -5,20 +5,25 @@ popover wider once it's drawn (GTK moves it with xdg_popup.reposition), for
 testkit/tests/popups.rs: no input needed. `--no-grab`: the popover takes no
 grab (for checks on a real desktop, where a grab would take its keyboard);
 `--no-dialog`: no dialog (a desktop may show it outside where the check
-puts the window)."""
+puts the window); `--magenta`: the popover's box all magenta (its text
+too), for finding it on a screen."""
 
 import sys
 
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 # Not unique on the session bus: tests run several at once.
 app = Gtk.Application(application_id="org.waymore.PopupTest", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
 
 def activate(app):
+    if "--magenta" in sys.argv:
+        css = Gtk.CssProvider()
+        css.load_from_string("popover > contents, popover > arrow { background: #ff00ff; color: #ff00ff; }")
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window = Gtk.ApplicationWindow(application=app, title="Popups")
     window.set_default_size(320, 200)
     popover = Gtk.Popover(autohide="--no-grab" not in sys.argv)

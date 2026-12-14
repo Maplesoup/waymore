@@ -289,10 +289,8 @@ fn popup_shown(viewer: &Viewer, seen: &Seen) -> Option<WindowId> {
     seen.popup.map(|p| p.0).filter(|&id| seen.repositioned && viewer.window(id).is_some_and(|w| w.picture.is_some()))
 }
 
-/// The width the session's popup first asked for, from its bridge's log.
-fn first_popup_width(log: &Path) -> Option<f64> {
-    let log = std::fs::read_to_string(log).ok()?;
-    // Without the log's colours (escape sequences up to their `m`).
+/// A log without its colours (escape sequences up to their `m`).
+fn plain(log: &str) -> String {
     let mut plain = String::with_capacity(log.len());
     let mut chars = log.chars();
     while let Some(c) = chars.next() {
@@ -301,6 +299,12 @@ fn first_popup_width(log: &Path) -> Option<f64> {
             c => plain.push(c),
         }
     }
+    plain
+}
+
+/// The width the session's popup first asked for, from its bridge's log.
+fn first_popup_width(log: &Path) -> Option<f64> {
+    let plain = plain(&std::fs::read_to_string(log).ok()?);
     let line = plain.lines().find(|l| l.contains("window opened") && l.contains("role=Popup"))?;
     line.split_once(" width=")?.1.split_whitespace().next()?.parse().ok()
 }
@@ -420,13 +424,15 @@ struct Sway {
 }
 
 impl Sway {
-    /// Sway with `rules` added to a config of one 1280 x 800 output, no
-    /// Xwayland and Adwaita's cursors at 24; None if sway isn't installed or
-    /// doesn't start.
-    fn start(dir: &Path, rules: &str) -> Option<Sway> {
+    /// Sway with `rules` added to a config of one 1280 x 800 output,
+    /// Xwayland only if `x11` (it then says its display: [`said_x11`]) and
+    /// Adwaita's cursors at 24; None if sway isn't installed or doesn't
+    /// start.
+    fn start(dir: &Path, rules: &str, x11: bool) -> Option<Sway> {
         Command::new("sway").arg("--version").output().ok().filter(|o| o.status.success())?;
         let config = dir.join("sway.config");
-        let base = "output HEADLESS-1 resolution 1280x800\nxwayland disable\nseat seat0 xcursor_theme Adwaita 24";
+        let xwayland = if x11 { format!("xwayland force\nexec {}", say_x11(dir)) } else { "xwayland disable".into() };
+        let base = format!("output HEADLESS-1 resolution 1280x800\n{xwayland}\nseat seat0 xcursor_theme Adwaita 24");
         std::fs::write(&config, format!("{base}\n{rules}\n")).ok()?;
         let mut cmd = Command::new("sway");
         cmd.arg("-c")
@@ -484,7 +490,8 @@ impl Sway {
     /// Every view in sway's tree (tiled or floating), depth first.
     fn views(&self) -> Vec<serde_json::Value> {
         fn walk(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
-            if node.get("app_id").is_some_and(|a| !a.is_null()) {
+            // A Wayland view (with an app id) or an X11 one.
+            if node.get("app_id").is_some_and(|a| !a.is_null()) || node["shell"] == "xwayland" {
                 out.push(node.clone());
             }
             for key in ["nodes", "floating_nodes"] {
@@ -527,6 +534,32 @@ struct DeskWindow {
     ruled: bool,
 }
 
+/// A shell command a desktop runs once its Xwayland is there (its
+/// children have `DISPLAY`), writing the display and authority to `x11`
+/// in `dir`, for [`said_x11`].
+fn say_x11(dir: &Path) -> String {
+    let file = dir.join("x11");
+    format!("printf '%s\\n%s\\n' \"$DISPLAY\" \"$XAUTHORITY\" > {}.part && mv {0}.part {0}", file.display())
+}
+
+/// The X display and authority [`say_x11`] wrote, once it has (None if it
+/// never does).
+fn said_x11(dir: &Path) -> Option<(String, Option<PathBuf>)> {
+    let started = Instant::now();
+    loop {
+        if let Ok(said) = std::fs::read_to_string(dir.join("x11")) {
+            let mut lines = said.lines();
+            let display = lines.next().filter(|d| !d.is_empty())?.to_string();
+            let auth = lines.next().filter(|a| !a.is_empty()).map(PathBuf::from);
+            return Some((display, auth));
+        }
+        if started.elapsed() > GIVE_UP {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A real compositor, headless, for the viewer to run on: sway or KWin.
 /// Each has one 1280 x 800 output, Adwaita's cursors at 24, and its
 /// runtime directory and settings in the test's own directory.
@@ -554,6 +587,24 @@ trait Desktop {
     /// (sway's are there only while typing). None if there's no way to
     /// type (sway's needs wtype).
     fn keyboard(&self, held: bool) -> Option<Keyboard>;
+
+    /// Its X display (Xwayland's, started with [`Setup::x11`]) and the
+    /// file authorising clients to it, if any; None if it has none.
+    fn x11(&self) -> Option<(String, Option<PathBuf>)> {
+        said_x11(self.dir())
+    }
+    /// A program on its X display, as an X11 client (no Wayland display):
+    /// None if it has none.
+    fn x11_command(&self, program: &str) -> Option<Command> {
+        let (display, auth) = self.x11()?;
+        let mut cmd = self.command(program);
+        cmd.env_remove("WAYLAND_DISPLAY").env("DISPLAY", display);
+        match auth {
+            Some(auth) => cmd.env("XAUTHORITY", auth),
+            None => cmd.env_remove("XAUTHORITY"),
+        };
+        Some(cmd)
+    }
 
     /// Whether it draws a cursor's translucent pixels (less than half
     /// opaque: its shadow) as the theme's picture blended over what's under
@@ -675,7 +726,8 @@ impl Desktop for Sway {
                 let floating = v["type"] == "floating_con";
                 DeskWindow {
                     title: v["name"].as_str().unwrap_or_default().into(),
-                    app_id: v["app_id"].as_str().unwrap_or_default().into(),
+                    // An X11 window's is its class.
+                    app_id: v["app_id"].as_str().or(v["window_properties"]["class"].as_str()).unwrap_or_default().into(),
                     rect: (n(r, "x") + n(w, "x"), n(r, "y") + n(w, "y"), n(w, "width"), n(w, "height")),
                     floating,
                     parent: None,
@@ -720,7 +772,7 @@ impl Kwin {
     /// KWin with one 1280 x 800 output, two virtual desktops, Adwaita's
     /// cursors at 24, no screen-edge actions, animations or screen locker;
     /// None if it isn't installed, doesn't start or can't read its screen.
-    fn start(dir: &Path, extra: &[(&str, &str)]) -> Option<Kwin> {
+    fn start(dir: &Path, extra: &[(&str, &str)], x11: bool) -> Option<Kwin> {
         Command::new("kwin_wayland").arg("--version").output().ok().filter(|o| o.status.success())?;
         let home = dir.join("kwin-home");
         let config = home.join(".config");
@@ -749,6 +801,13 @@ impl Kwin {
             std::fs::write(config.join(name), text).ok()?;
         }
         let mut cmd = Command::new("kwin_wayland");
+        if x11 {
+            // Xwayland, and a program it runs once that's started, saying
+            // its display (each argument a command line of its own).
+            let say = dir.join("say-x11.sh");
+            std::fs::write(&say, say_x11(dir)).ok()?;
+            cmd.arg("--xwayland").arg(format!("sh {}", say.display()));
+        }
         cmd.args(["--virtual", "--width", "1280", "--height", "800", "--socket", "kw-0"])
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &config)
@@ -1021,7 +1080,7 @@ impl Gnome {
     /// GNOME Shell with one 1280 x 800 virtual monitor and
     /// [`GNOME_SETTINGS`], running `setup` (JavaScript) once it answers;
     /// None if it isn't installed or doesn't start.
-    fn start(dir: &Path, setup: &str) -> Option<Gnome> {
+    fn start(dir: &Path, setup: &str, x11: bool) -> Option<Gnome> {
         Command::new("gnome-shell").arg("--version").output().ok().filter(|o| o.status.success())?;
         let home = dir.join("gnome-home");
         let settings = home.join(".config/glib-2.0/settings");
@@ -1030,8 +1089,11 @@ impl Gnome {
         let script = dir.join("gnome-start.js");
         std::fs::write(&script, GNOME_START).ok()?;
         let mut cmd = Command::new("gnome-shell");
-        cmd.args(["--headless", "--wayland", "--no-x11", "--virtual-monitor", "1280x800", "--wayland-display", "gs-0"])
-            .arg(format!("--automation-script={}", script.display()))
+        cmd.args(["--headless", "--wayland", "--virtual-monitor", "1280x800", "--wayland-display", "gs-0"]);
+        if !x11 {
+            cmd.arg("--no-x11");
+        }
+        cmd.arg(format!("--automation-script={}", script.display()))
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
@@ -1112,6 +1174,13 @@ impl Desktop for Gnome {
     fn name(&self) -> &'static str {
         "GNOME"
     }
+    /// Its Xwayland's display and authority, which it puts in its own
+    /// environment for its children.
+    fn x11(&self) -> Option<(String, Option<PathBuf>)> {
+        let said = self.eval_json("[imports.gi.GLib.getenv('DISPLAY'), imports.gi.GLib.getenv('XAUTHORITY')]")?;
+        let display = said[0].as_str().filter(|d| !d.is_empty())?.to_string();
+        Some((display, said[1].as_str().filter(|a| !a.is_empty()).map(PathBuf::from)))
+    }
     fn dir(&self) -> &Path {
         &self.dir
     }
@@ -1173,9 +1242,12 @@ impl Desktop for Gnome {
         }
         Some(rgb)
     }
+    /// Content rectangles: an X11 window's inside the frame GNOME draws
+    /// it (a Wayland window's frame is its content, without its shadow).
     fn windows(&self) -> Vec<DeskWindow> {
         let code = "global.display.list_all_windows().filter(w => [0, 3, 4].includes(w.get_window_type())).map(w => { \
-            const r = w.get_frame_rect(); const p = w.get_transient_for(); \
+            const f = w.get_frame_rect(); const p = w.get_transient_for(); \
+            const r = w.get_client_type() === 1 && w.decorated ? w.frame_rect_to_client_rect(f) : f; \
             return { title: w.get_title(), app_id: w.get_wm_class(), x: r.x, y: r.y, width: r.width, height: r.height, \
                      parent: p ? p.get_title() : null, above: w.is_above() }; })";
         let Some(serde_json::Value::Array(windows)) = self.eval_json(code) else { return Vec::new() };
@@ -1283,6 +1355,8 @@ struct Setup<'a> {
     kwin: &'a [(&'a str, &'a str)],
     /// JavaScript GNOME Shell runs once started (through its Eval).
     gnome: &'a str,
+    /// Xwayland, so X11 programs run on it ([`Desktop::x11_command`]).
+    x11: bool,
 }
 
 impl Compositor {
@@ -1297,9 +1371,9 @@ impl Compositor {
     /// As [`Compositor::start`], with the test's own settings.
     fn start_with(self, dir: &Path, setup: &Setup) -> Option<Box<dyn Desktop>> {
         let desk: Option<Box<dyn Desktop>> = match self {
-            Compositor::Sway => Sway::start(dir, setup.sway).map(|s| Box::new(s) as Box<dyn Desktop>),
-            Compositor::Kwin => Kwin::start(dir, setup.kwin).map(|k| Box::new(k) as Box<dyn Desktop>),
-            Compositor::Gnome => Gnome::start(dir, setup.gnome).map(|g| Box::new(g) as Box<dyn Desktop>),
+            Compositor::Sway => Sway::start(dir, setup.sway, setup.x11).map(|s| Box::new(s) as Box<dyn Desktop>),
+            Compositor::Kwin => Kwin::start(dir, setup.kwin, setup.x11).map(|k| Box::new(k) as Box<dyn Desktop>),
+            Compositor::Gnome => Gnome::start(dir, setup.gnome, setup.x11).map(|g| Box::new(g) as Box<dyn Desktop>),
         };
         if desk.is_none() {
             match self {
@@ -1902,7 +1976,7 @@ fn rules_and_typing(compositor: Compositor) {
     }
     let dir = private_dir("pwsr");
     let (sway, kwin, gnome) = ruling("org.waymore.EntryTest");
-    let setup = Setup { sway: &sway, kwin: &[("kwinrulesrc", &kwin)], gnome: &gnome };
+    let setup = Setup { sway: &sway, kwin: &[("kwinrulesrc", &kwin)], gnome: &gnome, ..Setup::default() };
     let Some(desk) = compositor.start_with(&dir, &setup) else { return };
     let Some(mut keyboard) = desk.keyboard(false) else {
         return println!("coexisting: wtype isn't installed: skipped");
@@ -2063,7 +2137,7 @@ fn held_key(compositor: Compositor, repeats: bool) {
     } else {
         ("input * repeat_rate 0", "[Keyboard]\nKeyRepeat=nothing\n", format!("{keyboard} keyboard.set_boolean('repeat', false);"))
     };
-    let setup = Setup { sway, kwin: &[("kcminputrc", kwin)], gnome: &gnome };
+    let setup = Setup { sway, kwin: &[("kcminputrc", kwin)], gnome: &gnome, ..Setup::default() };
     let Some(desk) = compositor.start_with(&dir, &setup) else { return };
     let Some(mut keyboard) = desk.keyboard(false) else {
         return println!("coexisting: wtype isn't installed: skipped");
@@ -2136,6 +2210,147 @@ fn on_kwin_popups_are_placed_and_dialogs_are_their_windows_children() {
 #[test]
 fn on_gnome_popups_are_placed_and_dialogs_are_their_windows_children() {
     popups_and_dialogs(Compositor::Gnome);
+}
+
+/// On a real X11 desktop (sway's Xwayland and its X11 window manager): the
+/// viewer's winit backend, an X11 client, places the app's popover itself
+/// (an override-redirect window, under the window's button) and moves it
+/// when the app widens it, and the desktop shows it there; and its dialog,
+/// its window's transient, floats.
+#[test]
+fn on_sway_x11_popups_are_placed_and_dialogs_float() {
+    x11_popups_and_dialogs(Compositor::Sway);
+}
+
+/// As [`on_sway_x11_popups_are_placed_and_dialogs_float`], on KWin's X11
+/// window manager, which knows the dialog as its window's child.
+#[test]
+fn on_kwin_x11_popups_are_placed_and_dialogs_are_their_windows_children() {
+    x11_popups_and_dialogs(Compositor::Kwin);
+}
+
+/// As [`on_kwin_x11_popups_are_placed_and_dialogs_are_their_windows_children`], on GNOME Shell's (Mutter's).
+#[test]
+fn on_gnome_x11_popups_are_placed_and_dialogs_are_their_windows_children() {
+    x11_popups_and_dialogs(Compositor::Gnome);
+}
+
+/// The rectangles the app's popups were placed at, in its window's
+/// logical pixels (x, y, width, height), oldest first, from the bridge's log
+/// (`rect=Rectangle<..> { x: .., y: .., width: .., height: .. }`).
+fn popups_placed(log: &str) -> Vec<(i64, i64, i64, i64)> {
+    plain(log)
+        .lines()
+        .filter(|l| l.contains("popup placed"))
+        .filter_map(|l| {
+            let rect = &l[l.find("rect=")?..];
+            let field = |key: &str| -> Option<i64> {
+                let at = rect.find(key)? + key.len();
+                rect[at..].split(|c: char| !(c.is_ascii_digit() || c == '-')).next()?.parse().ok()
+            };
+            Some((field(" x: ")?, field(" y: ")?, field("width: ")?, field("height: ")?))
+        })
+        .collect()
+}
+
+fn x11_popups_and_dialogs(compositor: Compositor) {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwsp");
+    let Some(desk) = compositor.start_with(&dir, &Setup { x11: true, ..Setup::default() }) else { return };
+    if desk.x11().is_none() {
+        let log = desk.log();
+        drop(desk);
+        return finish(Err("the desktop never said its X display".into()), &dir, &[log]);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    // The app (`popups.py` with `args`) behind a host and bridge of its
+    // own, `name`d, and the viewer on winit, an X11 client of the desktop.
+    let run = |name: &str, args: &[&str]| -> Vec<Running> {
+        let addr = host(&runtime, &dir, name);
+        let mut command = vec!["python3".into(), root().join("testkit/apps/popups.py").into_os_string(), "--magenta".into()];
+        command.extend(args.iter().map(Into::into));
+        let app = bridged_command(&bridge, &dir, name, &command);
+        let mut cmd = desk.x11_command(viewer.to_str().expect("a path")).expect("said above");
+        cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join(format!("{name}.der")));
+        cmd.args(["--audio", "off", "--no-notifications"]);
+        cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env("PW_VIEWER_BACKEND", "winit");
+        vec![app, spawn(cmd, &dir.join(format!("viewer-{name}.log")))]
+    };
+    let magenta = |px: &[u8]| -> Option<(i64, i64, i64, i64)> {
+        let mut at = None;
+        for (i, p) in px.chunks(3).enumerate() {
+            if p[0] > 240 && p[1] < 15 && p[2] > 240 {
+                let (x, y) = ((i % 1280) as i64, (i / 1280) as i64);
+                let (x0, y0, x1, y1) = at.unwrap_or((x, y, x, y));
+                at = Some((x0.min(x), y0.min(y), x1.max(x), y1.max(y)));
+            }
+        }
+        at
+    };
+    // The popover, magenta, on the screen where the app `name` was told it
+    // is (its window's content, plus the placement it heard), once widened
+    // (its new rules moved it; GTK widens it soon after it's drawn). Within
+    // a pixel: the viewer places at half pixels, the bridge tells whole ones.
+    let shows = |name: &str| -> Result<String, String> {
+        let placed = popups_placed(&std::fs::read_to_string(dir.join(format!("bridge-{name}.log"))).unwrap_or_default());
+        let (Some(first), Some(&(x, y, w, h))) = (placed.first(), placed.last()) else { return Err("the app heard no placement".into()) };
+        if w <= first.2 {
+            return Err(format!("the popover wasn't widened: placed at {placed:?}"));
+        }
+        let windows = desk.windows();
+        let window = windows.iter().find(|w| w.app_id == "org.waymore.PopupTest").ok_or("no window")?;
+        let (ex, ey) = (window.rect.0 + x, window.rect.1 + y);
+        let px = desk.screen(false).ok_or("the screen wasn't read")?;
+        let Some((x0, y0, x1, y1)) = magenta(&px) else { return Err(format!("no popover on the screen (placed at {placed:?})")) };
+        let inside = x0 >= ex - 1 && y0 >= ey - 1 && x1 <= ex + w && y1 <= ey + h;
+        let filled = x1 - x0 + 1 >= w - 4 && y1 - y0 + 1 >= h - 8;
+        let said = format!("shown at ({x0}, {y0}) to ({x1}, {y1}), told ({x}, {y}) {w} x {h} in the window at {:?}", window.rect);
+        if inside && filled { Ok(said) } else { Err(format!("the popover isn't where the app was told: {said}")) }
+    };
+    let shown = |name: &str| {
+        let started = Instant::now();
+        let mut shown = shows(name);
+        while shown.is_err() && started.elapsed() < GIVE_UP {
+            std::thread::sleep(Duration::from_millis(200));
+            shown = shows(name);
+        }
+        shown
+    };
+    // A menu (with a grab, as the app's own popover) stays open where it's
+    // placed: nothing takes its window's focus, which would dismiss it.
+    let menu = run("menu", &["--no-dialog"]);
+    let outcome = shown("menu").map(|said| println!("coexisting: on {}'s X11, the menu {said}", desk.name()));
+    drop(menu);
+    desk.wait_windows(&|ws| ws.is_empty());
+    // A popover without a grab, and a dialog: the window's transient, so
+    // floated on sway and the window's child on KWin and GNOME. (A dialog
+    // taking the keyboard would dismiss a menu, as on any desktop.)
+    let outcome = outcome.and_then(|()| {
+        let _app = run("app", &["--no-grab"]);
+        let found = |ws: &[DeskWindow]| -> bool {
+            let Some(window) = ws.iter().find(|w| w.app_id == "org.waymore.PopupTest") else { return false };
+            let Some(dialog) = ws.iter().find(|w| w.title == "A dialog") else { return false };
+            match compositor {
+                Compositor::Sway => !window.floating && dialog.floating,
+                Compositor::Kwin | Compositor::Gnome => dialog.parent.as_ref() == Some(&window.title),
+            }
+        };
+        let windows = desk.wait_windows(&|ws| found(ws));
+        let said = shown("app")?;
+        if !found(&windows) {
+            return Err(format!("not a window and its dialog: {windows:?}"));
+        }
+        println!("coexisting: on {}'s X11, the popover {said}, and the dialog is the window's", desk.name());
+        Ok(())
+    });
+    let log = desk.log();
+    drop(desk);
+    finish(outcome, &dir, &["viewer-menu.log", "bridge-menu.log", "viewer-app.log", "bridge-app.log", log]);
 }
 
 fn popups_and_dialogs(compositor: Compositor) {
