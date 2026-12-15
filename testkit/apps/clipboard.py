@@ -5,7 +5,8 @@ changes to something else, it reads it and prints "pasted: <text>".
 
 With --large it copies a 1 MiB text instead (LARGE below), and says what it
 pastes by its length when that's long: "pasted: <n> bytes". With --text <t>
-it copies <t>, and its title is "Clipboard <t>"."""
+it copies <t>, and its title is "Clipboard <t>". With --primary all of it is
+the primary selection's, not the clipboard's."""
 
 import sys
 
@@ -29,7 +30,8 @@ def activate(app):
     window = Gtk.ApplicationWindow(application=app, title=title)
     window.set_default_size(320, 200)
     window.set_child(Gtk.Label(label="Clipboard"))
-    clipboard = window.get_display().get_clipboard()
+    display = window.get_display()
+    clipboard = display.get_primary_clipboard() if "--primary" in sys.argv else display.get_clipboard()
     copied = []
 
     def on_active(window, _):

@@ -634,17 +634,26 @@ trait Desktop {
         Ok(())
     }
 
-    /// Its clipboard's text, as a program of its own reads it (wl-paste,
-    /// through data control).
-    fn paste(&self) -> Option<String> {
-        let out = self.command("wl-paste").arg("-n").output().ok()?;
+    /// Its clipboard's or primary selection's text, as a program of its own
+    /// reads it (wl-paste, through data control).
+    fn paste(&self, selection: Selection) -> Option<String> {
+        let mut cmd = self.command("wl-paste");
+        cmd.arg("-n");
+        if selection == Selection::Primary {
+            cmd.arg("--primary");
+        }
+        let out = cmd.output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
-    /// Copies `text` to its clipboard, as a program of its own does
-    /// (wl-copy, which stays to serve it).
-    fn copy(&self, text: &str) {
+    /// Copies `text` to its clipboard or primary selection, as a program of
+    /// its own does (wl-copy, which stays to serve it).
+    fn copy(&self, text: &str, selection: Selection) {
+        let mut cmd = self.command("wl-copy");
+        if selection == Selection::Primary {
+            cmd.arg("--primary");
+        }
         // On its input: an argument can't be longer than 128 KiB.
-        let Ok(mut child) = self.command("wl-copy").stdin(Stdio::piped()).spawn() else { return };
+        let Ok(mut child) = cmd.stdin(Stdio::piped()).spawn() else { return };
         if let Some(mut input) = child.stdin.take() {
             let _ = std::io::Write::write_all(&mut input, text.as_bytes());
         }
@@ -1179,6 +1188,14 @@ impl Gnome {
     }
 
     /// JavaScript that runs `body` with `w` each window titled `title`.
+    /// St's name for a selection.
+    fn clipboard_type(selection: Selection) -> &'static str {
+        match selection {
+            Selection::Primary => "PRIMARY",
+            _ => "CLIPBOARD",
+        }
+    }
+
     fn for_window(title: &str, body: &str) -> String {
         let title = serde_json::to_string(title).unwrap_or_default();
         format!("for (const w of global.display.list_all_windows()) if (w.get_title() === {title}) {{ {body} }} true")
@@ -1337,11 +1354,12 @@ impl Desktop for Gnome {
         Err("GNOME never asked to allow inhibiting its shortcuts".into())
     }
     /// The shell's own clipboard (St's): GNOME has no data control.
-    fn paste(&self) -> Option<String> {
-        self.eval(
-            "globalThis.waymorePaste = null; imports.gi.St.Clipboard.get_default().get_text(imports.gi.St.ClipboardType.CLIPBOARD, \
-             (c, text) => { globalThis.waymorePaste = text ?? ''; }); true",
-        )?;
+    fn paste(&self, selection: Selection) -> Option<String> {
+        let kind = Gnome::clipboard_type(selection);
+        self.eval(&format!(
+            "globalThis.waymorePaste = null; imports.gi.St.Clipboard.get_default().get_text(imports.gi.St.ClipboardType.{kind}, \
+             (c, text) => {{ globalThis.waymorePaste = text ?? ''; }}); true"
+        ))?;
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(2) {
             if let Some(text) = self.eval_json("globalThis.waymorePaste").and_then(|v| v.as_str().map(Into::into)) {
@@ -1351,9 +1369,9 @@ impl Desktop for Gnome {
         }
         None
     }
-    fn copy(&self, text: &str) {
-        let text = serde_json::to_string(text).unwrap_or_default();
-        self.eval(&format!("imports.gi.St.Clipboard.get_default().set_text(imports.gi.St.ClipboardType.CLIPBOARD, {text}); true"));
+    fn copy(&self, text: &str, selection: Selection) {
+        let (text, kind) = (serde_json::to_string(text).unwrap_or_default(), Gnome::clipboard_type(selection));
+        self.eval(&format!("imports.gi.St.Clipboard.get_default().set_text(imports.gi.St.ClipboardType.{kind}, {text}); true"));
     }
 }
 
@@ -2842,19 +2860,19 @@ fn on_gnome_the_clipboard_crosses_both_ways() {
 /// `wl-copy`).
 #[test]
 fn on_sway_x11_the_clipboard_crosses_both_ways() {
-    clipboard_on_as(Compositor::Sway, true, false);
+    clipboard_on_as(Compositor::Sway, true, Copies::Short);
 }
 
 /// As [`on_sway_x11_the_clipboard_crosses_both_ways`], on KWin's X11.
 #[test]
 fn on_kwin_x11_the_clipboard_crosses_both_ways() {
-    clipboard_on_as(Compositor::Kwin, true, false);
+    clipboard_on_as(Compositor::Kwin, true, Copies::Short);
 }
 
 /// As [`on_sway_x11_the_clipboard_crosses_both_ways`], on GNOME's X11.
 #[test]
 fn on_gnome_x11_the_clipboard_crosses_both_ways() {
-    clipboard_on_as(Compositor::Gnome, true, false);
+    clipboard_on_as(Compositor::Gnome, true, Copies::Short);
 }
 
 /// As [`on_sway_x11_the_clipboard_crosses_both_ways`], with large texts:
@@ -2863,19 +2881,19 @@ fn on_gnome_x11_the_clipboard_crosses_both_ways() {
 /// chunks (`INCR`, anything over 64 KiB).
 #[test]
 fn on_sway_x11_large_copies_cross_in_chunks() {
-    clipboard_on_as(Compositor::Sway, true, true);
+    clipboard_on_as(Compositor::Sway, true, Copies::Large);
 }
 
 /// As [`on_sway_x11_large_copies_cross_in_chunks`], on KWin's X11.
 #[test]
 fn on_kwin_x11_large_copies_cross_in_chunks() {
-    clipboard_on_as(Compositor::Kwin, true, true);
+    clipboard_on_as(Compositor::Kwin, true, Copies::Large);
 }
 
 /// As [`on_sway_x11_large_copies_cross_in_chunks`], on GNOME's X11.
 #[test]
 fn on_gnome_x11_large_copies_cross_in_chunks() {
-    clipboard_on_as(Compositor::Gnome, true, true);
+    clipboard_on_as(Compositor::Gnome, true, Copies::Large);
 }
 
 /// `testkit/apps/clipboard.py --large`'s copy, and the desktop's in return.
@@ -2883,11 +2901,63 @@ fn large_copy() -> (String, String) {
     (format!("{}\n", "0123456789abcdef".repeat(64)).repeat(1024), format!("{}\n", "fedcba9876543210".repeat(64)).repeat(300))
 }
 
-fn clipboard_on(compositor: Compositor) {
-    clipboard_on_as(compositor, false, false);
+/// As [`on_sway_the_clipboard_crosses_both_ways`], the primary selection:
+/// the app's (`testkit/apps/clipboard.py --primary`) is sway's
+/// (`wl-paste --primary`), and sway's (`wl-copy --primary`) the app's.
+#[test]
+fn on_sway_the_primary_selection_crosses_both_ways() {
+    clipboard_on_as(Compositor::Sway, false, Copies::Primary);
 }
 
-fn clipboard_on_as(compositor: Compositor, x11: bool, large: bool) {
+/// As [`on_sway_the_primary_selection_crosses_both_ways`], on KWin.
+#[test]
+fn on_kwin_the_primary_selection_crosses_both_ways() {
+    clipboard_on_as(Compositor::Kwin, false, Copies::Primary);
+}
+
+/// As [`on_sway_the_primary_selection_crosses_both_ways`], on GNOME Shell
+/// (St's `PRIMARY`).
+#[test]
+fn on_gnome_the_primary_selection_crosses_both_ways() {
+    clipboard_on_as(Compositor::Gnome, false, Copies::Primary);
+}
+
+/// As [`on_sway_the_primary_selection_crosses_both_ways`], the viewer on
+/// winit as an X11 client of sway's Xwayland: its primary selection is the
+/// X display's `PRIMARY`, which sway carries to and from its own.
+#[test]
+fn on_sway_x11_the_primary_selection_crosses_both_ways() {
+    clipboard_on_as(Compositor::Sway, true, Copies::Primary);
+}
+
+/// As [`on_sway_x11_the_primary_selection_crosses_both_ways`], on KWin's X11.
+#[test]
+fn on_kwin_x11_the_primary_selection_crosses_both_ways() {
+    clipboard_on_as(Compositor::Kwin, true, Copies::Primary);
+}
+
+/// As [`on_sway_x11_the_primary_selection_crosses_both_ways`], on GNOME's X11.
+#[test]
+fn on_gnome_x11_the_primary_selection_crosses_both_ways() {
+    clipboard_on_as(Compositor::Gnome, true, Copies::Primary);
+}
+
+fn clipboard_on(compositor: Compositor) {
+    clipboard_on_as(compositor, false, Copies::Short);
+}
+
+/// What [`clipboard_on_as`]'s app and desktop copy, and to which selection.
+#[derive(Clone, Copy, PartialEq)]
+enum Copies {
+    /// A line each, the clipboard's.
+    Short,
+    /// [`large_copy`]'s, the clipboard's.
+    Large,
+    /// A line each, the primary selection's.
+    Primary,
+}
+
+fn clipboard_on_as(compositor: Compositor, x11: bool, copies: Copies) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -2903,7 +2973,12 @@ fn clipboard_on_as(compositor: Compositor, x11: bool, large: bool) {
         panic!("{} started no Xwayland", desk.name());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let app = if large { "clipboard --large" } else { "clipboard" };
+    let (app, selection) = match copies {
+        Copies::Short => ("clipboard", Selection::Clipboard),
+        Copies::Large => ("clipboard --large", Selection::Clipboard),
+        Copies::Primary => ("clipboard --primary", Selection::Primary),
+    };
+    let large = copies == Copies::Large;
     let (_running, _) = on_desktop_as(&runtime, &dir, &bridge, &viewer, &*desk, app, x11);
     let (ours, theirs) = if large { large_copy() } else { ("copied in the session".into(), "from the desk".into()) };
     let pasted = if large { format!("pasted: {} bytes", theirs.len()) } else { format!("pasted: {theirs}") };
@@ -2917,22 +2992,22 @@ fn clipboard_on_as(compositor: Compositor, x11: bool, large: bool) {
     let mut desk_has = None;
     while started.elapsed() < GIVE_UP {
         std::thread::sleep(Duration::from_millis(200));
-        desk_has = desk.paste();
+        desk_has = desk.paste(selection);
         if desk_has.as_deref() == Some(ours.as_str()) {
             break;
         }
     }
     let outcome = if desk_has.as_deref() != Some(ours.as_str()) {
         let has = desk_has.map(|h| if h.len() > 100 { format!("{} bytes", h.len()) } else { format!("{h:?}") });
-        Err(format!("{}'s clipboard has {has:?}, not the app's copy of {} bytes (copied: {})", desk.name(), ours.len(), said("copied")))
+        Err(format!("{}'s {selection:?} has {has:?}, not the app's copy of {} bytes (copied: {})", desk.name(), ours.len(), said("copied")))
     } else {
-        desk.copy(&theirs);
+        desk.copy(&theirs, selection);
         let started = Instant::now();
         while !said(&pasted) && started.elapsed() < GIVE_UP {
             std::thread::sleep(Duration::from_millis(50));
         }
         if !said(&pasted) {
-            Err(format!("the app never pasted {}'s copy", desk.name()))
+            Err(format!("the app never pasted {}'s copy ({selection:?})", desk.name()))
         } else {
             desk.away(true);
             let started = Instant::now();

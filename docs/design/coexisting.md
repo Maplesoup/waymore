@@ -102,7 +102,9 @@ Checked (`testkit/tests/coexisting.rs`, with `testkit/apps/clipboard.py`, a GTK 
 - **Through the reference viewer onto the stand-in desktop**, both ways. The watcher on the desktop's host clicks the viewer's window. The click reaches the app and the app copies. The viewer, which now has the desktop's keyboard, makes that its own selection there, and the watcher reads it. Then the watcher's copy on the desktop is offered to the session by the viewer and read from the desktop when the broker asks, and the app pastes it.
 - Five runs in a row; unit tests for the bridge's offer limits and read cap, and the SDK's offer limits.
 
-Not yet checked: the primary selection end to end (wired the same way on both sides); the real desktop's clipboard (checking it would overwrite yours).
+- **The primary selection** (2026-12-15), on sway, KWin and GNOME, under both backends (`on_*_the_primary_selection_crosses_both_ways`, `on_*_x11_the_primary_selection_crosses_both_ways`): the app (`clipboard.py --primary`) sets its primary selection and the desktop's has it (`wl-paste --primary`, St's `PRIMARY`); the desktop sets its own and the app pastes it. Under winit it's the X display's `PRIMARY`, which each desktop's Xwayland carries to and from its own. Mutation-checked: the app setting its clipboard instead (all six fail), the Wayland backend dropping the primary selection (the three Wayland ones), and the X11 one using `CLIPBOARD` for it (the three X11 ones; GNOME's passed once in five such runs and never again).
+
+Not yet checked: the real desktop's clipboard (checking it would overwrite yours).
 
 ## GPU buffers (AP draft 11, 2026-12-03)
 
@@ -261,7 +263,7 @@ The reference viewer's winit backend, which it uses on X11 desktops, had no clip
 - **The tests** (`on_*_x11_the_clipboard_crosses_both_ways`, `on_*_x11_large_copies_cross_in_chunks`): the clipboard test's GTK app copies in the session and the desktop's own clipboard has it (`wl-paste`, GNOME's `St.Clipboard`), through each desktop's bridging of its Xwayland's selections; the desktop copies and the app pastes it; then 1 MiB from the app and 300 KiB back (sway's and KWin's Xwayland bridges send that in chunks). On sway, KWin and GNOME.
 - **Mutation-checked:** without the X clipboard (all six fail), and without chunked reads (sway's and KWin's large ones).
 - **Found:** GNOME's mutter never finishes reading a chunked answer (its read is dropped: "GTask meta_x11_selection_input_stream_read_async finalized without ever returning"), so answers up to a request's size go at once, as GTK's do; chunks are left for servers without BIG-REQUESTS.
-- **Not yet:** the primary selection is carried as the clipboard is, but no test copies to it. (Drag and drop: below.)
+- **The primary selection** is carried as the clipboard is, and checked on each desktop (above, with the Wayland backend's). Drag and drop: below.
 
 ## X11 apps' clipboard in the bridge (2026-12-14)
 
@@ -291,4 +293,4 @@ The reference viewer's winit backend had only winit's file drops: the desktop's 
 
 ## What's left for coexisting
 
-Nothing is planned. Not yet checked: the primary selection under winit, and an X11 app's drag in the bridge entering a bridged window and then leaving it for the desktop. Under winit on X11 the session's drag icon is shown a buffer pixel to a screen pixel, whatever its scale.
+Nothing is planned. Not yet checked: an X11 app's drag in the bridge entering a bridged window and then leaving it for the desktop. Under winit on X11 the session's drag icon is shown a buffer pixel to a screen pixel, whatever its scale.
