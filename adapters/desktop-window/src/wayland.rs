@@ -880,7 +880,16 @@ impl State {
         surface.commit();
         n.waiting = true;
         n.dirty = false;
-        if n.scale_known && !n.flashing {
+        // A popup's picture of another size than the desktop gave it: its
+        // app drew it for a placement the desktop hasn't said yet (the
+        // bridge answers new rules at once), so it's kept for that configure
+        // to draw it again at its size.
+        let early = matches!(n.shell, Shell::Popup(_))
+            && n.shown.as_ref().is_some_and(|s| {
+                let logical = |px: u32| (f64::from(px) / s.scale).round() as u32;
+                (logical(s.width), logical(s.height)) != n.size
+            });
+        if n.scale_known && !n.flashing && !early {
             // Let the SDK have the picture back (kept while a flash shows,
             // to paint it plainly after).
             n.shown = None;

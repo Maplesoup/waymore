@@ -1848,12 +1848,18 @@ fn x11_drag_icon(display: &str, auth: Option<&Path>, pointer: (i64, i64)) -> Res
 }
 
 /// A connection to an X display as its desktop's clients make one: its
-/// socket, with the first cookie of its authority file if it has one.
+/// socket (the abstract one if there's no file: an Xwayland may have only
+/// that), with the first cookie of its authority file if it has one.
 fn x11_connect(display: &str, auth: Option<&Path>) -> Result<x11rb::rust_connection::RustConnection, String> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixStream},
+    };
     use x11rb::rust_connection::{DefaultStream, RustConnection};
     let number = display.trim_start_matches(':').split('.').next().unwrap_or_default();
-    let socket =
-        std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(|e| format!("X display {display}: {e}"))?;
+    let path = format!("/tmp/.X11-unix/X{number}");
+    let abstract_socket = || SocketAddr::from_abstract_name(path.as_bytes()).and_then(|a| UnixStream::connect_addr(&a));
+    let socket = UnixStream::connect(&path).or_else(|_| abstract_socket()).map_err(|e| format!("X display {display}: {e}"))?;
     let (stream, _) = DefaultStream::from_unix_stream(socket).map_err(|e| format!("X display {display}: {e}"))?;
     let (name, data) = auth.and_then(|a| std::fs::read(a).ok()).and_then(|file| first_cookie(&file)).unwrap_or_default();
     RustConnection::connect_to_stream_with_auth_info(stream, 0, name, data).map_err(|e| format!("X display {display}: {e}"))
@@ -1984,6 +1990,20 @@ fn pointer_locks(compositor: Compositor) {
         }
         out
     };
+    // Everything heard until a moment passes with nothing heard (a desktop
+    // may still be settling: GNOME, its workspace back, can let a lock go
+    // and take it again as its focus settles).
+    let quiet = || -> Vec<Heard> {
+        let (started, mut out) = (Instant::now(), Vec::new());
+        loop {
+            let more = drain(Duration::from_millis(300));
+            if more.is_empty() || started.elapsed() > GIVE_UP {
+                return out;
+            }
+            out.extend(more);
+        }
+    };
+    let last_constraint = |heard: &[Heard]| heard.iter().rev().find_map(|h| if let Heard::Constraint(on) = h { Some(*on) } else { None });
     let place = |e: &Heard| matches!(e, Heard::Input(InputEvent::PointerMotion { .. }));
     let relative = |e: &Heard| matches!(e, Heard::Input(InputEvent::PointerRelative { .. }));
     // The window's size as the app last heard it.
@@ -2040,9 +2060,17 @@ fn pointer_locks(compositor: Compositor) {
         listen(&|h| matches!(h, Heard::Constraint(false)), "the lock let go with its window on another workspace")?;
         desk.away(false);
         listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer locked again with its window back")?;
-        // 3. The app lets go.
+        let settled = quiet();
+        if last_constraint(&settled) == Some(false) {
+            listen(&|h| matches!(h, Heard::Constraint(true)), "the pointer locked again once the desktop settled")?;
+        }
+        // 3. The app lets go, and it stays let go.
         let _ = ask.send(ConstraintKind::None);
         listen(&|h| matches!(h, Heard::Constraint(false)), "the lock let go by the app")?;
+        let settled = quiet();
+        if last_constraint(&settled) == Some(true) {
+            return Err(format!("let go by the app, the pointer locked again: {settled:?}"));
+        }
         pointer.act("nudge 5 5")?;
         let free = drain(Duration::from_millis(500));
         if !free.iter().any(place) || free.iter().any(relative) {
