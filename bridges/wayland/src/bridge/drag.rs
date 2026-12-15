@@ -737,7 +737,15 @@ impl Bridge {
         let mut icon = None;
         let candidate = self.drag.x_icon.as_ref().filter(|(x, _)| x.alive()).or_else(|| self.drag.x_held.iter().find(under));
         if let Some((x, surface)) = candidate.filter(|(_, s)| s.client().is_some_and(|c| c.id() == client)) {
-            if !self.cursor_pictures.iter().any(|(id, _)| *id == surface.id()) && waited < ICON_WAIT {
+            // Once it shows something: Xwayland commits a new window's
+            // picture blank (all transparent) before the app paints it.
+            let drawn = self
+                .cursor_pictures
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == surface.id())
+                .is_some_and(|(_, p)| p.pixels.iter().any(|&b| b != 0));
+            if !drawn && waited < ICON_WAIT {
                 return false;
             }
             let at = x.last_configure().loc;
