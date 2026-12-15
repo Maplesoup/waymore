@@ -183,6 +183,11 @@ fn bridged_command_with(bridge: &Path, dir: &Path, name: &str, command: &[std::f
     spawn(cmd, &dir.join(format!("bridge-{name}.log")))
 }
 
+/// A GTK app on the bridge's X11, as the tests run one: drawn without the
+/// GPU, and at scale 1 whatever the desktop's GDK_SCALE (GTK honours it on
+/// X11 only; the bridge has X11 windows at scale 1).
+const GTK_X11: [(&str, &str); 3] = [("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo"), ("GDK_SCALE", "1")];
+
 /// Whether Xwayland is installed (the bridge's X11 apps need it).
 fn xwayland() -> bool {
     Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success())
@@ -2470,7 +2475,7 @@ fn a_scripted_screen_reader_reads_a_bridged_app(compositor: Compositor, x11: boo
     app.arg("python3").arg(root().join("testkit/apps/entry.py"));
     app.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("RUST_LOG", "debug")]).env("XDG_RUNTIME_DIR", &dir);
     if x11 {
-        app.envs([("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo")]);
+        app.envs(GTK_X11);
     }
     let _app = spawn(app, &dir.join("bridge-app.log"));
     let mut cmd = desk.command(viewer.to_str().expect("a path"));
@@ -2886,8 +2891,7 @@ fn x11_apps_clipboard_crosses_the_bridge_both_ways() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = host(&runtime, &dir, "app");
     let script = root().join("testkit/apps/clipboard.py");
-    let x11 = [("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo")];
-    let _bridge = bridged_command_with(&bridge, &dir, "app", &["python3".into(), script.into_os_string()], &x11);
+    let _bridge = bridged_command_with(&bridge, &dir, "app", &["python3".into(), script.into_os_string()], &GTK_X11);
     let outcome = clipboard_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
     finish(outcome, &dir, &["bridge-app.log"]);
 }
@@ -2911,8 +2915,9 @@ fn wayland_and_x11_apps_in_one_bridge_copy_to_each_other() {
     let addr = host(&runtime, &dir, "app");
     let script = root().join("testkit/apps/clipboard.py");
     let script = script.to_str().expect("a path");
-    let both =
-        format!("python3 {script} --text 'from wayland' & GDK_BACKEND=x11 GSK_RENDERER=cairo python3 {script} --text 'from x11' & wait");
+    let both = format!(
+        "python3 {script} --text 'from wayland' & GDK_BACKEND=x11 GSK_RENDERER=cairo GDK_SCALE=1 python3 {script} --text 'from x11' & wait"
+    );
     let _bridge = bridged_command(&bridge, &dir, "app", &["sh".into(), "-c".into(), both.into()]);
     let log = dir.join("bridge-app.log");
     let said = |s: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(s);
@@ -2978,6 +2983,41 @@ fn the_clipboard_crosses_the_viewer_onto_the_desktop_both_ways() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 
+/// A hand moving the pointer after pressing in a drag's source, a step at a
+/// time until the drag reaches the device: paced as a hand moves (GTK takes
+/// motion that comes all at once as one, and starts a drag only on motion
+/// at least 100 ms after the press, MIN_TIME_TO_DND), and kept in the
+/// window's body.
+struct Hand {
+    steps: u32,
+    drags_before: usize,
+    last: Instant,
+}
+
+impl Hand {
+    const EVERY: Duration = Duration::from_millis(25);
+    const STEPS: u32 = 40;
+
+    /// Presses in `window`'s body (a press in its header bar would move it).
+    fn press(viewer: &mut Viewer, out: &mut Vec<ViewerMessage>, window: WindowId, drags: usize) -> Hand {
+        out.push(viewer.input(window, InputEvent::PointerMotion { x: 60.0, y: 120.0 }));
+        out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true }));
+        Hand { steps: 0, drags_before: drags, last: Instant::now() }
+    }
+
+    /// The next step, while the drag hasn't reached the device.
+    fn moves(&mut self, viewer: &mut Viewer, out: &mut Vec<ViewerMessage>, window: WindowId, drags: usize) {
+        if drags != self.drags_before || self.steps >= Self::STEPS || self.last.elapsed() < Self::EVERY {
+            return;
+        }
+        self.steps += 1;
+        self.last = Instant::now();
+        // Back and forth over 10 to 60 px right of the press, and down.
+        let d = f64::from(5 + (self.steps * 5) % 50);
+        out.push(viewer.input(window, InputEvent::PointerMotion { x: 60.0 + d, y: 120.0 + d / 2.0 }));
+    }
+}
+
 /// Drags through the bridge (draft 33), the watcher standing for the
 /// device that runs them (`testkit/apps/drag.py`: windows "Source" and
 /// "Target"):
@@ -2991,16 +3031,9 @@ fn drag_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &P
     const TEXT: &str = "text/plain;charset=utf-8";
     let (mut step_no, mut answered, mut status_from) = (0, 0, 0);
     let logged = |what: &str| std::fs::read_to_string(log).is_ok_and(|l| l.contains(what));
-    let press_and_drag = |viewer: &mut Viewer, out: &mut Vec<ViewerMessage>, window| {
-        // In the window's body: a press in its header bar would move it.
-        out.push(viewer.input(window, InputEvent::PointerMotion { x: 60.0, y: 120.0 }));
-        out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true }));
-    };
-    // The motion after the press, a step at a time (as a hand moves: GTK
-    // takes motion that comes all at once as one), until the drag starts:
-    // then the device moves the drag, not the pointer. With the drags
-    // started so far.
-    let mut moving: Option<(u32, usize)> = None;
+    // The motion after the press, until the drag starts: then the device
+    // moves the drag, not the pointer.
+    let mut hand: Option<Hand> = None;
     let seen = runtime.block_on(watch(addr, cert, |viewer, seen, out| {
         let shown = |title: &str| viewer.windows().find(|w| w.title == title && w.picture.is_some()).map(|w| w.id);
         let (Some(source), Some(target)) = (shown("Source"), shown("Target")) else { return false };
@@ -3010,10 +3043,8 @@ fn drag_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &P
         answered = seen.requests.len();
         let status = &seen.drag_status[status_from..];
         let accepted = status.iter().any(|&(w, a, _, f)| w == target && a && !f);
-        if let Some((n, _)) = moving.as_mut().filter(|(n, before)| *n < 6 && seen.drags.len() == *before) {
-            *n += 1;
-            let d = f64::from(*n);
-            out.push(viewer.input(source, InputEvent::PointerMotion { x: 60.0 + 10.0 * d, y: 120.0 + 5.0 * d }));
+        if let Some(hand) = hand.as_mut() {
+            hand.moves(viewer, out, source, seen.drags.len());
         }
         match step_no {
             // 1. The device's drag into Target.
@@ -3030,8 +3061,7 @@ fn drag_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &P
             2 if status.iter().any(|&(w, a, _, f)| w == target && a && f) && logged("dropped: dragged from the device") => {
                 println!("drags: the device's drag was dropped on Target and taken");
                 status_from = seen.drag_status.len();
-                press_and_drag(viewer, out, source);
-                moving = Some((0, seen.drags.len()));
+                hand = Some(Hand::press(viewer, out, source, seen.drags.len()));
                 step_no = 3;
             }
             // 2. Source's drag, out to the device: read there, and moved.
@@ -3046,8 +3076,7 @@ fn drag_round_trip(runtime: &tokio::runtime::Runtime, addr: SocketAddr, cert: &P
             5 if logged("drag-end delete=True") => {
                 println!("drags: Source's drag was read on the device and moved");
                 status_from = seen.drag_status.len();
-                press_and_drag(viewer, out, source);
-                moving = Some((0, seen.drags.len()));
+                hand = Some(Hand::press(viewer, out, source, seen.drags.len()));
                 step_no = 6;
             }
             // 3. Source's drag over Target, through the device.
@@ -3114,6 +3143,94 @@ fn drags_cross_the_bridge_every_way() {
     let addr = host(&runtime, &dir, "app");
     let _bridge = bridged_app(&bridge, &dir, "app", "drag");
     let outcome = drag_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// As [`drags_cross_the_bridge_every_way`], the app an X11 one (GTK on
+/// X11) of the bridge's Xwayland: drags speak XDND to it, through the
+/// bridge's X11 window manager.
+#[test]
+fn x11_apps_drags_cross_the_bridge_every_way() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() || !xwayland() {
+        return println!("coexisting: GTK 4's Python bindings or Xwayland aren't installed: skipped");
+    }
+    let dir = private_dir("pwdx");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let script = root().join("testkit/apps/drag.py");
+    let _bridge = bridged_command_with(&bridge, &dir, "app", &["python3".into(), script.into_os_string()], &GTK_X11);
+    let outcome = drag_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// A Wayland app's drag onto an X11 app's window in the same bridge, and
+/// back, run by the device: each target takes the other's drag and says so.
+#[test]
+fn wayland_and_x11_apps_in_one_bridge_drag_to_each_other() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() || !xwayland() {
+        return println!("coexisting: GTK 4's Python bindings or Xwayland aren't installed: skipped");
+    }
+    let dir = private_dir("pwdx");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let script = root().join("testkit/apps/drag.py");
+    let script = script.to_str().expect("a path");
+    let x11: Vec<String> = GTK_X11.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let both = format!("python3 {script} Wayland & {} python3 {script} X11 & wait", x11.join(" "));
+    let _bridge = bridged_command(&bridge, &dir, "app", &["sh".into(), "-c".into(), both.into()]);
+    let log = dir.join("bridge-app.log");
+    let said = |what: &str| std::fs::read_to_string(&log).unwrap_or_default().matches(what).count();
+    let drops = || said("dropped: dragged from the session");
+    // Each pair: press in the source and move (a Hand) until the drag
+    // reaches the device, which moves it over the target and drops
+    // once the target takes it; done when the target has it and the source
+    // heard its drag ended.
+    let pairs = [("Wayland Source", "X11 Target"), ("X11 Source", "Wayland Target")];
+    let (mut pair, mut step, mut status_from, mut hand) = (0, 0, 0, None::<Hand>);
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, seen, out| {
+        let shown = |title: &str| viewer.windows().find(|w| w.title == title && w.picture.is_some()).map(|w| w.id);
+        let Some(&(from, to)) = pairs.get(pair) else { return true };
+        let (Some(source), Some(target), Some(_), Some(_)) = (shown(from), shown(to), shown(pairs[1].0), shown(pairs[0].0)) else {
+            return false;
+        };
+        if let Some(hand) = hand.as_mut() {
+            hand.moves(viewer, out, source, seen.drags.len());
+        }
+        let status = &seen.drag_status[status_from..];
+        match step {
+            0 => {
+                status_from = seen.drag_status.len();
+                hand = Some(Hand::press(viewer, out, source, seen.drags.len()));
+                step = 1;
+            }
+            1 if seen.drags.len() == pair + 1 => {
+                out.push(viewer.drag_over(target, 100.0, 120.0, vec![], 0));
+                out.push(viewer.drag_over(target, 110.0, 125.0, vec![], 0));
+                step = 2;
+            }
+            2 if status.iter().any(|&(w, a, _, f)| w == target && a && !f) => {
+                out.push(viewer.drop(target, 110.0, 125.0, 1));
+                step = 3;
+            }
+            3 if drops() == pair + 1 && said("drag-end") == pair + 1 => {
+                println!("drags: {from}'s drag was taken by {to}");
+                (pair, step) = (pair + 1, 0);
+                return pair == pairs.len();
+            }
+            _ => {}
+        }
+        false
+    }));
+    let outcome = outcome.and_then(|seen| match pair {
+        2 => Ok(()),
+        _ => Err(format!("{:?}'s drag wasn't taken (step {step}, {} drops): status {:?}", pairs[pair], drops(), seen.drag_status)),
+    });
     finish(outcome, &dir, &["bridge-app.log"]);
 }
 

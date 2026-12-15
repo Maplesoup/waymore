@@ -21,24 +21,30 @@
 //!
 //! Not yet: X11 cursors, and scaling for X11 apps (they draw at 1x).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use smithay::{
     backend::input::InputTime,
     input::{
         Seat,
+        dnd::{DndFocus, OfferData, Source},
         keyboard::{KeyboardTarget, KeysymHandle, ModifiersState},
+        pointer::{
+            AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
+            GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent, PointerTarget,
+            RelativeMotionEvent,
+        },
     },
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{IsAlive, Logical, Rectangle, Serial},
+    reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial},
     wayland::{
         seat::WaylandFocus,
-        selection::SelectionTarget,
+        selection::{SelectionTarget, data_device::WlOfferData},
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
         X11Surface, X11Wm, XwmHandler,
-        xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
+        xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmDndSource, XwmId, XwmOfferData},
     },
 };
 use std::os::fd::OwnedFd;
@@ -84,6 +90,161 @@ impl WaylandFocus for Focus {
         match self {
             Focus::Wayland(s) => Some(Cow::Borrowed(s)),
             Focus::X11(x) => x.wl_surface().map(Cow::Owned),
+        }
+    }
+}
+
+/// The pointer's focus is a window's too: an X11 window's, so a drag over
+/// it speaks XDND to it (through Smithay's window manager); otherwise the
+/// same as its wl_surface.
+macro_rules! both {
+    ($self:ident, $f:ident($($arg:expr),*)) => {
+        match $self {
+            Focus::Wayland(s) => PointerTarget::$f(s, $($arg),*),
+            Focus::X11(x) => PointerTarget::$f(x, $($arg),*),
+        }
+    };
+}
+
+impl PointerTarget<Bridge> for Focus {
+    /// An X11 window the pointer enters goes to the top of the X stack: X
+    /// windows all sit at the root's origin here (each its own window at
+    /// the viewer), and the X server gives the pointer to the topmost under
+    /// it, which must be the one entered.
+    fn enter(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &MotionEvent) {
+        if let (Focus::X11(x), Some(wm)) = (self, data.xwm.as_mut()) {
+            let _ = wm.raise_window(x);
+        }
+        both!(self, enter(seat, data, event))
+    }
+    fn motion(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &MotionEvent) {
+        both!(self, motion(seat, data, event))
+    }
+    fn relative_motion(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &RelativeMotionEvent) {
+        both!(self, relative_motion(seat, data, event))
+    }
+    fn button(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &ButtonEvent) {
+        both!(self, button(seat, data, event))
+    }
+    fn axis(&self, seat: &Seat<Bridge>, data: &mut Bridge, frame: AxisFrame) {
+        both!(self, axis(seat, data, frame))
+    }
+    fn frame(&self, seat: &Seat<Bridge>, data: &mut Bridge) {
+        both!(self, frame(seat, data))
+    }
+    fn gesture_swipe_begin(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GestureSwipeBeginEvent) {
+        both!(self, gesture_swipe_begin(seat, data, event))
+    }
+    fn gesture_swipe_update(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GestureSwipeUpdateEvent) {
+        both!(self, gesture_swipe_update(seat, data, event))
+    }
+    fn gesture_swipe_end(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GestureSwipeEndEvent) {
+        both!(self, gesture_swipe_end(seat, data, event))
+    }
+    fn gesture_pinch_begin(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GesturePinchBeginEvent) {
+        both!(self, gesture_pinch_begin(seat, data, event))
+    }
+    fn gesture_pinch_update(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GesturePinchUpdateEvent) {
+        both!(self, gesture_pinch_update(seat, data, event))
+    }
+    fn gesture_pinch_end(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GesturePinchEndEvent) {
+        both!(self, gesture_pinch_end(seat, data, event))
+    }
+    fn gesture_hold_begin(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GestureHoldBeginEvent) {
+        both!(self, gesture_hold_begin(seat, data, event))
+    }
+    fn gesture_hold_end(&self, seat: &Seat<Bridge>, data: &mut Bridge, event: &GestureHoldEndEvent) {
+        both!(self, gesture_hold_end(seat, data, event))
+    }
+    fn leave(&self, seat: &Seat<Bridge>, data: &mut Bridge, serial: Serial, time: InputTime) {
+        both!(self, leave(seat, data, serial, time))
+    }
+}
+
+/// A drag's offer to a Wayland client or an X11 window.
+pub enum Offer<S: Source> {
+    Wayland(WlOfferData<S>),
+    X11(XwmOfferData<S>),
+}
+
+impl<S: Source> OfferData for Offer<S> {
+    fn disable(&self) {
+        match self {
+            Offer::Wayland(o) => o.disable(),
+            Offer::X11(o) => o.disable(),
+        }
+    }
+    fn drop(&self) {
+        match self {
+            Offer::Wayland(o) => o.drop(),
+            Offer::X11(o) => o.drop(),
+        }
+    }
+    fn validated(&self) -> bool {
+        match self {
+            Offer::Wayland(o) => o.validated(),
+            Offer::X11(o) => o.validated(),
+        }
+    }
+}
+
+/// A drag over a window: `wl_data_device` for Wayland clients, XDND for
+/// X11 windows (an offer of the other kind is never theirs).
+impl DndFocus<Bridge> for Focus {
+    type OfferData<S>
+        = Offer<S>
+    where
+        S: Source;
+
+    fn enter<S: Source>(
+        &self,
+        data: &mut Bridge,
+        dh: &DisplayHandle,
+        source: Arc<S>,
+        seat: &Seat<Bridge>,
+        location: Point<f64, Logical>,
+        serial: &Serial,
+    ) -> Option<Offer<S>> {
+        match self {
+            Focus::Wayland(s) => DndFocus::enter(s, data, dh, source, seat, location, serial).map(Offer::Wayland),
+            Focus::X11(x) => DndFocus::enter(x, data, dh, source, seat, location, serial).map(Offer::X11),
+        }
+    }
+
+    fn motion<S: Source>(
+        &self,
+        data: &mut Bridge,
+        offer: Option<&mut Offer<S>>,
+        seat: &Seat<Bridge>,
+        location: Point<f64, Logical>,
+        time: InputTime,
+    ) {
+        match (self, offer) {
+            (Focus::Wayland(s), Some(Offer::Wayland(o))) => DndFocus::motion(s, data, Some(o), seat, location, time),
+            (Focus::Wayland(s), None) => DndFocus::motion::<S>(s, data, None, seat, location, time),
+            (Focus::X11(x), Some(Offer::X11(o))) => DndFocus::motion(x, data, Some(o), seat, location, time),
+            (Focus::X11(x), None) => DndFocus::motion::<S>(x, data, None, seat, location, time),
+            _ => {}
+        }
+    }
+
+    fn leave<S: Source>(&self, data: &mut Bridge, offer: Option<&mut Offer<S>>, seat: &Seat<Bridge>) {
+        match (self, offer) {
+            (Focus::Wayland(s), Some(Offer::Wayland(o))) => DndFocus::leave(s, data, Some(o), seat),
+            (Focus::Wayland(s), None) => DndFocus::leave::<S>(s, data, None, seat),
+            (Focus::X11(x), Some(Offer::X11(o))) => DndFocus::leave(x, data, Some(o), seat),
+            (Focus::X11(x), None) => DndFocus::leave::<S>(x, data, None, seat),
+            _ => {}
+        }
+    }
+
+    fn drop<S: Source>(&self, data: &mut Bridge, offer: Option<&mut Offer<S>>, seat: &Seat<Bridge>) {
+        match (self, offer) {
+            (Focus::Wayland(s), Some(Offer::Wayland(o))) => DndFocus::drop(s, data, Some(o), seat),
+            (Focus::Wayland(s), None) => DndFocus::drop::<S>(s, data, None, seat),
+            (Focus::X11(x), Some(Offer::X11(o))) => DndFocus::drop(x, data, Some(o), seat),
+            (Focus::X11(x), None) => DndFocus::drop::<S>(x, data, None, seat),
+            _ => {}
         }
     }
 }
@@ -249,6 +410,20 @@ impl XwmHandler for Bridge {
 
     fn resize_request(&mut self, _: XwmId, _: X11Surface, _: u32, _: ResizeEdge) {}
     fn move_request(&mut self, _: XwmId, _: X11Surface, _: u32) {}
+
+    /// An X11 app started a drag: the bridge runs it (as its app's at the
+    /// host, `bridge/drag.rs`).
+    fn xdnd_requested(
+        &mut self,
+        _: XwmId,
+        _: &DisplayHandle,
+        source: XwmDndSource,
+        seat: Seat<Bridge>,
+        serial: Serial,
+        type_: smithay::input::dnd::GrabType,
+    ) {
+        self.x11_drag_requested(source, seat, serial, type_);
+    }
 
     /// X11 apps paste the session's selection, and Wayland clients'.
     fn allow_selection_access(&mut self, _: XwmId, _: SelectionTarget) -> bool {

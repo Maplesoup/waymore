@@ -273,7 +273,15 @@ X11 apps in the bridge (rootless Xwayland) had no clipboard: Smithay's X11 windo
 - **Found:** Smithay's `X11Wm::new_selection` never flushes, so X11 apps didn't learn of a new selection until something else did. Fixed in our fork (`docs/upstream.md`).
 - **The tests:** `x11_apps_clipboard_crosses_the_bridge_both_ways` (GTK on X11 through the bridge, a scripted viewer reading its copy and copying back) and `wayland_and_x11_apps_in_one_bridge_copy_to_each_other` (GTK on Wayland and on X11 in one bridge, each pasting the other's copy). Mutation-checked: X11 apps refused the selection (the first fails), a Wayland client's copy not made the X selection, an X11 app's not made the seat's (the second fails each way), and without the fork's flush (the first fails).
 
+## X11 apps' drag and drop in the bridge (2026-12-15)
+
+X11 apps in the bridge had no drag and drop. Smithay master has XDND in its X11 window manager, so the bridge moved to master (`docs/upstream.md`), and now X11 apps' drags go in from the device, out to it, between their windows and between them and the bridge's Wayland clients, through the device as Wayland clients' do (`docs/design/drag-and-drop.md` has how).
+- **Found, and fixed in our fork:** an X target's acceptance never reached the drag's source; GTK 4 on X11 refused text offered as `UTF8_STRING`; an X app couldn't hand its drag to the compositor; an X drag the device dropped before the app let go was never finished; the app heard the device's chosen action only at its next motion, which may never come, so it cancelled; and the window manager took the selection of an X drag it relayed. Each is a commit of its own (`docs/upstream.md`).
+- **Found in the bridge:** X windows all sit at the root's origin, so the window the pointer enters is raised (the X server gives the pointer to the topmost). GTK's drag icon on X11 is an untyped window placed after it's mapped, so it's held until the drag starts.
+- **Found in the tests:** GTK starts a drag only on motion at least 100 ms after the press, so the tests' hand moves in 25 ms steps; and GTK honours `GDK_SCALE` on X11, which a developer's environment may set, so the tests pin it to 1.
+- **The tests:** `x11_apps_drags_cross_the_bridge_every_way` (GTK on X11 through the bridge: the device's text dropped on it, its drag dropped on the device with its icon exact, and one window's drag to the other through the device) and `wayland_and_x11_apps_in_one_bridge_drag_to_each_other` (GTK on Wayland and on X11 in one bridge, each dragging to the other). Mutation-checked: each of the fork's six commits undone, the X source's grab left client-local, X windows not raised on entry, the icon windows not held, and the Wayland source's answers not reported (one test or the other fails each time).
+
 ## What's left for coexisting
 
 In order:
-1. **Drag and drop for X11** (XDND), under winit and for the bridge's X11 apps.
+1. **Drag and drop for X11** (XDND) under winit: the reference viewer on X11 desktops.

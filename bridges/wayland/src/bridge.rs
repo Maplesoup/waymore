@@ -1404,8 +1404,12 @@ impl Bridge {
             return;
         }
         let Some(client) = surface.client().map(|c| c.id()) else { return };
+        // A drag's icon (or maybe one): its picture is the drag's.
+        if self.x11_hold(&window, &surface) {
+            return;
+        }
         let process = window.pid().filter(|p| *p != 0).unwrap_or(u32::MAX);
-        debug!(title = %window.title(), class = %window.class(), process, menu = window.is_override_redirect(), "X11 window");
+        debug!(title = %window.title(), class = %window.class(), process, menu = window.is_override_redirect(), kind = ?window.window_type(), "X11 window");
         // _NET_WM_STATE set before mapping: asked for once it shows.
         let wanted = WindowStates { fullscreen: window.is_fullscreen(), maximized: window.is_maximized() };
         let mut w = Window::new(Shell::X11(window, surface), (client, process), 1.0);
@@ -1426,6 +1430,7 @@ impl Bridge {
 
     /// An X11 window went (unmapped or destroyed); its app closes with its last window.
     pub(crate) fn x11_gone(&mut self, window: &X11Surface) {
+        self.x11_icon_gone(window);
         let Some(i) = self.windows.iter().position(|w| matches!(&w.shell, Shell::X11(x, _) if x == window)) else { return };
         let key = self.windows[i].client.clone();
         self.window_gone(i);
@@ -1849,6 +1854,15 @@ impl Bridge {
         self.show_active();
     }
 
+    /// Where the pointer is when it's over a window's surface: an X11
+    /// window's (whose drags speak XDND), or the surface.
+    pub(crate) fn pointer_target(&self, surface: &WlSurface) -> Focus {
+        match self.window_index(surface).map(|i| &self.windows[i].shell) {
+            Some(Shell::X11(x, _)) => Focus::X11(x.clone()),
+            _ => Focus::Wayland(surface.clone()),
+        }
+    }
+
     /// Gives a window `seat`'s keyboard: a toplevel, or a popup with a grab
     /// (a menu); other popups pass it to their toplevel, which is shown active.
     fn focus(&mut self, surface: &WlSurface, serial: Serial, seat: &Seat<Bridge>) {
@@ -1966,16 +1980,17 @@ impl Bridge {
             InputEvent::PointerRelative { dx, dy } => {
                 // Relative motion goes where the pointer is: into the window
                 // first if it isn't there (a lock means it is, at the viewer).
-                if pointer.current_focus().as_ref() != Some(&surface) {
+                let target = self.pointer_target(&surface);
+                if pointer.current_focus().as_ref() != Some(&target) {
                     let location = (f64::from(origin.0), f64::from(origin.1));
                     pointer.motion(
                         self,
-                        Some((surface.clone(), (0.0, 0.0).into())),
+                        Some((target.clone(), (0.0, 0.0).into())),
                         &MotionEvent { location: location.into(), serial, time },
                     );
                 }
                 let event = smithay::input::pointer::RelativeMotionEvent { delta: (dx, dy).into(), delta_unaccel: (dx, dy).into(), time };
-                pointer.relative_motion(self, Some((surface, (0.0, 0.0).into())), &event);
+                pointer.relative_motion(self, Some((target, (0.0, 0.0).into())), &event);
                 pointer.frame(self);
             }
             InputEvent::PointerMotion { x, y } => {
@@ -1985,7 +2000,8 @@ impl Bridge {
                 }
                 // Each window's surface is its own space: (0, 0) at its surface's origin.
                 let location = (x + f64::from(origin.0), y + f64::from(origin.1));
-                pointer.motion(self, Some((surface, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
+                let target = self.pointer_target(&surface);
+                pointer.motion(self, Some((target, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
                 pointer.frame(self);
             }
             InputEvent::PointerLeave => {
@@ -2455,7 +2471,8 @@ impl CompositorHandler for Bridge {
             // A cursor's or drag icon's picture (or a small surface's that
             // may become one) is copied.
             let pictured = [smithay::wayland::seat::CURSOR_IMAGE_ROLE, smithay::wayland::selection::data_device::DND_ICON_ROLE];
-            if (role.is_none() || role.is_some_and(|r| pictured.contains(&r)))
+            let x_icon = self.x11_icon_surface(surface);
+            if (role.is_none() || x_icon || role.is_some_and(|r| pictured.contains(&r)))
                 && let Some(mut picture) = cursor::read(&buffer, f64::from(buffer_scale.max(1)))
             {
                 // A viewport's destination is the picture's logical size
@@ -2726,7 +2743,7 @@ impl XdgDecorationHandler for Bridge {
 
 impl SeatHandler for Bridge {
     type KeyboardFocus = Focus;
-    type PointerFocus = WlSurface;
+    type PointerFocus = Focus;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<Bridge> {

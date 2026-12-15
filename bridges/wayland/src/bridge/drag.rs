@@ -26,7 +26,15 @@
 //!
 //! Drags are seat 0's: a client's drag on a seat of its own isn't sent.
 
-use std::{any::Any, collections::BTreeMap, os::fd::OwnedFd};
+use std::{
+    any::Any,
+    collections::BTreeMap,
+    os::fd::OwnedFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use pw_libap::Window as ApWindow;
 use smithay::{
@@ -49,6 +57,7 @@ use smithay::{
     },
     utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
     wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser},
+    xwayland::{X11Surface, xwm::XwmDndSource},
 };
 use tracing::debug;
 
@@ -66,10 +75,144 @@ pub(super) const ICON_WAIT: std::time::Duration = std::time::Duration::from_mill
 /// A client's drag, sent to the host as its app's.
 struct Outgoing {
     client: AppKey,
-    source: WlDataSource,
+    source: Dragged,
     /// Not yet sent: waiting for its icon's picture.
     waiting: Option<Waiting>,
 }
+
+/// What a client's drag is read from and told its outcome through.
+enum Dragged {
+    Wayland(WlDataSource),
+    X11(Arc<XRelay>),
+}
+
+/// An X11 app's drag (Smithay's window manager's source), relayed. While
+/// the device runs it (sent to the host, and not over one of the bridge's
+/// windows) the app is told a target would take it, so it drops when its
+/// button goes up, and the grab's own outcome (nothing took it here) is
+/// withheld: the host's `DragEnded` is the outcome. Over a bridged window
+/// the window's answers are the app's, as for any drag in the bridge.
+pub(crate) struct XRelay {
+    inner: XwmDndSource,
+    events: std::sync::Mutex<Sender<(u32, SourceEvent)>>,
+    host_runs: AtomicBool,
+    /// The host's outcome was given.
+    done: AtomicBool,
+}
+
+impl XRelay {
+    fn withheld(&self) -> bool {
+        self.host_runs.load(Ordering::Acquire) || self.done.load(Ordering::Acquire)
+    }
+
+    /// The device runs the drag: the app hears its drag is acceptable (as a
+    /// move if it offers one), so its release drops.
+    fn run_by_host(&self) {
+        self.host_runs.store(true, Ordering::Release);
+        let moves = Source::metadata(&self.inner).is_some_and(|m| m.dnd_actions.contains(&DndAction::Move));
+        self.inner.choose_action(if moves { DndAction::Move } else { DndAction::Copy });
+    }
+}
+
+/// A Wayland client's drag's source in the bridge's grab: its targets'
+/// answers reach the bridge too (an X11 window's go to the source only).
+struct Reporting<S> {
+    inner: S,
+    events: std::sync::Mutex<Sender<(u32, SourceEvent)>>,
+}
+
+impl<S: Source> IsAlive for Reporting<S> {
+    fn alive(&self) -> bool {
+        self.inner.alive()
+    }
+}
+
+impl<S: Source> Source for Reporting<S> {
+    fn is_client_local(&self, target: &dyn Any) -> bool {
+        self.inner.is_client_local(target)
+    }
+    fn metadata(&self) -> Option<SourceMetadata> {
+        self.inner.metadata()
+    }
+    fn accepted(&self, mime_type: Option<String>) {
+        self.inner.accepted(mime_type);
+    }
+    fn choose_action(&self, action: DndAction) {
+        self.inner.choose_action(action);
+        if let Ok(events) = self.events.lock() {
+            let _ = events.send((0, SourceEvent::TargetAction(action)));
+        }
+    }
+    fn send(&self, mime_type: &str, fd: OwnedFd) {
+        self.inner.send(mime_type, fd);
+    }
+    fn drop_performed(&self) {
+        self.inner.drop_performed();
+    }
+    fn cancel(&self) {
+        self.inner.cancel();
+    }
+    fn finished(&self) {
+        self.inner.finished();
+    }
+}
+
+/// The grab's view of an [`XRelay`].
+struct XGrabSource(Arc<XRelay>);
+
+impl IsAlive for XGrabSource {
+    fn alive(&self) -> bool {
+        self.0.inner.alive()
+    }
+}
+
+impl Source for XGrabSource {
+    /// Never: over another X11 window the window manager relays the drag
+    /// (rather than leaving it to the two clients), so the bridge hears the
+    /// target's answers.
+    fn is_client_local(&self, _: &dyn Any) -> bool {
+        false
+    }
+    fn metadata(&self) -> Option<SourceMetadata> {
+        self.0.inner.metadata()
+    }
+    fn accepted(&self, mime_type: Option<String>) {
+        self.0.inner.accepted(mime_type);
+    }
+    fn choose_action(&self, action: DndAction) {
+        self.0.inner.choose_action(action);
+        if let Ok(events) = self.0.events.lock() {
+            let _ = events.send((0, SourceEvent::TargetAction(action)));
+        }
+    }
+    fn send(&self, mime_type: &str, fd: OwnedFd) {
+        self.0.inner.send(mime_type, fd);
+    }
+    fn drop_performed(&self) {
+        if !self.0.withheld() {
+            self.0.inner.drop_performed();
+        }
+    }
+    fn cancel(&self) {
+        if !self.0.withheld() {
+            self.0.inner.cancel();
+        }
+    }
+    fn finished(&self) {
+        if !self.0.withheld() {
+            self.0.inner.finished();
+        }
+    }
+}
+
+/// How long an X11 app's drag is looked at for its types and actions (they
+/// come with its first XdndEnter and XdndPosition, once it sees the window
+/// manager's drop proxy).
+const X11_TYPES_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const X11_TYPES_EVERY: std::time::Duration = std::time::Duration::from_millis(10);
+/// How many of an X11 app's windows are held back while its drag starts
+/// (GTK 4 maps two: its icon and a helper).
+const X11_HELD: usize = 4;
 
 /// A drag's start, held for its icon.
 struct Waiting {
@@ -117,11 +260,31 @@ pub(super) struct Drags {
     last_read: u32,
     /// The outgoing drag's icon surface's offset so far (surface-local).
     pub(super) icon_offset: (i32, i32),
+    /// The latest X11 drag icon: never a window here, the icon of its app's
+    /// drag.
+    x_icon: Option<(X11Surface, WlSurface)>,
+    /// The window the outgoing X11 drag started in.
+    x_from: Option<X11Surface>,
+    /// Bound: [`X11_HELD`]; past it, windows show as they would.
+    /// Override-redirect windows of an X11 app whose drag is starting, one
+    /// of which may be its icon.
+    x_held: Vec<(X11Surface, WlSurface)>,
 }
 
 impl Drags {
     pub(super) fn new(events: Sender<(u32, SourceEvent)>) -> Drags {
-        Drags { outgoing: None, incoming: None, events, last_server: 0, reads: BTreeMap::new(), last_read: 0, icon_offset: (0, 0) }
+        Drags {
+            outgoing: None,
+            incoming: None,
+            events,
+            last_server: 0,
+            reads: BTreeMap::new(),
+            last_read: 0,
+            icon_offset: (0, 0),
+            x_icon: None,
+            x_from: None,
+            x_held: Vec::with_capacity(X11_HELD),
+        }
     }
 }
 
@@ -130,9 +293,13 @@ impl Drags {
 #[derive(Debug)]
 pub(super) enum SourceEvent {
     Accepted(Option<String>),
+    Action(DndAction),
     Read(String, OwnedFd),
     Cancelled,
     Finished,
+    /// A target's answer to a client's drag: an X11 window's (through the
+    /// window manager) as a Wayland target's `action_choice`.
+    TargetAction(DndAction),
 }
 
 /// The session's drag as a source in the bridge's seat: its types, and the
@@ -164,9 +331,11 @@ impl Source for SessionSource {
         self.tell(SourceEvent::Accepted(mime_type));
     }
 
-    /// The action comes as `DataDeviceHandler::action_choice` too, for
-    /// every grab: taken there.
-    fn choose_action(&self, _: DndAction) {}
+    /// A Wayland target's action comes as `DataDeviceHandler::action_choice`
+    /// too; an X11 target's only here.
+    fn choose_action(&self, action: DndAction) {
+        self.tell(SourceEvent::Action(action));
+    }
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
         self.tell(SourceEvent::Read(mime_type.to_owned(), fd));
@@ -217,7 +386,8 @@ impl Bridge {
         let pointer = self.seat.get_pointer().expect("the seat has a pointer");
         let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now());
         let location = to.as_ref().map_or((0.0, 0.0), |(_, l)| *l);
-        pointer.motion(self, to.map(|(s, _)| (s, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
+        let to = to.map(|(s, _)| (self.pointer_target(&s), (0.0, 0.0).into()));
+        pointer.motion(self, to, &MotionEvent { location: location.into(), serial, time });
         pointer.frame(self);
     }
 
@@ -229,6 +399,10 @@ impl Bridge {
             self.end_server_drag();
         }
         let grab = if self.drag.outgoing.is_some() { Grab::Client } else { Grab::Server };
+        // Over a bridged window, its answers are an X11 app's drag's.
+        if let Some(Outgoing { source: Dragged::X11(relay), .. }) = &self.drag.outgoing {
+            relay.host_runs.store(false, Ordering::Release);
+        }
         debug!(?client, window, ?grab, ?types, actions, "the session's drag entered a window");
         if grab == Grab::Server && self.drag.incoming.is_none() {
             let pointer = self.seat.get_pointer().expect("the seat has a pointer");
@@ -272,6 +446,9 @@ impl Bridge {
             Grab::Client => {
                 self.drag.incoming = None;
                 self.drag_pointer_motion(None);
+                if let Some(Outgoing { source: Dragged::X11(relay), .. }) = &self.drag.outgoing {
+                    relay.run_by_host();
+                }
             }
         }
     }
@@ -309,6 +486,15 @@ impl Bridge {
 
     /// A client answered the session's drag (its SessionSource).
     pub(super) fn session_source_event(&mut self, drag: u32, event: SourceEvent) {
+        if let SourceEvent::TargetAction(action) = event {
+            let bits = action_bits(&[action]);
+            if let Some(i) = self.drag.incoming.as_mut().filter(|i| i.grab == Grab::Client && !i.dropped && i.action != bits) {
+                i.action = bits;
+                i.accepted = if bits == 0 { None } else { i.first.clone() };
+                self.drag_feedback();
+            }
+            return;
+        }
         if drag != self.drag.last_server {
             return debug!(drag, ?event, "word of an earlier drag");
         }
@@ -317,6 +503,13 @@ impl Bridge {
             SourceEvent::Accepted(mime) => {
                 if let Some(i) = self.drag.incoming.as_mut().filter(|i| server(i) && !i.dropped) {
                     i.accepted = mime;
+                    self.drag_feedback();
+                }
+            }
+            SourceEvent::Action(action) => {
+                let bits = action_bits(&[action]);
+                if let Some(i) = self.drag.incoming.as_mut().filter(|i| server(i) && !i.dropped && i.action != bits) {
+                    i.action = bits;
                     self.drag_feedback();
                 }
             }
@@ -344,6 +537,8 @@ impl Bridge {
                     self.finish_drop(&i.client, i.window, 0);
                 }
             }
+            // Taken above.
+            SourceEvent::TargetAction(_) => {}
             SourceEvent::Finished => {
                 if let Some(i) = self.drag.incoming.take_if(|i| server(i) && i.dropped) {
                     self.finish_drop(&i.client, i.window, i.action);
@@ -374,25 +569,48 @@ impl Bridge {
 
     /// The host's drag of a client's data ended (0: cancelled or nothing taken).
     pub(super) fn drag_ended(&mut self, client: &AppKey, action: u32) {
-        let Some(out) = self.drag.outgoing.take_if(|o| o.client == *client) else { return };
         // Dropped on one of the bridge's own windows, the client's grab told it already.
-        if action == 0 || !out.source.is_alive() || out.source.version() < wl_data_source::EVT_DND_FINISHED_SINCE {
-            return;
+        let Some(out) = self.drag.outgoing.take_if(|o| o.client == *client) else { return };
+        match out.source {
+            Dragged::Wayland(source) => {
+                if action == 0 || !source.is_alive() || source.version() < wl_data_source::EVT_DND_FINISHED_SINCE {
+                    return;
+                }
+                source.action(WlDndAction::from_bits_truncate(action));
+                source.dnd_drop_performed();
+                source.dnd_finished();
+            }
+            // The app's drop (its button let go, after this) is answered
+            // with it.
+            Dragged::X11(relay) => {
+                relay.done.store(true, Ordering::Release);
+                if action == 0 {
+                    return relay.inner.cancel();
+                }
+                let chosen = if action & 2 != 0 { DndAction::Move } else { DndAction::Copy };
+                relay.inner.choose_action(chosen);
+                relay.inner.drop_performed();
+                relay.inner.finished();
+            }
         }
-        out.source.action(WlDndAction::from_bits_truncate(action));
-        out.source.dnd_drop_performed();
-        out.source.dnd_finished();
     }
 
     /// The host reads the client's drag: from its source, through a pipe.
     pub(super) fn read_drag_source(&mut self, client: &AppKey, request: u32, mime: String) {
-        let source = self.drag.outgoing.as_ref().filter(|o| o.client == *client && o.source.is_alive()).map(|o| o.source.clone());
+        let source = self.drag.outgoing.as_ref().filter(|o| o.client == *client).map(|o| match &o.source {
+            Dragged::Wayland(s) => Dragged::Wayland(s.clone()),
+            Dragged::X11(r) => Dragged::X11(r.clone()),
+        });
         self.read_for_host(Some(client.clone()), request, &mime, |fd| match source {
-            Some(source) => {
+            Some(Dragged::Wayland(source)) if source.is_alive() => {
                 source.send(mime.clone(), std::os::fd::AsFd::as_fd(&fd));
                 true
             }
-            None => false,
+            Some(Dragged::X11(relay)) if relay.inner.alive() => {
+                relay.inner.send(&mime, fd);
+                true
+            }
+            _ => false,
         });
     }
 
@@ -441,6 +659,161 @@ impl Bridge {
         })
     }
 
+    /// An X11 app's drag (XDND, through the window manager): the bridge's
+    /// grab of the seat, and its app's drag at the host once its types are
+    /// known.
+    pub(crate) fn x11_drag_requested(&mut self, source: XwmDndSource, seat: Seat<Self>, serial: Serial, type_: GrabType) {
+        let relay = Arc::new(XRelay {
+            inner: source,
+            events: std::sync::Mutex::new(self.drag.events.clone()),
+            host_runs: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+        });
+        let dh = self.display_handle.clone();
+        let start = seat.get_pointer().and_then(|p| p.grab_start_data());
+        match type_ {
+            GrabType::Pointer => {
+                let (Some(pointer), Some(start)) = (seat.get_pointer(), start.clone()) else { return relay.inner.cancel() };
+                pointer.set_grab(self, DnDGrab::new_pointer(&dh, start, XGrabSource(relay.clone()), seat.clone()), serial, Focus::Keep);
+            }
+            GrabType::Touch => {
+                let Some(touch) = seat.get_touch() else { return relay.inner.cancel() };
+                let Some(start) = touch.grab_start_data() else { return relay.inner.cancel() };
+                touch.set_grab(self, DnDGrab::new_touch(&dh, start, XGrabSource(relay), seat.clone()), serial);
+                return;
+            }
+        }
+        if seat != self.seat {
+            return;
+        }
+        let Some(surface) = start.and_then(|d| d.focus).and_then(|(f, _)| f.surface()) else { return };
+        let Some((client, window)) = self.shown(&surface) else { return };
+        self.drag.x_from = self.window_index(&surface).and_then(|i| match &self.windows[i].shell {
+            super::Shell::X11(x, _) => Some(x.clone()),
+            _ => None,
+        });
+        debug!(?client, window, "an X11 app started a drag");
+        let waiting = Waiting { window, types: Vec::new(), actions: 0, icon: None };
+        self.drag.outgoing = Some(Outgoing { client, source: Dragged::X11(relay), waiting: Some(waiting) });
+        let started = std::time::Instant::now();
+        let timer =
+            self.handle.insert_source(smithay::reexports::calloop::timer::Timer::from_duration(X11_TYPES_EVERY), move |_, _, bridge| {
+                use smithay::reexports::calloop::timer::TimeoutAction;
+                let waited = started.elapsed();
+                if bridge.x11_drag_types(waited) {
+                    return TimeoutAction::Drop;
+                }
+                if waited <= X11_TYPES_WAIT {
+                    return TimeoutAction::ToDuration(X11_TYPES_EVERY);
+                }
+                // No types: nothing to offer the host.
+                debug!("an X11 app's drag gave no types");
+                if let Some(o) = bridge.drag.outgoing.as_mut() {
+                    o.waiting = None;
+                }
+                bridge.x11_release_held();
+                TimeoutAction::Drop
+            });
+        if let Err(e) = timer {
+            debug!(error = %e, "X11 drag timer");
+        }
+    }
+
+    /// Sends the waiting X11 drag's start once its types are known, and its
+    /// icon's picture (for up to [`ICON_WAIT`]); true when there's nothing
+    /// more to wait for.
+    fn x11_drag_types(&mut self, waited: std::time::Duration) -> bool {
+        let Some(Outgoing { client, source: Dragged::X11(relay), waiting: Some(_) }) = &self.drag.outgoing else { return true };
+        let (client, relay) = (client.0.clone(), relay.clone());
+        let Some(metadata) = Source::metadata(&relay.inner) else { return true };
+        // Types come with the app's XdndEnter, actions with its first XdndPosition.
+        let types = clipboard::offerable(metadata.mime_types);
+        if types.is_empty() || metadata.dnd_actions.is_empty() {
+            return false;
+        }
+        // The app's icon: its own window, at the pointer less the hotspot.
+        let pointer = self.x11_pointer();
+        let under = |(x, _): &&(X11Surface, WlSurface)| pointer.is_some_and(|p| x.last_configure().contains(p));
+        let mut icon = None;
+        let candidate = self.drag.x_icon.as_ref().filter(|(x, _)| x.alive()).or_else(|| self.drag.x_held.iter().find(under));
+        if let Some((x, surface)) = candidate.filter(|(_, s)| s.client().is_some_and(|c| c.id() == client)) {
+            if !self.cursor_pictures.iter().any(|(id, _)| *id == surface.id()) && waited < ICON_WAIT {
+                return false;
+            }
+            let at = x.last_configure().loc;
+            icon = pointer.map(|root| ((at.x - root.0, at.y - root.1), surface.clone()));
+        }
+        let Some(w) = self.drag.outgoing.as_mut().and_then(|o| o.waiting.as_mut()) else { return true };
+        if let Some((offset, surface)) = icon {
+            self.drag.icon_offset = offset;
+            w.icon = Some(surface);
+        }
+        w.types = types;
+        // XDND always allows copying.
+        w.actions = action_bits(&metadata.dnd_actions) | 1;
+        debug!(types = ?w.types, actions = w.actions, icon = w.icon.is_some(), "an X11 app's drag's types");
+        relay.run_by_host();
+        self.send_drag_start();
+        self.x11_release_held();
+        true
+    }
+
+    /// Where the pointer is on the X11 root, while an X11 app drags.
+    fn x11_pointer(&self) -> Option<(i32, i32)> {
+        let from = self.drag.x_from.as_ref()?.geometry().loc;
+        let pointer = self.seat.get_pointer()?.current_location();
+        // As the X server has it: whole pixels, the fraction dropped.
+        Some((from.x + pointer.x.floor() as i32, from.y + pointer.y.floor() as i32))
+    }
+
+    /// Holds an X11 window back while its app's drag starts, if it may be
+    /// the drag's icon (one typed so, _NET_WM_WINDOW_TYPE_DND, is): an
+    /// override-redirect window, which GTK 4 makes untyped and moves under
+    /// the pointer only after mapping (where it is: `last_configure`, which
+    /// Smithay keeps for such windows, not `geometry`). Decided when the drag's types come
+    /// ([`Self::x11_release_held`]). True when it's held.
+    pub(crate) fn x11_hold(&mut self, window: &X11Surface, surface: &WlSurface) -> bool {
+        if window.window_type() == Some(smithay::xwayland::xwm::WmWindowType::Dnd) {
+            self.drag.x_icon = Some((window.clone(), surface.clone()));
+            return true;
+        }
+        let client = surface.client().map(|c| c.id());
+        let starting = self
+            .drag
+            .outgoing
+            .as_ref()
+            .is_some_and(|o| Some(&o.client.0) == client.as_ref() && o.waiting.is_some() && matches!(o.source, Dragged::X11(_)));
+        if !starting || !window.is_override_redirect() || self.drag.x_held.len() >= X11_HELD {
+            return false;
+        }
+        self.drag.x_held.push((window.clone(), surface.clone()));
+        true
+    }
+
+    /// An X11 window went: as a drag's icon too.
+    pub(crate) fn x11_icon_gone(&mut self, window: &X11Surface) {
+        self.drag.x_icon.take_if(|(x, _)| x == window);
+        self.drag.x_held.retain(|(x, _)| x != window);
+    }
+
+    /// Whether a surface's pictures are kept as a drag icon's may be.
+    pub(crate) fn x11_icon_surface(&self, surface: &WlSurface) -> bool {
+        self.drag.x_icon.iter().chain(&self.drag.x_held).any(|(_, s)| s == surface)
+    }
+
+    /// The held X11 windows: the one under the pointer is the drag's icon;
+    /// the others are windows after all.
+    fn x11_release_held(&mut self) {
+        let pointer = self.x11_pointer();
+        while let Some((x, surface)) = self.drag.x_held.pop() {
+            if pointer.is_some_and(|p| x.last_configure().contains(p)) && !self.drag.x_icon.as_ref().is_some_and(|(i, _)| i.alive()) {
+                self.drag.x_icon = Some((x, surface));
+            } else if x.alive() {
+                self.x11_associated(x, surface);
+            }
+        }
+    }
+
     pub(super) fn drag_client_gone(&mut self, client: &smithay::reexports::wayland_server::backend::ClientId) {
         self.drag.outgoing.take_if(|o| o.client.0 == *client);
         if self.drag.incoming.as_ref().is_some_and(|i| i.client.0 == *client) {
@@ -481,6 +854,7 @@ impl WaylandDndGrabHandler for Bridge {
         // Smithay's source for a client's wl_data_source; another kind (a
         // drag with no source) stays inside its client, which handles it.
         let data_source = (&source as &dyn Any).downcast_ref::<WlDataSource>().cloned();
+        let source = Reporting { inner: source, events: std::sync::Mutex::new(self.drag.events.clone()) };
         let (dh, start) = (self.display_handle.clone(), seat.get_pointer().and_then(|p| p.grab_start_data()));
         match type_ {
             GrabType::Pointer => {
@@ -495,7 +869,9 @@ impl WaylandDndGrabHandler for Bridge {
             }
         }
         let Some(source) = data_source.filter(|_| seat == self.seat) else { return };
-        let Some((client, window)) = start.and_then(|d| d.focus).and_then(|(s, _)| self.shown(&s)) else { return };
+        let Some((client, window)) = start.and_then(|d| d.focus).and_then(|(f, _)| f.surface()).and_then(|s| self.shown(&s)) else {
+            return;
+        };
         let Some((types, actions)) = Source::metadata(&source).map(|m| (m.mime_types, action_bits(&m.dnd_actions))) else { return };
         let types = clipboard::offerable(types);
         if types.is_empty() {
@@ -503,7 +879,7 @@ impl WaylandDndGrabHandler for Bridge {
         }
         debug!(?client, ?types, actions, icon = icon.is_some(), "a client started a drag");
         let waiting = Waiting { window, types, actions, icon: icon.clone() };
-        self.drag.outgoing = Some(Outgoing { client, source, waiting: Some(waiting) });
+        self.drag.outgoing = Some(Outgoing { client, source: Dragged::Wayland(source), waiting: Some(waiting) });
         self.drag.icon_offset = (0, 0);
         let pictured = icon.as_ref().is_some_and(|i| self.cursor_pictures.iter().any(|(id, _)| *id == i.id()));
         if icon.is_none() || pictured {

@@ -171,7 +171,7 @@ debug = 1
 #   and refreshing its min-RTT stamp, as Linux BBR does; sent packets kept in a
 #   ring instead of a map; received datagrams copied into reused chunks.
 [patch.crates-io]
-smithay = { git = "https://github.com/Maplesoup/smithay", rev = "af36078911519f1a7d2196ad0c8519e6323edd4c" }
+smithay = { git = "https://github.com/Maplesoup/smithay", rev = "bd3281be51a23ee2381d763350e0674f1725e266" }
 quinn = { git = "https://github.com/Maplesoup/quinn", rev = "9902924b9b09018d3ef520605660d03787c8cac2" }
 quinn-proto = { git = "https://github.com/Maplesoup/quinn", rev = "9902924b9b09018d3ef520605660d03787c8cac2" }
 
