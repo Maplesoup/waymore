@@ -24,6 +24,7 @@
 use std::borrow::Cow;
 
 use smithay::{
+    backend::input::InputTime,
     input::{
         Seat,
         keyboard::{KeyboardTarget, KeysymHandle, ModifiersState},
@@ -51,6 +52,9 @@ use crate::{
 
 /// Where the seat's keyboard is: a Wayland surface, or an X11 window (which
 /// also takes X's input focus).
+// Smithay's X11Surface holds its atoms inline; boxing it would allocate at
+// every focus clone, on the input path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Focus {
     Wayland(WlSurface),
@@ -106,11 +110,23 @@ impl KeyboardTarget<Bridge> for Focus {
         key: KeysymHandle<'_>,
         state: smithay::backend::input::KeyState,
         serial: Serial,
-        time: u32,
+        time: InputTime,
     ) {
         match self {
             Focus::Wayland(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
             Focus::X11(x) => KeyboardTarget::key(x, seat, data, key, state, serial, time),
+        }
+    }
+
+    /// The viewer's repeat of a held key (`bridge::viewer_repeats`): the
+    /// key pressed again, which Wayland clients of every version and
+    /// Xwayland take as a repeat (Smithay's own would reach only
+    /// `wl_keyboard` v10 clients).
+    fn key_repeat(&self, seat: &Seat<Bridge>, data: &mut Bridge, key: KeysymHandle<'_>, serial: Serial, time: InputTime) {
+        let pressed = smithay::backend::input::KeyState::Pressed;
+        match self {
+            Focus::Wayland(s) => KeyboardTarget::key(s, seat, data, key, pressed, serial, time),
+            Focus::X11(x) => KeyboardTarget::key(x, seat, data, key, pressed, serial, time),
         }
     }
 
@@ -277,9 +293,8 @@ impl Bridge {
 
     /// A Wayland client pastes an X11 app's copy: read from it.
     pub(crate) fn read_x11_selection(&mut self, target: SelectionTarget, mime: String, fd: OwnedFd) {
-        let handle = self.handle.clone();
         if let Some(xwm) = self.xwm.as_mut()
-            && let Err(e) = xwm.send_selection(target, mime, fd, handle)
+            && let Err(e) = xwm.send_selection(target, mime, fd)
         {
             debug!(error = ?e, ?target, "reading an X11 app's copy");
         }
@@ -293,6 +308,7 @@ impl Bridge {
             &self.display_handle,
             None,
             std::iter::empty::<(String, String)>(),
+            std::iter::empty::<&str>(),
             true,
             std::process::Stdio::null(),
             std::process::Stdio::null(),
@@ -309,7 +325,7 @@ impl Bridge {
         let inserted = self.handle.insert_source(xwayland, move |event, _, bridge| match event {
             XWaylandEvent::Ready { x11_socket, display_number } => {
                 bridge.x11_display = Some(display_number);
-                match X11Wm::start_wm(bridge.handle.clone(), x11_socket, client.clone()) {
+                match X11Wm::start_wm(bridge.handle.clone(), &bridge.display_handle, x11_socket, client.clone()) {
                     Ok(wm) => {
                         info!(display = display_number, "X11 apps run with DISPLAY=:{display_number}");
                         bridge.xwm = Some(wm);

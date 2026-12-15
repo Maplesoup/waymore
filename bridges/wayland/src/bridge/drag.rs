@@ -12,11 +12,12 @@
 //!   starting, so the start waits for the icon's first picture, up to
 //!   [`ICON_WAIT`], and goes without one past that.
 //! - **The session's drag over a bridged window** becomes a server-side
-//!   drag (Smithay's `start_dnd`) into the bridge's seat with the drag's
-//!   types. The client's `accept` and `set_actions` go back as
-//!   `DragFeedback`, its `receive` reads the drag selection from the host,
-//!   its `finish` becomes `FinishDrop`. It ends when the drag leaves the
-//!   window or is dropped.
+//!   drag into the bridge's seat: Smithay's drag grab with a source of the
+//!   bridge's own ([`SessionSource`]) offering the drag's types. The
+//!   client's `accept` and `set_actions` go back as `DragFeedback`, its
+//!   `receive` reads the drag selection from the host, its `finish` becomes
+//!   `FinishDrop`. It ends when the drag leaves the window (cancelled) or is
+//!   dropped (a button let go).
 //! - **A client's drag over a window of the bridge's** (the same app or
 //!   another bridged one) can't be a second grab on the seat's pointer:
 //!   Smithay's client grab is fed the motion and the drop, so the target
@@ -25,28 +26,29 @@
 //!
 //! Drags are seat 0's: a client's drag on a seat of its own isn't sent.
 
-use std::{collections::BTreeMap, os::fd::OwnedFd};
+use std::{any::Any, collections::BTreeMap, os::fd::OwnedFd};
 
 use pw_libap::Window as ApWindow;
 use smithay::{
     backend::input::ButtonState,
     input::{
         Seat,
-        pointer::{ButtonEvent, GrabStartData as PointerGrabStartData, MotionEvent},
+        dnd::{DnDGrab, DndAction, DndGrabHandler, DndTarget, GrabType, Source, SourceMetadata},
+        pointer::{ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent},
     },
-    reexports::wayland_server::{
-        Resource,
-        protocol::{
-            wl_data_device_manager::DndAction,
-            wl_data_source::{self, WlDataSource},
-            wl_surface::WlSurface,
+    reexports::{
+        calloop::channel::{Event as ChannelEvent, Sender},
+        wayland_server::{
+            Resource,
+            protocol::{
+                wl_data_device_manager::DndAction as WlDndAction,
+                wl_data_source::{self, WlDataSource},
+                wl_surface::WlSurface,
+            },
         },
     },
-    utils::SERIAL_COUNTER,
-    wayland::selection::data_device::{
-        ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler, SourceMetadata, default_action_chooser, start_dnd,
-        with_source_metadata,
-    },
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
+    wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser},
 };
 use tracing::debug;
 
@@ -102,10 +104,13 @@ struct Incoming {
 
 /// The bridge's drags. Bound: one of each kind (the session runs one drag
 /// at a time); reads by request, Bound: MAX_READS.
-#[derive(Default)]
 pub(super) struct Drags {
     outgoing: Option<Outgoing>,
     incoming: Option<Incoming>,
+    /// The session's drags' sources tell the bridge here; each server drag
+    /// is numbered, so a gone one's late word is dropped.
+    events: Sender<(u32, SourceEvent)>,
+    last_server: u32,
     /// A drop's reads of the host's drag selection, by request: the target
     /// client's pipe.
     reads: BTreeMap<u32, OwnedFd>,
@@ -114,8 +119,90 @@ pub(super) struct Drags {
     pub(super) icon_offset: (i32, i32),
 }
 
+impl Drags {
+    pub(super) fn new(events: Sender<(u32, SourceEvent)>) -> Drags {
+        Drags { outgoing: None, incoming: None, events, last_server: 0, reads: BTreeMap::new(), last_read: 0, icon_offset: (0, 0) }
+    }
+}
+
+/// What a client did with the session's drag (its offer of a
+/// [`SessionSource`]).
+#[derive(Debug)]
+pub(super) enum SourceEvent {
+    Accepted(Option<String>),
+    Read(String, OwnedFd),
+    Cancelled,
+    Finished,
+}
+
+/// The session's drag as a source in the bridge's seat: its types, and the
+/// clients' answers passed to the bridge's loop.
+struct SessionSource {
+    drag: u32,
+    metadata: SourceMetadata,
+    events: std::sync::Mutex<Sender<(u32, SourceEvent)>>,
+}
+
+impl SessionSource {
+    fn tell(&self, event: SourceEvent) {
+        let _ = self.events.lock().unwrap_or_else(|e| e.into_inner()).send((self.drag, event));
+    }
+}
+
+impl IsAlive for SessionSource {
+    fn alive(&self) -> bool {
+        true
+    }
+}
+
+impl Source for SessionSource {
+    fn metadata(&self) -> Option<SourceMetadata> {
+        Some(self.metadata.clone())
+    }
+
+    fn accepted(&self, mime_type: Option<String>) {
+        self.tell(SourceEvent::Accepted(mime_type));
+    }
+
+    /// The action comes as `DataDeviceHandler::action_choice` too, for
+    /// every grab: taken there.
+    fn choose_action(&self, _: DndAction) {}
+
+    fn send(&self, mime_type: &str, fd: OwnedFd) {
+        self.tell(SourceEvent::Read(mime_type.to_owned(), fd));
+    }
+
+    fn drop_performed(&self) {}
+
+    fn cancel(&self) {
+        self.tell(SourceEvent::Cancelled);
+    }
+
+    fn finished(&self) {
+        self.tell(SourceEvent::Finished);
+    }
+}
+
+/// The protocol's action bits (copy 1, move 2, ask 4) as Smithay's actions.
+fn actions<C: FromIterator<DndAction>>(bits: u32) -> C {
+    [(1, DndAction::Copy), (2, DndAction::Move), (4, DndAction::Ask)].into_iter().filter(|(b, _)| bits & b != 0).map(|(_, a)| a).collect()
+}
+
+/// Smithay's actions as the protocol's bits.
+fn action_bits(actions: &[DndAction]) -> u32 {
+    actions
+        .iter()
+        .map(|a| match a {
+            DndAction::Copy => 1,
+            DndAction::Move => 2,
+            DndAction::Ask => 4,
+            DndAction::None => 0,
+        })
+        .fold(0, |a, b| a | b)
+}
+
 /// Wayland's actions are the protocol's bits (copy 1, move 2, ask 4).
-fn bits(a: DndAction) -> u32 {
+fn bits(a: WlDndAction) -> u32 {
     a.bits() & pw_proto::records::DRAG_ACTIONS
 }
 
@@ -128,7 +215,7 @@ impl Bridge {
 
     fn drag_pointer_motion(&mut self, to: Option<(WlSurface, (f64, f64))>) {
         let pointer = self.seat.get_pointer().expect("the seat has a pointer");
-        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now_ms());
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now());
         let location = to.as_ref().map_or((0.0, 0.0), |(_, l)| *l);
         pointer.motion(self, to.map(|(s, _)| (s, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
         pointer.frame(self);
@@ -146,9 +233,14 @@ impl Bridge {
         if grab == Grab::Server && self.drag.incoming.is_none() {
             let pointer = self.seat.get_pointer().expect("the seat has a pointer");
             let start = PointerGrabStartData { focus: None, button: BTN_LEFT, location: spot.1.into() };
-            let metadata = SourceMetadata { mime_types: types.clone(), dnd_action: DndAction::from_bits_truncate(actions) };
-            let (dh, seat) = (self.display_handle.clone(), self.seat.clone());
-            start_dnd(&dh, &seat, self, SERIAL_COUNTER.next_serial(), Some(start), None, metadata);
+            self.drag.last_server = self.drag.last_server.wrapping_add(1);
+            let source = SessionSource {
+                drag: self.drag.last_server,
+                metadata: SourceMetadata { mime_types: types.clone(), dnd_actions: self::actions(actions) },
+                events: std::sync::Mutex::new(self.drag.events.clone()),
+            };
+            let grab = DnDGrab::new_pointer(&self.display_handle, start, source, self.seat.clone());
+            pointer.set_grab(self, grab, SERIAL_COUNTER.next_serial(), Focus::Keep);
             debug_assert!(pointer.is_grabbed());
         }
         self.drag.incoming = Some(Incoming {
@@ -184,13 +276,13 @@ impl Bridge {
         }
     }
 
-    /// Ends the server-side drag without a drop: out of the window first, so
-    /// the grab's end finds no offer to drop.
+    /// Ends the server-side drag without a drop (the grab's end, unless a
+    /// button let go, cancels): out of the window first.
     fn end_server_drag(&mut self) {
         self.drag.incoming = None;
         self.drag_pointer_motion(None);
         let pointer = self.seat.get_pointer().expect("the seat has a pointer");
-        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), self.now_ms());
+        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), self.now());
     }
 
     /// The drag was dropped on a client's window.
@@ -205,17 +297,57 @@ impl Bridge {
         debug!(?client, window, ?grab, "dropped on a window");
         let spot = self.drag_spot(client, window, x, y);
         self.drag_pointer_motion(spot);
+        // Either grab drops when its button goes up (the server drag's held
+        // none: letting go leaves none held). The client takes it or not
+        // (a server drag's: the SessionSource's events).
         let pointer = self.seat.get_pointer().expect("the seat has a pointer");
-        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now_ms());
-        match grab {
-            // The grab's end drops on the client, which takes it or not
-            // (ServerDndGrabHandler below).
-            Grab::Server => pointer.unset_grab(self, serial, time),
-            // The client grab drops when its button goes up.
-            Grab::Client => {
-                let button = pointer.grab_start_data().map_or(BTN_LEFT, |d| d.button);
-                pointer.button(self, &ButtonEvent { button, state: ButtonState::Released, serial, time });
-                pointer.frame(self);
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.now());
+        let button = pointer.grab_start_data().map_or(BTN_LEFT, |d| d.button);
+        pointer.button(self, &ButtonEvent { button, state: ButtonState::Released, serial, time });
+        pointer.frame(self);
+    }
+
+    /// A client answered the session's drag (its SessionSource).
+    pub(super) fn session_source_event(&mut self, drag: u32, event: SourceEvent) {
+        if drag != self.drag.last_server {
+            return debug!(drag, ?event, "word of an earlier drag");
+        }
+        let server = |i: &Incoming| i.grab == Grab::Server;
+        match event {
+            SourceEvent::Accepted(mime) => {
+                if let Some(i) = self.drag.incoming.as_mut().filter(|i| server(i) && !i.dropped) {
+                    i.accepted = mime;
+                    self.drag_feedback();
+                }
+            }
+            // The client reads the drop: from the host's drag selection.
+            SourceEvent::Read(mime, fd) => {
+                let Some(client) = self.drag.incoming.as_ref().filter(|i| server(i) && i.dropped).map(|i| i.client.clone()) else {
+                    return;
+                };
+                if self.drag.reads.len() >= MAX_READS {
+                    return debug!("too many drop reads waiting on the host; this one gets nothing");
+                }
+                self.drag.last_read = self.drag.last_read.wrapping_add(1);
+                let request = self.drag.last_read;
+                self.drag.reads.insert(request, fd);
+                if let Some(app) = self.apps.get_mut(&client)
+                    && let Err(e) = app.conn.clipboard_read(request, pw_libap::Selection::Drag, &mime)
+                {
+                    debug!(?client, error = %e, "reading a drop");
+                    self.drag.reads.remove(&request);
+                }
+            }
+            // Dropped where the client took nothing (or it left first).
+            SourceEvent::Cancelled => {
+                if let Some(i) = self.drag.incoming.take_if(|i| server(i) && i.dropped) {
+                    self.finish_drop(&i.client, i.window, 0);
+                }
+            }
+            SourceEvent::Finished => {
+                if let Some(i) = self.drag.incoming.take_if(|i| server(i) && i.dropped) {
+                    self.finish_drop(&i.client, i.window, i.action);
+                }
             }
         }
     }
@@ -247,7 +379,7 @@ impl Bridge {
         if action == 0 || !out.source.is_alive() || out.source.version() < wl_data_source::EVT_DND_FINISHED_SINCE {
             return;
         }
-        out.source.action(DndAction::from_bits_truncate(action));
+        out.source.action(WlDndAction::from_bits_truncate(action));
         out.source.dnd_drop_performed();
         out.source.dnd_finished();
     }
@@ -321,13 +453,13 @@ impl Bridge {
 }
 
 impl DataDeviceHandler for Bridge {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
     }
 
     /// Every target's `set_actions` comes here (server and client grabs):
     /// the action is the client's feedback.
-    fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
+    fn action_choice(&mut self, available: WlDndAction, preferred: WlDndAction) -> WlDndAction {
         let chosen = default_action_chooser(available, preferred);
         debug!(?available, ?preferred, ?chosen, "a drop target chose an action");
         if let Some(i) = self.drag.incoming.as_mut().filter(|i| !i.dropped) {
@@ -342,14 +474,29 @@ impl DataDeviceHandler for Bridge {
     }
 }
 
-impl ClientDndGrabHandler for Bridge {
-    /// A client's drag from its window: its app's, at the host.
-    fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, seat: Seat<Self>) {
-        // A drag with no source stays inside its client, which handles it.
-        let Some(source) = source.filter(|_| seat == self.seat) else { return };
-        let pointer = seat.get_pointer().expect("the seat has a pointer");
-        let Some((client, window)) = pointer.grab_start_data().and_then(|d| d.focus).and_then(|(s, _)| self.shown(&s)) else { return };
-        let Ok((types, actions)) = with_source_metadata(&source, |m| (m.mime_types.clone(), bits(m.dnd_action))) else { return };
+impl WaylandDndGrabHandler for Bridge {
+    /// A client's drag from its window: the bridge's grab of the seat (as
+    /// any compositor's), and its app's drag at the host.
+    fn dnd_requested<S: Source>(&mut self, source: S, icon: Option<WlSurface>, seat: Seat<Self>, serial: Serial, type_: GrabType) {
+        // Smithay's source for a client's wl_data_source; another kind (a
+        // drag with no source) stays inside its client, which handles it.
+        let data_source = (&source as &dyn Any).downcast_ref::<WlDataSource>().cloned();
+        let (dh, start) = (self.display_handle.clone(), seat.get_pointer().and_then(|p| p.grab_start_data()));
+        match type_ {
+            GrabType::Pointer => {
+                let (Some(pointer), Some(start)) = (seat.get_pointer(), start.clone()) else { return source.cancel() };
+                pointer.set_grab(self, DnDGrab::new_pointer(&dh, start, source, seat.clone()), serial, Focus::Keep);
+            }
+            GrabType::Touch => {
+                let Some(touch) = seat.get_touch() else { return source.cancel() };
+                let Some(start) = touch.grab_start_data() else { return source.cancel() };
+                touch.set_grab(self, DnDGrab::new_touch(&dh, start, source, seat.clone()), serial);
+                return;
+            }
+        }
+        let Some(source) = data_source.filter(|_| seat == self.seat) else { return };
+        let Some((client, window)) = start.and_then(|d| d.focus).and_then(|(s, _)| self.shown(&s)) else { return };
+        let Some((types, actions)) = Source::metadata(&source).map(|m| (m.mime_types, action_bits(&m.dnd_actions))) else { return };
         let types = clipboard::offerable(types);
         if types.is_empty() {
             return;
@@ -371,54 +518,23 @@ impl ClientDndGrabHandler for Bridge {
             self.send_drag_start();
         }
     }
+}
 
-    /// The client grab dropped (on a bridged window: the session's drop
-    /// fed it). The target read from the source itself; the session hears
-    /// the target is done.
-    fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
-        debug!(validated, incoming = self.drag.incoming.is_some(), "a client's drag dropped");
+impl DndGrabHandler for Bridge {
+    /// A grab dropped. A client's (on a bridged window: the session's drop
+    /// fed it): the target read from the source itself; the session hears
+    /// the target is done. A server drag's outcome comes from its source.
+    fn dropped(&mut self, _target: Option<DndTarget<'_, Self>>, validated: bool, _seat: Seat<Self>, _: Point<f64, Logical>) {
+        debug!(validated, incoming = self.drag.incoming.is_some(), "a drag dropped");
         let Some(i) = self.drag.incoming.take_if(|i| i.grab == Grab::Client && i.dropped) else { return };
         self.drag.outgoing = None;
         self.finish_drop(&i.client, i.window, if validated { i.action } else { 0 });
     }
 }
 
-/// The session's drag over a bridged window: the client's answers.
-impl ServerDndGrabHandler for Bridge {
-    fn accept(&mut self, mime: Option<String>, _seat: Seat<Self>) {
-        if let Some(i) = self.drag.incoming.as_mut().filter(|i| i.grab == Grab::Server && !i.dropped) {
-            i.accepted = mime;
-            self.drag_feedback();
-        }
-    }
-
-    /// The client reads the drop: from the host's drag selection.
-    fn send(&mut self, mime: String, fd: OwnedFd, _seat: Seat<Self>) {
-        let Some(client) = self.drag.incoming.as_ref().filter(|i| i.dropped).map(|i| i.client.clone()) else { return };
-        if self.drag.reads.len() >= MAX_READS {
-            return debug!("too many drop reads waiting on the host; this one gets nothing");
-        }
-        self.drag.last_read = self.drag.last_read.wrapping_add(1);
-        let request = self.drag.last_read;
-        self.drag.reads.insert(request, fd);
-        if let Some(app) = self.apps.get_mut(&client)
-            && let Err(e) = app.conn.clipboard_read(request, pw_libap::Selection::Drag, &mime)
-        {
-            debug!(?client, error = %e, "reading a drop");
-            self.drag.reads.remove(&request);
-        }
-    }
-
-    /// Dropped where the client took nothing (or it left first).
-    fn cancelled(&mut self, _seat: Seat<Self>) {
-        if let Some(i) = self.drag.incoming.take_if(|i| i.grab == Grab::Server && i.dropped) {
-            self.finish_drop(&i.client, i.window, 0);
-        }
-    }
-
-    fn finished(&mut self, _seat: Seat<Self>) {
-        if let Some(i) = self.drag.incoming.take_if(|i| i.grab == Grab::Server && i.dropped) {
-            self.finish_drop(&i.client, i.window, i.action);
-        }
+/// The session's drags' sources' words reach the bridge's loop.
+pub(super) fn on_source_event(event: ChannelEvent<(u32, SourceEvent)>, bridge: &mut Bridge) {
+    if let ChannelEvent::Msg((drag, event)) = event {
+        bridge.session_source_event(drag, event);
     }
 }

@@ -52,8 +52,7 @@ use smithay::{
         allocator::{Buffer as _, dmabuf::Dmabuf},
         input::{Axis, AxisSource, ButtonState, KeyState},
     },
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output,
-    delegate_primary_selection, delegate_seat, delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_dispatch2,
     desktop::{PopupKind, utils::send_frames_surface_tree},
     input::{
         Seat, SeatHandler, SeatState,
@@ -77,13 +76,14 @@ use smithay::{
             shell::server::{xdg_positioner, xdg_toplevel},
         },
         wayland_server::{
-            Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
+            Client, DataInit, Display, DisplayHandle, New, Resource,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::{wl_buffer::WlBuffer, wl_seat, wl_shm, wl_surface::WlSurface},
         },
     },
     utils::{SERIAL_COUNTER, Serial, Transform},
     wayland::{
+        Dispatch2, GlobalDispatch2,
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SurfaceAttributes, get_role,
@@ -181,6 +181,8 @@ enum Place {
 }
 
 /// What a window is on the Wayland side.
+// Smithay's X11Surface holds its atoms inline; boxing it would allocate per clone.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Shell {
     Toplevel(ToplevelSurface),
     Popup(PopupSurface),
@@ -501,15 +503,22 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         let xkb = XkbConfig { layout: &options.kb_layout, variant: &options.kb_variant, ..XkbConfig::default() };
         seat.add_keyboard(xkb, options.repeat_delay, options.repeat_rate)?;
     }
+    viewer_repeats(&seat, options.repeat_rate);
     seat.add_pointer();
 
     let output = Output::new(
         "post-wayland-0".into(),
-        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "post-wayland".into(), model: "bridge".into() },
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "post-wayland".into(),
+            model: "bridge".into(),
+            serial_number: String::new(),
+        },
     );
     let _output_global = output.create_global::<Bridge>(&dh);
     // Our own text-input-v3 (see text_input.rs): apps report their caret.
-    dh.create_global::<Bridge, ZwpTextInputManagerV3, _>(1, ());
+    dh.create_global::<Bridge, ZwpTextInputManagerV3, _>(1, TextInput);
     let mode = OutputMode { size: (1920, 1080).into(), refresh: 60_000 };
     let scale = if options.scale == 1.0 { Scale::Integer(1) } else { Scale::Fractional(options.scale) };
     output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
@@ -586,6 +595,10 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         })
         .map_err(|e| e.error)?;
 
+    // Clients' answers to the session's drags (their sources).
+    let (source_events, source_rx) = smithay::reexports::calloop::channel::channel::<(u32, drag::SourceEvent)>();
+    handle.insert_source(source_rx, |event, _, bridge| drag::on_source_event(event, bridge)).map_err(|e| e.error)?;
+
     // Reads of clients' selections for the host, done on threads.
     let (clipboard_reads, read_done) = smithay::reexports::calloop::channel::channel::<(Option<AppKey>, u32, Option<Vec<u8>>)>();
     handle
@@ -614,7 +627,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         last_paste: 0,
         owners: Default::default(),
         clipboard_reads,
-        drag: Default::default(),
+        drag: drag::Drags::new(source_events),
         display_handle: dh,
         handle: handle.clone(),
         signal: event_loop.get_signal(),
@@ -797,9 +810,21 @@ impl App {
     }
 }
 
+/// Keys repeat from the viewer (decision 23), as the seat's compositor-side
+/// repeats: Smithay's keyboard takes a press of a key already down as
+/// nothing, and passes these on (`x11::Focus::key_repeat`). Unless apps
+/// repeat keys themselves (a repeat rate set): then the viewer's repeats
+/// are dropped.
+fn viewer_repeats(seat: &Seat<Bridge>, apps_rate: i32) {
+    if let Some(keyboard) = seat.get_keyboard() {
+        keyboard.set_compositor_side_repeat(apps_rate == 0);
+    }
+}
+
 impl Bridge {
-    fn now_ms(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
+    /// Input events' time: since the bridge started.
+    fn now(&self) -> smithay::backend::input::InputTime {
+        smithay::backend::input::InputTime::from_micros(self.start.elapsed().as_micros() as u64)
     }
 
     /// An app's text caret moved (or went): its window's text field, for
@@ -1749,6 +1774,7 @@ impl Bridge {
                 return self.seat.clone();
             }
         }
+        viewer_repeats(&seat, rate);
         seat.add_pointer();
         info!(id, "a seat of its own for another person");
         self.seats.push((Some(id), seat.clone()));
@@ -1769,7 +1795,7 @@ impl Bridge {
             .collect();
         for seat in gone {
             let serial = SERIAL_COUNTER.next_serial();
-            let time = self.now_ms();
+            let time = self.now();
             if let Some(keyboard) = seat.get_keyboard() {
                 keyboard.set_focus(self, None, serial);
             }
@@ -1861,7 +1887,7 @@ impl Bridge {
     /// `wtype -M ctrl` sends; Ctrl held before the window took the
     /// keyboard). The left key of each one missing is pressed, and let go
     /// when a later key comes without it; keys really held are left alone.
-    fn match_modifiers(&mut self, seat: &Seat<Bridge>, wanted: u32, time: u32) {
+    fn match_modifiers(&mut self, seat: &Seat<Bridge>, wanted: u32, time: smithay::backend::input::InputTime) {
         use pw_proto::common::Modifiers;
         let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
         let have = keyboard.modifier_state();
@@ -1897,16 +1923,15 @@ impl Bridge {
         let bound = |seat: &Seat<Bridge>| self.display_handle.get_client(surface.id()).is_ok_and(|c| !seat.client_seats(&c).is_empty());
         let seat = if seat != &self.seat && !bound(seat) { &self.seat.clone() } else { seat };
         let serial = SERIAL_COUNTER.next_serial();
-        let time = self.now_ms();
+        let time = self.now();
         let pointer = seat.get_pointer().expect("the seat has a pointer");
         let own = seat == &self.seat;
         match event {
             InputEvent::Key(key) => {
                 // Keys the viewer's input method used aren't forwarded
                 // (docs/design/keyboard-and-ime.md). Repeats come from the
-                // viewer (decision 23; apps are told not to repeat): each is
-                // the key pressed again, as apps and Xwayland take a press of
-                // a key already down.
+                // viewer (decision 23; apps are told not to repeat): each
+                // reaches the app as the key pressed again (viewer_repeats).
                 tracing::debug!(code = key.code, pressed = key.pressed, repeat = key.repeat, "key");
                 if key.composing || (key.repeat && !key.pressed) {
                     return;
@@ -1920,8 +1945,14 @@ impl Bridge {
                 }
                 let state = if key.pressed { KeyState::Pressed } else { KeyState::Released };
                 let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
-                // XKB keycodes are evdev + 8.
-                keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, serial, time, |_, _, _| FilterResult::Forward);
+                // XKB keycodes are evdev + 8. A repeat is the seat's
+                // (compositor-side) repeat of the held key: see viewer_repeats.
+                let keycode = Keycode::from(evdev + 8);
+                if key.repeat {
+                    keyboard.input_repeat::<(), _>(self, keycode, serial, time, |_, _, _| FilterResult::Forward);
+                } else {
+                    keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| FilterResult::Forward);
+                }
             }
             // Text input (zwp_text_input_v3) comes in a later slice; keys carry
             // typing meanwhile.
@@ -1943,11 +1974,7 @@ impl Bridge {
                         &MotionEvent { location: location.into(), serial, time },
                     );
                 }
-                let event = smithay::input::pointer::RelativeMotionEvent {
-                    delta: (dx, dy).into(),
-                    delta_unaccel: (dx, dy).into(),
-                    utime: u64::from(time) * 1000,
-                };
+                let event = smithay::input::pointer::RelativeMotionEvent { delta: (dx, dy).into(), delta_unaccel: (dx, dy).into(), time };
                 pointer.relative_motion(self, Some((surface, (0.0, 0.0).into())), &event);
                 pointer.frame(self);
             }
@@ -2693,6 +2720,8 @@ impl XdgDecorationHandler for Bridge {
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         self.request_mode(toplevel, DecorationMode::ServerSide);
     }
+
+    fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
 impl SeatHandler for Bridge {
@@ -2746,7 +2775,9 @@ impl SeatHandler for Bridge {
     }
 }
 
-impl smithay::wayland::tablet_manager::TabletSeatHandler for Bridge {}
+impl smithay::input::tablet::TabletSeatHandler for Bridge {
+    type ToolFocus = WlSurface;
+}
 
 /// Clients' selections go to the host's broker (and X11 apps', through the
 /// window manager); the session's, set as the bridge's own, are read from
@@ -2839,8 +2870,8 @@ impl Bridge {
 }
 
 impl PrimarySelectionHandler for Bridge {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        &self.primary_selection_state
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
     }
 }
 
@@ -2852,10 +2883,8 @@ impl Bridge {
         if let Some(target) = clipboard::target(selection)
             && self.owners[clipboard::index(target)] == clipboard::Owner::X11
         {
-            let (mut xwm, handle) = (self.xwm.take(), self.handle.clone());
-            self.read_for_host(None, request, &mime.clone(), |fd| {
-                xwm.as_mut().is_some_and(|x| x.send_selection(target, mime, fd, handle).is_ok())
-            });
+            let mut xwm = self.xwm.take();
+            self.read_for_host(None, request, &mime.clone(), |fd| xwm.as_mut().is_some_and(|x| x.send_selection(target, mime, fd).is_ok()));
             // read_for_host only gave it the pipe; the window manager is back
             // before anything else runs.
             self.xwm = xwm;
@@ -2936,7 +2965,6 @@ impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for Bridge {
         }
     }
 }
-smithay::delegate_xdg_system_bell!(Bridge);
 
 /// Tells a client the scale to draw a surface at (draft 35): exactly,
 /// through wp_fractional_scale, for clients that use it, and rounded up
@@ -2956,23 +2984,8 @@ impl FractionalScaleHandler for Bridge {
     }
 }
 
-delegate_compositor!(Bridge);
-delegate_shm!(Bridge);
-delegate_dmabuf!(Bridge);
-delegate_xdg_shell!(Bridge);
-delegate_xdg_decoration!(Bridge);
-delegate_seat!(Bridge);
-delegate_data_device!(Bridge);
-delegate_primary_selection!(Bridge);
-delegate_output!(Bridge);
-delegate_viewporter!(Bridge);
-delegate_cursor_shape!(Bridge);
-delegate_fractional_scale!(Bridge);
-smithay::delegate_xwayland_shell!(Bridge);
-smithay::delegate_keyboard_shortcuts_inhibit!(Bridge);
-smithay::delegate_pointer_constraints!(Bridge);
-smithay::delegate_relative_pointer!(Bridge);
-smithay::delegate_xdg_activation!(Bridge);
+// Every protocol's dispatch, Smithay's and the bridge's own (TextInput).
+delegate_dispatch2!(Bridge);
 
 /// Clients' unspent activation tokens kept at once.
 const ACTIVATION_TOKENS: usize = 64;
@@ -3150,36 +3163,40 @@ impl Bridge {
     }
 }
 
-impl GlobalDispatch<ZwpTextInputManagerV3, ()> for Bridge {
-    fn bind(_: &mut Bridge, _: &DisplayHandle, _: &Client, resource: New<ZwpTextInputManagerV3>, _: &(), init: &mut DataInit<'_, Bridge>) {
-        init.init(resource, ());
+/// text-input v3's objects' user data (the bridge's own protocol handling,
+/// dispatched by Smithay's `Dispatch2`).
+pub(crate) struct TextInput;
+
+impl GlobalDispatch2<ZwpTextInputManagerV3, Bridge> for TextInput {
+    fn bind(&self, _: &mut Bridge, _: &DisplayHandle, _: &Client, resource: New<ZwpTextInputManagerV3>, init: &mut DataInit<'_, Bridge>) {
+        init.init(resource, TextInput);
     }
 }
 
-impl Dispatch<ZwpTextInputManagerV3, ()> for Bridge {
+impl Dispatch2<ZwpTextInputManagerV3, Bridge> for TextInput {
     fn request(
+        &self,
         bridge: &mut Bridge,
         _: &Client,
         _: &ZwpTextInputManagerV3,
         request: zwp_text_input_manager_v3::Request,
-        _: &(),
         _: &DisplayHandle,
         init: &mut DataInit<'_, Bridge>,
     ) {
         if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
-            let object = init.init(id, ());
+            let object = init.init(id, TextInput);
             bridge.text_inputs.add(object);
         }
     }
 }
 
-impl Dispatch<ZwpTextInputV3, ()> for Bridge {
+impl Dispatch2<ZwpTextInputV3, Bridge> for TextInput {
     fn request(
+        &self,
         bridge: &mut Bridge,
         _: &Client,
         object: &ZwpTextInputV3,
         request: zwp_text_input_v3::Request,
-        _: &(),
         _: &DisplayHandle,
         _: &mut DataInit<'_, Bridge>,
     ) {
@@ -3188,7 +3205,7 @@ impl Dispatch<ZwpTextInputV3, ()> for Bridge {
         }
     }
 
-    fn destroyed(bridge: &mut Bridge, _: smithay::reexports::wayland_server::backend::ClientId, object: &ZwpTextInputV3, _: &()) {
+    fn destroyed(&self, bridge: &mut Bridge, _: smithay::reexports::wayland_server::backend::ClientId, object: &ZwpTextInputV3) {
         bridge.text_inputs.remove(object);
     }
 }
