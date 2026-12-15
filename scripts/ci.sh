@@ -26,6 +26,18 @@ if command -v cmake >/dev/null && command -v cc >/dev/null; then
 else
     echo "ci: no cmake or C compiler, skipping the SDL driver" >&2
 fi
+# wlroots 0.20.3 for the coexisting tests' sway (the system's 0.20.2 can
+# leave an X11 window unmapped under load; docs/upstream.md): built from its
+# pinned release tarball beside a copy of sway, nothing installed.
+if command -v sway >/dev/null && command -v cc >/dev/null; then
+    status=0
+    scripts/wlroots.sh >/dev/null || status=$?
+    case $status in
+        0) ;;
+        2) echo "ci: wlroots couldn't be downloaded, the sway tests run on the system's" >&2 ;;
+        *) echo "ci: building wlroots 0.20.3 failed (target/wlroots/*.log)" >&2; exit 1 ;;
+    esac
+fi
 # The web viewer's page (testkit/tests/web_page.rs runs it in headless
 # Chromium): needs Rust's wasm32 target and wasm-bindgen-cli.
 if [ -d "$(rustc --print sysroot)/lib/rustlib/wasm32-unknown-unknown" ] \

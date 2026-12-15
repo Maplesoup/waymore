@@ -444,7 +444,18 @@ impl Sway {
         let xwayland = if x11 { format!("xwayland force\nexec {}", say_x11(dir)) } else { "xwayland disable".into() };
         let base = format!("output HEADLESS-1 resolution 1280x800\n{xwayland}\nseat seat0 xcursor_theme Adwaita 24");
         std::fs::write(&config, format!("{base}\n{rules}\n")).ok()?;
-        let mut cmd = Command::new("sway");
+        // On wlroots 0.20.3 when scripts/wlroots.sh has built it (with a
+        // copy of sway the loader lets choose its libraries): 0.20.2 can
+        // leave an X11 window unmapped for good when its X message comes
+        // after its surface's commit, as under load (`docs/upstream.md`).
+        let (wlroots, copy) = (root().join("target/wlroots/build"), root().join("target/wlroots/sway"));
+        let built = wlroots.join("libwlroots-0.20.so").exists() && copy.exists();
+        let mut cmd = Command::new(if built { copy.as_path() } else { Path::new("sway") });
+        if built {
+            let inherited = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+            let paths = std::iter::once(wlroots).chain(std::env::split_paths(&inherited));
+            cmd.env("LD_LIBRARY_PATH", std::env::join_paths(paths).expect("library paths"));
+        }
         cmd.arg("-c")
             .arg(&config)
             .env("XDG_RUNTIME_DIR", dir)
@@ -720,6 +731,9 @@ trait Desktop {
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if seen.is_empty() {
+            seen = self.windows();
         }
         Err(format!("{} never put {title} at {rect:?}: {seen:?}", self.name()))
     }
