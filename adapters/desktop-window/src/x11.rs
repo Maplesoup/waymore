@@ -46,7 +46,7 @@ impl X11 {
 }
 
 /// A winit window's X11 id, if it's an X11 window.
-fn id(window: &Window) -> Option<u32> {
+pub(crate) fn id(window: &Window) -> Option<u32> {
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
         RawWindowHandle::Xcb(h) => Some(h.window.get()),

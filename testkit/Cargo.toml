@@ -26,6 +26,7 @@ pw-device-file.workspace = true
 proptest.workspace = true
 png = "0.17"
 xcursor.workspace = true
+x11rb.workspace = true
 pw-ap-socket.workspace = true
 pw-codec-zstd.workspace = true
 pw-codec-opus.workspace = true

@@ -261,7 +261,7 @@ The reference viewer's winit backend, which it uses on X11 desktops, had no clip
 - **The tests** (`on_*_x11_the_clipboard_crosses_both_ways`, `on_*_x11_large_copies_cross_in_chunks`): the clipboard test's GTK app copies in the session and the desktop's own clipboard has it (`wl-paste`, GNOME's `St.Clipboard`), through each desktop's bridging of its Xwayland's selections; the desktop copies and the app pastes it; then 1 MiB from the app and 300 KiB back (sway's and KWin's Xwayland bridges send that in chunks). On sway, KWin and GNOME.
 - **Mutation-checked:** without the X clipboard (all six fail), and without chunked reads (sway's and KWin's large ones).
 - **Found:** GNOME's mutter never finishes reading a chunked answer (its read is dropped: "GTask meta_x11_selection_input_stream_read_async finalized without ever returning"), so answers up to a request's size go at once, as GTK's do; chunks are left for servers without BIG-REQUESTS.
-- **Not yet:** X11's drag and drop (XDND) under winit; the primary selection is carried as the clipboard is, but no test copies to it.
+- **Not yet:** the primary selection is carried as the clipboard is, but no test copies to it. (Drag and drop: below.)
 
 ## X11 apps' clipboard in the bridge (2026-12-14)
 
@@ -281,7 +281,14 @@ X11 apps in the bridge had no drag and drop. Smithay master has XDND in its X11 
 - **Found in the tests:** GTK starts a drag only on motion at least 100 ms after the press, so the tests' hand moves in 25 ms steps; and GTK honours `GDK_SCALE` on X11, which a developer's environment may set, so the tests pin it to 1.
 - **The tests:** `x11_apps_drags_cross_the_bridge_every_way` (GTK on X11 through the bridge: the device's text dropped on it, its drag dropped on the device with its icon exact, and one window's drag to the other through the device) and `wayland_and_x11_apps_in_one_bridge_drag_to_each_other` (GTK on Wayland and on X11 in one bridge, each dragging to the other). Mutation-checked: each of the fork's six commits undone, the X source's grab left client-local, X windows not raised on entry, the icon windows not held, and the Wayland source's answers not reported (one test or the other fails each time).
 
+## Drag and drop under winit on X11 (2026-12-15)
+
+The reference viewer's winit backend had only winit's file drops: the desktop's text never reached the session, and the session's drags never left their window. Now, on an X display, drags cross both ways as on Wayland, by XDND on the X clipboard's connection and thread (`adapters/desktop-window/src/x11_clipboard/dnd.rs`; `docs/design/drag-and-drop.md` has how): the desktop's drags in through a proxy, the session's out to whatever program is under the pointer, or to the viewer's own windows, with the drag's icon following the pointer.
+- **Found:** GTK 4 honours `XdndProxy` only at its first message to a window (once the target is unchanged it talks to the window itself, which is winit's), so the viewer covers the window with one of its own while a drag is over it. winit says it's aware on every window and passes on the pointer's motion during its implicit grab, even outside the window, which is what the session's drag follows. The pointer must stay the drag's until the drop: the app hearing its button go up first makes its own drop on itself fail.
+- **Found in the bridge:** a Wayland drag's wait for its icon's picture could start the next drag, an X11 app's still waiting for its types, with none (`wayland_and_x11_apps_in_one_bridge_drag_to_each_other` failed two runs in three); the wait now starts only its own drag.
+- **Found in the tests:** GNOME places X windows by their frames, so the tests place them by their client areas. sway's Xwayland (sway 1.12) loses a press in an X window once another X window has been clicked (the window hears a leave, an enter and the release, never the press), whether or not sway moved the keyboard there first; so the test's desktop drag runs first, and on sway the third drag isn't run.
+- **The tests:** `on_{sway,kwin,gnome}_x11_drags_with_the_pointer_cross_every_way`: the desktop's GTK app on X11 dropping on the session's Target, the session's Source dropping on it (its icon checked on the display: 32-bit, the picture's pixels, the hotspot at the pointer), and the session's Source on its own Target through the desktop. Mutation-checked: no proxy, the session never accepting, no `XdndFinished`, the viewer's own windows not known as such, no icon, its hotspot ignored, no empty input shape, and the pointer given back before the drop (one of the X11 tests fails each time).
+
 ## What's left for coexisting
 
-In order:
-1. **Drag and drop for X11** (XDND) under winit: the reference viewer on X11 desktops.
+Nothing is planned. Not yet checked: the primary selection under winit, and an X11 app's drag in the bridge entering a bridged window and then leaving it for the desktop. Under winit on X11 the session's drag icon is shown a buffer pixel to a screen pixel, whatever its scale.

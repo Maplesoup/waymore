@@ -21,18 +21,27 @@
 //!   into a property of the viewer's window and read from it (`INCR` too).
 //!   The viewer's own ownership coming back is ignored, so nothing echoes.
 //!
+//! - **Drags** (XDND, [`dnd`]): the session's drags run on the desktop as
+//!   this window's, and the desktop's drags over the viewer's windows come
+//!   to it, as their proxy; the drag's data is a third selection
+//!   (`XdndSelection`), read and answered as the others are.
+//!
 //! The winit thread hands it commands through a queue and wakes it with a
 //! client message to its own window, so it waits on the display alone.
-//! Drags stay winit's (files dropped in); X11's drag and drop (XDND) isn't
-//! carried.
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use pw_proto::common::Selection;
+use pw_proto::{
+    common::{CursorImage, Selection},
+    vp::WindowId,
+};
 use pw_viewer_sdk::UiEvent;
 use tokio::sync::mpsc;
 use x11rb::{
@@ -79,6 +88,8 @@ enum Command {
     Request(u32, Selection, String),
     /// The host's answer to a program's paste.
     Contents(u32, Option<Vec<u8>>),
+    /// Drag and drop's.
+    Dnd(dnd::Command),
 }
 
 /// The winit thread's handle: commands go to the clipboard's thread.
@@ -87,6 +98,9 @@ pub(crate) struct Clipboard {
     window: Window,
     wake: Atom,
     queue: Arc<Mutex<VecDeque<Command>>>,
+    /// The session's drag runs on the desktop (the thread clears it when
+    /// the drag ends).
+    dragging: Arc<AtomicBool>,
 }
 
 impl Clipboard {
@@ -104,6 +118,7 @@ impl Clipboard {
             c.create_window(0, window, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &aux).map_err(|e| e.to_string())?;
             let mut atoms = Atoms::new(connection.clone());
             let known = Known::new(&mut atoms).map_err(|e| e.to_string())?;
+            dnd::proxy(c, &known.dnd, window).map_err(|e| e.to_string())?;
             let mask = xfixes::SelectionEventMask::SET_SELECTION_OWNER
                 | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
                 | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
@@ -112,20 +127,25 @@ impl Clipboard {
             }
             c.flush().map_err(|e| e.to_string())?;
             let queue = Arc::new(Mutex::new(VecDeque::new()));
-            let handle = Clipboard { connection: connection.clone(), window, wake: known.wake, queue: queue.clone() };
+            let dragging = Arc::new(AtomicBool::new(false));
+            let handle =
+                Clipboard { connection: connection.clone(), window, wake: known.wake, queue: queue.clone(), dragging: dragging.clone() };
             let mut thread = Thread {
                 c: connection,
                 window,
+                root,
                 atoms,
                 known,
                 ui,
                 queue,
-                owned: [None, None],
-                offered: [HashMap::new(), HashMap::new()],
+                owned: [None, None, None],
+                offered: [HashMap::new(), HashMap::new(), HashMap::new()],
                 pastes: Vec::new(),
                 sends: Vec::new(),
                 reads: Vec::new(),
                 last_paste: 0,
+                dnd: dnd::Dnd::default(),
+                dragging,
             };
             std::thread::Builder::new()
                 .name("x11-clipboard".into())
@@ -158,11 +178,58 @@ impl Clipboard {
         self.send(Command::Contents(request, data));
     }
 
-    fn send(&self, command: Command) {
+    /// A viewer window's X id, a drop target as `window` at `scale`, or
+    /// (None) gone.
+    pub(crate) fn window(&self, xid: Window, window: Option<(WindowId, f64)>) {
+        self.send(Command::Dnd(dnd::Command::Window(xid, window)));
+    }
+
+    /// The session's drag from `window` runs on the desktop from now on,
+    /// following the pointer ([`Self::drag_motion`]) until the button is let
+    /// go ([`Self::drag_release`]).
+    pub(crate) fn drag_start(&self, window: WindowId, types: Vec<String>, actions: u32, icon: Option<CursorImage>) {
+        if self.send(Command::Dnd(dnd::Command::Start(window, types, actions, icon))) {
+            self.dragging.store(true, Ordering::Release);
+        } else {
+            tracing::warn!("the session's drag couldn't start on the X display");
+        }
+    }
+
+    /// The session's drag runs on the desktop: the pointer is the drag's.
+    pub(crate) fn dragging(&self) -> bool {
+        self.dragging.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn drag_motion(&self) {
+        self.send(Command::Dnd(dnd::Command::Motion));
+    }
+
+    /// The button was let go. The pointer stays the drag's until the
+    /// thread has dropped it, so the app hears nothing of the pointer
+    /// before the drop.
+    pub(crate) fn drag_release(&self) {
+        if !self.send(Command::Dnd(dnd::Command::Release)) {
+            self.dragging.store(false, Ordering::Release);
+        }
+    }
+
+    /// The session's app under a drag answered, or (`finished`) is done with
+    /// a drop.
+    pub(crate) fn drag_status(&self, window: WindowId, accepted: bool, action: u32, finished: bool) {
+        self.send(Command::Dnd(dnd::Command::Status(window, accepted, action, finished)));
+    }
+
+    /// Queues a command (false: the queue is full and it's dropped).
+    fn send(&self, command: Command) -> bool {
         {
             let mut queue = self.queue.lock().unwrap();
+            // Motion waiting already: the thread looks where the pointer is then.
+            if matches!(command, Command::Dnd(dnd::Command::Motion)) && matches!(queue.back(), Some(Command::Dnd(dnd::Command::Motion))) {
+                return true;
+            }
             if queue.len() >= MAX_QUEUED {
-                return tracing::warn!("the X clipboard's queue is full; a command is dropped");
+                tracing::warn!("the X clipboard's queue is full; a command is dropped");
+                return false;
             }
             queue.push_back(command);
         }
@@ -172,6 +239,7 @@ impl Clipboard {
         if let Err(error) = sent.and_then(|()| self.connection.flush()) {
             tracing::warn!(%error, "waking the X clipboard");
         }
+        true
     }
 }
 
@@ -237,6 +305,8 @@ struct Known {
     their_targets: Atom,
     /// The properties the host's reads go into, one for each at once.
     reads: [Atom; MAX_READS],
+    /// XDND's.
+    dnd: dnd::Known,
 }
 
 impl Known {
@@ -260,6 +330,7 @@ impl Known {
                 }
                 reads
             },
+            dnd: dnd::Known::new(atoms)?,
         })
     }
 
@@ -312,16 +383,17 @@ struct Read {
 struct Thread {
     c: Arc<RustConnection>,
     window: Window,
+    root: Window,
     atoms: Atoms,
     known: Known,
     ui: mpsc::UnboundedSender<UiEvent>,
     /// Bound: MAX_QUEUED (see Clipboard::send).
     queue: Arc<Mutex<VecDeque<Command>>>,
-    /// The clipboard's and primary selection's, when the session's.
-    owned: [Option<Owned>; 2],
+    /// The clipboard's, primary selection's and drag's, when the session's.
+    owned: [Option<Owned>; 3],
     /// The desktop's selections' types as offered to the host, and the
     /// target each is read as. Bound: MAX_TYPES each.
-    offered: [HashMap<String, Atom>; 2],
+    offered: [HashMap<String, Atom>; 3],
     /// Bound: MAX_PASTES; past it a paste is refused.
     pastes: Vec<Paste>,
     /// Bound: MAX_SENDS; past it an answer too large for one write is refused.
@@ -329,14 +401,27 @@ struct Thread {
     /// Bound: MAX_READS; past it the host's read gets nothing.
     reads: Vec<Read>,
     last_paste: u32,
+    /// Drags both ways.
+    dnd: dnd::Dnd,
+    /// Shared with the winit thread's handle.
+    dragging: Arc<AtomicBool>,
 }
 
-/// Index of a selection's state (Drag has none here).
+/// Index of a selection's state.
 fn index(selection: Selection) -> Option<usize> {
     match selection {
         Selection::Clipboard => Some(0),
         Selection::Primary => Some(1),
-        Selection::Drag => None,
+        Selection::Drag => Some(2),
+    }
+}
+
+/// The selection at an index.
+fn selection_of(i: usize) -> Selection {
+    match i {
+        0 => Selection::Clipboard,
+        1 => Selection::Primary,
+        _ => Selection::Drag,
     }
 }
 
@@ -352,12 +437,17 @@ impl Thread {
                 self.event(event)?;
             }
             self.give_up_late();
+            self.dnd_late()?;
             self.c.flush()?;
         }
     }
 
     fn selection_atom(&self, i: usize) -> Atom {
-        if i == 0 { self.known.clipboard } else { AtomEnum::PRIMARY.into() }
+        match i {
+            0 => self.known.clipboard,
+            1 => AtomEnum::PRIMARY.into(),
+            _ => self.known.dnd.selection,
+        }
     }
 
     fn selection_index(&self, atom: Atom) -> Option<usize> {
@@ -365,6 +455,8 @@ impl Thread {
             Some(0)
         } else if atom == Atom::from(AtomEnum::PRIMARY) {
             Some(1)
+        } else if atom == self.known.dnd.selection {
+            Some(2)
         } else {
             None
         }
@@ -372,7 +464,8 @@ impl Thread {
 
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::ClientMessage(m) if m.type_ == self.known.wake => {
+            Event::ClientMessage(m) if m.type_ != self.known.wake => self.dnd_message(&m)?,
+            Event::ClientMessage(_) => {
                 let commands: Vec<Command> = self.queue.lock().unwrap().drain(..).collect();
                 for command in commands {
                     self.command(command)?;
@@ -387,6 +480,7 @@ impl Thread {
                 }
             }
             Event::PropertyNotify(p) => self.property(p.window, p.atom, p.state, p.time)?,
+            Event::DestroyNotify(d) => self.dnd_destroyed(d.window)?,
             _ => {}
         }
         Ok(())
@@ -424,10 +518,18 @@ impl Thread {
                     Some(&t) => t,
                     None => self.atoms.atom(&mime)?,
                 };
+                // A drag's is read only once it's dropped, at the drop's time.
+                let time = match i {
+                    2 => match self.dnd.drop_time() {
+                        Some(t) => t,
+                        None => return answer_none(self),
+                    },
+                    _ => CURRENT_TIME,
+                };
                 // A property of our own for each read at once.
                 let free = self.known.reads.iter().copied().find(|&p| !self.reads.iter().any(|r| r.property == p));
                 let Some(property) = free else { return answer_none(self) };
-                self.c.convert_selection(self.window, self.selection_atom(i), target, property, CURRENT_TIME)?;
+                self.c.convert_selection(self.window, self.selection_atom(i), target, property, time)?;
                 self.reads.push(Read { request, target, property, chunks: None, asked: Instant::now() });
             }
             Command::Contents(request, data) => {
@@ -438,6 +540,7 @@ impl Thread {
                     None => self.refuse(&paste.event)?,
                 }
             }
+            Command::Dnd(command) => self.dnd_command(command)?,
         }
         Ok(())
     }
@@ -494,6 +597,20 @@ impl Thread {
 
     /// The desktop's selection's targets as the host's types.
     fn offer(&mut self, i: usize, atoms: &[Atom]) {
+        let types = self.mime_types(atoms);
+        if types.is_empty() {
+            return;
+        }
+        let mut list: Vec<String> = types.keys().cloned().collect();
+        list.sort();
+        tracing::debug!(selection = i, types = ?list, "the X display's selection, offered to the session");
+        self.offered[i] = types;
+        let _ = self.ui.send(UiEvent::ClipboardOffer { selection: selection_of(i), types: list });
+    }
+
+    /// X targets as the host's types (MIME types, text as the broker's),
+    /// with the target each is read as.
+    fn mime_types(&mut self, atoms: &[Atom]) -> HashMap<String, Atom> {
         let mut types = HashMap::new();
         let text = atoms.iter().find(|&&a| a == self.known.utf8).or_else(|| atoms.iter().find(|&&a| self.known.is_text(a)));
         if let Some(&text) = text {
@@ -508,15 +625,7 @@ impl Thread {
                 types.entry(name.clone()).or_insert(atom);
             }
         }
-        if types.is_empty() {
-            return;
-        }
-        let mut list: Vec<String> = types.keys().cloned().collect();
-        list.sort();
-        tracing::debug!(selection = i, types = ?list, "the X display's selection, offered to the session");
-        let selection = if i == 0 { Selection::Clipboard } else { Selection::Primary };
-        self.offered[i] = types;
-        let _ = self.ui.send(UiEvent::ClipboardOffer { selection, types: list });
+        types
     }
 
     /// A program pastes the session's selection.
@@ -559,8 +668,7 @@ impl Thread {
         let kind = if r.target == self.known.text { self.known.utf8 } else { r.target };
         let request = self.last_paste;
         self.pastes.push(Paste { request, requestor: r.requestor, property, kind, event: r, asked: Instant::now() });
-        let selection = if i == 0 { Selection::Clipboard } else { Selection::Primary };
-        let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime });
+        let _ = self.ui.send(UiEvent::ClipboardRead { request, selection: selection_of(i), mime });
         Ok(())
     }
 
@@ -689,3 +797,5 @@ impl Thread {
         }
     }
 }
+
+mod dnd;

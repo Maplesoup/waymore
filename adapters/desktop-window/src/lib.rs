@@ -417,13 +417,15 @@ impl Presenter for DesktopPresenter {
         self.sink.send(Command::ClipboardContents(request, data.map(<[u8]>::to_vec)));
     }
 
-    /// The Wayland backend runs drags on the desktop; winit has none.
+    /// The Wayland backend runs drags on the desktop, and winit on an X
+    /// display (with its clipboard: XDND's data is a selection); winit
+    /// elsewhere has none.
     fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, icon: Option<&pw_proto::common::CursorImage>) -> bool {
-        let wayland = matches!(self.sink, Sink::Wayland(_));
-        if wayland {
+        let runs = matches!(self.sink, Sink::Wayland(_) | Sink::Winit(_, true));
+        if runs {
             self.sink.send(Command::DragStarted(w.id, types.to_vec(), actions, icon.cloned()));
         }
-        wayland
+        runs
     }
 
     fn drag_status(&mut self, window: WindowId, accepted: bool, action: u32, finished: bool) {

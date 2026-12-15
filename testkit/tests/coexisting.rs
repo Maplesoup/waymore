@@ -1287,7 +1287,11 @@ impl Desktop for Gnome {
             &format!(
                 "if (w.maximized_horizontally || w.maximized_vertically) {{ try {{ w.unmaximize(); }} \
                  catch (e) {{ w.unmaximize(imports.gi.Meta.MaximizeFlags.BOTH); }} }} \
-                 w.move_resize_frame(true, {x}, {y}, {w}, {h});"
+                 let r = {{ x: {x}, y: {y}, width: {w}, height: {h} }}; \
+                 if (w.get_client_type() === 1 && w.decorated) {{ \
+                 let R; try {{ R = imports.gi.Mtk.Rectangle; }} catch (e) {{ R = imports.gi.Meta.Rectangle; }} \
+                 r = w.client_rect_to_frame_rect(new R(r)); }} \
+                 w.move_resize_frame(true, r.x, r.y, r.width, r.height);"
             ),
         ));
     }
@@ -1554,10 +1558,11 @@ impl Pointer {
 /// reference viewer, and its copy on sway itself as the desktop's own
 /// program ("Desk Source", "Desk Target"); a virtual pointer presses,
 /// moves a step at a time (as a hand does) and lets go:
-/// 1. the session's Source dropped on the desktop's Target, which reads
+/// 1. the desktop's Source dropped on the session's Target, which reads
+///    it through the viewer (first: on X11, sway's Xwayland loses an X
+///    app's presses once another X window has been clicked);
+/// 2. the session's Source dropped on the desktop's Target, which reads
 ///    it: the viewer starts the desktop's drag with the press's serial;
-/// 2. the desktop's Source dropped on the session's Target, which reads
-///    it through the viewer;
 /// 3. the session's Source on its Target, two of the viewer's windows, a
 ///    drag through sway between them.
 ///
@@ -1566,37 +1571,69 @@ impl Pointer {
 /// before it's there).
 #[test]
 fn on_sway_drags_with_the_pointer_cross_every_way() {
-    drags_with_the_pointer(Compositor::Sway);
+    drags_with_the_pointer(Compositor::Sway, false);
 }
 
 /// As [`on_sway_drags_with_the_pointer_cross_every_way`], on KWin.
 #[test]
 fn on_kwin_drags_with_the_pointer_cross_every_way() {
-    drags_with_the_pointer(Compositor::Kwin);
+    drags_with_the_pointer(Compositor::Kwin, false);
 }
 
 /// As [`on_sway_drags_with_the_pointer_cross_every_way`], on GNOME Shell.
 #[test]
 fn on_gnome_drags_with_the_pointer_cross_every_way() {
-    drags_with_the_pointer(Compositor::Gnome);
+    drags_with_the_pointer(Compositor::Gnome, false);
 }
 
-fn drags_with_the_pointer(compositor: Compositor) {
+/// As [`on_sway_drags_with_the_pointer_cross_every_way`], on X11: the
+/// viewer on winit and the desktop's GTK app both X11 clients of sway's
+/// Xwayland, so every drag is XDND (the viewer's own, `x11_clipboard`'s
+/// `dnd`), the desktop's window manager playing no part.
+#[test]
+fn on_sway_x11_drags_with_the_pointer_cross_every_way() {
+    drags_with_the_pointer(Compositor::Sway, true);
+}
+
+/// As [`on_sway_x11_drags_with_the_pointer_cross_every_way`], on KWin's X11.
+#[test]
+fn on_kwin_x11_drags_with_the_pointer_cross_every_way() {
+    drags_with_the_pointer(Compositor::Kwin, true);
+}
+
+/// As [`on_sway_x11_drags_with_the_pointer_cross_every_way`], on GNOME's X11.
+#[test]
+fn on_gnome_x11_drags_with_the_pointer_cross_every_way() {
+    drags_with_the_pointer(Compositor::Gnome, true);
+}
+
+fn drags_with_the_pointer(compositor: Compositor, x11: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
-    if !gtk4_python() {
-        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    if !gtk4_python() || (x11 && !xwayland()) {
+        return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
     }
+    let sway = matches!(compositor, Compositor::Sway);
     let dir = private_dir("pwdr");
-    let Some(desk) = compositor.start(&dir) else { return };
+    let Some(desk) = compositor.start_with(&dir, &Setup { x11, ..Setup::default() }) else { return };
+    if x11 && desk.x11().is_none() {
+        let log = desk.log();
+        drop(desk);
+        return finish(Err("the desktop never said its X display".into()), &dir, &[log]);
+    }
     let Some(mut pointer) = desk.pointer() else {
         return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "drag");
-    let mut native = desk.command("python3");
-    native.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("GDK_BACKEND", "wayland").env("PYTHONUNBUFFERED", "1");
+    let (_running, _) = on_desktop_as(&runtime, &dir, &bridge, &viewer, &*desk, "drag", x11);
+    let mut native = if x11 { desk.x11_command("python3").expect("said above") } else { desk.command("python3") };
+    native.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("PYTHONUNBUFFERED", "1");
+    if x11 {
+        native.envs(GTK_X11);
+    } else {
+        native.env("GDK_BACKEND", "wayland");
+    }
     let _native = spawn(native, &dir.join("desk-drag.log"));
     let (session_log, desk_log) = (dir.join("bridge-app.log"), dir.join("desk-drag.log"));
     let count = |log: &Path, what: &str| std::fs::read_to_string(log).unwrap_or_default().matches(what).count();
@@ -1642,7 +1679,12 @@ fn drags_with_the_pointer(compositor: Compositor) {
         // Press on `from` (its app logging to `log`), move a step at a
         // time until `began` (the source says its drag began), then on to
         // `to`, and let go.
-        let mut drag = |from: (&str, &Path), to: &str, began: &dyn Fn() -> bool, what: &str| -> Result<(), String> {
+        let mut drag = |from: (&str, &Path),
+                        to: &str,
+                        began: &dyn Fn() -> bool,
+                        what: &str,
+                        over: &dyn Fn((i64, i64)) -> Result<(), String>|
+         -> Result<(), String> {
             let from = hover(&mut pointer, from.0, from.1)?;
             let to = place(to)?;
             println!("coexisting: {what}: from {from:?} to {to:?}");
@@ -1673,7 +1715,17 @@ fn drags_with_the_pointer(compositor: Compositor) {
                 pointer.act(&format!("move {} {}", to.0 + k % 2, to.1))?;
                 std::thread::sleep(Duration::from_millis(50));
             }
+            if let Err(e) = over((to.0 + 1, to.1)) {
+                let _ = pointer.act("release 272");
+                return Err(format!("{what}: {e}"));
+            }
             pointer.act("release 272")
+        };
+        let anything = |_| Ok(());
+        // On X11, the session's drag's icon at the pointer.
+        let icon = |at: (i64, i64)| match desk.x11().filter(|_| x11) {
+            Some((display, auth)) => x11_drag_icon(&display, auth.as_deref(), at),
+            None => Ok(()),
         };
         let wait = |done: &dyn Fn() -> bool| {
             let started = Instant::now();
@@ -1682,8 +1734,30 @@ fn drags_with_the_pointer(compositor: Compositor) {
             }
             done()
         };
-        // 1. The session's Source to the desktop's Target.
-        drag(("Source", &session_log), "Desk Target", &|| count(&session_log, "drag-begin") >= 1, "the session's Source to Desk Target")?;
+        // 1. The desktop's Source to the session's Target.
+        drag(
+            ("Desk Source", &desk_log),
+            "Target",
+            &|| count(&desk_log, "drag-begin") >= 1,
+            "Desk Source to the session's Target",
+            &anything,
+        )?;
+        if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 1) {
+            return Err(format!(
+                "the session's Target never took the desktop's drag (Desk Source: {} ended, {} cancelled)",
+                count(&desk_log, "drag-end"),
+                count(&desk_log, "drag-cancel")
+            ));
+        }
+        println!("coexisting: the desktop's drag was dropped on the session's Target");
+        // 2. The session's Source to the desktop's Target.
+        drag(
+            ("Source", &session_log),
+            "Desk Target",
+            &|| count(&session_log, "drag-begin") >= 1,
+            "the session's Source to Desk Target",
+            &icon,
+        )?;
         if !wait(&|| count(&desk_log, "dropped: dragged from the session") >= 1) {
             return Err(format!(
                 "Desk Target never took the session's drag (the session's Source: {} ended, {} cancelled)",
@@ -1695,18 +1769,16 @@ fn drags_with_the_pointer(compositor: Compositor) {
             return Err("the session's Source never heard its drag end, or heard it cancelled".into());
         }
         println!("coexisting: the session's drag was dropped on the desktop's Target");
-        // 2. The desktop's Source to the session's Target.
-        drag(("Desk Source", &desk_log), "Target", &|| count(&desk_log, "drag-begin") >= 1, "Desk Source to the session's Target")?;
-        if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 1) {
-            return Err(format!(
-                "the session's Target never took the desktop's drag (Desk Source: {} ended, {} cancelled)",
-                count(&desk_log, "drag-end"),
-                count(&desk_log, "drag-cancel")
-            ));
+        // 3. The session's Source to its Target, through the desktop. Not
+        // on sway's X11: its Xwayland then loses the press (the viewer
+        // hears a leave, an enter and the release, never the press), as it
+        // loses a GTK app's after any other X window was clicked, focused
+        // through sway or not (sway 1.12).
+        if x11 && sway {
+            println!("coexisting: sway's Xwayland loses the third drag's press: not run");
+            return Ok(());
         }
-        println!("coexisting: the desktop's drag was dropped on the session's Target");
-        // 3. The session's Source to its Target, through the desktop.
-        drag(("Source", &session_log), "Target", &|| count(&session_log, "drag-begin") >= 2, "the session's Source to its Target")?;
+        drag(("Source", &session_log), "Target", &|| count(&session_log, "drag-begin") >= 2, "the session's Source to its Target", &icon)?;
         if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 2) {
             return Err(format!("the session's Target never took its Source's drag through {}", desk.name()));
         }
@@ -1718,6 +1790,66 @@ fn drags_with_the_pointer(compositor: Compositor) {
     let log = desk.log();
     drop(desk);
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "desk-drag.log", log]);
+}
+
+/// The session's drag's icon on an X display (the reference viewer's,
+/// under winit): a window of 32-bit ARGB, override-redirect, all
+/// `testkit/apps/drag.py`'s opaque red, its hotspot ((4, 6) of 24 x 16, at
+/// any scale) at `pointer` (within a pixel).
+fn x11_drag_icon(display: &str, auth: Option<&Path>, pointer: (i64, i64)) -> Result<(), String> {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{ConnectionExt as _, ImageFormat, MapState},
+    };
+    let c = x11_connect(display, auth)?;
+    let root = c.setup().roots[0].root;
+    let e = |e: &dyn std::fmt::Display| format!("X display {display}: {e}");
+    let children = c.query_tree(root).map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?.children;
+    let mut seen = Vec::new();
+    for w in children {
+        let (Ok(a), Ok(g)) = (c.get_window_attributes(w).map_err(|x| e(&x))?.reply(), c.get_geometry(w).map_err(|x| e(&x))?.reply()) else {
+            continue;
+        };
+        if !a.override_redirect || a.map_state != MapState::VIEWABLE || g.depth != 32 {
+            continue;
+        }
+        let image = c.get_image(ImageFormat::Z_PIXMAP, w, 0, 0, g.width, g.height, !0).map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?;
+        let (pixels, rest) = image.data.as_chunks::<4>();
+        let red = rest.is_empty() && pixels.iter().all(|p| *p == [0, 0, 255, 255]);
+        let (width, height) = (i64::from(g.width), i64::from(g.height));
+        let hotspot = (i64::from(g.x) + width * 4 / 24, i64::from(g.y) + height * 6 / 16);
+        if red && width * 2 == height * 3 && (hotspot.0 - pointer.0).abs() <= 1 && (hotspot.1 - pointer.1).abs() <= 1 {
+            return Ok(());
+        }
+        seen.push((g.x, g.y, g.width, g.height, red));
+    }
+    Err(format!("no drag icon at {pointer:?} on the X display; ARGB windows there (x, y, w, h, all red): {seen:?}"))
+}
+
+/// A connection to an X display as its desktop's clients make one: its
+/// socket, with the first cookie of its authority file if it has one.
+fn x11_connect(display: &str, auth: Option<&Path>) -> Result<x11rb::rust_connection::RustConnection, String> {
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+    let number = display.trim_start_matches(':').split('.').next().unwrap_or_default();
+    let socket =
+        std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).map_err(|e| format!("X display {display}: {e}"))?;
+    let (stream, _) = DefaultStream::from_unix_stream(socket).map_err(|e| format!("X display {display}: {e}"))?;
+    let (name, data) = auth.and_then(|a| std::fs::read(a).ok()).and_then(|file| first_cookie(&file)).unwrap_or_default();
+    RustConnection::connect_to_stream_with_auth_info(stream, 0, name, data).map_err(|e| format!("X display {display}: {e}"))
+}
+
+/// An Xauthority file's first entry's authorisation: its name and data.
+fn first_cookie(file: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    // The family, then four counted fields: address, display, name, data.
+    let mut at = 2;
+    let mut field = || -> Option<Vec<u8>> {
+        let len = usize::from(u16::from_be_bytes(file.get(at..at + 2)?.try_into().ok()?));
+        let value = file.get(at + 2..at + 2 + len)?.to_vec();
+        at += 2 + len;
+        Some(value)
+    };
+    let (_address, _display) = (field()?, field()?);
+    Some((field()?, field()?))
 }
 
 /// What [`on_sway_pointer_locks_and_confines_reach_the_app`]'s app heard.

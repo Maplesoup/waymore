@@ -16,8 +16,12 @@
 //! X11, `WM_TRANSIENT_FOR` (`crate::x11`, as winit can't say so) and the
 //! dialog window type, so the window manager keeps it over its window.
 //!
-//! Files dragged in from the desktop (winit gives their paths) are the
-//! session's device drags of `text/uri-list` (`crate::files`).
+//! On an X display drags go both ways by XDND (`crate::x11_clipboard`'s
+//! `dnd`): the desktop's over the session's windows, and the session's out
+//! to the desktop, run while its button is held (the pointer's motion and
+//! release are the drag's then, not the app's). Elsewhere files dragged in
+//! from the desktop (winit gives their paths) are the session's device
+//! drags of `text/uri-list` (`crate::files`).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -154,6 +158,12 @@ impl App {
         let _ = self.ui.send(event);
     }
 
+    /// The session's drag runs on the X display: the pointer is the drag's.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn dragging(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|c| c.dragging())
+    }
+
     fn native(&self, id: WindowId) -> Option<&Native> {
         self.by_remote.get(&id).and_then(|n| self.windows.get(n))
     }
@@ -257,6 +267,11 @@ impl App {
             if new.grab {
                 self.menus.push(new.id);
             }
+        }
+        // A drop target on an X display.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let (Some(c), Some(xid)) = (&self.clipboard, crate::x11::id(&window)) {
+            c.window(xid, Some((new.id, window.scale_factor())));
         }
         self.by_remote.insert(new.id, window.id());
         self.windows.insert(
@@ -474,8 +489,12 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Remove(id) => {
                 self.menus.retain(|&m| m != id);
-                if let Some(native) = self.by_remote.remove(&id) {
-                    self.windows.remove(&native);
+                if let Some(native) = self.by_remote.remove(&id).and_then(|n| self.windows.remove(&n)) {
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    if let (Some(c), Some(xid)) = (&self.clipboard, crate::x11::id(&native.window)) {
+                        c.window(xid, None);
+                    }
+                    drop(native);
                 }
             }
             Command::State(id, state, on) => {
@@ -566,18 +585,20 @@ impl ApplicationHandler<Command> for App {
                 };
                 self.accessibility(event.window_id, request);
             }
-            // A drag's reads: the files dragged in.
+            // The clipboard's, primary selection's and a drag's: the X
+            // display's (asked only when there's one, or for a drag:
+            // DesktopPresenter::clipboard_request).
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            Command::ClipboardRequest(request, selection, mime) if self.clipboard.is_some() => {
+                if let Some(c) = &self.clipboard {
+                    c.request(request, selection, mime);
+                }
+            }
+            // A drag's reads elsewhere: the files dragged in.
             Command::ClipboardRequest(request, pw_proto::common::Selection::Drag, mime) => {
                 let data = self.files.read(&mime).map(bytes::Bytes::from);
                 self.send(UiEvent::ClipboardData { request, data });
             }
-            // The clipboard's and primary selection's: the X display's
-            // (asked only when there's one: DesktopPresenter::clipboard_request).
-            #[cfg(all(unix, not(target_vendor = "apple")))]
-            Command::ClipboardRequest(request, selection, mime) => match &self.clipboard {
-                Some(c) => c.request(request, selection, mime),
-                None => self.send(UiEvent::ClipboardData { request, data: None }),
-            },
             #[cfg(all(unix, not(target_vendor = "apple")))]
             Command::ClipboardOffered(selection, types) => {
                 if let Some(c) = &self.clipboard {
@@ -590,15 +611,28 @@ impl ApplicationHandler<Command> for App {
                     c.contents(request, data);
                 }
             }
-            Command::DragStatus(window, _, _, true) => self.files.finished(window),
-            // winit has no keyboard grab: the desktop keeps its shortcuts.
-            Command::Grab(..)
-            | Command::Constrain(..)
-            | Command::Accessibility(..)
-            | Command::DragStarted(..)
-            | Command::DragStatus(..) => {}
-            // Elsewhere winit has no clipboard: the session's isn't carried to the device.
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            Command::DragStarted(window, types, actions, icon) => match &self.clipboard {
+                Some(c) => c.drag_start(window, types, actions, icon),
+                None => self.send(UiEvent::DragDone { action: 0 }),
+            },
             #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            Command::DragStarted(..) => self.send(UiEvent::DragDone { action: 0 }),
+            Command::DragStatus(window, accepted, action, finished) => {
+                if finished {
+                    self.files.finished(window);
+                }
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if let Some(c) = &self.clipboard {
+                    c.drag_status(window, accepted, action, finished);
+                }
+                #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                let _ = (accepted, action);
+            }
+            // winit has no keyboard grab: the desktop keeps its shortcuts.
+            Command::Grab(..) | Command::Constrain(..) | Command::Accessibility(..) => {}
+            // No clipboard here (none elsewhere than X, or no X clipboard):
+            // the session's isn't carried to the device.
             Command::ClipboardRequest(request, ..) => self.send(UiEvent::ClipboardData { request, data: None }),
             #[cfg(not(all(unix, not(target_vendor = "apple"))))]
             Command::ClipboardOffered(..) | Command::ClipboardContents(..) => {}
@@ -647,6 +681,27 @@ impl ApplicationHandler<Command> for App {
                 self.send(UiEvent::Input { window: remote, event: InputEvent::KeyboardFocus { focused: false } });
                 if !popup {
                     self.dismiss_menus(0, remote);
+                }
+            }
+            // The drop target's scale with it (X11's).
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if let (Some(c), Some(xid)) = (&self.clipboard, crate::x11::id(&native.window)) {
+                    c.window(xid, Some((remote, scale_factor)));
+                }
+                #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+                let _ = scale_factor;
+            }
+            // While the session's drag runs on the X display the pointer is
+            // the drag's: its motion moves it, the release drops it.
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } | WindowEvent::MouseInput { .. } if self.dragging() => {
+                if let Some(c) = &self.clipboard {
+                    match event {
+                        WindowEvent::CursorMoved { .. } => c.drag_motion(),
+                        WindowEvent::MouseInput { state: ElementState::Released, .. } => c.drag_release(),
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),

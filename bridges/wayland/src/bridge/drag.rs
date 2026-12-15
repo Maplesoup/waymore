@@ -879,14 +879,18 @@ impl WaylandDndGrabHandler for Bridge {
         }
         debug!(?client, ?types, actions, icon = icon.is_some(), "a client started a drag");
         let waiting = Waiting { window, types, actions, icon: icon.clone() };
-        self.drag.outgoing = Some(Outgoing { client, source: Dragged::Wayland(source), waiting: Some(waiting) });
+        self.drag.outgoing = Some(Outgoing { client, source: Dragged::Wayland(source.clone()), waiting: Some(waiting) });
         self.drag.icon_offset = (0, 0);
         let pictured = icon.as_ref().is_some_and(|i| self.cursor_pictures.iter().any(|(id, _)| *id == i.id()));
         if icon.is_none() || pictured {
             return self.send_drag_start();
         }
-        let timer = self.handle.insert_source(smithay::reexports::calloop::timer::Timer::from_duration(ICON_WAIT), |_, _, bridge| {
-            bridge.send_drag_start();
+        // This drag's, if it's still waiting: not a later one's (an X11
+        // app's, waiting for its types).
+        let timer = self.handle.insert_source(smithay::reexports::calloop::timer::Timer::from_duration(ICON_WAIT), move |_, _, bridge| {
+            if matches!(&bridge.drag.outgoing, Some(Outgoing { source: Dragged::Wayland(s), .. }) if *s == source) {
+                bridge.send_drag_start();
+            }
             smithay::reexports::calloop::timer::TimeoutAction::Drop
         });
         if let Err(e) = timer {
