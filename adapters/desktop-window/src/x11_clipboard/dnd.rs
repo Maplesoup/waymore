@@ -15,8 +15,9 @@
 //!   comes over a window the thread covers it with a window of its own,
 //!   input only and aware (the cover), on top while the drag lasts: the
 //!   program finds the cover under the pointer and talks to it. A leave
-//!   from the window followed at once by an enter of the cover is the same
-//!   drag going on.
+//!   followed within [`LEAVE_GRACE`] by an enter or position of the same
+//!   drag (from the window to the cover, which may come apart when the
+//!   program is slow) is the drag going on: the cover stays meanwhile.
 //! - **The session's drags out to the desktop.** The app's button is held
 //!   in one of the viewer's windows, so winit has the pointer (an X client's
 //!   implicit grab) and passes on its motion; at each the thread looks where
@@ -37,7 +38,10 @@
 //! Every reply asked of the server is allowed to fail (a window may go at
 //! any time): the drag goes on as if the window weren't there.
 
-use std::{borrow::Cow, time::Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use pw_proto::{common::CursorImage, vp::WindowId};
 use pw_viewer_sdk::UiEvent;
@@ -70,6 +74,9 @@ const MAX_DEPTH: usize = 16;
 /// The largest drag icon shown, a side in pixels (the protocol's limit for
 /// pictures of the pointer); a larger one isn't shown.
 const MAX_ICON: u32 = 256;
+/// How long a desktop drag that left one of the viewer's windows may take
+/// to come back (to the cover) before it's over there.
+const LEAVE_GRACE: Duration = Duration::from_millis(150);
 /// The session's drag actions' bits (draft 33).
 const COPY: u32 = 1;
 const MOVE: u32 = 2;
@@ -222,9 +229,9 @@ struct Incoming {
     /// The window the program addresses (the target, or the cover): its
     /// answers name it.
     addressed: Window,
-    /// It left (the window or the cover): over at the end of these events,
-    /// unless it enters the cover meanwhile.
-    leaving: bool,
+    /// When it left (the window or the cover): over after LEAVE_GRACE,
+    /// unless it comes back meanwhile.
+    leaving: Option<Instant>,
     window: WindowId,
     version: u32,
     /// The program's types. Bound: MAX_TYPES.
@@ -325,8 +332,9 @@ impl Thread {
             t if t == k.enter => self.entered(m.window, target, data),
             t if t == k.position => self.positioned(m.window, target, data),
             t if t == k.leave => {
-                if let Some(i) = self.dnd.incoming.as_mut().filter(|i| i.source == data[0] && i.target == target) {
-                    i.leaving = true;
+                if let Some(i) = self.dnd.incoming.as_mut().filter(|i| i.source == data[0] && i.target == target && i.leaving.is_none()) {
+                    i.leaving = Some(Instant::now());
+                    self.wake_after(LEAVE_GRACE);
                 }
                 Ok(())
             }
@@ -337,10 +345,10 @@ impl Thread {
         }
     }
 
-    /// After a batch of events: a drag that left is over (unless it came
-    /// back, as the cover), and drags nobody answered in time.
+    /// After a batch of events: a drag that left and didn't come back in
+    /// time is over, and so are drags nobody answered in time.
     pub(super) fn dnd_late(&mut self) -> Result<()> {
-        if let Some(i) = self.dnd.incoming.take_if(|i| i.leaving) {
+        if let Some(i) = self.dnd.incoming.take_if(|i| i.leaving.is_some_and(|at| at.elapsed() >= LEAVE_GRACE)) {
             self.left(&i)?;
         }
         if self.dnd.dropped.as_ref().is_some_and(|d| d.since.elapsed() > PATIENCE) {
@@ -353,6 +361,20 @@ impl Thread {
             self.end(Some(0))?;
         }
         Ok(())
+    }
+
+    /// Wakes the thread after `delay` (a thread of its own sleeping, then
+    /// sending the winit thread's wake), for what waits on time alone.
+    fn wake_after(&self, delay: Duration) {
+        let (c, window, wake) = (self.c.clone(), self.window, self.known.wake);
+        let spawned = std::thread::Builder::new().name("x11-clipboard-wake".into()).spawn(move || {
+            std::thread::sleep(delay);
+            let message = ClientMessageEvent::new(32, window, wake, [0u32; 5]);
+            let _ = c.send_event(false, window, EventMask::NO_EVENT, message).map(|_| ()).and_then(|()| c.flush());
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "a wake-up for the X clipboard");
+        }
     }
 
     fn send_to(&self, to: Window, window: Window, kind: Atom, data: [u32; 5]) -> Result<()> {
@@ -421,15 +443,18 @@ impl Thread {
         if source == self.window {
             return Ok(());
         }
-        // The same drag, now addressing the cover.
+        // The same drag, now addressing the cover (shown again if it went).
         if let Some(i) = self.dnd.incoming.as_mut().filter(|i| i.source == source && i.target == target) {
-            (i.leaving, i.addressed) = (false, addressed);
+            (i.leaving, i.addressed) = (None, addressed);
+            if Some(addressed) == self.dnd.cover && !self.dnd.shown {
+                self.cover(target)?;
+            }
             return Ok(());
         }
         if let Some(old) = self.dnd.incoming.take() {
             self.left(&old)?;
         }
-        if Some(addressed) != self.dnd.cover {
+        if Some(addressed) != self.dnd.cover || !self.dnd.shown {
             self.cover(target)?;
         }
         // Its program going is the drag's end.
@@ -447,7 +472,7 @@ impl Thread {
             source,
             target,
             addressed,
-            leaving: false,
+            leaving: None,
             window,
             version,
             types,
@@ -461,7 +486,7 @@ impl Thread {
 
     fn positioned(&mut self, addressed: Window, target: Window, data: [u32; 5]) -> Result<()> {
         let Some(i) = self.dnd.incoming.as_mut().filter(|i| i.source == data[0] && i.target == target) else { return Ok(()) };
-        (i.leaving, i.addressed) = (false, addressed);
+        (i.leaving, i.addressed) = (None, addressed);
         let (told, version, types) = (i.told, i.version, i.types.clone());
         let scale = self.dnd.target(target).map_or(1.0, |t| t.scale);
         let (x, y) = ((data[2] >> 16) as i16, data[2] as i16);

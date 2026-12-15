@@ -1577,8 +1577,7 @@ impl Pointer {
 /// program ("Desk Source", "Desk Target"); a virtual pointer presses,
 /// moves a step at a time (as a hand does) and lets go:
 /// 1. the desktop's Source dropped on the session's Target, which reads
-///    it through the viewer (first: on X11, sway's Xwayland loses an X
-///    app's presses once another X window has been clicked);
+///    it through the viewer;
 /// 2. the session's Source dropped on the desktop's Target, which reads
 ///    it: the viewer starts the desktop's drag with the press's serial;
 /// 3. the session's Source on its Target, two of the viewer's windows, a
@@ -1708,11 +1707,23 @@ fn drags_with_the_pointer(compositor: Compositor, x11: bool) {
             println!("coexisting: {what}: from {from:?} to {to:?}");
             pointer.act("press 272")?;
             let started = Instant::now();
-            let mut step = 0;
+            let (mut step, mut pressed, mut tries) = (0, Instant::now(), 1);
             while !began() {
                 if started.elapsed() > GIVE_UP {
                     let _ = pointer.act("release 272");
-                    return Err(format!("{what}: the drag never began"));
+                    return Err(format!("{what}: the drag never began ({tries} presses)"));
+                }
+                // sway's Xwayland loses a press that moves the keyboard from
+                // one X client to another (the window hears a leave, an
+                // enter and the release, never the press; docs/upstream.md):
+                // let go and press again, where the press was.
+                if x11 && sway && tries < 3 && pressed.elapsed() > Duration::from_secs(3) {
+                    pointer.act("release 272")?;
+                    pointer.act(&format!("move {} {}", from.0, from.1))?;
+                    std::thread::sleep(Duration::from_millis(300));
+                    pointer.act("press 272")?;
+                    (step, pressed, tries) = (0, Instant::now(), tries + 1);
+                    println!("coexisting: {what}: pressed again");
                 }
                 step = (step + 1).min(10);
                 pointer.act(&format!("move {} {}", from.0 + 4 * step, from.1 + 2 * step))?;
@@ -1787,15 +1798,7 @@ fn drags_with_the_pointer(compositor: Compositor, x11: bool) {
             return Err("the session's Source never heard its drag end, or heard it cancelled".into());
         }
         println!("coexisting: the session's drag was dropped on the desktop's Target");
-        // 3. The session's Source to its Target, through the desktop. Not
-        // on sway's X11: its Xwayland then loses the press (the viewer
-        // hears a leave, an enter and the release, never the press), as it
-        // loses a GTK app's after any other X window was clicked, focused
-        // through sway or not (sway 1.12).
-        if x11 && sway {
-            println!("coexisting: sway's Xwayland loses the third drag's press: not run");
-            return Ok(());
-        }
+        // 3. The session's Source to its Target, through the desktop.
         drag(("Source", &session_log), "Target", &|| count(&session_log, "drag-begin") >= 2, "the session's Source to its Target", &icon)?;
         if !wait(&|| count(&session_log, "dropped: dragged from the session") >= 2) {
             return Err(format!("the session's Target never took its Source's drag through {}", desk.name()));
@@ -2500,19 +2503,24 @@ fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     };
     // The popover, magenta, on the screen where the app `name` was told it
     // is (its window's content, plus the placement it heard), once widened
-    // (its new rules moved it; GTK widens it soon after it's drawn). Within
-    // a pixel: the viewer places at half pixels, the bridge tells whole ones.
+    // (its new rules moved it; GTK widens it soon after it's drawn): the
+    // last placement the app heard after it said so (it may never hear the
+    // first, narrow one: a placement by rules replaced since is dropped).
+    // Within a pixel: the viewer places at half pixels, the bridge tells
+    // whole ones.
     let shows = |name: &str| -> Result<String, String> {
-        let placed = popups_placed(&std::fs::read_to_string(dir.join(format!("bridge-{name}.log"))).unwrap_or_default());
-        let (Some(first), Some(&(x, y, w, h))) = (placed.first(), placed.last()) else { return Err("the app heard no placement".into()) };
-        if w <= first.2 {
-            return Err(format!("the popover wasn't widened: placed at {placed:?}"));
-        }
+        let log = std::fs::read_to_string(dir.join(format!("bridge-{name}.log"))).unwrap_or_default();
+        let Some(widened) = log.rfind("\nwidened\n") else {
+            return Err(format!("the app never widened its popover (placed at {:?})", popups_placed(&log)));
+        };
+        let Some(&(x, y, w, h)) = popups_placed(&log[widened..]).last() else {
+            return Err(format!("the widened popover was never placed (before: {:?})", popups_placed(&log)));
+        };
         let windows = desk.windows();
         let window = windows.iter().find(|w| w.app_id == "org.waymore.PopupTest").ok_or("no window")?;
         let (ex, ey) = (window.rect.0 + x, window.rect.1 + y);
         let px = desk.screen(false).ok_or("the screen wasn't read")?;
-        let Some((x0, y0, x1, y1)) = magenta(&px) else { return Err(format!("no popover on the screen (placed at {placed:?})")) };
+        let Some((x0, y0, x1, y1)) = magenta(&px) else { return Err(format!("no popover on the screen (placed at {:?})", (x, y, w, h))) };
         let inside = x0 >= ex - 1 && y0 >= ey - 1 && x1 <= ex + w && y1 <= ey + h;
         let filled = x1 - x0 + 1 >= w - 4 && y1 - y0 + 1 >= h - 8;
         let said = format!("shown at ({x0}, {y0}) to ({x1}, {y1}), told ({x}, {y}) {w} x {h} in the window at {:?}", window.rect);

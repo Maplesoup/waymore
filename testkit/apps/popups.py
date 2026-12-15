@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A GTK 4 window that opens a popover menu (an xdg_popup with a grab) and a
 dialog (a toplevel whose parent is the window) by itself, then makes the
-popover wider once it's drawn (GTK moves it with xdg_popup.reposition), for
+popover wider once it's drawn (GTK moves it with xdg_popup.reposition;
+it prints "widened" first), for
 testkit/tests/popups.rs: no input needed. `--no-grab`: the popover takes no
 grab (for checks on a real desktop, where a grab would take its keyboard);
 `--no-dialog`: no dialog (a desktop may show it outside where the check
@@ -35,6 +36,7 @@ def activate(app):
 
     def widen():
         label.set_label("A much wider popover menu than before")
+        print("widened", flush=True)
         return GLib.SOURCE_REMOVE
 
     def drawn(_widget, _clock, ticks):
