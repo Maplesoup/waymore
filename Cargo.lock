@@ -4605,7 +4605,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/Maplesoup/smithay?rev=6cdcd868df484cc8676e50d7f34c1e8f68f0796d#6cdcd868df484cc8676e50d7f34c1e8f68f0796d"
+source = "git+https://github.com/Maplesoup/smithay?rev=705b3b99a95b37de8e5c6d2050f2f77493918498#705b3b99a95b37de8e5c6d2050f2f77493918498"
 dependencies = [
  "appendlist",
  "atomic_float",

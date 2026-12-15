@@ -4,7 +4,8 @@ the keyboard), it copies "copied in the session"; whenever the clipboard
 changes to something else, it reads it and prints "pasted: <text>".
 
 With --large it copies a 1 MiB text instead (LARGE below), and says what it
-pastes by its length when that's long: "pasted: <n> bytes"."""
+pastes by its length when that's long: "pasted: <n> bytes". With --text <t>
+it copies <t>, and its title is "Clipboard <t>"."""
 
 import sys
 
@@ -17,12 +18,15 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 # Mirrored in coexisting.rs (large_copy).
 LARGE = ("0123456789abcdef" * 64 + "\n") * 1024
 OURS = LARGE if "--large" in sys.argv else "copied in the session"
+if "--text" in sys.argv:
+    OURS = sys.argv[sys.argv.index("--text") + 1]
 # Not unique on the session bus: tests run several at once.
 app = Gtk.Application(application_id="org.waymore.ClipboardTest", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
 
 def activate(app):
-    window = Gtk.ApplicationWindow(application=app, title="Clipboard")
+    title = f"Clipboard {OURS}" if "--text" in sys.argv else "Clipboard"
+    window = Gtk.ApplicationWindow(application=app, title=title)
     window.set_default_size(320, 200)
     window.set_child(Gtk.Label(label="Clipboard"))
     clipboard = window.get_display().get_clipboard()

@@ -10,6 +10,14 @@
 //!   viewer's device): it becomes the bridge's own selection on the seat. A
 //!   client pasting asks the host; the answer is written to the client's
 //!   pipe on a thread.
+//! - X11 apps (through Smithay's X11 window manager) are the same party at
+//!   the host as the Wayland clients: the broker never offers a selection
+//!   back to the app that copied it, so the bridge joins the two itself.
+//!   Whoever copied last owns each selection ([`Owner`]). An X11 app's copy
+//!   is offered to the host and becomes the seat's selection; a Wayland
+//!   client's, and the session's, the X selection (the window manager owns
+//!   it). A paste of the other side's copy is read from it directly; of the
+//!   session's, from the host.
 
 use std::{
     io::{Read, Write},
@@ -26,6 +34,33 @@ const SENSITIVE_HINT: &str = "x-kde-passwordManagerHint";
 pub const MAX_PASTES: usize = 64;
 /// The most bytes read from a client for one type (the broker keeps no more).
 pub const MAX_BYTES: usize = 16 << 20;
+
+/// Who has a selection's copy: the session's (from another app or the
+/// device), a Wayland client's, or an X11 app's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Owner {
+    #[default]
+    Session,
+    Wayland,
+    X11,
+}
+
+/// A selection's index into the bridge's owners.
+pub fn index(target: SelectionTarget) -> usize {
+    match target {
+        SelectionTarget::Clipboard => 0,
+        SelectionTarget::Primary => 1,
+    }
+}
+
+/// The seat's selection for one of the session's (drags have none).
+pub fn target(selection: Selection) -> Option<SelectionTarget> {
+    match selection {
+        Selection::Clipboard => Some(SelectionTarget::Clipboard),
+        Selection::Primary => Some(SelectionTarget::Primary),
+        Selection::Drag => None,
+    }
+}
 
 pub fn selection(target: SelectionTarget) -> Selection {
     match target {

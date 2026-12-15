@@ -16,8 +16,10 @@
 //! - **Focus.** The seat's keyboard goes to X11 windows through Smithay's
 //!   X11 focus target, which also sets X's input focus.
 //!
-//! Not yet: the clipboard between X11 and the session (Smithay's XWM
-//! selections), X11 cursors, and scaling for X11 apps (they draw at 1x).
+//! - **The clipboard.** X11 apps' selections (the window manager's) are
+//!   joined with the seat's and the session's (see `clipboard.rs`).
+//!
+//! Not yet: X11 cursors, and scaling for X11 apps (they draw at 1x).
 
 use std::borrow::Cow;
 
@@ -38,9 +40,14 @@ use smithay::{
         xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId},
     },
 };
+use std::os::fd::OwnedFd;
+
 use tracing::{debug, info, warn};
 
-use crate::bridge::{Bridge, Shell};
+use crate::{
+    bridge::{Bridge, Shell},
+    clipboard,
+};
 
 /// Where the seat's keyboard is: a Wayland surface, or an X11 window (which
 /// also takes X's input focus).
@@ -227,9 +234,28 @@ impl XwmHandler for Bridge {
     fn resize_request(&mut self, _: XwmId, _: X11Surface, _: u32, _: ResizeEdge) {}
     fn move_request(&mut self, _: XwmId, _: X11Surface, _: u32) {}
 
-    /// The session's clipboard isn't carried to X11 yet.
+    /// X11 apps paste the session's selection, and Wayland clients'.
     fn allow_selection_access(&mut self, _: XwmId, _: SelectionTarget) -> bool {
-        false
+        true
+    }
+
+    /// An X11 app pastes: a Wayland client's copy is read from it, the
+    /// session's from the host.
+    fn send_selection(&mut self, _: XwmId, target: SelectionTarget, mime: String, fd: OwnedFd) {
+        self.x11_pastes(target, mime, fd);
+    }
+
+    /// An X11 app copied: offered to the host, and the seat's selection, so
+    /// Wayland clients paste it (read from the app).
+    fn new_selection(&mut self, _: XwmId, target: SelectionTarget, types: Vec<String>) {
+        self.x11_copied(target, types);
+    }
+
+    /// The X11 app that copied went: the session keeps its copy.
+    fn cleared_selection(&mut self, _: XwmId, target: SelectionTarget) {
+        if self.owners[clipboard::index(target)] == clipboard::Owner::X11 {
+            self.owners[clipboard::index(target)] = clipboard::Owner::Session;
+        }
     }
 
     fn disconnected(&mut self, _: XwmId) {
@@ -239,6 +265,26 @@ impl XwmHandler for Bridge {
 }
 
 impl Bridge {
+    /// Makes `types` (None: nothing) the X selection, the window manager its
+    /// owner, so X11 apps paste through it.
+    pub(crate) fn x11_selection(&mut self, target: SelectionTarget, types: Option<Vec<String>>) {
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(e) = xwm.new_selection(target, types)
+        {
+            warn!(error = %e, ?target, "telling X11 apps of a copy");
+        }
+    }
+
+    /// A Wayland client pastes an X11 app's copy: read from it.
+    pub(crate) fn read_x11_selection(&mut self, target: SelectionTarget, mime: String, fd: OwnedFd) {
+        let handle = self.handle.clone();
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(e) = xwm.send_selection(target, mime, fd, handle)
+        {
+            debug!(error = ?e, ?target, "reading an X11 app's copy");
+        }
+    }
+
     /// Starts Xwayland and, once it's ready, the window manager; then
     /// `then` runs with its display number (None if it couldn't start).
     pub fn start_x11(&mut self, then: impl FnOnce(&mut Bridge, Option<u32>) + 'static) {

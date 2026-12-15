@@ -263,7 +263,17 @@ The reference viewer's winit backend, which it uses on X11 desktops, had no clip
 - **Found:** GNOME's mutter never finishes reading a chunked answer (its read is dropped: "GTask meta_x11_selection_input_stream_read_async finalized without ever returning"), so answers up to a request's size go at once, as GTK's do; chunks are left for servers without BIG-REQUESTS.
 - **Not yet:** X11's drag and drop (XDND) under winit; the primary selection is carried as the clipboard is, but no test copies to it.
 
+## X11 apps' clipboard in the bridge (2026-12-14)
+
+X11 apps in the bridge (rootless Xwayland) had no clipboard: Smithay's X11 window manager carries X selections, but the bridge refused X clients access and never told it of copies. Now X11 apps' clipboard and primary selection are the session's both ways, and the bridge's Wayland clients' too (`bridges/wayland/src/clipboard.rs`, `x11.rs`):
+- **One party.** The host's broker never offers a copy back to the app that made it, and the bridge's Wayland clients and X11 apps are one party to it (the bridge's own connection). So the bridge joins them itself: whoever copied last owns each selection (`clipboard::Owner`: the session's, a Wayland client's or an X11 app's).
+- **An X11 app copies.** Its types are offered to the host and become the seat's selection; a Wayland client's paste is read from the app through the window manager, and so is the host's request.
+- **A Wayland client copies.** Offered to the host as before, and the X selection is the window manager's for it: an X11 app's paste is read from the client.
+- **The session's selection changes.** The seat's and the X selection both; an X11 app's paste asks the host, as a Wayland client's does.
+- **Found:** Smithay's `X11Wm::new_selection` never flushes, so X11 apps didn't learn of a new selection until something else did. Fixed in our fork (`docs/upstream.md`).
+- **The tests:** `x11_apps_clipboard_crosses_the_bridge_both_ways` (GTK on X11 through the bridge, a scripted viewer reading its copy and copying back) and `wayland_and_x11_apps_in_one_bridge_copy_to_each_other` (GTK on Wayland and on X11 in one bridge, each pasting the other's copy). Mutation-checked: X11 apps refused the selection (the first fails), a Wayland client's copy not made the X selection, an X11 app's not made the seat's (the second fails each way), and without the fork's flush (the first fails).
+
 ## What's left for coexisting
 
 In order:
-1. **The clipboard for X11 apps in the bridge**, and drag and drop on both sides (X11's, XDND, under winit and for the bridge's X11 apps).
+1. **Drag and drop for X11** (XDND), under winit and for the bridge's X11 apps.

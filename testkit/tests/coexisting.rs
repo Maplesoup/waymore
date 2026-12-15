@@ -183,6 +183,11 @@ fn bridged_command_with(bridge: &Path, dir: &Path, name: &str, command: &[std::f
     spawn(cmd, &dir.join(format!("bridge-{name}.log")))
 }
 
+/// Whether Xwayland is installed (the bridge's X11 apps need it).
+fn xwayland() -> bool {
+    Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
 /// What a watching viewer core has seen of the session's windows.
 #[derive(Default, Debug)]
 struct Seen {
@@ -2297,7 +2302,7 @@ fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
-    if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+    if !gtk4_python() || !xwayland() {
         return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwsp");
@@ -2431,7 +2436,7 @@ fn a_scripted_screen_reader_reads_a_bridged_app(compositor: Compositor, x11: boo
     if !gtk4_python() || !atspi {
         return println!("coexisting: GTK 4's or AT-SPI's Python bindings aren't installed: skipped");
     }
-    if x11 && !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+    if x11 && !xwayland() {
         return println!("coexisting: Xwayland isn't installed: skipped");
     }
     let dir = private_dir(if x11 { "pwsx" } else { "pwsa" });
@@ -2863,6 +2868,98 @@ fn the_clipboard_crosses_the_bridge_both_ways() {
     let addr = host(&runtime, &dir, "app");
     let _bridge = bridged_app(&bridge, &dir, "app", "clipboard");
     let outcome = clipboard_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// As [`the_clipboard_crosses_the_bridge_both_ways`], the app an X11 one
+/// (GTK on X11) of the bridge's Xwayland: its copy reaches the session
+/// through the bridge's X11 window manager, and the session's reaches it.
+#[test]
+fn x11_apps_clipboard_crosses_the_bridge_both_ways() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() || !xwayland() {
+        return println!("coexisting: GTK 4's Python bindings or Xwayland aren't installed: skipped");
+    }
+    let dir = private_dir("pwcx");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let script = root().join("testkit/apps/clipboard.py");
+    let x11 = [("GDK_BACKEND", "x11"), ("GSK_RENDERER", "cairo")];
+    let _bridge = bridged_command_with(&bridge, &dir, "app", &["python3".into(), script.into_os_string()], &x11);
+    let outcome = clipboard_round_trip(&runtime, addr, &dir.join("app.der"), &dir.join("bridge-app.log"));
+    finish(outcome, &dir, &["bridge-app.log"]);
+}
+
+/// A Wayland client and an X11 app in one bridge copy to each other: the
+/// host's broker never offers a copy back to the app that made it (both are
+/// the bridge's), so the bridge joins them itself. The Wayland one copies
+/// and the X11 one pastes it (read from the Wayland client through the X11
+/// window manager); then the X11 one copies, and the Wayland one, given the
+/// keyboard again, pastes that.
+#[test]
+fn wayland_and_x11_apps_in_one_bridge_copy_to_each_other() {
+    let Some(bridge) = binary("pw-bridge-wayland") else {
+        return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
+    };
+    if !gtk4_python() || !xwayland() {
+        return println!("coexisting: GTK 4's Python bindings or Xwayland aren't installed: skipped");
+    }
+    let dir = private_dir("pwcx");
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let script = root().join("testkit/apps/clipboard.py");
+    let script = script.to_str().expect("a path");
+    let both =
+        format!("python3 {script} --text 'from wayland' & GDK_BACKEND=x11 GSK_RENDERER=cairo python3 {script} --text 'from x11' & wait");
+    let _bridge = bridged_command(&bridge, &dir, "app", &["sh".into(), "-c".into(), both.into()]);
+    let log = dir.join("bridge-app.log");
+    let said = |s: &str| std::fs::read_to_string(&log).unwrap_or_default().contains(s);
+    let click = |viewer: &mut Viewer, window: WindowId, out: &mut Vec<ViewerMessage>| {
+        out.push(viewer.input(window, InputEvent::PointerMotion { x: 10.0, y: 10.0 }));
+        out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: true }));
+        out.push(viewer.input(window, InputEvent::PointerButton { button: 0, pressed: false }));
+    };
+    // 0: click the Wayland one (it copies); 1: once the X11 one pasted
+    // that, click it (it copies); 2: then the Wayland one again.
+    let (mut stage, mut at) = (0, Instant::now());
+    let outcome = runtime.block_on(watch(addr, &dir.join("app.der"), |viewer, _, out| {
+        let titled = |viewer: &Viewer, t: &str| viewer.windows().find(|w| w.title == t && w.picture.is_some()).map(|w| w.id);
+        let (Some(wayland), Some(x11)) = (titled(viewer, "Clipboard from wayland"), titled(viewer, "Clipboard from x11")) else {
+            return false;
+        };
+        let again = at.elapsed() > Duration::from_secs(1);
+        match stage {
+            0 => {
+                click(viewer, wayland, out);
+                (stage, at) = (1, Instant::now());
+            }
+            1 if said("pasted: from wayland") => {
+                click(viewer, x11, out);
+                (stage, at) = (2, Instant::now());
+            }
+            // Clicked again until the copy happened (the window may not
+            // have had its picture placed yet).
+            1 if again => {
+                click(viewer, wayland, out);
+                at = Instant::now();
+            }
+            2 if again => {
+                click(viewer, wayland, out);
+                at = Instant::now();
+            }
+            _ => {}
+        }
+        stage == 2 && said("pasted: from x11")
+    }));
+    // The watcher gives up after a while without failing: what was said decides.
+    let outcome = match outcome {
+        Err(e) => Err(e),
+        Ok(_) if !said("pasted: from wayland") => Err("the X11 app never pasted the Wayland one's copy".into()),
+        Ok(_) if !said("pasted: from x11") => Err("the Wayland app never pasted the X11 one's copy".into()),
+        Ok(_) => Ok(()),
+    };
     finish(outcome, &dir, &["bridge-app.log"]);
 }
 
@@ -3613,7 +3710,7 @@ fn a_whole_x11_screen_is_one_window_through_rootful_xwayland() {
     let Some(bridge) = binary("pw-bridge-wayland") else {
         return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
     };
-    if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+    if !gtk4_python() || !xwayland() {
         return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwx");
@@ -3667,7 +3764,7 @@ fn x11_apps_get_windows_of_their_own() {
     let Some(bridge) = binary("pw-bridge-wayland") else {
         return println!("coexisting: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped");
     };
-    if !gtk4_python() || !Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+    if !gtk4_python() || !xwayland() {
         return println!("coexisting: Xwayland or GTK 4's Python bindings aren't installed: skipped");
     }
     let dir = private_dir("pwr");

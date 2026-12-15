@@ -414,6 +414,9 @@ pub struct Bridge {
     /// request (Bound: clipboard::MAX_PASTES; past it, a paste gets nothing).
     pastes: BTreeMap<u32, std::os::fd::OwnedFd>,
     last_paste: u32,
+    /// Who copied the clipboard and the primary selection last
+    /// (clipboard::Owner): where a paste is read from.
+    pub(crate) owners: [clipboard::Owner; 2],
     /// Reads of a client's selection or drag for the host finish here (with
     /// the app whose connection answers; None: the bridge's own).
     clipboard_reads: smithay::reexports::calloop::channel::Sender<(Option<AppKey>, u32, Option<Vec<u8>>)>,
@@ -609,6 +612,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         constrained: Vec::new(),
         pastes: BTreeMap::new(),
         last_paste: 0,
+        owners: Default::default(),
         clipboard_reads,
         drag: Default::default(),
         display_handle: dh,
@@ -1685,6 +1689,11 @@ impl Bridge {
         match event {
             ApEvent::ClipboardRequest { request, selection, mime, .. } => self.read_client_selection(request, selection, mime),
             ApEvent::ClipboardOffered { selection, types, .. } => {
+                // The session's now, for X11 apps too.
+                if let Some(target) = clipboard::target(selection) {
+                    self.owners[clipboard::index(target)] = clipboard::Owner::Session;
+                    self.x11_selection(target, (!types.is_empty()).then(|| types.clone()));
+                }
                 let seat = self.seat.clone();
                 match (selection, types.is_empty()) {
                     (pw_libap::Selection::Clipboard, false) => set_data_device_selection(&self.display_handle, &seat, types, ()),
@@ -2739,14 +2748,20 @@ impl SeatHandler for Bridge {
 
 impl smithay::wayland::tablet_manager::TabletSeatHandler for Bridge {}
 
-/// Clients' selections go to the host's broker; the session's, set as the
-/// bridge's own, are read from the host when a client pastes.
+/// Clients' selections go to the host's broker (and X11 apps', through the
+/// window manager); the session's, set as the bridge's own, are read from
+/// the host when a client pastes, and an X11 app's from it.
 impl SelectionHandler for Bridge {
     type SelectionUserData = ();
 
     fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
         // Cleared (the client went): the session keeps its copy.
-        let Some(source) = source else { return };
+        let Some(source) = source else {
+            if self.owners[clipboard::index(target)] == clipboard::Owner::Wayland {
+                self.owners[clipboard::index(target)] = clipboard::Owner::Session;
+            }
+            return;
+        };
         let all = source.mime_types();
         let sensitive = clipboard::sensitive(&all);
         let types = clipboard::offerable(all);
@@ -2754,12 +2769,64 @@ impl SelectionHandler for Bridge {
             return;
         }
         debug!(?target, ?types, sensitive, "a client copied");
+        self.owners[clipboard::index(target)] = clipboard::Owner::Wayland;
+        // X11 apps paste it from the client (the window manager owns the X selection).
+        self.x11_selection(target, Some(types.clone()));
         if let Err(e) = self.main.clipboard_offer(clipboard::selection(target), types, sensitive) {
             self.host_failed(e);
         }
     }
 
     fn send_selection(&mut self, target: SelectionTarget, mime: String, fd: std::os::fd::OwnedFd, _seat: Seat<Self>, _: &()) {
+        // An X11 app's copy: read from it.
+        if self.owners[clipboard::index(target)] == clipboard::Owner::X11 {
+            return self.read_x11_selection(target, mime, fd);
+        }
+        self.paste_from_host(target, mime, fd);
+    }
+}
+
+impl Bridge {
+    /// An X11 app copied: offered to the host, and the seat's selection, so
+    /// Wayland clients paste it (read from the app).
+    pub(crate) fn x11_copied(&mut self, target: SelectionTarget, types: Vec<String>) {
+        let sensitive = clipboard::sensitive(&types);
+        let types = clipboard::offerable(types);
+        if types.is_empty() {
+            return;
+        }
+        debug!(?target, ?types, sensitive, "an X11 app copied");
+        self.owners[clipboard::index(target)] = clipboard::Owner::X11;
+        let seat = self.seat.clone();
+        match target {
+            SelectionTarget::Clipboard => set_data_device_selection(&self.display_handle, &seat, types.clone(), ()),
+            SelectionTarget::Primary => set_primary_selection(&self.display_handle, &seat, types.clone(), ()),
+        }
+        if let Err(e) = self.main.clipboard_offer(clipboard::selection(target), types, sensitive) {
+            self.host_failed(e);
+        }
+    }
+
+    /// An X11 app pastes: a Wayland client's copy is read from it, the
+    /// session's from the host.
+    pub(crate) fn x11_pastes(&mut self, target: SelectionTarget, mime: String, fd: std::os::fd::OwnedFd) {
+        if self.owners[clipboard::index(target)] == clipboard::Owner::Wayland {
+            let seat = self.seat.clone();
+            let asked = match target {
+                SelectionTarget::Clipboard => request_data_device_client_selection(&seat, mime, fd).is_ok(),
+                SelectionTarget::Primary => request_primary_client_selection(&seat, mime, fd).is_ok(),
+            };
+            if !asked {
+                debug!(?target, "an X11 app's paste found no Wayland client's copy");
+            }
+            return;
+        }
+        self.paste_from_host(target, mime, fd);
+    }
+
+    /// A client (Wayland or X11) pastes the session's selection: asked of
+    /// the host, the answer written to `fd` when it comes.
+    pub(crate) fn paste_from_host(&mut self, target: SelectionTarget, mime: String, fd: std::os::fd::OwnedFd) {
         if self.pastes.len() >= clipboard::MAX_PASTES {
             return warn!("too many pastes waiting on the host; this one gets nothing");
         }
@@ -2781,6 +2848,19 @@ impl Bridge {
     /// The host wants a type a client offered: read it through a pipe on a
     /// thread, and answer when the client closes it.
     fn read_client_selection(&mut self, request: u32, selection: pw_libap::Selection, mime: String) {
+        // An X11 app's copy: read through the window manager.
+        if let Some(target) = clipboard::target(selection)
+            && self.owners[clipboard::index(target)] == clipboard::Owner::X11
+        {
+            let (mut xwm, handle) = (self.xwm.take(), self.handle.clone());
+            self.read_for_host(None, request, &mime.clone(), |fd| {
+                xwm.as_mut().is_some_and(|x| x.send_selection(target, mime, fd, handle).is_ok())
+            });
+            // read_for_host only gave it the pipe; the window manager is back
+            // before anything else runs.
+            self.xwm = xwm;
+            return;
+        }
         let seat = self.seat.clone();
         self.read_for_host(None, request, &mime, |fd| match selection {
             pw_libap::Selection::Clipboard => request_data_device_client_selection(&seat, mime.clone(), fd).is_ok(),
