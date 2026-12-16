@@ -43,7 +43,7 @@ One gate needs a person: Orca, listened to.
   - Local viewers that import them are passed the apps' own buffers.
   - The host counts every byte it copies (`hostctl stats`).
   - The gate's test reads 0 bytes copied: SDL's GL checkers to a viewer importing their GBM buffers (`an_sdl_apps_gpu_pictures_reach_a_compositor_uncopied`, `devices.rs`).
-- **Where the numbers come from:** the developer's machine, bare metal, but shared with other work. The tests assert each comparison with a margin for noise, and the gate's comparisons hold under load. The figures above should be measured again on a dedicated runner before they're quoted as performance.
+- **Where the numbers come from:** the developer's machine, bare metal, but shared with other work. The tests assert each comparison with a margin for noise, and the gate's comparisons hold under load: both paths run at once and are measured in turns, a row of ten clicks each, five times over, so the machine's load weighs on both alike (the host's CPU counted on each rig's own threads). Measured one after the other, as they were until 2026-12-16, the comparisons failed 6 runs in 8 with every core busy, and now and then in CI: native's host CPU or latency measured while the machine was busier than for bridged. The figures above should be measured again on a dedicated runner before they're quoted as performance.
 
 ## Build list
 

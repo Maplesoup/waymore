@@ -23,7 +23,10 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -55,7 +58,12 @@ struct Rig {
     /// Bytes of messages the viewer received in [`Rig::until`], encoded
     /// (the session's bandwidth to it, before the transport's own).
     received: u64,
+    /// Its runtime's threads' name, its own among the tests' ([`Rig::usage`]).
+    threads: String,
 }
+
+/// Rigs made so far, naming each one's threads.
+static RIGS: AtomicUsize = AtomicUsize::new(0);
 
 impl Rig {
     fn start(dir: &Path) -> Rig {
@@ -75,7 +83,8 @@ impl Rig {
     fn new(dir: &Path, grants: &[(&str, pw_proto::common::Capability)], gpu: bool) -> Rig {
         let grants: Vec<_> = grants.iter().map(|(app, c)| (app.to_string(), *c)).collect();
         let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let threads = format!("rig{}", RIGS.fetch_add(1, Ordering::Relaxed));
+        let runtime = tokio::runtime::Builder::new_multi_thread().thread_name(&threads).enable_all().build().unwrap();
         let (host, viewer) = runtime.block_on(async {
             let (sink, events) = pw_session_shell::channel();
             let (apps, accept_apps) = pw_ap_socket::bind_with(&socket, sink.clone(), gpu).unwrap();
@@ -95,7 +104,23 @@ impl Rig {
             host.outgoing.send(viewer.hello("sdl")).unwrap();
             (host, viewer)
         });
-        Rig { runtime, host, viewer, window: None, socket, cursor: None, received: 0 }
+        Rig { runtime, host, viewer, window: None, socket, cursor: None, received: 0, threads }
+    }
+
+    /// The host's and the viewer core's usage: this process's, but CPU only
+    /// on the rig's runtime's threads and the calling thread (which runs
+    /// the viewer core), not the other tests running beside it.
+    fn usage(&self) -> Usage {
+        let schedstat = |task: &Path| -> u64 {
+            let stat = std::fs::read_to_string(task.join("schedstat")).unwrap_or_default();
+            stat.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let tasks = std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().map(|t| t.path());
+        let rig: u64 = tasks
+            .filter(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|c| c.trim_end() == self.threads))
+            .map(|t| schedstat(&t))
+            .sum();
+        Usage { cpu_ns: rig + schedstat(Path::new("/proc/thread-self")), ..usage("self") }
     }
 
     /// Runs the viewer until `done` says so of the first window's picture,
@@ -343,23 +368,21 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
         expect_line(&rx, "focus gained");
         let latency = click_latency(&mut rig, 6);
         println!("sdl: native: click to picture, median of 10: {latency:?}");
-        let costs = measured(&mut rig, child.id(), "sdl: native");
-        // The viewer closes it.
-        let close = rig.viewer.close(rig.window.unwrap());
-        rig.host.outgoing.send(close).unwrap();
-        expect_line(&rx, "quit");
-        (first, costs)
+        (first, rig, child, rx)
     };
-    let (native, native_costs) = native;
+    // Measured beside the bridged app, then closed (`closed`).
+    let (native, mut native_rig, native_child, native_rx) = native;
 
     // Through the bridge: the same app on the system's SDL, as a Wayland client.
     let system = sdl.join("checkers-system");
     let Some(bridge) = bridge() else {
+        closed(&mut native_rig, &native_rx);
         return println!("sdl: the bridge isn't built (cargo build -p pw-bridge-wayland): the bridged half skipped");
     };
     let case = dir.join("bridged").tap_mkdir();
     let mut rig = Rig::start(&case);
     let Some(bus) = pw_testkit::bus::PrivateBus::start(&case) else {
+        closed(&mut native_rig, &native_rx);
         return println!("sdl: no dbus-daemon: the bridged half skipped");
     };
     let mut cmd = Command::new(bridge);
@@ -386,7 +409,8 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
     rig.until(Some(Duration::from_millis(300)), |_| false);
     let latency = click_latency(&mut rig, 6);
     println!("sdl: bridged: click to picture, median of 10: {latency:?}");
-    let bridged_costs = measured(&mut rig, bridge_process.id(), "sdl: bridged");
+    let (native_costs, bridged_costs) = measured_in_turns((&mut native_rig, native_child.id()), (&mut rig, bridge_process.id()), "sdl");
+    closed(&mut native_rig, &native_rx);
     native_beats_bridged(native_costs, bridged_costs);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -398,6 +422,13 @@ struct Usage {
     cpu_ns: u64,
     rss_kib: u64,
     written: u64,
+}
+
+/// Added up: CPU and bytes written summed, memory the later's.
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, later: Usage) {
+        (self.cpu_ns, self.rss_kib, self.written) = (self.cpu_ns + later.cpu_ns, later.rss_kib, self.written + later.written);
+    }
 }
 
 impl std::ops::Sub for Usage {
@@ -441,26 +472,46 @@ fn usage(pid: &str) -> Usage {
     u
 }
 
-/// The click workload's cost: the app side (`pid`'s tree: the app, or the
-/// bridge and the app) and this process (the host and the viewer core).
-fn measured(rig: &mut Rig, pid: u32, label: &str) -> Costs {
-    let (app0, host0, bytes0) = (usage(&pid.to_string()), usage("self"), rig.received);
-    let mut times = Vec::new();
+/// The click workload's costs on both paths: the app side (`pid`'s tree:
+/// the app, or the bridge and the app) and the rig (the host and the
+/// viewer core). Measured in turns, a row of ten clicks on each path five
+/// times over, so the machine's load, which changes CPU time and latency
+/// alike, weighs on both: measured one after the other, a busier second
+/// made the first look a quarter dearer than the same work.
+fn measured_in_turns(native: (&mut Rig, u32), bridged: (&mut Rig, u32), label: &str) -> (Costs, Costs) {
+    let mut paths = [native, bridged];
+    let mut costs = [Costs::default(); 2];
+    let mut times = [Vec::new(), Vec::new()];
     for row in 1..6 {
-        times.push(click_latency(rig, row));
+        for ((rig, pid), (costs, times)) in paths.iter_mut().zip(costs.iter_mut().zip(&mut times)) {
+            let (app0, host0, bytes0) = (usage(&pid.to_string()), rig.usage(), rig.received);
+            times.push(click_latency(rig, row));
+            costs.app += usage(&pid.to_string()) - app0;
+            costs.host += rig.usage() - host0;
+            costs.sent += rig.received - bytes0;
+        }
     }
-    let (app, host, sent) = (usage(&pid.to_string()) - app0, usage("self") - host0, rig.received - bytes0);
-    times.sort();
-    let median = times[times.len() / 2];
-    println!(
-        "{label}: 50 clicks: median of medians {median:?}; app side {:.1} ms CPU, {} KiB resident, {} KiB written; host and viewer {:.1} ms CPU; {} bytes to the viewer",
-        app.cpu_ns as f64 / 1e6,
-        app.rss_kib,
-        app.written / 1024,
-        host.cpu_ns as f64 / 1e6,
-        sent
-    );
-    Costs { latency: median, app, host, sent }
+    for (path, (costs, times)) in ["native", "bridged"].iter().zip(costs.iter_mut().zip(&mut times)) {
+        times.sort();
+        costs.latency = times[times.len() / 2];
+        println!(
+            "{label}: {path}: 50 clicks: median of medians {:?}; app side {:.1} ms CPU, {} KiB resident, {} KiB written; host and viewer {:.1} ms CPU; {} bytes to the viewer",
+            costs.latency,
+            costs.app.cpu_ns as f64 / 1e6,
+            costs.app.rss_kib,
+            costs.app.written / 1024,
+            costs.host.cpu_ns as f64 / 1e6,
+            costs.sent
+        );
+    }
+    (costs[0], costs[1])
+}
+
+/// The viewer closes the app on `rig` (its stdout `rx`): it quits.
+fn closed(rig: &mut Rig, rx: &mpsc::Receiver<String>) {
+    let close = rig.viewer.close(rig.window.unwrap());
+    rig.host.outgoing.send(close).unwrap();
+    expect_line(rx, "quit");
 }
 
 /// Stage 3: native is equal or better on every metric (latency, CPU,
@@ -474,14 +525,14 @@ fn native_beats_bridged(n: Costs, b: Costs) {
     assert!(n.sent <= b.sent + b.sent / 20, "native bytes to the viewer {} against bridged {}", n.sent, b.sent);
 }
 
-/// A path's costs for the click workload ([`measured`]).
-#[derive(Clone, Copy, Debug)]
+/// A path's costs for the click workload ([`measured_in_turns`]).
+#[derive(Clone, Copy, Debug, Default)]
 struct Costs {
     /// Click to picture, median of medians.
     latency: Duration,
     /// The app side: the app, or the bridge and the app.
     app: Usage,
-    /// This process: the host and the viewer core.
+    /// The rig: the host and the viewer core.
     host: Usage,
     /// Bytes the viewer received.
     sent: u64,
@@ -557,15 +608,14 @@ fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge()
     }
     let latency = click_latency(&mut rig, 6);
     println!("winit: native: click to picture, median of 10: {latency:?}");
-    let native_costs = measured(&mut rig, child.id(), "winit: native");
-    let close = rig.viewer.close(rig.window.unwrap());
-    rig.host.outgoing.send(close).unwrap();
-    expect_line(&rx, "quit");
+    // Measured beside the bridged app, then closed (`closed`).
+    let (mut native_rig, native_child, native_rx) = (rig, child, rx);
 
     // Through the bridge: the same app on real winit 0.31 (testkit/winit-twin,
     // softbuffer), as a Wayland client. Its pictures match pixel for pixel.
     let twin = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-winit-twin")).find(|p| p.exists());
     let (Some(twin), Some(bridge)) = (twin, bridge()) else {
+        closed(&mut native_rig, &native_rx);
         return println!(
             "winit: the twin or the bridge isn't built (cargo build -p pw-winit-twin -p pw-bridge-wayland): the bridged half skipped"
         );
@@ -573,6 +623,7 @@ fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge()
     let case = dir.join("bridged").tap_mkdir();
     let mut rig = Rig::start(&case);
     let Some(bus) = pw_testkit::bus::PrivateBus::start(&case) else {
+        closed(&mut native_rig, &native_rx);
         return println!("winit: no dbus-daemon: the bridged half skipped");
     };
     let mut cmd = Command::new(bridge);
@@ -605,7 +656,8 @@ fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge()
     assert_eq!(differ(&bridged_click, &clicked), 0, "the clicked pictures differ between native and bridged");
     let latency = click_latency(&mut rig, 6);
     println!("winit: bridged: click to picture, median of 10: {latency:?}");
-    let bridged_costs = measured(&mut rig, bridged_child.id(), "winit: bridged");
+    let (native_costs, bridged_costs) = measured_in_turns((&mut native_rig, native_child.id()), (&mut rig, bridged_child.id()), "winit");
+    closed(&mut native_rig, &native_rx);
     native_beats_bridged(native_costs, bridged_costs);
     let _ = std::fs::remove_dir_all(&dir);
 }
