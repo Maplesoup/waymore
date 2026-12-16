@@ -243,6 +243,7 @@ impl Harness {
                 shared_pictures: false,
                 passed_buffers: None,
                 lossy_frames: false,
+                non_visual: false,
             },
         );
         check!(to_viewer(&out, viewer).first() == Some(&&vp::HostMessage::Welcome { version: VERSION }), "no Welcome first: {out:?}");
@@ -266,6 +267,7 @@ impl Harness {
                 shared_pictures: false,
                 passed_buffers: None,
                 lossy_frames: false,
+                non_visual: false,
             },
         );
         (viewer, out)
@@ -410,6 +412,10 @@ pub fn cases() -> Vec<Case> {
         Case { name: "layout: one authority writes it; control channel", run: layout_and_control },
         Case { name: "control clients: replies only, no windows or frames, never driving", run: control_clients },
         Case { name: "attachment: windows a viewer can't show get no frames until shown", run: hidden_windows },
+        Case {
+            name: "attachment: a non-visual viewer gets trees from the start and no frames, its apps drawing on (draft 42)",
+            run: non_visual_viewers,
+        },
         Case { name: "records: a theme that follows the device takes the driving viewer's light or dark", run: theme_follows_device },
         Case { name: "records: an app granted the theme sets it, settings and all, for everyone", run: theme_set_by_an_app },
         Case { name: "seats: another person's viewer types on a seat of its own", run: seats },
@@ -473,6 +479,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     );
     check!(
@@ -492,6 +499,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     );
     check!(closed_viewer(&out, late), "a second hello accepted");
@@ -510,6 +518,7 @@ fn viewer_lifecycle(h: &mut Harness) -> Verdict {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     );
     check!(closed_viewer(&out, wrong), "a future draft accepted");
@@ -679,6 +688,7 @@ fn whole_buffers(h: &mut Harness) -> Verdict {
         shared_pictures: false,
         passed_buffers: None,
         lossy_frames: false,
+        non_visual: false,
     };
     h.viewer_msg(control, hello);
     let ask = |h: &mut Harness, command| {
@@ -779,6 +789,60 @@ fn hidden_windows(h: &mut Harness) -> Verdict {
     Ok(())
 }
 
+fn non_visual_viewers(h: &mut Harness) -> Verdict {
+    let app = h.app(1)?;
+    let shown = h.viewer(1)?;
+    let w = h.window(app, 1, shown)?;
+    let tree = A11yUpdate { nodes: vec![pw_a11y::whole(&node(1, "Window", vec![]))], root: 1, focus: 1, reset: true, ..Default::default() };
+    h.app_msg(app, ap::AppMessage::A11yUpdate { window: 1, update: tree, input_serial: 0 });
+    // It offers to take pictures every way, and is sent none.
+    let v = ViewerId(2);
+    h.event(Event::ViewerConnected(v));
+    h.event(Event::ViewerShares(v));
+    let hello = vp::ViewerMessage::Hello {
+        version: VERSION,
+        name: "braille".into(),
+        tiles: Some(vp::TileCacheOffer { slots: 64, held: vec![] }),
+        control: false,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: true,
+        passed_buffers: Some(vp::PassedBuffers { memory: true, gpu: vec![] }),
+        lossy_frames: true,
+        non_visual: true,
+    };
+    let out = h.viewer_msg(v, hello);
+    let sent = to_viewer(&out, v);
+    check!(sent.iter().any(|m| matches!(m, vp::HostMessage::WindowAdded(a) if a.window == w)), "the window: {out:?}");
+    check!(
+        sent.iter().any(|m| matches!(m, vp::HostMessage::A11yUpdate { window, update, .. } if *window == w && update.reset)),
+        "its tree without asking: {out:?}"
+    );
+    let pictures = |out: &[Effect]| {
+        out.iter().any(|e| {
+            matches!(e, Effect::ToViewer(to, vp::HostMessage::Frame(_) | vp::HostMessage::SharedSlot { .. }) if *to == v)
+                || matches!(e, Effect::SharePicture { viewer, .. } | Effect::PassBuffer { viewer, .. } if *viewer == v)
+        })
+    };
+    check!(!pictures(&out), "a picture to a non-visual viewer: {out:?}");
+    // Alone with it, the app draws on: its commits are taken within a display's frame or so.
+    h.event(Event::ViewerGone(shown));
+    for value in 30..33 {
+        let mut out = h.app_msg(app, commit(1, value, 0));
+        out.extend(h.wait(50));
+        check!(!pictures(&out), "a picture to a non-visual viewer: {out:?}");
+        check!(to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::FrameDone { .. })), "commit {value} not taken: {out:?}");
+    }
+    // Its "screen reader" stopping changes nothing.
+    h.viewer_msg(v, vp::ViewerMessage::ScreenReader { active: false });
+    let change =
+        A11yUpdate { nodes: vec![pw_a11y::whole(&node(1, "Window", vec![]))], root: 1, focus: 1, reset: true, ..Default::default() };
+    let out = h.app_msg(app, ap::AppMessage::A11yUpdate { window: 1, update: change, input_serial: 0 });
+    check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::A11yUpdate { .. })), "trees stopped: {out:?}");
+    Ok(())
+}
+
 fn control_clients(h: &mut Harness) -> Verdict {
     let app = h.app(1)?;
     let v = h.viewer(1)?;
@@ -796,6 +860,7 @@ fn control_clients(h: &mut Harness) -> Verdict {
         shared_pictures: false,
         passed_buffers: None,
         lossy_frames: false,
+        non_visual: false,
     };
     let out = h.viewer_msg(control, hello);
     check!(to_viewer(&out, control) == [&vp::HostMessage::Welcome { version: VERSION }], "a Welcome and nothing else: {out:?}");
@@ -961,6 +1026,7 @@ fn shared_pictures(h: &mut Harness) -> Verdict {
         shared_pictures: true,
         passed_buffers: None,
         lossy_frames: false,
+        non_visual: false,
     };
     // Asked for over a transport that can't carry memory: encoded frames.
     let remote = ViewerId(1);
@@ -1010,6 +1076,7 @@ fn passed_buffers(h: &mut Harness) -> Verdict {
         shared_pictures: true,
         passed_buffers: Some(vp::PassedBuffers { memory: true, gpu: vec![] }),
         lossy_frames: false,
+        non_visual: false,
     };
     let local = ViewerId(2);
     h.event(Event::ViewerConnected(local));
@@ -1786,6 +1853,7 @@ fn seats(h: &mut Harness) -> Verdict {
         shared_pictures: false,
         passed_buffers: None,
         lossy_frames: false,
+        non_visual: false,
     };
     let out = h.viewer_msg(guest, hello);
     let seats = vec![ap::Seat { id: 1, name: "guest".into() }];

@@ -460,6 +460,13 @@ message Hello {
   // decoder (a browser without WebCodecs, an SDK built without one) is
   // never sent what it can't show.
   bool lossy_frames = 10;
+  // Draft 42: a non-visual viewer, for screen-reader and braille users on
+  // poor links: accessibility trees, input and audio, and no pictures. It's
+  // sent no frames, and sent every window's tree from the start, as a viewer
+  // whose screen reader runs is. Apps keep drawing as if it showed their
+  // windows: their commits are taken for it at a display's pace, never
+  // copied or encoded.
+  bool non_visual = 11;
 }
 
 // The apps' buffers a viewer can take (draft 38).

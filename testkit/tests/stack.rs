@@ -730,3 +730,237 @@ fn a_published_tree_arrives_intact_at_a_viewer() {
     });
     app.join().unwrap();
 }
+
+/// What typing cost a viewer: its link's bytes a second (both ways, QUIC's
+/// own included), the frames it was sent, and the FrameDones the app heard.
+struct TypingCost {
+    /// Received, and sent.
+    kbit_s: (f64, f64),
+    frames: usize,
+    frame_dones: usize,
+    keys: usize,
+}
+
+/// Types `KEYS` characters into a libap app's text field at 6.7 keys a
+/// second (one every 150 ms, each held 70 ms, as the budget's typist) from a viewer over
+/// QUIC, non-visual or not, through the real host. The app does what a
+/// toolkit does for each: its tree's field and run change, its caret moves,
+/// and it redraws the character into its 800×600 window.
+fn typing_cost(name: &str, non_visual: bool) -> TypingCost {
+    use pw_proto::common::{A11yNode, A11yTextSelection, A11yUpdate, Key, TextCaret, TextField};
+    const KEYS: usize = 20;
+    const WIDTH: u32 = 800;
+    const HEIGHT: u32 = 600;
+    let dir = temp_dir(name);
+    let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, server_options()).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+
+    let app_socket = socket.clone();
+    let app = std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.post-wayland.TypingTest").unwrap();
+        let window = conn.create_window("Typing test", WIDTH, HEIGHT).unwrap();
+        let stride = WIDTH * 4;
+        let mut pixels = vec![0xf0u8; (stride * HEIGHT) as usize];
+        let shared = SharedBuffer::new(pixels.len() as u64).unwrap();
+        shared.write_at(0, &pixels).unwrap();
+        let buffer = conn.add_buffer(shared.fd()).unwrap();
+        let whole = Source::Shared { buffer, offset: 0, stride };
+        conn.commit_buffer(window, WIDTH, HEIGHT, 1.0, whole.clone(), &[], 0).unwrap();
+        // A dialog's worth of controls, and the field typed into.
+        const ROOT: u64 = 1;
+        const FIELD: u64 = 20;
+        const RUN: u64 = 21;
+        let mut nodes: std::collections::BTreeMap<u64, A11yNode> = (2..12)
+            .map(|id| {
+                let bounds = [10.0, 30.0 * id as f64, 120.0, 24.0];
+                let label = format!("Option {id}");
+                (id, A11yNode { id, role: "CheckBox".into(), label, states: A11yNode::FOCUSABLE, bounds, ..Default::default() })
+            })
+            .collect();
+        let field = |value: &str| {
+            let chars = value.chars().count() as u32;
+            let caret = A11yTextSelection { anchor_node: RUN, anchor_character: chars, focus_node: RUN, focus_character: chars };
+            A11yNode {
+                id: FIELD,
+                role: "TextInput".into(),
+                label: "Message".into(),
+                value: value.into(),
+                states: A11yNode::FOCUSABLE | A11yNode::EDITABLE,
+                children: vec![RUN],
+                text_selection: Some(caret),
+                bounds: [10.0, 400.0, 780.0, 24.0],
+                ..Default::default()
+            }
+        };
+        nodes.insert(FIELD, field(""));
+        nodes.insert(RUN, text_run(RUN, String::new()));
+        let mut children: Vec<u64> = (2..12).collect();
+        children.push(FIELD);
+        let root = A11yNode { id: ROOT, role: "Window".into(), label: "Typing test".into(), children, ..Default::default() };
+        nodes.insert(ROOT, root);
+        let whole_tree =
+            A11yUpdate { nodes: nodes.values().map(pw_a11y::whole).collect(), removed: vec![], root: ROOT, focus: FIELD, reset: true };
+        conn.a11y_update(window, whole_tree, 0).unwrap();
+        let (mut typed, mut frame_dones) = (String::new(), 0);
+        loop {
+            match conn.wait_event(WAIT).expect("an event in time") {
+                AppEvent::Input { serial, event: InputEvent::Key(Key { key, pressed: true, .. }), .. } => {
+                    typed.push_str(&key);
+                    // The tree: the field's value and caret, and its run.
+                    let (old_field, old_run) = (nodes[&FIELD].clone(), nodes[&RUN].clone());
+                    nodes.insert(FIELD, field(&typed));
+                    nodes.insert(RUN, text_run(RUN, typed.clone()));
+                    let changed = [pw_a11y::diff(&old_field, &nodes[&FIELD]), pw_a11y::diff(&old_run, &nodes[&RUN])];
+                    let update = A11yUpdate {
+                        nodes: changed.into_iter().flatten().collect(),
+                        removed: vec![],
+                        root: ROOT,
+                        focus: FIELD,
+                        reset: false,
+                    };
+                    conn.a11y_update(window, update, serial).unwrap();
+                    // The caret, for predictive echo.
+                    let at = typed.chars().count() as f64 * 9.0;
+                    let rect = pw_proto::common::Rect { x: 14.0 + at, y: 404.0, width: 1.0, height: 16.0 };
+                    let caret = TextCaret { rect: Some(rect), ..Default::default() };
+                    let text = TextField {
+                        enabled: true,
+                        caret: Some(caret),
+                        before: typed.clone(),
+                        revision: typed.len() as u64,
+                        ..Default::default()
+                    };
+                    conn.set_text_field(window, text, serial).unwrap();
+                    // The character drawn: a glyph's worth of pixels.
+                    let cell = Rect { x: 14 + 9 * (typed.chars().count() as u32 - 1), y: 404, width: 9, height: 16 };
+                    for y in cell.y..cell.y + cell.height {
+                        for x in cell.x..cell.x + cell.width {
+                            let i = (y * stride + x * 4) as usize;
+                            let ink = ((x * 7 + y * 13 + key.as_bytes()[0] as u32) % 5 * 60) as u8;
+                            pixels[i..i + 3].fill(ink);
+                        }
+                    }
+                    let start = (cell.y * stride) as usize;
+                    shared.write_at(start as u64, &pixels[start..start + (cell.height * stride) as usize]).unwrap();
+                    conn.commit_buffer(window, WIDTH, HEIGHT, 1.0, whole.clone(), &[cell], serial).unwrap();
+                }
+                AppEvent::FrameDone { .. } => frame_dones += 1,
+                AppEvent::CloseRequested { .. } => return frame_dones,
+                AppEvent::Disconnected => panic!("the host went away"),
+                _ => {}
+            }
+        }
+    });
+
+    let (kbit_s, frames, typed) = runtime.block_on(async {
+        let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.unwrap();
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        viewer.set_non_visual(non_visual);
+        host.outgoing.send(viewer.hello("typing test")).unwrap();
+        if !non_visual {
+            // The same trees for both: a visual viewer's screen reader runs.
+            host.outgoing.send(viewer.screen_reader(true)).unwrap();
+        }
+        let (mut window, mut frames, mut keys) = (None, 0, 0);
+        let mut text = String::new();
+        let mut start = None;
+        let mut next_key = tokio::time::Instant::now();
+        // A typist holds each key a while: its release, when due.
+        let mut release: Option<(tokio::time::Instant, Key)> = None;
+        let deadline = tokio::time::Instant::now() + WAIT * 3;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "typing never finished: {keys} keys, the viewer's field holds {text:?}");
+            let field = window.and_then(|id| viewer.window(id)).and_then(|w| w.a11y.get(20)).map(|n| n.value.clone());
+            match (start, &field) {
+                // Attached and settled: the meter starts, and so does typing.
+                (None, Some(_)) => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    while let Ok(msg) = host.incoming.try_recv() {
+                        for effect in viewer.handle(msg).unwrap() {
+                            if let Effect::Send(m) = effect {
+                                host.outgoing.send(m).unwrap();
+                            }
+                        }
+                    }
+                    start = Some((tokio::time::Instant::now(), host.udp_bytes()));
+                    next_key = tokio::time::Instant::now();
+                }
+                // Every key's change in the viewer's tree: the meter stops.
+                (Some((at, (rx, tx))), Some(value)) if keys == KEYS && release.is_none() && *value == text => {
+                    let (rx2, tx2) = host.udp_bytes();
+                    let seconds = at.elapsed().as_secs_f64();
+                    eprintln!("{name}: {} bytes received and {} sent in {seconds:.2} s", rx2 - rx, tx2 - tx);
+                    host.outgoing.send(vp::ViewerMessage::CloseWindow { window: window.unwrap() }).unwrap();
+                    let kbit_s = |bytes: u64| bytes as f64 * 8.0 / seconds / 1000.0;
+                    break ((kbit_s(rx2 - rx), kbit_s(tx2 - tx)), frames, value.clone());
+                }
+                _ => {}
+            }
+            if let (Some(_), Some(id)) = (start, window) {
+                let now = tokio::time::Instant::now();
+                if let Some((at, key)) = release.take_if(|(at, _)| *at <= now) {
+                    debug_assert!(at <= now);
+                    host.outgoing.send(viewer.input(id, pw_proto::common::InputEvent::Key(key))).unwrap();
+                }
+                if keys < KEYS && now >= next_key {
+                    let letter = (b'a' + (keys % 26) as u8) as char;
+                    let key = |pressed| Key {
+                        code: format!("Key{}", letter.to_ascii_uppercase()),
+                        key: letter.into(),
+                        pressed,
+                        ..Default::default()
+                    };
+                    host.outgoing.send(viewer.input(id, pw_proto::common::InputEvent::Key(key(true)))).unwrap();
+                    release = Some((now + Duration::from_millis(70), key(false)));
+                    text.push(letter);
+                    keys += 1;
+                    next_key += Duration::from_millis(150);
+                }
+            }
+            let Ok(msg) = tokio::time::timeout(Duration::from_millis(5), host.incoming.recv()).await else { continue };
+            let msg = msg.expect("connected");
+            frames += usize::from(matches!(msg, vp::HostMessage::Frame(_)));
+            for effect in viewer.handle(msg).unwrap() {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                    Effect::WindowAdded(id) => window = Some(id),
+                    _ => {}
+                }
+            }
+        }
+    });
+    let frame_dones = app.join().unwrap();
+    assert_eq!(typed.chars().count(), KEYS);
+    TypingCost { kbit_s, frames, frame_dones, keys: KEYS }
+}
+
+/// Stage 4's budget (docs/plan.md): a non-visual viewer (draft 42) costs at
+/// most 20 kbit/s each way while its user types, counting everything its
+/// link carries (QUIC's own bytes and acknowledgements, and the input's
+/// repeated datagrams), so typing works over a 20 kbit/s link; meanwhile the
+/// app keeps drawing (its commits are taken, though no picture leaves the
+/// host). A viewer showing the same window is measured alongside, for scale.
+#[test]
+fn a_non_visual_viewer_follows_typing_within_its_budget() {
+    let shown = typing_cost("typing-visual", false);
+    let non_visual = typing_cost("typing-non-visual", true);
+    eprintln!(
+        "typing at 6.7 keys/s, kbit/s received and sent: non-visual {:.1} and {:.1}, {} frames; showing the window {:.1} and {:.1}, {} frames",
+        non_visual.kbit_s.0, non_visual.kbit_s.1, non_visual.frames, shown.kbit_s.0, shown.kbit_s.1, shown.frames
+    );
+    assert!(shown.frames >= shown.keys, "the visual viewer was sent the redraws ({})", shown.frames);
+    assert_eq!(non_visual.frames, 0, "no frames to a non-visual viewer");
+    assert!(non_visual.frame_dones >= non_visual.keys, "the app's commits were taken: {} FrameDones", non_visual.frame_dones);
+    let (received, sent) = non_visual.kbit_s;
+    assert!(received <= 20.0 && sent <= 20.0, "{received:.1} kbit/s received and {sent:.1} sent: past the budget of 20");
+}

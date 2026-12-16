@@ -314,6 +314,16 @@ impl Dispatch {
             }
             return Ok(());
         }
+        if let UiEvent::Resize { window, width, height, scale, states } = event {
+            send(viewer.resize_scaled(window, width, height, scale, states))?;
+            // A non-visual viewer's plain picture follows the window's size (draft 42).
+            if viewer.non_visual()
+                && let Some(w) = viewer.window(window)
+            {
+                presenter.present(w);
+            }
+            return Ok(());
+        }
         if let UiEvent::Microphone(data) = event {
             if let Some(msg) = viewer.microphone(data) {
                 send(msg)?;
@@ -327,9 +337,8 @@ impl Dispatch {
                 tracing::warn!(window, "a decoded picture passed to Dispatch::ui: dropped");
                 return Ok(());
             }
-            UiEvent::Input { .. } | UiEvent::Shown { .. } => unreachable!("handled above"),
+            UiEvent::Input { .. } | UiEvent::Shown { .. } | UiEvent::Resize { .. } => unreachable!("handled above"),
             UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
-            UiEvent::Resize { window, width, height, scale, states } => viewer.resize_scaled(window, width, height, scale, states),
             UiEvent::Close { window } => viewer.close(window),
             UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
             UiEvent::ScreenReader { active } => viewer.screen_reader(active),

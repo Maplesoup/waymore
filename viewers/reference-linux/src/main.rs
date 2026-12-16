@@ -69,6 +69,12 @@ struct Args {
     /// from them (draft 29).
     #[arg(long)]
     own_seat: bool,
+    /// Non-visual: accessibility trees, input and audio, and no pictures
+    /// (draft 42), for a screen reader or braille display on a poor link.
+    /// Windows are shown plain, in the theme's background; the desktop's
+    /// screen reader reads them and they take input as ever.
+    #[arg(long, conflicts_with = "desktop")]
+    non_visual: bool,
     /// Only check that the host can be reached over QUIC, and say what's in
     /// the way if not (exit status 1); attaches nothing and pairs nothing.
     #[arg(long, conflicts_with_all = ["local", "pair", "desktop"])]
@@ -222,6 +228,7 @@ fn main() -> anyhow::Result<()> {
                 viewer.set_text_measure(Box::new(presenter.fonts()));
                 viewer.set_credentials(proof, args.pair.unwrap_or_default());
                 viewer.set_own_seat(args.own_seat);
+                viewer.set_non_visual(args.non_visual);
                 if args.desktop {
                     viewer.set_desktop_mode(true);
                     let (shell_tx, translated) = (canvas.lock().unwrap().shell(), canvas.clone());

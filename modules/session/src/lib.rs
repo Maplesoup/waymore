@@ -66,6 +66,11 @@ pub struct ViewerId(pub u64);
 /// cap frame rate at count / RTT (3 frames: 20 fps at 150 ms).
 pub const MAX_UNACKED: u64 = 16;
 
+/// A display's pace (draft 42): a non-visual viewer takes windows' newest
+/// commits at most this often, so apps keep drawing as if it showed their
+/// windows, and no faster than a 60 Hz screen would have them.
+pub const NON_VISUAL_PACE_US: u64 = 16_667;
+
 /// Audio packets are carved from chunks this big, and at most
 /// [`PACKET_BYTES`] of them are kept: a 10 ms Opus packet is about 160 bytes,
 /// alive until the transport has sent it.
@@ -287,6 +292,10 @@ struct Viewer<E> {
     /// It decodes lossy frames (draft 40): without it, its frames are
     /// lossless whatever the codec mode.
     lossy: bool,
+    /// It's non-visual (draft 42): no frames, trees always, and windows'
+    /// commits taken for it at [`NON_VISUAL_PACE_US`], next from `paced_at`.
+    non_visual: bool,
+    paced_at: u64,
     /// The apps' buffers it takes passed through (draft 38; only where it
     /// takes shared pictures, which follow passed frames whole). Bound: the
     /// formats it imports, each once (checked on decode), MAX_GPU_LAYOUTS
@@ -875,8 +884,17 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             .chain(self.in_control_due())
             .chain(self.permissions.next_end())
             .chain(self.viewers.values().filter(|v| !v.greeted && !v.control).map(|v| v.connected_at + HELLO_WITHIN_US))
+            .chain(self.non_visual_due())
             .filter(|&at| at > self.now)
             .min()
+    }
+
+    /// When a non-visual viewer next takes commits waiting for it (draft 42).
+    fn non_visual_due(&self) -> impl Iterator<Item = u64> + '_ {
+        let waiting = |v: &Viewer<V::Encoder>| {
+            v.windows.iter().any(|(id, vw)| !v.hidden.contains(id) && self.windows.get(*id).is_some_and(|w| w.commits > vw.commit))
+        };
+        self.viewers.values().filter(move |v| v.greeted && v.non_visual && v.flow_open && !v.all_hidden && waiting(v)).map(|v| v.paced_at)
     }
 
     fn on_event(&mut self, event: Event, out: &mut Vec<Effect>) {
@@ -924,6 +942,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         passes: vp::PassedBuffers::default(),
                         shared: false,
                         lossy: false,
+                        non_visual: false,
+                        paced_at: 0,
                         screen_reader: false,
                         audio_always: false,
                         listening: false,
@@ -1172,11 +1192,15 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     state.control = true;
                     out.push(Effect::ToViewer(viewer, vp::HostMessage::Welcome { version: VERSION }));
                 }
-                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, passed_buffers, lossy_frames, .. } => {
+                vp::ViewerMessage::Hello { version: VERSION, tiles, shared_pictures, passed_buffers, lossy_frames, non_visual, .. } => {
                     state.greeted = true;
                     state.lossy = lossy_frames;
+                    // Non-visual: no pictures of any kind, and trees whether or
+                    // not it says its screen reader runs.
+                    state.non_visual = non_visual;
+                    state.screen_reader = non_visual;
                     // Shared pictures, and apps' buffers, only where the transport carries memory.
-                    state.shared = shared_pictures && state.can_share;
+                    state.shared = shared_pictures && state.can_share && !non_visual;
                     // Apps' buffers too, where shared pictures follow them (a
                     // picture the viewer may not have read whole needs a whole one).
                     state.passes = passed_buffers.filter(|_| state.shared).unwrap_or_default();
@@ -1205,6 +1229,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                             state.windows.insert(w.id, ViewerWindow::default());
                             out.push(Effect::ToViewer(viewer, window_added(w, system)));
                         }
+                    }
+                    if state.non_visual {
+                        self.whole_trees(viewer, out);
                     }
                     for s in self.streams.values() {
                         out.push(Effect::ToViewer(viewer, vp::HostMessage::AudioStart(s.start.clone())));
@@ -1354,17 +1381,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
             }
             vp::ViewerMessage::ScreenReader { active } => {
-                // Trees flow only while the viewer's own screen reader runs; it starts from whole trees.
-                if active && !state.screen_reader {
-                    for (&id, tree) in self.trees.iter().filter(|(id, t)| !t.is_empty() && state.windows.contains_key(id)) {
-                        let seq = self.tree_seq.get(&id).copied().unwrap_or(0);
-                        out.push(Effect::ToViewer(
-                            viewer,
-                            vp::HostMessage::A11yUpdate { window: id, update: tree.snapshot(), input_seq: 0, seq },
-                        ));
-                    }
-                }
+                // Trees flow only while the viewer's own screen reader runs
+                // (always, to a non-visual viewer); it starts from whole trees.
+                let active = active || state.non_visual;
+                let started = active && !state.screen_reader;
                 state.screen_reader = active;
+                if started {
+                    self.whole_trees(viewer, out);
+                }
             }
             vp::ViewerMessage::AudioPreference { always } => {
                 state.audio_always = always;
@@ -1379,6 +1403,15 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
             }
             other => self.viewer_v0(viewer, other, out),
+        }
+    }
+
+    /// Sends `viewer` the whole tree of each window it has that has one.
+    fn whole_trees(&self, viewer: ViewerId, out: &mut Vec<Effect>) {
+        let Some(state) = self.viewers.get(&viewer) else { return };
+        for (&id, tree) in self.trees.iter().filter(|(id, t)| !t.is_empty() && state.windows.contains_key(id)) {
+            let seq = self.tree_seq.get(&id).copied().unwrap_or(0);
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::A11yUpdate { window: id, update: tree.snapshot(), input_seq: 0, seq }));
         }
     }
 
@@ -1539,7 +1572,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Takes in the held pictures some viewer is about to be sent.
     fn take_in_for_viewers(&mut self) -> Option<WindowId> {
         let windows = &self.windows;
-        self.viewers.values().filter(|v| v.greeted && v.flow_open && !v.all_hidden).find_map(|state| {
+        self.viewers.values().filter(|v| v.greeted && v.flow_open && !v.all_hidden && !v.non_visual).find_map(|state| {
             state
                 .windows
                 .iter()
@@ -1573,6 +1606,31 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             video_encoders += usize::from(vw.encoder.has_video_encoder());
         }
         for (&viewer, state) in viewers.iter_mut().filter(|(_, v)| v.greeted && v.flow_open) {
+            if state.non_visual {
+                // No pictures: each window's newest commit taken at a
+                // display's pace, never copied or encoded.
+                if now < state.paced_at {
+                    continue;
+                }
+                let mut took = false;
+                for (&id, vw) in state.windows.iter_mut() {
+                    let Some(window) = windows.get(id) else { continue };
+                    if state.all_hidden || state.hidden.contains(&id) || window.commits <= vw.commit {
+                        continue;
+                    }
+                    vw.commit = window.commits;
+                    took = true;
+                    let last_taken = taken.entry(id).or_default();
+                    if *last_taken < window.commits {
+                        *last_taken = window.commits;
+                        out.push(Effect::ToApp(window.app, ap::HostMessage::FrameDone { window: window.local }));
+                    }
+                }
+                if took {
+                    state.paced_at = now + NON_VISUAL_PACE_US;
+                }
+                continue;
+            }
             for (&id, vw) in state.windows.iter_mut() {
                 // A window it can't show gets nothing (and its commits aren't taken for it).
                 if state.all_hidden || state.hidden.contains(&id) {

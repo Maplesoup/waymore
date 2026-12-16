@@ -662,6 +662,19 @@ pub enum UiEvent {
     },
 }
 
+/// A non-visual viewer's windows' colour (draft 42), as BGRX: the theme's
+/// background, else by its light or dark scheme (dark unless light).
+fn plain_colour(theme: &Theme) -> [u8; 4] {
+    let rgba = theme.colors.as_ref().map_or(0, |c| c.background);
+    let rgba = match rgba {
+        0 if theme.color_scheme == pw_proto::common::ColorScheme::Light as i32 => 0xf6f5_f4ff,
+        0 => 0x2424_24ff,
+        rgba => rgba,
+    };
+    let [r, g, b, _] = rgba.to_be_bytes();
+    [b, g, r, 0xff]
+}
+
 /// Types the protocol can carry, in the device's order: none empty or longer
 /// than 256 bytes, no repeats, at most 64 (programs list their best first).
 fn carried_types(types: Vec<String>) -> Vec<String> {
@@ -955,6 +968,9 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     desktop: bool,
     /// Another person: input as a seat of its own (draft 29), sent in every Hello.
     own_seat: bool,
+    /// A non-visual viewer (draft 42): no pictures from the host; its
+    /// windows get plain ones, sent in every Hello.
+    non_visual: bool,
     /// The transport's shared pictures, on this connection (draft 32).
     shared: Option<Box<dyn SharedSlots>>,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
@@ -1085,6 +1101,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             dark: None,
             desktop: false,
             own_seat: false,
+            non_visual: false,
             shared: None,
             stale: Default::default(),
             theme: Theme::default(),
@@ -1120,6 +1137,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 .filter(|s| s.takes_passed())
                 .map(|s| vp::PassedBuffers { memory: true, gpu: s.imports_gpu() }),
             lossy_frames: self.video_codec.decodes(),
+            non_visual: self.non_visual,
         }
     }
 
@@ -1128,6 +1146,55 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// the others. Sent in every Hello.
     pub fn set_own_seat(&mut self, own: bool) {
         self.own_seat = own;
+    }
+
+    /// Whether this viewer is non-visual (draft 42), for screen-reader and
+    /// braille users on poor links: the host sends it accessibility trees,
+    /// audio and the rest, but no frames, and keeps apps drawing at a
+    /// display's pace. Each window's picture is then a plain one at its
+    /// size in the theme's background ([`Viewer::non_visual`]), so a
+    /// presenter shows native windows the device's screen reader reads and
+    /// that take input as ever. Sent in every Hello.
+    pub fn set_non_visual(&mut self, on: bool) {
+        self.non_visual = on;
+    }
+
+    /// Whether this viewer is non-visual ([`Viewer::set_non_visual`]): a
+    /// shell presents a window again after resizing it, as its plain
+    /// picture follows its size.
+    pub fn non_visual(&self) -> bool {
+        self.non_visual
+    }
+
+    /// Gives `window` a plain picture at its size and `scale` (a
+    /// non-visual viewer's), unless it has one already. True if it's new.
+    fn paint_plain(&mut self, window: WindowId, scale: f64) -> bool {
+        let colour = plain_colour(&self.theme);
+        let Some(w) = self.windows.get_mut(&window) else { return false };
+        let side = |logical: u32| ((f64::from(logical) * scale).round() as u32).clamp(1, pw_proto::MAX_DIMENSION);
+        let (width, height) = (side(w.width), side(w.height));
+        let same = w
+            .picture
+            .as_ref()
+            .is_some_and(|p| p.width == width && p.height == height && p.scale == scale && p.pixels.get(..4) == Some(&colour[..]));
+        if same {
+            return false;
+        }
+        let seq = w.picture.as_ref().map_or(0, |p| p.seq);
+        // Bound: one picture of the window, at most MAX_DIMENSION a side.
+        let pixels = colour.repeat(width as usize * height as usize);
+        w.picture = Some(Picture {
+            width,
+            height,
+            scale,
+            seq,
+            input_seq: 0,
+            pixels: Arc::new(pixels),
+            damage: None,
+            gpu: None,
+            format: pw_proto::common::PixelFormat::Bgrx8888,
+        });
+        true
     }
 
     /// The connection's shared pictures (draft 32), if its transport carries
@@ -1313,6 +1380,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.max_announced = self.max_announced.max(window);
                 self.windows.insert(window, RemoteWindow::new(added));
                 out.push(Effect::WindowAdded(window));
+                if self.non_visual && self.paint_plain(window, 1.0) {
+                    out.push(Effect::Present(window));
+                }
                 for frame in self.early.remove(&window).unwrap_or_default() {
                     self.take_frame(frame, out)?;
                 }
@@ -1476,6 +1546,16 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::Theme(theme) => {
                 self.theme = *theme;
                 out.push(Effect::ThemeChanged);
+                // A non-visual viewer's plain pictures take the new background.
+                if self.non_visual {
+                    let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+                    for window in ids {
+                        let scale = self.windows.get(&window).and_then(|w| w.picture.as_ref()).map_or(1.0, |p| p.scale);
+                        if self.paint_plain(window, scale) {
+                            out.push(Effect::Present(window));
+                        }
+                    }
+                }
                 // After a reattach the window list is complete by now.
                 for window in std::mem::take(&mut self.stale) {
                     out.push(Effect::WindowRemoved(window));
@@ -1822,6 +1902,10 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             w.geometry_scan = true;
         }
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        // A non-visual viewer's plain picture follows the window's size.
+        if self.non_visual {
+            self.paint_plain(window, scale);
+        }
         ViewerMessage::ResizeWindow { window, width, height, states, scale }
     }
 
@@ -2343,6 +2427,36 @@ mod tests {
         );
         assert_eq!(v.drop(7, 1.0, 2.0, 3), ViewerMessage::Drop { window: 7, x: 1.0, y: 2.0, action: 0 }, "two actions at once is none");
         assert_eq!(v.drag_done(2), ViewerMessage::DragDone { action: 2 });
+    }
+
+    /// Draft 42: a non-visual viewer says so, and gives its windows plain
+    /// pictures in the theme's background, at their size and the
+    /// platform's scale, so a presenter shows them as ever.
+    #[test]
+    fn a_non_visual_viewer_paints_its_windows_plain() {
+        let mut v = welcomed();
+        assert!(matches!(v.hello("v"), ViewerMessage::Hello { non_visual: false, .. }));
+        v.set_non_visual(true);
+        assert!(matches!(v.hello("v"), ViewerMessage::Hello { non_visual: true, .. }));
+        let out = v.handle(HostMessage::WindowAdded(vp::AddedWindow { window: 7, width: 30, height: 20, ..Default::default() })).unwrap();
+        assert_eq!(out, [Effect::WindowAdded(7), Effect::Present(7)]);
+        let p = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!((p.width, p.height, p.scale, p.alpha()), (30, 20, 1.0, false));
+        assert_eq!(p.pixels.len(), 30 * 20 * 4);
+        assert!(p.pixels.chunks(4).all(|px| px == [0x24, 0x24, 0x24, 0xff]), "dark without a theme saying otherwise");
+        // Resized at scale 2: the picture follows.
+        v.resize_scaled(7, 40, 10, 2.0, Default::default());
+        let p = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!((p.width, p.height, p.scale), (80, 20, 2.0));
+        // The theme's background.
+        let colors = pw_proto::common::ThemeColors { background: 0x1020_30ff, ..Default::default() };
+        let out = v.handle(HostMessage::Theme(Box::new(Theme { colors: Some(colors.clone()), ..Default::default() }))).unwrap();
+        assert!(out.contains(&Effect::Present(7)));
+        let p = v.window(7).unwrap().picture.clone().unwrap();
+        assert_eq!((p.width, p.height, &p.pixels[..4]), (80, 20, &[0x30, 0x20, 0x10, 0xff][..]));
+        // The same theme again: nothing to present.
+        let out = v.handle(HostMessage::Theme(Box::new(Theme { colors: Some(colors), ..Default::default() }))).unwrap();
+        assert!(!out.contains(&Effect::Present(7)));
     }
 
     #[test]

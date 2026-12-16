@@ -20,15 +20,20 @@
 //! state as [`PathStats`]; datagrams and stream pieces leave through
 //! [`FrameSender::poll`] at their send times (paced at the measured rate). The erasure code is a port ([`ErasureCoder`]);
 //! [`XorParity`] is a test coder that recovers one lost symbol.
+//!
+//! [`RepeatPolicy`] says when input's and focus moves' datagram copies are
+//! worth sending: only while the path has lately lost packets.
 
 mod fec;
 mod rate;
 mod receiver;
+mod repeat;
 mod sender;
 
 pub use fec::{Assembler, FRAMES_AHEAD, INITIAL_LOSS, LOSS_FLOOR, LossEstimate, MAX_FEC_LOSS, RESUME_FEC_LOSS, repair_count};
 pub use rate::{INFLIGHT_GAIN, PACING_GAIN, TrainRate};
 pub use receiver::{FrameReceiver, REORDER_GRACE_US, ReceiverLimits, ReceiverStats, STUCK_AFTER_US, TICK_US};
+pub use repeat::{REPEAT_AFTER_LOSS_US, RepeatPolicy};
 pub use sender::{FrameSender, LATE_FRAMES, LATE_US, Outbound, PathStats, STREAM_CHUNK, SenderConfig, SenderStats, StreamWrite};
 
 /// Largest frame sent as datagrams; bigger ones go on the stream, where FEC

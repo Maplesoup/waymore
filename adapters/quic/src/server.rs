@@ -92,7 +92,8 @@ impl ViewerPort for VpServer {
     fn send_datagram(&mut self, viewer: ViewerId, datagram: vp::HostDatagram) {
         if let Some(peer) = self.connections.lock().unwrap().get(&viewer) {
             let bytes = datagram.encode_sized(|len, encode| self.arena.write(len, |b| encode(b)));
-            // Focus moves are repeated, like input (the stream carries them too).
+            // Focus moves are repeated like input, while the path loses
+            // packets (the stream carries them too).
             if datagram.repeated() {
                 peer.repeater.send(bytes);
             // Fails only if the peer can't take datagrams or the path is too

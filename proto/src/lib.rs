@@ -72,8 +72,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// desktop" to a portal backend serving apps outside the host); draft 40
 /// viewers saying whether they decode lossy frames (the host keeps those that
 /// don't lossless); draft 41 popups' rules numbered, so a placement by rules
-/// since replaced is dropped instead of reaching the app.
-pub const VERSION: u32 = 41;
+/// since replaced is dropped instead of reaching the app; draft 42 non-visual
+/// viewers (trees, input and audio, no pictures; apps' commits taken for them
+/// at a display's pace).
+pub const VERSION: u32 = 42;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

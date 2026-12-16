@@ -128,7 +128,7 @@ pub(crate) fn passes_through<E, S: SharedMemory>(viewers: &BTreeMap<ViewerId, Vi
     };
     viewers
         .values()
-        .filter(|v| v.greeted && !v.all_hidden && !v.hidden.contains(&window.id) && v.windows.contains_key(&window.id))
+        .filter(|v| v.greeted && !v.non_visual && !v.all_hidden && !v.hidden.contains(&window.id) && v.windows.contains_key(&window.id))
         .all(|v| takes(&v.passes))
 }
 

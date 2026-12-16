@@ -168,11 +168,17 @@ impl VpConnection for wtransport::Connection {
 /// viewers keep, whatever the connection).
 pub(crate) trait Datagrams: Send + Sync + 'static {
     fn send(&self, bytes: bytes::Bytes) -> Result<(), String>;
+    /// The packets the connection has lost so far.
+    fn lost_packets(&self) -> u64;
 }
 
 impl<C: VpConnection> Datagrams for C {
     fn send(&self, bytes: bytes::Bytes) -> Result<(), String> {
         self.send_datagram(bytes)
+    }
+
+    fn lost_packets(&self) -> u64 {
+        self.quic().stats().path.lost_packets
     }
 }
 
@@ -234,18 +240,21 @@ fn endpoint(bind: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> 
 /// When a repeated datagram's copies leave, after the first: spread so a
 /// burst of loss (a few packets, tens of milliseconds) rarely takes them all;
 /// the last still lands well before a stream resend would. What's repeated
-/// (input, focus moves) is tiny, so three copies cost little (~20 kbit/s
-/// while typing fast).
+/// (input, focus moves) is tiny, but each copy is a packet of its own: on a
+/// lossy path three cost ~20 kbit/s while typing fast, so they go only
+/// while the path has lately lost packets ([`pw_transport::RepeatPolicy`]).
 pub const DUPLICATE_DELAYS_MS: [u64; 2] = [8, 24];
 
-/// Sends datagrams now and again at [`DUPLICATE_DELAYS_MS`]: one task per
-/// connection keeps the copies due, rather than a task per datagram. A copy
-/// fails only if the peer can't take datagrams or the path is too small:
-/// the stream still carries the message.
+/// Sends datagrams now and, while the path has lately lost packets, again
+/// at [`DUPLICATE_DELAYS_MS`]: one task per connection keeps the copies due,
+/// rather than a task per datagram. A copy fails only if the peer can't take
+/// datagrams or the path is too small: the stream still carries the message.
 #[derive(Clone)]
 pub(crate) struct Repeater {
     conn: Arc<dyn Datagrams>,
     later: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
+    policy: Arc<std::sync::Mutex<pw_transport::RepeatPolicy>>,
+    epoch: tokio::time::Instant,
 }
 
 impl Repeater {
@@ -279,12 +288,24 @@ impl Repeater {
                 }
             }
         });
-        Self { conn, later }
+        Self { conn, later, policy: Default::default(), epoch: tokio::time::Instant::now() }
     }
 
     pub(crate) fn send(&self, bytes: bytes::Bytes) {
+        let now = self.epoch.elapsed().as_micros() as u64;
+        let repeat = {
+            let mut policy = self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was = *policy;
+            let repeat = policy.repeat(now, self.conn.lost_packets());
+            if *policy != was {
+                tracing::debug!(lost = self.conn.lost_packets(), "the path lost packets: datagrams repeated");
+            }
+            repeat
+        };
         let _ = self.conn.send(bytes.clone());
-        let _ = self.later.send(bytes);
+        if repeat {
+            let _ = self.later.send(bytes);
+        }
     }
 }
 

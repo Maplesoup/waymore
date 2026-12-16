@@ -32,6 +32,13 @@ impl HostConnection {
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"detach");
     }
+
+    /// The UDP bytes received and sent on the connection so far, QUIC's own
+    /// included (what a link carries; for budgets).
+    pub fn udp_bytes(&self) -> (u64, u64) {
+        let stats = self.conn.stats();
+        (stats.udp_rx.bytes, stats.udp_tx.bytes)
+    }
 }
 
 /// Connects to one host, again and again: TLS session tickets from earlier
@@ -191,9 +198,10 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
             if copies.copy(&msg)
                 && let vp::ViewerMessage::Input(input) = &msg
             {
-                // Input goes as datagrams too, repeated (the control stream
-                // carries it as well; the host applies it once), but not
-                // just after a drag's message (`InputCopies`).
+                // Input goes as datagrams too, repeated while the path loses
+                // packets (the control stream carries it as well; the host
+                // applies it once), but not just after a drag's message
+                // (`InputCopies`).
                 let datagram = vp::ViewerDatagram::Input(input.clone());
                 repeater.send(datagram.encode_sized(|len, encode| datagrams.write(len, |b| encode(b))));
             }

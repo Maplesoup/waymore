@@ -146,6 +146,7 @@ fn session_with_window<A: pw_audio::AudioCodec>(s: &mut Session<pw_codec_zstd::Z
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     ));
 }

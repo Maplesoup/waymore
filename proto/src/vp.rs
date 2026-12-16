@@ -49,6 +49,9 @@ pub enum ViewerMessage {
         /// It decodes lossy frames (H.264, draft 40): without it, the host
         /// sends its windows losslessly whatever the path.
         lossy_frames: bool,
+        /// A non-visual viewer (draft 42): trees, input and audio, no
+        /// pictures; apps' commits are taken for it at a display's pace.
+        non_visual: bool,
     },
     Input(Input),
     FrameAck {
@@ -817,6 +820,7 @@ impl Message for ViewerMessage {
                     shared_pictures: h.shared_pictures,
                     passed_buffers: h.passed_buffers.map(PassedBuffers::from_wire).transpose()?,
                     lossy_frames: h.lossy_frames,
+                    non_visual: h.non_visual,
                 }
             }
             Msg::Input(i) => {
@@ -941,9 +945,11 @@ impl ViewerMessage {
                 shared_pictures,
                 passed_buffers,
                 lossy_frames,
+                non_visual,
             } => Msg::Hello(w::Hello {
                 version: *version,
                 lossy_frames: *lossy_frames,
+                non_visual: *non_visual,
                 own_seat: *own_seat,
                 shared_pictures: *shared_pictures,
                 passed_buffers: passed_buffers
@@ -1674,6 +1680,7 @@ mod tests {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         });
         round_trip(ViewerMessage::Hello {
             version: crate::VERSION,
@@ -1686,6 +1693,7 @@ mod tests {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         });
         round_trip(ViewerMessage::Input(Input { seq: 7, window: 3, event: InputEvent::PointerMotion { x: 1.5, y: 2.25 } }));
         round_trip(ViewerMessage::Input(Input {

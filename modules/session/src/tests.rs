@@ -55,6 +55,7 @@ fn attach<S: SharedMemory, A: AudioCodec>(s: &mut Session<Uncompressed, S, A>, v
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     ))
 }
@@ -374,6 +375,7 @@ fn whole_buffer_commits_are_held_until_something_reads_them() {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     ));
     let pick =
@@ -455,6 +457,129 @@ fn accessibility_trees_reach_screen_readers_and_actions_go_back() {
     // The screen reader stops: no more trees.
     s.handle(Event::FromViewer(VIEWER, ViewerMessage::ScreenReader { active: false }));
     assert!(s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update, input_serial: 0 })).is_empty());
+}
+
+/// Attaches `viewer` as a non-visual viewer (draft 42).
+fn attach_non_visual<S: SharedMemory, A: AudioCodec>(s: &mut Session<Uncompressed, S, A>, viewer: ViewerId) -> Vec<Effect> {
+    s.handle(Event::ViewerConnected(viewer));
+    s.handle(Event::FromViewer(
+        viewer,
+        ViewerMessage::Hello {
+            version: VERSION,
+            name: "braille".into(),
+            tiles: None,
+            control: false,
+            proof: Vec::new(),
+            code: String::new(),
+            own_seat: false,
+            shared_pictures: true,
+            passed_buffers: Some(vp::PassedBuffers { memory: true, gpu: vec![] }),
+            lossy_frames: true,
+            non_visual: true,
+        },
+    ))
+}
+
+/// Draft 42: a non-visual viewer is sent trees from the start, without
+/// saying its screen reader runs, and goes on getting them if it says it
+/// stopped; it's never sent a picture, though it offered to take every kind.
+#[test]
+fn a_non_visual_viewer_gets_trees_and_never_a_picture() {
+    use pw_proto::common::{A11yNodeChange, A11yProperty as P, A11yUpdate};
+    let node =
+        |id, role: &str, children: Vec<u64>| A11yNodeChange { id, set: vec![P::Role(role.into()), P::Children(children)], cleared: vec![] };
+    let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+    s.handle(Event::ViewerShares(VIEWER));
+    app_with_window(&mut s);
+    let update =
+        A11yUpdate { nodes: vec![node(1, "Window", vec![2]), node(2, "Entry", vec![])], removed: vec![], root: 1, focus: 2, reset: true };
+    s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update, input_serial: 0 }));
+    s.handle(Event::FromApp(APP, full_commit(5, 0)));
+    let out = attach_non_visual(&mut s, VIEWER);
+    assert!(out.iter().any(|e| matches!(e, Effect::ToViewer(VIEWER, V::WindowAdded(_)))));
+    assert!(
+        out.iter().any(
+            |e| matches!(e, Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, update, .. }) if update.reset && update.nodes.len() == 2)
+        ),
+        "the whole tree at once"
+    );
+    assert!(frames(&out).is_empty(), "no picture");
+    assert_eq!(frame_dones(&out), 1, "the commit taken for it");
+    let to_viewer = |out: &[Effect]| {
+        out.iter()
+            .filter(|e| matches!(e, Effect::ToViewer(..) | Effect::SharePicture { .. } | Effect::PassBuffer { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    // Commits of every kind, at a display's pace: nothing reaches it, nothing's read.
+    let before = s.windows().copied_bytes();
+    let mut now = 0;
+    for buffer in 3..=6 {
+        now += NON_VISUAL_PACE_US;
+        let out = s.handle_at(Event::FromApp(APP, whole(buffer, vec![])), now);
+        assert_eq!(to_viewer(&out), [], "commit from buffer {buffer}");
+        assert_eq!(frame_dones(&out), 1, "commit from buffer {buffer} taken for it");
+        assert_eq!(copied(&out), usize::from(buffer > 3), "the one before released uncopied");
+    }
+    assert_eq!(s.windows().copied_bytes(), before, "no picture read for it");
+    // Its screen reader "stops": trees still flow.
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::ScreenReader { active: false }));
+    let change = A11yUpdate {
+        nodes: vec![A11yNodeChange { id: 2, set: vec![P::Value("a".into())], cleared: vec![] }],
+        removed: vec![],
+        root: 1,
+        focus: 2,
+        reset: false,
+    };
+    let out = s.handle(Event::FromApp(APP, AppMessage::A11yUpdate { window: 1, update: change, input_serial: 0 }));
+    assert!(matches!(&out[..], [Effect::ToViewer(VIEWER, V::A11yUpdate { window: 1, .. })]));
+}
+
+/// Draft 42: apps a non-visual viewer is attached to keep drawing, as if it
+/// showed their windows, at most once a display's frame: a commit sooner
+/// than that waits for a wake-up. Windows it can't show go idle as ever.
+#[test]
+fn a_non_visual_viewer_takes_commits_at_a_displays_pace() {
+    let mut s = session();
+    app_with_window(&mut s);
+    attach_non_visual(&mut s, VIEWER);
+    let out = s.handle_at(Event::FromApp(APP, full_commit(1, 0)), 1_000);
+    assert_eq!(frame_dones(&out), 1, "taken at once");
+    let out = s.handle_at(Event::FromApp(APP, full_commit(2, 0)), 2_000);
+    assert_eq!(frame_dones(&out), 0, "too soon");
+    assert!(out.contains(&Effect::WakeAt(1_000 + NON_VISUAL_PACE_US)), "{out:?}");
+    // A newer commit meanwhile replaces it; the wake-up takes the newest.
+    assert_eq!(frame_dones(&s.handle_at(Event::FromApp(APP, full_commit(3, 0)), 3_000)), 0);
+    let out = s.handle_at(Event::Wake, 1_000 + NON_VISUAL_PACE_US);
+    assert_eq!(frame_dones(&out), 1);
+    assert_eq!(s.taken.get(&1), Some(&3));
+    assert!(
+        !s.handle_at(Event::Wake, 1_000 + 2 * NON_VISUAL_PACE_US).iter().any(|e| matches!(e, Effect::WakeAt(_))),
+        "nothing waits: no wake-up"
+    );
+    // Hidden: idle.
+    s.handle(Event::FromViewer(VIEWER, ViewerMessage::WindowShown { window: 0, shown: false }));
+    assert_eq!(frame_dones(&s.handle_at(Event::FromApp(APP, full_commit(4, 0)), 100_000)), 0);
+    assert_eq!(frame_dones(&s.handle_at(Event::Wake, 200_000)), 0);
+    let out = s.handle_at(Event::FromViewer(VIEWER, ViewerMessage::WindowShown { window: 0, shown: true }), 300_000);
+    assert_eq!(frame_dones(&out), 1, "shown again: taken");
+}
+
+/// Draft 42: a non-visual viewer changes nothing for the viewers that show
+/// windows: they get frames, and apps' buffers pass to one that takes them
+/// as if it were alone.
+#[test]
+fn a_non_visual_viewer_beside_a_visual_one_leaves_its_frames_alone() {
+    let mut s = Session::with_shared_memory(Uncompressed, Numbered::default());
+    app_with_window(&mut s);
+    attach_non_visual(&mut s, ViewerId(2));
+    let out = attach(&mut s, VIEWER);
+    assert_eq!(frames(&out).len(), 0, "nothing committed yet");
+    let out = s.handle_at(Event::FromApp(APP, whole(1, vec![])), 1_000);
+    let f = frames(&out);
+    assert_eq!(f.len(), 1);
+    assert!(out.iter().all(|e| !matches!(e, Effect::ToViewer(ViewerId(2), V::Frame(_)))));
+    assert_eq!(frame_dones(&out), 1, "one FrameDone, whoever took it first");
 }
 
 fn audio_session() -> Session<Uncompressed, NoSharedMemory, pw_audio::Raw> {
@@ -733,6 +858,7 @@ mod v0 {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         };
         s.handle(Event::FromViewer(CTL, hello));
         let mint = |s: &mut Session<Uncompressed>, id, at| {
@@ -1045,6 +1171,7 @@ fn session_for(
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames,
+            non_visual: false,
         },
     ));
     let slow = PathNow { rate: Some(10), queued: 0, late: true };
@@ -1460,6 +1587,7 @@ fn control_clients_get_only_their_replies_and_never_drive() {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         },
     ));
     assert_eq!(to_viewer(&out, control), [&V::Welcome { version: VERSION }], "no windows, records or audio");
@@ -1614,6 +1742,7 @@ mod several_viewers {
                 shared_pictures: false,
                 passed_buffers: None,
                 lossy_frames: false,
+                non_visual: false,
             },
         ))
     }
@@ -1791,6 +1920,7 @@ mod devices {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         };
         s.handle(Event::FromViewer(viewer, hello))
     }
@@ -1953,6 +2083,7 @@ mod devices {
             shared_pictures: false,
             passed_buffers: None,
             lossy_frames: false,
+            non_visual: false,
         };
         let out = s.handle(Event::FromViewer(DESK, hello_msg));
         assert_eq!(added(&out, DESK), Some(prompt), "the new driver is shown it");
@@ -3265,6 +3396,7 @@ mod shared_pictures {
                 shared_pictures: true,
                 passed_buffers: None,
                 lossy_frames: false,
+                non_visual: false,
             },
         ));
     }
@@ -3421,6 +3553,7 @@ mod passed_buffers {
                 shared_pictures: true,
                 passed_buffers: Some(vp::PassedBuffers { memory: true, gpu }),
                 lossy_frames: false,
+                non_visual: false,
             },
         ))
     }
@@ -3610,6 +3743,7 @@ mod passed_buffers {
                 shared_pictures: false,
                 passed_buffers,
                 lossy_frames: false,
+                non_visual: false,
             },
         ));
         for commit in [whole(1, vec![]), whole_gpu(2, 0, vec![])] {
@@ -4023,6 +4157,7 @@ fn connections_that_never_say_hello_are_closed_in_time() {
         shared_pictures: false,
         passed_buffers: None,
         lossy_frames: false,
+        non_visual: false,
     };
     s.handle_at(Event::FromViewer(control, hello), 1_000_000);
     let closed = |out: &[Effect]| -> Vec<ViewerId> {
