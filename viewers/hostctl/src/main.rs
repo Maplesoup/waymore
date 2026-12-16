@@ -116,6 +116,11 @@ enum Command {
         /// this machine's name].
         #[arg(long, requires = "web")]
         address: Option<String>,
+        /// The link opens the page non-visual (VP draft 42): accessibility
+        /// trees, input and audio, no pictures, for a screen reader or
+        /// braille display on a poor link.
+        #[arg(long, requires = "web")]
+        non_visual: bool,
     },
     /// The paired devices.
     Devices,
@@ -362,10 +367,10 @@ async fn main() -> Result<()> {
             let listening = pw_quic::default_cert_path()
                 .and_then(|c| std::fs::read_to_string(c.with_file_name("host-listen")).ok())
                 .and_then(|a| a.trim().parse::<SocketAddr>().ok());
-            if let Command::Pair { web: true, ref address, .. } = args.command {
+            if let Command::Pair { web: true, ref address, non_visual, .. } = args.command {
                 let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
                 let at = link_address(address.as_deref(), args.connect, listening, machine.trim());
-                println!("https://{at}/#code={}", code.code);
+                println!("https://{at}/#code={}{}", code.code, if non_visual { "&nonvisual" } else { "" });
                 eprintln!("good for {} s, once: open it on the new device.", code.expires_in_s);
                 eprintln!("The browser asks once whether to trust this host's certificate; its SHA-256 fingerprint is");
                 eprintln!("  {}", fingerprint.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"));

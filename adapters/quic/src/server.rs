@@ -472,6 +472,9 @@ async fn write_loop<C: crate::VpConnection, E: ErasureCoder, S: EventSink>(
     let mut objects = Arena::new(crate::FRAME_CHUNK, crate::FRAME_BYTES);
     let mut flow_open = true;
     let mut reported = PathNow::default();
+    // The viewer told what this end loses (draft 43): browsers can't see
+    // their own losses, so they copy input by these.
+    let mut losses = pw_transport::LossTeller::default();
     loop {
         let path = path_stats(&conn);
         let wake = [sender.next_send_at(), sender.next_timer(&path)].into_iter().flatten().min();
@@ -562,8 +565,16 @@ async fn write_loop<C: crate::VpConnection, E: ErasureCoder, S: EventSink>(
             reported = report;
             sink.push(Event::ViewerPath { viewer, path: report });
         }
+        let path = path_stats(&conn);
+        if let Some(lost_packets) = losses.tell(now(), path.lost_packets) {
+            out.clear();
+            vp::HostMessage::PathLoss { lost_packets }.encode_delimited_into(&mut out);
+            if control.write_all(&out).await.is_err() {
+                break;
+            }
+        }
         let in_flight = sender.in_flight();
-        let open = in_flight == 0 || in_flight <= sender.flow_limit(&path_stats(&conn));
+        let open = in_flight == 0 || in_flight <= sender.flow_limit(&path);
         if open != flow_open {
             flow_open = open;
             tracing::trace!(viewer = viewer.0, open, in_flight, "flow");

@@ -335,7 +335,34 @@ async function runCursors() {
   await report({ step: "cursors", picture: await decode(picture ?? ""), shape: await decode(shape ?? ""), back, left: cursor() });
 }
 
+// With #selftest=nonvisual (and &nonvisual): no pictures, so the window's
+// panel is plain and its tree mirrored; then 20 keys typed into it, one
+// every 150 ms, each held 70 ms (the test counts what the connection
+// carries meanwhile), and the field as the mirror says.
+async function runNonVisual() {
+  await waitFor(() => firstCanvas()?.width > 1 && picture(firstCanvas()).at(-1) === 255, () => "no panel drawn");
+  const canvas = firstCanvas();
+  await waitFor(() => canvas.querySelector("[role=textbox]"), () => "no mirrored field");
+  // The colours the panel shows.
+  const colours = () => Array.from(new Set(picture(canvas).join().match(/\d+,\d+,\d+,\d+/g)));
+  const nodes = Array.from(canvas.querySelectorAll("[role]")).map((e) => ({ role: e.getAttribute("role"), label: e.getAttribute("aria-label") }));
+  await report({ step: "plain", width: canvas.width, height: canvas.height, colours: colours(), nodes });
+  await report({ step: "typing" });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const typed = "thequickbrownfoxjump";
+  for (const key of typed) {
+    canvas.dispatchEvent(new KeyboardEvent("keydown", { code: `Key${key.toUpperCase()}`, key, bubbles: true }));
+    await sleep(70);
+    canvas.dispatchEvent(new KeyboardEvent("keyup", { code: `Key${key.toUpperCase()}`, key, bubbles: true }));
+    await sleep(80);
+  }
+  const field = () => canvas.querySelector("[role=textbox]")?.textContent ?? null;
+  await waitFor(() => field() === typed, () => `the field says ${field()}`);
+  await report({ step: "typed", typed, field: field(), colours: colours(), repeated: globalThis.waymoreInputRepeated ?? 0 });
+}
+
 export async function run(mode) {
+  if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();
   if (mode === "reconnect") return runReconnect();
   if (mode === "pair") return runPair();

@@ -10,12 +10,23 @@ use wasm_bindgen::prelude::*;
 /// the element `#root`, and stays attached. `code`, if not empty, is a
 /// one-time code that pairs this browser's device key with the host.
 /// `desktop`: the session as one desktop filling the page (desktop mode)
-/// rather than each window a panel. `hash_url`, if not empty, is where the
+/// rather than each window a panel. `non_visual`: no pictures (VP draft 42,
+/// docs/design/non-visual-viewer.md), for a screen reader or braille
+/// display on a poor link: the windows' panels plain, their trees mirrored
+/// as ever. `hash_url`, if not empty, is where the
 /// host that served the page says the hash it has browsers pin now (it
 /// changes when the host restarts and every 9 to 13 days), asked before
 /// every connection, so the page reconnects across both.
 #[wasm_bindgen]
-pub async fn start(host: String, cert_hash: String, name: String, code: String, desktop: bool, hash_url: String) -> Result<(), JsValue> {
+pub async fn start(
+    host: String,
+    cert_hash: String,
+    name: String,
+    code: String,
+    desktop: bool,
+    non_visual: bool,
+    hash_url: String,
+) -> Result<(), JsValue> {
     let pinned = std::rc::Rc::new(std::cell::Cell::new(unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?));
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     let mic = ui.clone();
@@ -37,6 +48,7 @@ pub async fn start(host: String, cert_hash: String, name: String, code: String, 
     // In desktop mode, this viewer may lay the session out (its authority
     // while it's driven).
     viewer.set_desktop_mode(desktop);
+    viewer.set_non_visual(non_visual);
     // The session's audio, decoded by Opus in Rust (libopus won't build
     // here), and the microphone while the session asks, which the browser
     // asks the person for.

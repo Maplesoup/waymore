@@ -1543,6 +1543,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::FocusWindow { window } => out.push(Effect::FocusWindow(window)),
             HostMessage::DemandsAttention { window } => out.push(Effect::DemandsAttention(window)),
             HostMessage::Bell { window } => out.push(Effect::Bell { window, audible: self.listening, visual: self.settings.visual_alerts }),
+            // The transport's (its adapter acts on it): nothing here.
+            HostMessage::PathLoss { .. } => {}
             HostMessage::Theme(theme) => {
                 self.theme = *theme;
                 out.push(Effect::ThemeChanged);

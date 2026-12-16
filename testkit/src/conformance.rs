@@ -33,8 +33,10 @@ use pw_session::{AppId, Effect, Event, Session, ViewerId};
 use pw_windows::SharedMemory;
 
 /// Messages the host core doesn't produce: (name, why, where it's covered).
-pub const ELSEWHERE: &[(&str, &str)] =
-    &[("vp.HostDatagram.symbol", "frames cut into symbols by the transport adapter: modules/transport and testkit/tests/stack.rs")];
+pub const ELSEWHERE: &[(&str, &str)] = &[
+    ("vp.HostDatagram.symbol", "frames cut into symbols by the transport adapter: modules/transport and testkit/tests/stack.rs"),
+    ("vp.HostMessage.path_loss", "the host's lost packets, told by the transport adapter: modules/transport and testkit/tests/web_page.rs"),
+];
 
 /// Shared buffers the cases put contents in, as the app's handles would:
 /// memory, and GPU buffers (BGRX images, packed, of the given width), read

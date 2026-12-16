@@ -33,7 +33,7 @@ mod sender;
 pub use fec::{Assembler, FRAMES_AHEAD, INITIAL_LOSS, LOSS_FLOOR, LossEstimate, MAX_FEC_LOSS, RESUME_FEC_LOSS, repair_count};
 pub use rate::{INFLIGHT_GAIN, PACING_GAIN, TrainRate};
 pub use receiver::{FrameReceiver, REORDER_GRACE_US, ReceiverLimits, ReceiverStats, STUCK_AFTER_US, TICK_US};
-pub use repeat::{REPEAT_AFTER_LOSS_US, RepeatPolicy};
+pub use repeat::{LossTeller, REPEAT_AFTER_LOSS_US, RepeatPolicy, TELL_LOSS_EVERY_US};
 pub use sender::{FrameSender, LATE_FRAMES, LATE_US, Outbound, PathStats, STREAM_CHUNK, SenderConfig, SenderStats, StreamWrite};
 
 /// Largest frame sent as datagrams; bigger ones go on the stream, where FEC

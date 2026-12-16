@@ -5,7 +5,9 @@
 // Served from elsewhere (localhost, for development and tests): #host=
 // address:port&hash=<hex SHA-256 of that certificate>. &code=<one-time code>
 // pairs this browser; &desktop shows the session as one desktop filling the
-// page. Then starts the viewer.
+// page; &nonvisual takes no pictures (accessibility trees, input and audio,
+// for a screen reader or braille display on a poor link). Then starts the
+// viewer.
 import init, { start } from "./pw_viewer_web.js";
 
 const params = new URLSearchParams(location.hash.slice(1));
@@ -33,7 +35,7 @@ if (!host || !hash) {
   // Served by the host, the page asks it for the hash again before every
   // connection (it changes when the host restarts or reissues).
   const name = params.get("name") ?? navigator.userAgent.split(" ").pop();
-  start(host, hash.trim(), name, code, params.has("desktop"), served ? "/web-cert-hash" : "")
+  start(host, hash.trim(), name, code, params.has("desktop"), params.has("nonvisual"), served ? "/web-cert-hash" : "")
     .then(() => (status.textContent = "Closed."))
     .catch((e) => (status.textContent = `Stopped: ${e}`));
 }

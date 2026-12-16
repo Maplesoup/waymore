@@ -33,6 +33,10 @@ extern "C" {
     fn datagrams(this: &Transport) -> Duplex;
     #[wasm_bindgen(method)]
     fn close(this: &Transport);
+    /// The connection's counters (`packetsLost`, `bytesSent`, ...); a
+    /// browser without it throws.
+    #[wasm_bindgen(method, js_name = getStats, catch)]
+    fn get_stats(this: &Transport) -> Result<Promise, JsValue>;
 
     /// A bidirectional stream, and the datagrams' duplex: both have these.
     type Duplex;
@@ -124,13 +128,23 @@ pub async fn connect<E: pw_transport::ErasureCoder + 'static>(url: &str, cert_ha
     let (frames_tx, frames_rx) = mpsc::unbounded_channel();
     let (dgram_tx, dgram_rx) = mpsc::unbounded_channel();
 
+    // What the path loses: this end's, as the browser's counters last said
+    // (where it says), and the host's, as it says (`PathLoss`, draft 43).
+    let lost = std::rc::Rc::new(std::cell::Cell::new(0));
+    let host_lost = std::rc::Rc::new(std::cell::Cell::new(0));
+    spawn_local(watch_stats(transport.clone().unchecked_into(), lost.clone()));
     // Writes: the microphone as datagrams only, input as datagrams too (sent
-    // again at +8 and +24 ms, as natively) and on the stream; after a drag's
-    // message, the next input on the stream only (`vp::InputCopies`).
+    // again at +8 and +24 ms while the path loses packets either way, as
+    // natively) and on the stream; after a drag's message, the next input on
+    // the stream only (`vp::InputCopies`).
+    let path_lost = (lost.clone(), host_lost.clone());
     let repeats = datagrams_out.clone();
     spawn_local(async move {
         let mut out = Vec::new();
         let mut copies = vp::InputCopies::default();
+        let mut policy = pw_transport::RepeatPolicy::default();
+        // Input sent with copies (for the console and tests).
+        let mut repeated = 0u32;
         while let Some(msg) = out_rx.recv().await {
             if let vp::ViewerMessage::Microphone(packet) = msg {
                 send_datagram(&datagrams_out, &vp::ViewerDatagram::Microphone(packet).encode());
@@ -141,15 +155,19 @@ pub async fn connect<E: pw_transport::ErasureCoder + 'static>(url: &str, cert_ha
             {
                 let bytes = vp::ViewerDatagram::Input(input.clone()).encode();
                 send_datagram(&datagrams_out, &bytes);
-                let (repeats, bytes) = (repeats.clone(), bytes.clone());
-                spawn_local(async move {
-                    let mut last = 0;
-                    for at in DUPLICATE_DELAYS_MS {
-                        crate::sleep_ms(at - last).await;
-                        last = at;
-                        send_datagram(&repeats, &bytes);
-                    }
-                });
+                if policy.repeat(crate::now_us(), path_lost.0.get() + path_lost.1.get()) {
+                    repeated += 1;
+                    let _ = Reflect::set(&js_sys::global(), &"waymoreInputRepeated".into(), &repeated.into());
+                    let (repeats, bytes) = (repeats.clone(), bytes.clone());
+                    spawn_local(async move {
+                        let mut last = 0;
+                        for at in DUPLICATE_DELAYS_MS {
+                            crate::sleep_ms(at - last).await;
+                            last = at;
+                            send_datagram(&repeats, &bytes);
+                        }
+                    });
+                }
             }
             out.clear();
             msg.encode_delimited_into(&mut out);
@@ -160,7 +178,7 @@ pub async fn connect<E: pw_transport::ErasureCoder + 'static>(url: &str, cert_ha
         let _ = control_out.close();
     });
     spawn_local(frames(coder, frames_rx, in_tx.clone(), feedback));
-    spawn_local(read_stream(control_in, in_tx.clone(), frames_tx.clone()));
+    spawn_local(read_stream(control_in, in_tx.clone(), frames_tx.clone(), host_lost.clone()));
     let symbols = frames_tx.clone();
     spawn_local(async move {
         while let Some(chunk) = next_chunk(&datagrams_in).await {
@@ -183,10 +201,33 @@ pub async fn connect<E: pw_transport::ErasureCoder + 'static>(url: &str, cert_ha
     let incoming = reader(&transport.incoming_unidirectional_streams());
     spawn_local(async move {
         while let Some(stream) = next_chunk(&incoming).await {
-            spawn_local(read_stream(reader(&stream.unchecked_into()), in_tx.clone(), frames_tx.clone()));
+            spawn_local(read_stream(reader(&stream.unchecked_into()), in_tx.clone(), frames_tx.clone(), host_lost.clone()));
         }
     });
     Ok(Host { outgoing: out_tx, incoming: in_rx, datagrams: dgram_rx, closer: Closer(transport) })
+}
+
+/// How often the connection's counters are read.
+const STATS_EVERY_MS: u32 = 250;
+
+/// Reads the connection's counters every [`STATS_EVERY_MS`] into `lost`
+/// (its lost packets) while anyone else holds it, and leaves them as
+/// `globalThis.waymoreTransportStats` (for the console). Ends at once in a
+/// browser without them (Chromium, but for its experimental features), the
+/// host's count then the only one.
+async fn watch_stats(transport: Transport, lost: std::rc::Rc<std::cell::Cell<u64>>) {
+    while std::rc::Rc::strong_count(&lost) > 1 {
+        let Ok(promise) = transport.get_stats() else { return };
+        let Ok(stats) = JsFuture::from(promise).await else { return };
+        let _ = Reflect::set(&js_sys::global(), &"waymoreTransportStats".into(), &stats);
+        // The connection's lost packets, as natively; else (Chromium) its
+        // lost datagrams, which input's copies are.
+        let number = |object: &JsValue, name: &str| Reflect::get(object, &name.into()).ok().and_then(|n| n.as_f64());
+        let datagrams = Reflect::get(&stats, &"datagrams".into()).unwrap_or(JsValue::UNDEFINED);
+        let Some(count) = number(&stats, "packetsLost").or_else(|| number(&datagrams, "lostOutgoing")) else { return };
+        lost.set(count as u64);
+        crate::sleep_ms(STATS_EVERY_MS).await;
+    }
 }
 
 /// As `pw_quic::DUPLICATE_DELAYS_MS`.
@@ -272,11 +313,13 @@ async fn frames<E: pw_transport::ErasureCoder>(
     }
 }
 
-/// Reads a stream: frames go to the frames task, other messages straight on.
+/// Reads a stream: frames go to the frames task, the host's lost packets
+/// to `host_lost`, other messages straight on.
 async fn read_stream(
     reader: ReadableStreamDefaultReader,
     tx: mpsc::UnboundedSender<vp::HostMessage>,
     frames: mpsc::UnboundedSender<FramesIn>,
+    host_lost: std::rc::Rc<std::cell::Cell<u64>>,
 ) {
     let mut deframer = Deframer::for_message::<vp::HostMessage>();
     // When the message being read started arriving (µs).
@@ -299,6 +342,7 @@ async fn read_stream(
                         started = (deframer.pending() > 0).then(crate::now_us);
                         let _ = frames.send(FramesIn::Frame(f, spread));
                     }
+                    Ok(vp::HostMessage::PathLoss { lost_packets }) => host_lost.set(host_lost.get().max(lost_packets)),
                     Ok(msg) => {
                         match &msg {
                             vp::HostMessage::WindowAdded(a) => {

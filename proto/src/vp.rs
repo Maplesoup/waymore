@@ -347,6 +347,12 @@ pub enum HostMessage {
     Bell {
         window: WindowId,
     },
+    /// The packets the host has lost sending on this connection so far
+    /// (draft 43): sent by the transport when they rise, for viewers whose
+    /// own transport doesn't say what it loses (browsers).
+    PathLoss {
+        lost_packets: u64,
+    },
     /// An app's buffer passed to this viewer as the window's slot `slot`,
     /// its handle beside the message (draft 38).
     PassedBuffer {
@@ -1206,6 +1212,7 @@ impl Message for HostMessage {
                 finished: d.finished,
             },
             Msg::Bell(b) => HostMessage::Bell { window: b.window },
+            Msg::PathLoss(p) => HostMessage::PathLoss { lost_packets: p.lost_packets },
             Msg::WindowStateRequested(r) => {
                 HostMessage::WindowStateRequested { window: r.window, state: common::window_state(r.state)?, on: r.on }
             }
@@ -1348,6 +1355,7 @@ impl HostMessage {
                 Msg::DragStatus(w::DragStatus { window: *window, accepted: *accepted, action: *action, finished: *finished })
             }
             HostMessage::Bell { window } => Msg::Bell(w::Bell { window: *window }),
+            HostMessage::PathLoss { lost_packets } => Msg::PathLoss(w::PathLoss { lost_packets: *lost_packets }),
             HostMessage::WindowStateRequested { window, state, on } => {
                 Msg::WindowStateRequested(w::WindowStateRequested { window: *window, state: *state as i32, on: *on })
             }
@@ -1784,6 +1792,7 @@ mod tests {
         round_trip(HostMessage::MicrophoneWanted { on: true, apps: vec!["org.example.Call".into()] });
         round_trip(HostMessage::AppsInControl { apps: vec!["org.waymore.claude".into()] });
         round_trip(HostMessage::Bell { window: 3 });
+        round_trip(HostMessage::PathLoss { lost_packets: 12 });
         let crowd = HostMessage::AppsInControl { apps: vec!["a".into(); MAX_IN_CONTROL + 1] };
         assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps in control are bounded");
         round_trip(HostMessage::Notification {

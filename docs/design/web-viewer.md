@@ -148,6 +148,16 @@ reference viewer is:
   the focus of the window keys go to. Predictive echo is drawn on each
   window's own picture as in a panel, so the desktop stretches it with the
   picture into the window's place.
+- Non-visual (`&nonvisual` in the link, or `hostctl pair --web
+  --non-visual`; VP draft 42, `docs/design/non-visual-viewer.md`): no
+  pictures, each window's panel plain in the theme's background, its tree
+  mirrored as ever, for a screen reader or braille display on a poor link.
+- Input's datagram copies, as natively, only while the path loses packets
+  (`pw_transport::RepeatPolicy`). Browsers don't say what their
+  WebTransport loses (Chromium has `getStats()` only behind its
+  experimental features), so the host tells its viewers what it loses
+  (`PathLoss`, VP draft 43), and the page adds its own count where the
+  browser gives one.
 - Full screen in desktop mode (`adapters/web/js/fullscreen.js`). Browsers
   keep some keys for themselves (Super on most systems, Ctrl+W, Ctrl+T,
   Alt+Tab) and give them to a page only while it's full screen and has

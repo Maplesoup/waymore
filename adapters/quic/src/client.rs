@@ -182,6 +182,7 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
 
     // Writes; holds the endpoint so it lives as long as the connection.
     let repeater = crate::Repeater::new(Arc::new(conn.clone()));
+    let peer_lost = repeater.peer_lost.clone();
     let once = conn.clone();
     tokio::spawn(async move {
         let _endpoint = endpoint;
@@ -214,7 +215,7 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
         let _ = control.shutdown().await;
     });
     tokio::spawn(frames(coder, frames_rx, in_tx.clone(), feedback, epoch));
-    tokio::spawn(read_stream(recv, in_tx.clone(), frames_tx.clone()));
+    tokio::spawn(read_stream(recv, in_tx.clone(), frames_tx.clone(), peer_lost.clone()));
     let (dgram_tx, dgram_rx) = mpsc::unbounded_channel();
     let datagrams = conn.clone();
     let symbols = frames_tx.clone();
@@ -237,7 +238,7 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
     // Each window's frames arrive on a stream the host opens.
     tokio::spawn(async move {
         while let Ok(stream) = conn.accept_uni().await {
-            tokio::spawn(read_stream(stream, in_tx.clone(), frames_tx.clone()));
+            tokio::spawn(read_stream(stream, in_tx.clone(), frames_tx.clone(), peer_lost.clone()));
         }
     });
     Ok(HostConnection { outgoing: out_tx, incoming: in_rx, datagrams: dgram_rx, early, conn: closer })
@@ -320,11 +321,13 @@ async fn frames<E: ErasureCoder, W: tokio::io::AsyncWrite + Unpin>(
     );
 }
 
-/// Reads a stream: frames go to the frames task, other messages straight on.
+/// Reads a stream: frames go to the frames task, the host's lost packets
+/// to `peer_lost` (the repeater's), other messages straight on.
 async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     mut recv: R,
     tx: mpsc::UnboundedSender<vp::HostMessage>,
     frames: mpsc::UnboundedSender<FramesIn>,
+    peer_lost: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let mut deframer = Deframer::for_message::<vp::HostMessage>();
     // When the message being read started arriving.
@@ -346,6 +349,9 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
                         // A message that began in this same read started now.
                         started = (deframer.pending() > 0).then(std::time::Instant::now);
                         let _ = frames.send(FramesIn::Frame(f, spread));
+                    }
+                    Ok(vp::HostMessage::PathLoss { lost_packets }) => {
+                        peer_lost.fetch_max(lost_packets, std::sync::atomic::Ordering::Relaxed);
                     }
                     Ok(msg) => {
                         match &msg {

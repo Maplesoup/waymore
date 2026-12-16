@@ -577,7 +577,17 @@ message HostMessage {
     Bell bell = 39;
     PassedBuffer passed_buffer = 40;
     PassedBufferGone passed_buffer_gone = 41;
+    PathLoss path_loss = 42;
   }
+}
+
+// The packets the host has lost sending on this connection so far (draft
+// 43), sent by the transport when they rise, at most once a second, so a
+// viewer whose own transport doesn't say what it loses (a browser's
+// WebTransport) knows the path is losing. Viewers copy their input to
+// datagrams while the path loses packets either way, and for 30 s after.
+message PathLoss {
+  uint64 lost_packets = 1;
 }
 
 // --- Drag and drop (draft 33; docs/design/drag-and-drop.md) ---

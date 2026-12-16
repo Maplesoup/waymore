@@ -593,6 +593,204 @@ fn the_page_decodes_lossy_windows_through_webcodecs() {
     drop(runtime);
 }
 
+/// A UDP relay to `to` that counts the bytes it carries each way (to `to`,
+/// from it): what the page's connection costs, as a network sees it. If
+/// `lossy`, it loses every fifth packet from `to` after the first 40.
+fn counting_relay(to: std::net::SocketAddr, lossy: bool) -> (std::net::SocketAddr, std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>) {
+    use std::{net::UdpSocket, sync::atomic::Ordering};
+    let outer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let inner = UdpSocket::bind("127.0.0.1:0").unwrap();
+    inner.connect(to).unwrap();
+    let addr = outer.local_addr().unwrap();
+    let counts = std::sync::Arc::new([std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)]);
+    let peer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (outer2, inner2, counts2, peer2) = (outer.try_clone().unwrap(), inner.try_clone().unwrap(), counts.clone(), peer.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok((n, from)) = outer2.recv_from(&mut buf) {
+            *peer2.lock().unwrap() = Some(from);
+            counts2[0].fetch_add(n as u64, Ordering::Relaxed);
+            let _ = inner2.send(&buf[..n]);
+        }
+    });
+    let counts3 = counts.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        let mut packets = 0u64;
+        while let Ok(n) = inner.recv(&mut buf) {
+            counts3[1].fetch_add(n as u64, Ordering::Relaxed);
+            packets += 1;
+            if lossy && packets > 40 && packets.is_multiple_of(5) {
+                continue;
+            }
+            if let Some(to) = *peer.lock().unwrap() {
+                let _ = outer.send_to(&buf[..n], to);
+            }
+        }
+    });
+    (addr, counts)
+}
+
+/// The page non-visual (`&nonvisual`, VP draft 42; docs/design/
+/// non-visual-viewer.md): the app's picture never reaches it, its window's
+/// panel is plain and its tree mirrored; typed into, 20 keys at a typist's
+/// pace, the field the mirror shows follows, the app keeps drawing (told
+/// each picture was taken), and the connection carries at most 20 kbit/s
+/// each way, by the browser's own counters.
+#[test]
+fn the_page_non_visual_follows_typing_without_pictures_within_its_budget() {
+    non_visual_typing(false);
+}
+
+/// As above on a path losing a fifth of what the host sends: Chromium
+/// doesn't say what its WebTransport loses, but the host does (`PathLoss`,
+/// draft 43), so the page copies input to datagrams, as natively, and every
+/// key still arrives (the budget is a clean path's).
+#[test]
+fn the_page_non_visual_copies_input_when_the_host_says_the_path_loses() {
+    non_visual_typing(true);
+}
+
+fn non_visual_typing(lossy: bool) {
+    use pw_proto::common::Key;
+    use std::sync::atomic::Ordering;
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let (width, height) = (400u32, 300u32);
+    let dir = std::env::temp_dir().join(format!("pwwebnv{}{}", u8::from(lossy), std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    let (vp, carried) = counting_relay(vp, lossy);
+    // A red window with a button and the field typed into; each key goes
+    // into the field and is drawn, and the app counts pictures taken.
+    let (counts, counted) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebNonVisualTest").unwrap();
+        let window = conn.create_window("Not seen", width, height).unwrap();
+        let mut pixels: Vec<u8> = [0, 0, 0xc0, 0xff].repeat((width * height) as usize);
+        conn.commit(window, width, height, 1.0, &pixels, &[], 0).unwrap();
+        let field = |value: &str| A11yNode {
+            id: 3,
+            role: "TextInput".into(),
+            label: "Message".into(),
+            value: value.into(),
+            states: A11yNode::FOCUSABLE | A11yNode::EDITABLE,
+            ..Default::default()
+        };
+        let button = A11yNode { id: 2, role: "Button".into(), label: "Send".into(), states: A11yNode::FOCUSABLE, ..Default::default() };
+        let root = A11yNode { id: 1, role: "Window".into(), label: "Not seen".into(), children: vec![2, 3], ..Default::default() };
+        let tree = A11yUpdate {
+            nodes: [root, button, field("")].iter().map(pw_a11y::whole).collect(),
+            removed: vec![],
+            root: 1,
+            focus: 3,
+            reset: true,
+        };
+        conn.a11y_update(window, tree, 0).unwrap();
+        let (mut typed, mut drawn, mut taken) = (String::new(), 0u32, 0u32);
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { serial, event: InputEvent::Key(Key { key, pressed: true, .. }), .. }) => {
+                    let old = field(&typed);
+                    typed.push_str(&key);
+                    let update = A11yUpdate {
+                        nodes: pw_a11y::diff(&old, &field(&typed)).into_iter().collect(),
+                        removed: vec![],
+                        root: 1,
+                        focus: 3,
+                        reset: false,
+                    };
+                    conn.a11y_update(window, update, serial).unwrap();
+                    // A character's cell drawn.
+                    let x = 10 * typed.len() as u32;
+                    for y in 140..156 {
+                        let at = ((y * width + x) * 4) as usize;
+                        pixels[at..at + 32].fill(0xff);
+                    }
+                    conn.commit(window, width, height, 1.0, &pixels, &[], serial).unwrap();
+                    drawn += 1;
+                    let _ = counts.send((drawn, taken));
+                }
+                Some(AppEvent::FrameDone { .. }) => {
+                    taken += 1;
+                    let _ = counts.send((drawn, taken));
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url =
+        format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&nonvisual&selftest=nonvisual", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let plain = reports.next("plain");
+    println!("web_page: {plain}");
+    assert_eq!((plain["width"].as_u64(), plain["height"].as_u64()), (Some(400), Some(300)), "the panel the window's size");
+    let colours = plain["colours"].as_array().unwrap();
+    assert_eq!(colours.len(), 1, "plain, one colour: {colours:?}");
+    assert_ne!(colours[0], "192,0,0,255", "not the app's picture");
+    assert_eq!(
+        plain["nodes"],
+        serde_json::json!([
+            { "role": "application", "label": "Not seen" },
+            { "role": "button", "label": "Send" },
+            { "role": "textbox", "label": "Message" }
+        ]),
+        "the tree mirrored"
+    );
+    reports.next("typing");
+    let bytes = || [0, 1].map(|i| carried[i].load(Ordering::Relaxed) as f64);
+    let (started, before) = (Instant::now(), bytes());
+    let typed = reports.next("typed");
+    let (seconds, after) = (started.elapsed().as_secs_f64(), bytes());
+    println!("web_page: {typed}");
+    assert_eq!(typed["field"], typed["typed"], "the mirrored field follows the typing");
+    assert_eq!(&typed["colours"], &plain["colours"], "still plain");
+    let [up, down] = [0, 1].map(|i| (after[i] - before[i]) * 8.0 / 1000.0 / seconds);
+    println!("web_page: typing over {seconds:.2} s: {down:.1} kbit/s down, {up:.1} up; {} keys copied", typed["repeated"]);
+    if lossy {
+        assert!(typed["repeated"].as_u64() > Some(0), "the host's losses told, input copied");
+    } else {
+        assert_eq!(typed["repeated"], 0, "a clean path: no copies");
+        assert!(down <= 20.0, "{down:.1} kbit/s down");
+        assert!(up <= 20.0, "{up:.1} kbit/s up");
+    }
+    // Every picture the app drew taken, so it kept drawing.
+    let until = Instant::now() + WAIT;
+    let (mut drawn, mut taken) = (0, 0);
+    while (drawn < 20 || taken < drawn) && Instant::now() < until {
+        if let Ok((d, t)) = counted.recv_timeout(Duration::from_millis(100)) {
+            (drawn, taken) = (d, t);
+        }
+    }
+    assert_eq!(drawn, 20, "the app heard every key");
+    assert!(taken >= drawn, "each picture taken ({taken} of {drawn})");
+    drop(_browser);
+    drop(runtime);
+}
+
 /// Predictive echo in the page: a terminal-like window (8 × 16 cells, a
 /// white block caret it reports as its text field's) is typed into. The app
 /// answers the first character, confirming the predictor, and holds back

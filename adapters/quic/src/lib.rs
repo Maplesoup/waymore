@@ -245,8 +245,9 @@ fn endpoint(bind: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> 
 /// while the path has lately lost packets ([`pw_transport::RepeatPolicy`]).
 pub const DUPLICATE_DELAYS_MS: [u64; 2] = [8, 24];
 
-/// Sends datagrams now and, while the path has lately lost packets, again
-/// at [`DUPLICATE_DELAYS_MS`]: one task per connection keeps the copies due,
+/// Sends datagrams now and, while the path has lately lost packets (this
+/// end's, and the peer's as it says: a host's `PathLoss`), again at
+/// [`DUPLICATE_DELAYS_MS`]: one task per connection keeps the copies due,
 /// rather than a task per datagram. A copy fails only if the peer can't take
 /// datagrams or the path is too small: the stream still carries the message.
 #[derive(Clone)]
@@ -255,6 +256,8 @@ pub(crate) struct Repeater {
     later: tokio::sync::mpsc::UnboundedSender<bytes::Bytes>,
     policy: Arc<std::sync::Mutex<pw_transport::RepeatPolicy>>,
     epoch: tokio::time::Instant,
+    /// The packets the peer has lost sending to this end, as it last said.
+    pub(crate) peer_lost: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Repeater {
@@ -288,7 +291,7 @@ impl Repeater {
                 }
             }
         });
-        Self { conn, later, policy: Default::default(), epoch: tokio::time::Instant::now() }
+        Self { conn, later, policy: Default::default(), epoch: tokio::time::Instant::now(), peer_lost: Default::default() }
     }
 
     pub(crate) fn send(&self, bytes: bytes::Bytes) {
@@ -296,9 +299,10 @@ impl Repeater {
         let repeat = {
             let mut policy = self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let was = *policy;
-            let repeat = policy.repeat(now, self.conn.lost_packets());
+            let lost = self.conn.lost_packets() + self.peer_lost.load(std::sync::atomic::Ordering::Relaxed);
+            let repeat = policy.repeat(now, lost);
             if *policy != was {
-                tracing::debug!(lost = self.conn.lost_packets(), "the path lost packets: datagrams repeated");
+                tracing::debug!(lost, "the path lost packets: datagrams repeated");
             }
             repeat
         };
