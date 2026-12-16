@@ -125,16 +125,20 @@ pub async fn connect<E: pw_transport::ErasureCoder + 'static>(url: &str, cert_ha
     let (dgram_tx, dgram_rx) = mpsc::unbounded_channel();
 
     // Writes: the microphone as datagrams only, input as datagrams too (sent
-    // again at +8 and +24 ms, as natively) and on the stream.
+    // again at +8 and +24 ms, as natively) and on the stream; after a drag's
+    // message, the next input on the stream only (`vp::InputCopies`).
     let repeats = datagrams_out.clone();
     spawn_local(async move {
         let mut out = Vec::new();
+        let mut copies = vp::InputCopies::default();
         while let Some(msg) = out_rx.recv().await {
             if let vp::ViewerMessage::Microphone(packet) = msg {
                 send_datagram(&datagrams_out, &vp::ViewerDatagram::Microphone(packet).encode());
                 continue;
             }
-            if let vp::ViewerMessage::Input(input) = &msg {
+            if copies.copy(&msg)
+                && let vp::ViewerMessage::Input(input) = &msg
+            {
                 let bytes = vp::ViewerDatagram::Input(input.clone()).encode();
                 send_datagram(&datagrams_out, &bytes);
                 let (repeats, bytes) = (repeats.clone(), bytes.clone());

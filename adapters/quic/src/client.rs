@@ -180,6 +180,7 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
         let _endpoint = endpoint;
         let mut out = Vec::new();
         let mut datagrams = Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES);
+        let mut copies = vp::InputCopies::default();
         while let Some(msg) = out_rx.recv().await {
             // The microphone goes as datagrams only: late audio is worse than lost.
             if let vp::ViewerMessage::Microphone(packet) = msg {
@@ -187,9 +188,12 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
                 let _ = once.send_datagram(datagram.encode_sized(|len, encode| datagrams.write(len, |b| encode(b))));
                 continue;
             }
-            if let vp::ViewerMessage::Input(input) = &msg {
+            if copies.copy(&msg)
+                && let vp::ViewerMessage::Input(input) = &msg
+            {
                 // Input goes as datagrams too, repeated (the control stream
-                // carries it as well; the host applies it once).
+                // carries it as well; the host applies it once), but not
+                // just after a drag's message (`InputCopies`).
                 let datagram = vp::ViewerDatagram::Input(input.clone());
                 repeater.send(datagram.encode_sized(|len, encode| datagrams.write(len, |b| encode(b))));
             }

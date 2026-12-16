@@ -93,6 +93,8 @@ The drag is part of the session module's state, beside the broker: at most one d
 - `Presenter::drag_started` and `drag_status` carry the session's.
 - Reads for the drag selection reuse the clipboard paths (`clipboard_request`, `ClipboardData`).
 
+**In order with input:** a drag's messages go on the control stream, while input also goes as datagrams, which can overtake the stream. Once GTK's drag between the session's two windows overtook its own drop on GNOME's X11: the pointer leaving the Source window after the drop reached the bridge first. Its client grab left the Target and entered it again at the drop with a fresh offer, which GTK hadn't answered yet, so the drop was refused (one run in 23; forced, by holding the drop back on the stream 60 ms, it failed every time). So the transports (QUIC's and the browser's) send the input just after a drag's message (`vp::InputCopies`) on the stream only. The host applies input in order, so that input and every one after it reach the apps after the drag's message (the forced race passes since).
+
 ## Accessibility
 
 A drag needs a pointer, so every drag needs a non-pointer equivalent. That's the app's job: cut and paste, or a "move to" menu. The protocol doesn't invent one. What the protocol does:

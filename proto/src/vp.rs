@@ -906,6 +906,26 @@ impl Message for ViewerMessage {
     }
 }
 
+/// Which input a transport also copies as datagrams. Copies can overtake
+/// the stream, so a drag's message (a drop, then the pointer leaving the
+/// window, must reach apps in that order) is followed by an input on the
+/// stream only: the host applies input in order, so that input and every
+/// one after it come after the drag's message.
+#[derive(Debug, Default)]
+pub struct InputCopies {
+    stream_only: bool,
+}
+
+impl InputCopies {
+    /// Whether `msg`, about to go on the stream, is input to copy as
+    /// datagrams too.
+    pub fn copy(&mut self, msg: &ViewerMessage) -> bool {
+        use ViewerMessage::{DragDone, DragLeave, DragOver, Drop, Input};
+        self.stream_only |= matches!(msg, DragOver { .. } | DragLeave { .. } | Drop { .. } | DragDone { .. });
+        matches!(msg, Input(_)) && !std::mem::take(&mut self.stream_only)
+    }
+}
+
 impl ViewerMessage {
     fn wire(&self) -> w::ViewerMessage {
         use w::viewer_message::Msg;
@@ -1865,6 +1885,26 @@ mod tests {
         assert!(HostMessage::decode(Bytes::from(bad_ring.encode())).is_err(), "a ring past the bottom");
         let bad_band = frame(Update::Refresh { first: 5, last: 10, delta });
         assert!(HostMessage::decode(Bytes::from(bad_band.encode())).is_err(), "a band past the bottom");
+    }
+
+    #[test]
+    fn the_input_after_a_drags_message_goes_on_the_stream_only() {
+        let input = |seq| ViewerMessage::Input(Input { seq, window: 1, event: InputEvent::PointerLeave });
+        let mut copies = InputCopies::default();
+        assert!(copies.copy(&input(1)));
+        assert!(!copies.copy(&ViewerMessage::FrameAck { window: 1, seq: 2 }), "not input");
+        assert!(copies.copy(&input(2)), "a frame's ack orders nothing");
+        for drag in [
+            ViewerMessage::DragOver { window: 1, x: 0.0, y: 0.0, types: Vec::new(), actions: 0 },
+            ViewerMessage::DragLeave { window: 1 },
+            ViewerMessage::Drop { window: 1, x: 0.0, y: 0.0, action: 1 },
+            ViewerMessage::DragDone { action: 0 },
+        ] {
+            assert!(!copies.copy(&drag));
+            assert!(!copies.copy(&ViewerMessage::FrameAck { window: 1, seq: 3 }));
+            assert!(!copies.copy(&input(3)), "after {drag:?}");
+            assert!(copies.copy(&input(4)), "only the next");
+        }
     }
 
     #[test]

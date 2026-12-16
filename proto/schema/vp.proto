@@ -376,7 +376,10 @@ message Screenshot {
 // Viewer -> host as an unreliable datagram. Input goes on the control stream
 // and, twice a few milliseconds apart, as datagrams too, so a lost packet
 // doesn't hold it (or the input behind it) for a resend round trip; the host
-// applies each event once by its number.
+// applies each event once by its number. The input just after a drag's
+// message (DragOver, DragLeave, Drop, DragDone) goes on the stream only:
+// the host applies input in order, so none overtakes the drag's message
+// (a drop on a window, then the pointer leaving it, not the reverse).
 message ViewerDatagram {
   oneof datagram {
     Input input = 1;
