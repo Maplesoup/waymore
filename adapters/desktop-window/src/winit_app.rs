@@ -7,7 +7,7 @@
 //! keyboard: keys go from their toplevel to its newest menu. A menu (a
 //! popup with a grab) is dismissed as a desktop would: by a press in
 //! another of the session's windows, or its toplevel losing focus (a click
-//! anywhere else).
+//! anywhere else) and not getting it straight back.
 //!
 //! Windows are transparent where their pictures are (premultiplied BGRA,
 //! painted as is; softbuffer passes alpha on a 32-bit X11 visual).
@@ -47,6 +47,12 @@ use winit::{
 
 use crate::{A11yRequest, Command, DesktopPresenter, Error, LINE_PIXELS, NewNative, Shown, Sink, a11y, cursor, echo, keys, paint};
 
+/// How long a toplevel that lost the keyboard has to get it back before
+/// its menus close (`App::unfocused`): a window manager's own moves of
+/// focus take well under a millisecond, and a menu closing this late after
+/// a click elsewhere looks immediate.
+const FOCUS_SETTLES: Duration = Duration::from_millis(100);
+
 pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresenter)) -> Result<(), Error> {
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -83,6 +89,8 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         windows: HashMap::new(),
         by_remote: BTreeMap::new(),
         menus: Vec::new(),
+        unfocused: None,
+        moved: Vec::new(),
         modifiers: ModifiersState::empty(),
         columns: Vec::new(),
         files: Default::default(),
@@ -101,9 +109,11 @@ struct Native {
     remote: WindowId,
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    /// The window it belongs to (0: none), and whether it's a popup of it.
+    /// The window it belongs to (0: none), and where in it, if it's a
+    /// popup of it (in its logical pixels, where the app was told it is),
+    /// and so where on the screen (it moves with it: `follow_parents`).
     parent: WindowId,
-    popup: bool,
+    placed: Option<(Rect, LogicalPosition<f64>)>,
     /// The picture waiting to be drawn.
     shown: Option<Shown>,
     /// Something has been drawn (else a redraw paints the background).
@@ -136,6 +146,13 @@ struct App {
     focus: crate::Focus,
     /// Open menus (popups with a grab), oldest first.
     menus: Vec<WindowId>,
+    /// A toplevel that lost the keyboard, and when its menus close unless
+    /// it has it back by then: a window manager may take focus and give it
+    /// straight back (GNOME's does as it maps a window, which would close a
+    /// menu the app opened before the window was shown).
+    unfocused: Option<(WindowId, Instant)>,
+    /// `follow_parents`' scratch: the popups it moved.
+    moved: Vec<(WindowId, LogicalPosition<f64>)>,
     modifiers: ModifiersState,
     /// Painting's scratch.
     columns: Vec<Option<usize>>,
@@ -170,7 +187,7 @@ impl App {
 
     /// The toplevel a window belongs to, through its popups' parents.
     fn root(&self, mut id: WindowId) -> WindowId {
-        while let Some(n) = self.native(id).filter(|n| n.popup) {
+        while let Some(n) = self.native(id).filter(|n| n.placed.is_some()) {
             id = n.parent;
         }
         id
@@ -281,7 +298,7 @@ impl App {
                 window,
                 surface,
                 parent: new.parent,
-                popup: placed.is_some(),
+                placed,
                 shown: None,
                 drawn: false,
                 title: new.title,
@@ -295,6 +312,33 @@ impl App {
         );
     }
 
+    /// Popups move with their windows, staying where their apps were told
+    /// they are (as a desktop's own popups do): from a window the window
+    /// manager placed only after its popup was made (one open as the viewer
+    /// attaches), or one moved since. winit says nothing of either on some
+    /// window managers (GNOME's), but their X events wake the loop, so this
+    /// runs once they're over; it asks where windows are only while popups
+    /// are open.
+    fn follow_parents(&mut self) {
+        for native in self.windows.values() {
+            let Some((rect, at)) = native.placed else { continue };
+            let Some(parent) = self.native(native.parent) else { continue };
+            let Ok(origin) = parent.window.inner_position() else { continue };
+            let origin = origin.to_logical::<f64>(parent.window.scale_factor());
+            let now = LogicalPosition::new(origin.x + rect.x, origin.y + rect.y);
+            if now != at {
+                tracing::debug!(window = native.remote, x = now.x, y = now.y, "popup moved with its window");
+                native.window.set_outer_position(now);
+                self.moved.push((native.remote, now));
+            }
+        }
+        for (id, now) in self.moved.drain(..) {
+            if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
+                native.placed = native.placed.map(|(rect, _)| (rect, now));
+            }
+        }
+    }
+
     /// Dismisses the menus that aren't `keep` or one of its parents (all of
     /// them for `keep` 0) and belong to `root` (any for 0).
     fn dismiss_menus(&self, keep: WindowId, root: WindowId) {
@@ -302,10 +346,11 @@ impl App {
         let mut id = keep;
         while id != 0 {
             kept.push(id);
-            id = self.native(id).filter(|n| n.popup).map_or(0, |n| n.parent);
+            id = self.native(id).filter(|n| n.placed.is_some()).map_or(0, |n| n.parent);
         }
         for &menu in self.menus.iter().rev() {
             if !kept.contains(&menu) && (root == 0 || self.root(menu) == root) {
+                tracing::debug!(menu, keep, root, "menu dismissed");
                 self.send(UiEvent::Close { window: menu });
             }
         }
@@ -446,10 +491,21 @@ impl ApplicationHandler<Command> for App {
 
     /// winit gives dropped files one at a time: the batch is complete now.
     /// Flashes that are over are painted plainly; the loop wakes for the next.
+    /// A toplevel that lost the keyboard and hasn't it back: its menus close.
+    /// Popups follow their windows.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.files.flush(|e| drop(self.ui.send(e)));
+        self.follow_parents();
         let now = Instant::now();
         let mut next = None;
+        match self.unfocused {
+            Some((window, t)) if t <= now => {
+                self.unfocused = None;
+                self.dismiss_menus(0, window);
+            }
+            Some((_, t)) => next = Some(t),
+            None => {}
+        }
         for native in self.windows.values_mut() {
             match native.flash_until {
                 Some(t) if t <= now => {
@@ -480,9 +536,10 @@ impl ApplicationHandler<Command> for App {
             }
             // A popup's new rules: placed again and moved there.
             Command::Reposition(id, positioner, rules) => {
-                let Some(parent) = self.native(id).filter(|n| n.popup).map(|n| n.parent) else { return };
+                let Some(parent) = self.native(id).filter(|n| n.placed.is_some()).map(|n| n.parent) else { return };
                 let Some((rect, at)) = self.place(parent, &positioner) else { return };
-                let native = self.native(id).expect("found");
+                let native = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)).expect("found");
+                native.placed = Some((rect, at));
                 native.window.set_outer_position(at);
                 let _ = native.window.request_inner_size(LogicalSize::new(rect.width, rect.height));
                 self.send(UiEvent::PopupPlaced { window: id, geometry: rect, rules });
@@ -649,7 +706,7 @@ impl ApplicationHandler<Command> for App {
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: NativeId, event: WindowEvent) {
         let Some(native) = self.windows.get_mut(&id) else { return };
         native.accesskit.process_event(&native.window, &event);
-        let (remote, scale, popup) = (native.remote, native.window.scale_factor(), native.popup);
+        let (remote, scale, popup) = (native.remote, native.window.scale_factor(), native.placed.is_some());
         let logical = |p: PhysicalPosition<f64>| (p.x / scale, p.y / scale);
         match event {
             WindowEvent::RedrawRequested => Self::redraw(native, &self.fonts, &mut self.columns),
@@ -669,18 +726,28 @@ impl ApplicationHandler<Command> for App {
                 }
             }
             WindowEvent::Focused(true) => {
+                tracing::debug!(window = remote, "focused");
                 self.focus.set(Some(remote));
+                if self.unfocused.is_some_and(|(w, _)| w == remote) {
+                    self.unfocused = None;
+                }
                 // The app shows itself active (draft 37).
                 self.send(UiEvent::Input { window: remote, event: InputEvent::KeyboardFocus { focused: true } });
             }
-            // Focus went to another program: its menus close.
+            // Focus went to another program: its menus close, unless it
+            // comes straight back (`unfocused`).
             WindowEvent::Focused(false) => {
+                tracing::debug!(window = remote, "unfocused");
                 if self.focus.get() == Some(remote) {
                     self.focus.set(None);
                 }
                 self.send(UiEvent::Input { window: remote, event: InputEvent::KeyboardFocus { focused: false } });
-                if !popup {
-                    self.dismiss_menus(0, remote);
+                // Another toplevel's wait is over: it hasn't the keyboard.
+                if !popup
+                    && let Some((before, _)) = self.unfocused.replace((remote, Instant::now() + FOCUS_SETTLES))
+                    && before != remote
+                {
+                    self.dismiss_menus(0, before);
                 }
             }
             // The drop target's scale with it (X11's).

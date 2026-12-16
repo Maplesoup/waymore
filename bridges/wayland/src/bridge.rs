@@ -1618,8 +1618,11 @@ impl Bridge {
             }
             // For a popup: the viewer dismissed it (a click outside, Escape).
             ApEvent::CloseRequested { window, .. } => match self.by_ap(&client, window).map(|w| &w.shell) {
+                Some(Shell::Popup(p)) => {
+                    debug!(window, "popup dismissed by the viewer");
+                    p.send_popup_done();
+                }
                 Some(Shell::Toplevel(t)) => t.send_close(),
-                Some(Shell::Popup(p)) => p.send_popup_done(),
                 Some(Shell::X11(x, _)) => {
                     let _ = x.close();
                 }

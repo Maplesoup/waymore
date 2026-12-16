@@ -2514,12 +2514,18 @@ fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     // The app (`popups.py` with `args`) behind a host and bridge of its
-    // own, `name`d, and the viewer on winit, an X11 client of the desktop.
-    let run = |name: &str, args: &[&str]| -> Vec<Running> {
+    // own, `name`d, and the viewer on winit, an X11 client of the desktop;
+    // `late`, once the app has opened its popover and widened it.
+    let run = |name: &str, args: &[&str], late: bool| -> Vec<Running> {
         let addr = host(&runtime, &dir, name);
         let mut command = vec!["python3".into(), root().join("testkit/apps/popups.py").into_os_string(), "--magenta".into()];
         command.extend(args.iter().map(Into::into));
         let app = bridged_command(&bridge, &dir, name, &command);
+        let widened = || std::fs::read_to_string(dir.join(format!("bridge-{name}.log"))).unwrap_or_default().contains("\nwidened\n");
+        let started = Instant::now();
+        while late && !widened() && started.elapsed() < GIVE_UP {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let program = viewer.to_str().expect("a path");
         let mut cmd = if x11 { desk.x11_command(program).expect("said above") } else { desk.command(program) };
         cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join(format!("{name}.der")));
@@ -2591,10 +2597,18 @@ fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     };
     // A menu (with a grab, as the app's own popover) stays open where it's
     // placed: nothing takes its window's focus, which would dismiss it.
-    let menu = run("menu", &["--no-dialog"]);
+    let menu = run("menu", &["--no-dialog"], false);
     let on = format!("{}{}", desk.name(), if x11 { "'s X11" } else { "" });
     let outcome = shown("menu").map(|said| println!("coexisting: on {on}, the menu {said}"));
     drop(menu);
+    desk.wait_windows(&|ws| ws.is_empty());
+    // A menu already open as the viewer attaches: shown with its window,
+    // which the desktop places (and focuses) only after the menu's made,
+    // and still open where the app was told.
+    let outcome = outcome.and_then(|()| {
+        let _menu = run("late", &["--no-dialog"], true);
+        shown("late").map(|said| println!("coexisting: on {on}, a menu open as the viewer attached {said}"))
+    });
     desk.wait_windows(&|ws| ws.is_empty());
     // A popover without a grab, and a dialog: the window's transient (on
     // Wayland its child), so floated on sway and the window's child on KWin
@@ -2603,7 +2617,7 @@ fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     // as the menu did; on Wayland it's in its window's place in the stack,
     // under the dialog.
     let outcome = outcome.and_then(|()| {
-        let _app = run("app", &["--no-grab"]);
+        let _app = run("app", &["--no-grab"], false);
         let found = |ws: &[DeskWindow]| -> bool {
             let Some(window) = ws.iter().find(|w| w.app_id == "org.waymore.PopupTest") else { return false };
             let Some(dialog) = ws.iter().find(|w| w.title == "A dialog") else { return false };
@@ -2622,7 +2636,8 @@ fn shown_popups_and_dialogs(compositor: Compositor, x11: bool) {
     });
     let log = desk.log();
     drop(desk);
-    finish(outcome, &dir, &["viewer-menu.log", "bridge-menu.log", "viewer-app.log", "bridge-app.log", log]);
+    let logs = ["viewer-menu.log", "bridge-menu.log", "viewer-late.log", "bridge-late.log", "viewer-app.log", "bridge-app.log"];
+    finish(outcome, &dir, &[&logs[..], &[log]].concat());
 }
 
 /// Stage 2's screen-reader criterion, with a scripted reader standing in
