@@ -487,11 +487,13 @@ impl App {
             }
             return;
         };
-        // winit's names are W3C's, but for the space bar (W3C's key is " ").
+        // winit's names are W3C's, but for the space bar (W3C's key is " ")
+        // and Super (W3C's Meta).
         // A key the layout gives nothing with these modifiers (Ctrl+Alt+A on
         // a US layout) is its key without them, as browsers have it.
         let logical = match (&key.logical_key, key.key_without_modifiers()) {
             (Key::Named(NamedKey::Space), _) => " ".to_string(),
+            (Key::Named(NamedKey::Super), _) => "Meta".to_string(),
             (Key::Character(s), _) => s.to_string(),
             (Key::Named(n), _) => format!("{n:?}"),
             (Key::Dead(_), _) => "Dead".to_string(),
@@ -501,12 +503,14 @@ impl App {
         // The text with every modifier applied: winit's `text` ignores
         // Control, so Ctrl+C typed "c" (control characters aren't text).
         // Alt alone types nothing but on macOS, whose Option types; both
-        // together are Windows' AltGr, which types.
+        // together are Windows' AltGr, which types. Meta (Super, the
+        // Windows key, Command) never types: its keys are shortcuts.
         let m = self.modifiers();
         let alt_alone = m.contains(pw_proto::common::Modifiers::ALT)
             && !m.contains(pw_proto::common::Modifiers::CONTROL)
             && !cfg!(target_vendor = "apple");
-        let text = key.text_with_all_modifiers().filter(|_| !alt_alone);
+        let shortcut = alt_alone || m.contains(pw_proto::common::Modifiers::META);
+        let text = key.text_with_all_modifiers().filter(|_| !shortcut);
         // winit names its key codes after W3C KeyboardEvent.code, except Super for Meta.
         let code = match format!("{code:?}").as_str() {
             "SuperLeft" => "MetaLeft".to_string(),

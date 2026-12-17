@@ -1,0 +1,46 @@
+# What an app should get for each key on Windows with the German layout
+# (QWERTZ, AltGr, dead keys): as keys.txt, whose format this is. Codes are
+# places on a US keyboard, so the key labelled Z is KeyY; shortcut keys are
+# the US layout's (apps match `key` first, so Ctrl+Z is still "z").
+layout 00000407
+
+# Letters where they differ from US
+15              KeyY z - y text z
+2c              KeyZ y - z text y
+2a+15           KeyY Z S y text Z
+1d+15           KeyY z C y notext
+1a              BracketLeft ü - [ text ü
+27              Semicolon ö - ; text ö
+28              Quote ä - ' text ä
+2a+28           Quote Ä S ' text Ä
+0c              Minus ß - - text ß
+
+# Shifted digits and punctuation
+2a+03           Digit2 " S 2 text "
+2a+07           Digit6 & S 6 text &
+2a+08           Digit7 / S 7 text /
+1b              BracketRight + - ] text +
+2b              Backslash # - \ text #
+56              IntlBackslash < - \ text <
+2a+56           IntlBackslash > S \ text >
+
+# AltGr: Windows presses Control with it, but the app gets neither: it is
+# a level of its own, as on Linux, never taken for Ctrl+Alt's shortcuts
+e038+10         KeyQ @ - q text @
+e038+12         KeyE € - e text €
+e038+08         Digit7 { - 7 text {
+e038+0c         Minus \ - - text \
+e038+56         IntlBackslash | - \ text |
+e038+1b         BracketRight ~ - ] text ~
+
+# Dead keys: circumflex (left of 1) and acute (left of Backspace)
+29              Backquote Dead - ` notext
+1e              KeyA â - a text â
+0d              Equal Dead - = notext
+12              KeyE é - e text é
+2a+0d           Equal Dead S = notext
+1e              KeyA à - a text à
+29              Backquote Dead - ` notext
+39              Space ␠ - ␠ text ^
+29              Backquote Dead - ` notext
+10              KeyQ q - q text ^q

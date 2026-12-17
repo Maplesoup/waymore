@@ -4,7 +4,8 @@
 # "copy STRING" (onto the clipboard), "paste FILE" (the clipboard's text, to FILE);
 # by scan code (set 1, hex, "e0" first for extended keys, as a keyboard sends
 # them): "press SC", "release SC", "tap SC"; "lock numlock|capslock on|off";
-# "focus TITLE" (the window so titled to the front, with the keys).
+# "focus TITLE" (the window so titled to the front, with the keys);
+# "layout KLID" (the keyboard layout, e.g. 00000407 German, for the window in front).
 # Run hidden on the signed-in desktop (scripts/windows-vm.sh input); its
 # window still takes the keys as it starts, so begin with a click.
 Add-Type -TypeDefinition @"
@@ -40,6 +41,15 @@ public static class In {
   public static void Lock(int vk, bool on) {
     if (((GetKeyState(vk) & 1) != 0) != on) { LockKey(vk, false); LockKey(vk, true); }
   }
+  [DllImport("user32.dll")] static extern IntPtr LoadKeyboardLayout(string klid, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr w, uint msg, IntPtr wp, IntPtr lp);
+  // Loaded, then asked for by the window in front (WM_INPUTLANGCHANGEREQUEST),
+  // as switching layouts on the language bar does.
+  public static void Layout(string klid) {
+    var hkl = LoadKeyboardLayout(klid, 1);
+    PostMessage(GetForegroundWindow(), 0x50, IntPtr.Zero, hkl);
+  }
   public static void Char(char c, bool up) { var i = new INPUT { type = 1 }; i.u.k.scan = c; i.u.k.flags = 4u | (up ? 2u : 0u); Send(i); }
 }
 "@
@@ -55,6 +65,7 @@ foreach ($step in Get-Content -Encoding UTF8 C:\src\input-steps.txt) {
     "release" { [In]::Scan($p[1], $true) }
     "tap" { [In]::Scan($p[1], $false); [In]::Scan($p[1], $true) }
     "lock" { $l = $p[1].Split(" "); [In]::Lock($(if ($l[0] -eq "numlock") { 0x90 } else { 0x14 }), $l[1] -eq "on") }
+    "layout" { [In]::Layout($p[1]) }
     "focus" { (New-Object -ComObject WScript.Shell).AppActivate($p[1]) | Out-Null }
     "sleep" { Start-Sleep -Milliseconds ([int]$p[1]) }
     "copy" { Set-Clipboard -Value $p[1] }

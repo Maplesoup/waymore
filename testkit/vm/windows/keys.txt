@@ -6,7 +6,8 @@
 # W3C code, key (␠ for a space), modifiers (S shift, C control, A alt, M
 # meta, - none) and shortcut key; then optionally the text it types
 # ("text X") or that it types none ("notext"). "lock numlock on" and the
-# like set a lock first. Keys Windows keeps (the Windows key, Alt+Tab,
+# like set a lock first; "layout KLID" switches layouts (keys-de.txt). The
+# layout is US before and after a table. Keys Windows keeps (the Windows key, Alt+Tab,
 # Alt+F4, Alt alone, which opens the window menu) aren't here.
 
 # Letters, digits and Shift

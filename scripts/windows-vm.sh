@@ -20,9 +20,10 @@
 #                                  (testkit/vm/windows/input.ps1: "move X Y", "down",
 #                                  "up", "key VK", "text STRING", "sleep MS", "copy STRING",
 #                                  "paste FILE")
-#   scripts/windows-vm.sh keys [TABLE]  the keys table (testkit/vm/windows/keys.txt) typed
-#                                  at the keys example (in the session) by scan code, and
-#                                  what it got checked
+#   scripts/windows-vm.sh keys [TABLE [WINDOW]]  a keys table (testkit/vm/windows/
+#                                  keys*.txt: US, German, French) typed at the
+#                                  keys example (in the session) by scan code, and what it
+#                                  got checked
 #   scripts/windows-vm.sh uia WINDOW [MS]  what a screen reader sees of the window named
 #                                  WINDOW, through UI Automation: its tree, and the
 #                                  live-region changes (announcements) heard in MS ms
@@ -129,13 +130,14 @@ keys)
   # The keys table (testkit/vm/windows/keys.txt) typed at the keys example's
   # window, as a keyboard's scan codes, and what it got checked against it.
   table=${2:-$root/testkit/vm/windows/keys.txt}
+  window=${3:-Keys}
   before=$("$engine" exec "$name-session" cat /home/session/keys.log | wc -l)
   steps=$(python3 -I "$root/testkit/vm/windows/keys.py" steps "$table")
   set -f
   old_ifs=$IFS; IFS='
 '
   # shellcheck disable=SC2086
-  "$0" input "focus Keys" "sleep 300" $steps "sleep 500"
+  "$0" input "focus $window" "sleep 300" "layout 00000409" "sleep 300" $steps "sleep 500" "layout 00000409"
   IFS=$old_ifs; set +f
   "$engine" exec "$name-session" cat /home/session/keys.log | tail -n +$((before + 1)) |
     python3 -I "$root/testkit/vm/windows/keys.py" check "$table"

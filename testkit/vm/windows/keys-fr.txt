@@ -1,0 +1,33 @@
+# What an app should get for each key on Windows with the French layout
+# (AZERTY: digits shifted, AltGr, dead keys): as keys.txt, whose format
+# this is. Codes are places on a US keyboard, so the key labelled A is
+# KeyQ; shortcut keys are the US layout's (apps match `key` first).
+layout 0000040c
+
+# Letters where they differ from US
+10              KeyQ a - q text a
+1e              KeyA q - a text q
+11              KeyW z - w text z
+2c              KeyZ w - z text w
+27              Semicolon m - ; text m
+32              KeyM , - m text ,
+1d+10           KeyQ a C q notext
+
+# Digits are shifted; unshifted, the row types punctuation
+02              Digit1 & - 1 text &
+03              Digit2 é - 2 text é
+2a+02           Digit1 1 S 1 text 1
+2a+03           Digit2 2 S 2 text 2
+0a              Digit9 ç - 9 text ç
+0b              Digit0 à - 0 text à
+
+# AltGr
+e038+0b         Digit0 @ - 0 text @
+e038+04         Digit3 # - 3 text #
+e038+12         KeyE € - e text €
+
+# Dead keys: circumflex and, shifted, diaeresis (right of P)
+1a              BracketLeft Dead - [ notext
+12              KeyE ê - e text ê
+2a+1a           BracketLeft Dead S [ notext
+17              KeyI ï - i text ï

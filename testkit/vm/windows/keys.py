@@ -15,14 +15,15 @@ MODIFIER_CODES = {
 
 
 def rows(path):
-    """(kind, data, line number): ("lock", "numlock on") or ("key", (held, key, expected, text))."""
+    """(kind, data, line number): ("lock", "numlock on"), ("layout", "00000407")
+    or ("key", (held, key, expected, text))."""
     for n, line in enumerate(open(path, encoding="utf-8"), 1):
         line = line.split("  #")[0].rstrip("\n")
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         words = line.split()
-        if words[0] == "lock":
-            yield "lock", " ".join(words[1:]), n
+        if words[0] in ("lock", "layout"):
+            yield words[0], " ".join(words[1:]), n
             continue
         scans = words[0].split("+")
         expected = words[1:5]
@@ -34,9 +35,9 @@ def rows(path):
 
 def steps(path):
     for kind, data, _ in rows(path):
-        if kind == "lock":
-            print(f"lock {data}")
-            print("sleep 100")
+        if kind in ("lock", "layout"):
+            print(f"{kind} {data}")
+            print("sleep 300" if kind == "layout" else "sleep 100")
             continue
         held, key, _, _ = data
         for h in held:
@@ -48,9 +49,12 @@ def steps(path):
 
 
 def check(path):
+    name = path.rsplit("/", 1)[-1]
     events = [line.rstrip("\n").split(" ", 1) for line in sys.stdin if line.strip()]
     i, wrong = 0, 0
     for kind, data, n in rows(path):
+        if kind == "layout":
+            continue
         if kind == "lock":
             # The lock key's own press, if one was needed.
             while i < len(events) and events[i][0] == "key" and events[i][1].split()[0] in ("NumLock", "CapsLock"):
@@ -58,11 +62,13 @@ def check(path):
             continue
         held, _, expected, text = data
         skip = {MODIFIER_CODES[h] for h in held if h in MODIFIER_CODES}
+        if "e038" in held:
+            skip.add("ControlLeft")  # AltGr: Windows presses Control with it
         typed = []
         while i < len(events) and (events[i][0] == "text" or events[i][1].split()[0] in skip):
             i += 1
         if i == len(events):
-            print(f"keys.txt:{n}: nothing came for {' '.join(expected)}")
+            print(f"{name}:{n}: nothing came for {' '.join(expected)}")
             return 1
         got = events[i][1].split()
         i += 1
@@ -70,10 +76,10 @@ def check(path):
             typed.append(events[i][1])
             i += 1
         if got != expected:
-            print(f"keys.txt:{n}: expected {' '.join(expected)}, got {' '.join(got)}")
+            print(f"{name}:{n}: expected {' '.join(expected)}, got {' '.join(got)}")
             wrong += 1
         if text is not None and typed != ([text] if text else []):
-            print(f"keys.txt:{n}: expected text {text or '(none)'!r}, got {typed}")
+            print(f"{name}:{n}: expected text {text or '(none)'!r}, got {typed}")
             wrong += 1
     total = sum(1 for kind, _, _ in rows(path) if kind == "key")
     print(f"keys: {total - wrong} of {total} rows as expected" if not wrong else f"keys: {wrong} wrong")

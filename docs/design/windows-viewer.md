@@ -59,7 +59,7 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   goes to the app as preedit and its result as a commit, and keys it uses
   are marked composing, typing nothing. This is the winit backend's, so X11
   gains it too. Not yet tried with a real CJK input method.
-- **Keys, checked by a table** (`testkit/vm/windows/keys.txt`, typed by
+- **Keys, checked by tables** (`testkit/vm/windows/keys.txt`, typed by
   scan code as a keyboard sends them, at the keys example, by
   `windows-vm.sh keys`): letters, digits and punctuation with and without
   Shift, editing, arrow and function keys, shortcuts with Control and Alt,
@@ -78,6 +78,20 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   - punctuation's shortcut key was the shifted character (Shift+Minus gave
     "_", where Shift+A gave "a"): the SDK gives every viewer the US
     layout's unshifted character for punctuation's codes too.
+
+  And on other layouts (`keys-de.txt`, German: QWERTZ, umlauts, AltGr's
+  @ € { \ | ~, the circumflex and acute as dead keys, a dead key before a
+  space or a letter it doesn't combine with; `keys-fr.txt`, French:
+  AZERTY, the digit row shifted, AltGr, circumflex and diaeresis), the
+  layout switched for the window by the harness (`layout KLID`): 32 and 20
+  rows, all as expected. A dead key's press is "Dead" and types nothing;
+  the next key's is the composed character ("â"). AltGr reaches the app
+  with no modifiers (Windows presses Control with it, but winit takes the
+  pair as AltGr): it is a level of its own, as on Linux, and can't be
+  taken for Ctrl+Alt's shortcuts, though browsers on Windows report it as
+  Control and Alt. Two things beside the tables: Super's key was "Super",
+  where W3C's is "Meta" (on X11 too), and Meta's keys typed their
+  letters, as Control's had; neither does now.
 - **Text without a key**: Windows' `VK_PACKET` (typing tools, remote
   desktops sending Unicode) has no physical key; its text is committed on
   its own.
@@ -151,8 +165,10 @@ scripts/windows-vm.sh shot screen.png
 - **Screenshots** are QEMU's picture of the display, through its monitor.
 - **Windows' clipboard** (`clip`: set text, HTML, a bitmap or a PNG
   there, or read what's there).
-- **Keys by scan code** (`press`, `release`, `tap` and `lock` steps; `keys`
-  runs the table and checks what the keys example printed).
+- **Keys by scan code** (`press`, `release`, `tap`, `lock` and `layout`
+  steps; `keys [TABLE [WINDOW]]` runs a table, US by default, and checks
+  what the keys example printed). The input script sometimes hangs in the
+  VM before its first key; a stuck one is ended with `Stop-Process`.
 - **What a screen reader sees** (`uia WINDOW [MS]`,
   `testkit/vm/windows/uia.ps1`): a UI Automation client on the desktop, as
   Narrator and NVDA are, prints the window's tree (raw view) and the
@@ -205,9 +221,18 @@ run's from the centre.
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as
   a GTK app through the bridge.
-- The plan's checks: input mapping on other layouts (AltGr, dead keys)
-  and with the Windows key (which Windows keeps unless the keyboard is
-  locked), files on the clipboard (a path on the device means nothing in
+- The keyboard grab: the Windows key, Alt+Tab and the rest of what
+  Windows keeps, for desktop mode's canvas and apps that ask for the
+  desktop's shortcuts (Wayland's keyboard-shortcuts-inhibit, the web
+  page's Keyboard Lock). Tried with a low-level keyboard hook in the
+  viewer: it is never called while a window of the viewer is in front
+  (set on winit's thread or one of its own, set again at focus, for
+  SendInput's keys and QEMU's hardware keys alike), though it is when
+  another program is, and a hook in another process sees those keys. Not
+  raw input, the clipboard listener or toasts; AccessKit, Media
+  Foundation and the input method are still to rule out, or the hook
+  could live in a small helper process.
+- The plan's checks: files on the clipboard (a path on the device means nothing in
   the session, so it needs the files' contents carried), the UX
   checklist (Alt-Tab, snapping, multiple monitors and scales), and latency
   on real hardware.
