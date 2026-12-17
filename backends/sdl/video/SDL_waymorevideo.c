@@ -1485,6 +1485,35 @@ static void WAYMORE_SetWindowTitle(SDL_VideoDevice *_this, SDL_Window *window)
     }
 }
 
+// The window's icon (draft 45): the surface as premultiplied BGRA (SDL's
+// ARGB8888 in memory), scaled down to the protocol's 256 pixels a side if
+// bigger. One picture; viewers scale it to the sizes they show.
+static bool WAYMORE_SetWindowIcon(SDL_VideoDevice *_this, SDL_Window *window, SDL_Surface *icon)
+{
+    if (!window->internal) {
+        return true;
+    }
+    SDL_Surface *fitted = icon;
+    if (icon->w > 256 || icon->h > 256) {
+        const float shrink = 256.0f / (float)SDL_max(icon->w, icon->h);
+        fitted = SDL_ScaleSurface(icon, SDL_max(1, (int)(icon->w * shrink)), SDL_max(1, (int)(icon->h * shrink)), SDL_SCALEMODE_LINEAR);
+        if (!fitted) {
+            return false;
+        }
+    }
+    const int w = fitted->w, h = fitted->h;
+    Uint8 *pixels = SDL_malloc((size_t)w * (size_t)h * 4);
+    bool ok = pixels && SDL_PremultiplyAlpha(w, h, fitted->format, fitted->pixels, fitted->pitch, SDL_PIXELFORMAT_ARGB8888, pixels, w * 4, false);
+    if (ok && pw_ap_set_window_icon(WAYMORE_Connection(_this), window->internal->id, (uint32_t)w, (uint32_t)h, pixels) != 0) {
+        ok = SDL_SetError("waymore: the window's icon wasn't sent");
+    }
+    SDL_free(pixels);
+    if (fitted != icon) {
+        SDL_DestroySurface(fitted);
+    }
+    return ok;
+}
+
 static void WAYMORE_SetWindowSize(SDL_VideoDevice *_this, SDL_Window *window)
 {
     // A window's size is whatever the app commits; viewers follow it.
@@ -1673,6 +1702,7 @@ static SDL_VideoDevice *WAYMORE_CreateDevice(void)
     }
     device->CreateSDLWindow = WAYMORE_CreateWindow;
     device->SetWindowTitle = WAYMORE_SetWindowTitle;
+    device->SetWindowIcon = WAYMORE_SetWindowIcon;
     device->SetWindowMouseGrab = WAYMORE_SetWindowMouseGrab;
     device->SetWindowMouseRect = WAYMORE_SetWindowMouseRect;
     device->SetWindowKeyboardGrab = WAYMORE_SetWindowKeyboardGrab;

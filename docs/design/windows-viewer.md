@@ -134,8 +134,9 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   pw-libap --example menus` in the session): File > Open and Edit > Zoom >
   Small chosen from the bar by keyboard, Cut and Copy from the context
   menu, and a context menu dismissed with Escape, each reaching the app.
-  Menus are drawn on Windows only so far: the Linux viewer and the web
-  page show neither, and desktop mode's canvas doesn't either.
+  The web page draws them as ARIA menus (`web-viewer.md`); the Linux
+  viewer doesn't draw them yet and answers an app's menu as dismissed, so
+  the app isn't left waiting (`on_sway_an_apps_menu_is_answered_though_not_drawn`).
 - **Text without a key**: Windows' `VK_PACKET` (typing tools, remote
   desktops sending Unicode) has no physical key; its text is committed on
   its own.

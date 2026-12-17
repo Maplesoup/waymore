@@ -1334,6 +1334,12 @@ fn an_sdl_apps_cursors_and_text_input_area_reach_the_viewer() {
         assert!(rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::WindowChanged(_))))), "the text input area");
     }
     let (field, _) = rig.viewer.window(window).unwrap().text_field.clone().expect("the text input area");
+    // Its icon (draft 45), set before it showed: half-transparent blue, premultiplied BGRA.
+    while rig.viewer.window(window).unwrap().icon.images.is_empty() {
+        assert!(rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::WindowChanged(_))))), "the window's icon");
+    }
+    let icon = rig.viewer.window(window).unwrap().icon.images[0].clone();
+    assert_eq!((icon.width, icon.height, &icon.pixels[..4]), (4, 4, &[0x80, 0, 0, 0x80][..]), "the app's icon");
     let rect = field.caret.and_then(|c| c.rect).unwrap();
     assert_eq!((rect.x, rect.y, rect.width, rect.height), (25.0, 30.0, 1.0, 16.0), "the caret 5 px into the area");
 

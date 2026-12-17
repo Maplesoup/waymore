@@ -502,8 +502,10 @@ impl State {
             Command::Grab(id, on) => self.grab(id, on),
             Command::Constrain(id, kind) => self.constrain(id, kind),
             // A Wayland desktop has no menu bars or menus of its own to show
-            // them in: not drawn here yet.
-            Command::MenuBar(..) | Command::ShowMenu(..) | Command::Icon(..) => {}
+            // them in: not drawn here yet. A menu the app shows is answered
+            // as dismissed, so it isn't left waiting.
+            Command::MenuBar(..) | Command::Icon(..) => {}
+            Command::ShowMenu(id, menu, ..) => self.send(UiEvent::MenuChoice { window: id, menu, item: 0 }),
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
                     if let Shell::Window(w) = &n.shell {

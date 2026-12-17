@@ -558,9 +558,12 @@ impl App {
         self.send(UiEvent::MenuChoice { window: id, menu, item });
     }
 
-    /// Not shown elsewhere yet (as before menus were drawn on Windows).
+    /// Not drawn elsewhere yet: answered as dismissed, so the app isn't
+    /// left waiting.
     #[cfg(not(windows))]
-    fn show_menu(&mut self, _id: WindowId, _menu: u32, _items: &pw_proto::common::Menu, _anchor: pw_proto::common::Rect) {}
+    fn show_menu(&mut self, id: WindowId, menu: u32, _items: &pw_proto::common::Menu, _anchor: pw_proto::common::Rect) {
+        self.send(UiEvent::MenuChoice { window: id, menu, item: 0 });
+    }
 
     fn modifiers(&self) -> pw_proto::common::Modifiers {
         let m = self.modifiers;

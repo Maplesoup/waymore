@@ -5,7 +5,8 @@
    mouse mode on, and again off; relative motion prints its deltas. A
    middle click confines the mouse to (10, 10, 50x40), and again lets go.
    F1 grabs the keyboard, and again lets go. F2 asks for fullscreen, and
-   again to leave it; F3 asks to be maximized. Prints
+   again to leave it; F3 asks to be maximized. Its icon is 4x4
+   half-transparent blue. Prints
      ready | custom | hidden | relative on|off | moved <dx> <dy> |
      confined on|off | keyboard on|off | fullscreen on|off | maximized |
      quit */
@@ -27,6 +28,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
+    SDL_Surface *icon = SDL_CreateSurface(4, 4, SDL_PIXELFORMAT_RGBA32);
+    SDL_FillSurfaceRect(icon, NULL, SDL_MapSurfaceRGBA(icon, 0, 0, 0xff, 0x80));
+    if (!SDL_SetWindowIcon(window, icon)) {
+        fprintf(stderr, "SDL_SetWindowIcon: %s\n", SDL_GetError());
+    }
+    SDL_DestroySurface(icon);
     SDL_Surface *screen = SDL_GetWindowSurface(window);
     SDL_FillSurfaceRect(screen, NULL, SDL_MapSurfaceRGB(screen, 0x40, 0x40, 0x40));
     SDL_UpdateWindowSurface(window);

@@ -768,6 +768,27 @@ fn premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// A CSS cursor name as the protocol's shape (the same list).
+/// winit's straight RGBA icon as the protocol's premultiplied BGRA,
+/// sampled down to at most 256 pixels a side (nearest pixel) if bigger.
+fn icon_image(icon: &winit_core::icon::RgbaIcon) -> pw_libap::IconImage {
+    let (w, h, rgba) = (icon.width().max(1), icon.height().max(1), icon.buffer());
+    // The protocol's largest picture (`pw_proto::records::MAX_ICON_SIDE`).
+    let max = 256;
+    let shrink = f64::from(max) / f64::from(w.max(h));
+    let (tw, th) = if shrink < 1.0 { (((f64::from(w) * shrink) as u32).max(1), ((f64::from(h) * shrink) as u32).max(1)) } else { (w, h) };
+    let premultiply = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+    let mut pixels = Vec::with_capacity((tw * th * 4) as usize);
+    for y in 0..th {
+        for x in 0..tw {
+            let (sx, sy) = (u64::from(x) * u64::from(w) / u64::from(tw), u64::from(y) * u64::from(h) / u64::from(th));
+            let i = ((sy * u64::from(w) + sx) * 4) as usize;
+            let [r, g, b, a] = rgba.get(i..i + 4).and_then(|p| <[u8; 4]>::try_from(p).ok()).unwrap_or_default();
+            pixels.extend_from_slice(&[premultiply(b, a), premultiply(g, a), premultiply(r, a), a]);
+        }
+    }
+    pw_libap::IconImage { width: tw, height: th, pixels: pixels.into() }
+}
+
 fn cursor_shape(icon: winit_core::cursor::CursorIcon) -> pw_libap::CursorShape {
     use pw_libap::CursorShape as S;
     use winit_core::cursor::CursorIcon as I;
@@ -964,7 +985,14 @@ impl CoreWindow for Window {
         true // viewers draw window chrome
     }
     fn set_window_level(&self, _: WindowLevel) {}
-    fn set_window_icon(&self, _: Option<Icon>) {}
+    /// The window's icon (draft 45): winit's RGBA picture, made to fit the
+    /// protocol's 256 pixels a side if bigger; other kinds of icon (a
+    /// platform's own) can't be sent, and take it away.
+    fn set_window_icon(&self, icon: Option<Icon>) {
+        let picture = icon.as_ref().and_then(|i| (i.0.as_ref() as &dyn std::any::Any).downcast_ref::<winit_core::icon::RgbaIcon>());
+        let images: Vec<pw_libap::IconImage> = picture.map(icon_image).into_iter().collect();
+        let _ = self.shared.conn.lock().unwrap().set_window_icon(self.state.ap, &images);
+    }
     /// The input method's text field: where the caret is (for the viewer's
     /// candidate window and predictive echo), its purpose and hints, and the
     /// text around it.
@@ -1064,6 +1092,17 @@ impl CoreWindow for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winits_icons_are_sent_premultiplied_and_no_bigger_than_the_protocol_takes() {
+        let small = winit_core::icon::RgbaIcon::new(vec![0xff, 0x80, 0, 0x80, 1, 2, 3, 0], 2, 1).unwrap();
+        let image = icon_image(&small);
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(&image.pixels[..], [0, 0x40, 0x80, 0x80, 0, 0, 0, 0]);
+        let big = winit_core::icon::RgbaIcon::new([9, 9, 9, 0xff].repeat(512 * 256), 512, 256).unwrap();
+        let image = icon_image(&big);
+        assert_eq!((image.width, image.height, image.pixels.len()), (256, 128, 256 * 128 * 4));
+    }
 
     #[test]
     fn ime_data_becomes_the_text_field_in_logical_pixels_and_characters() {

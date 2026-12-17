@@ -28,6 +28,9 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
 - libap: `Connection::set_window_icon(window, &[IconImage])`; its C ABI
   `pw_ap_set_window_icon(conn, window, width, height, pixels)`, one
   picture (null pixels: none), which viewers scale.
+- SDL's waymore driver: `SDL_SetWindowIcon`'s surface, premultiplied by
+  `SDL_PremultiplyAlpha` and scaled down past 256 pixels a side.
+- pw-winit: winit's `set_window_icon` (an `RgbaIcon`), likewise.
 - The Wayland bridge (`bridges/wayland/src/icons.rs`): the icon its app's
   `.desktop` file names, found by the app id (or, for X11 classes, a file
   whose `StartupWMClass` is it), else an icon named as the app; found as
@@ -63,6 +66,9 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   of the test's own, whose `foot.desktop` names an icon the test drew at 16
   and 48 pixels; the viewer is told those pictures exactly, premultiplied.
 - The web page's menus test reads the icon drawn in the panel's title.
+- SDL's cursor test app sets a 4x4 icon, read by the viewer exactly
+  (`an_sdl_apps_cursors_and_text_input_area_reach_the_viewer`); pw-winit's
+  conversion is unit tested.
 - The adapter's picture choice and colour conversion, unit tested; on
   Windows, checked in the VM: `scripts/windows-vm.sh icon Menus` reads
   the menus example's window's icons through `WM_GETICON` on the desktop

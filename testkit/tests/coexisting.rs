@@ -4319,6 +4319,54 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", "bridge-desk.log"]);
 }
 
+/// On a real compositor: a menu a libap app shows, which the reference
+/// viewer doesn't draw on a Wayland desktop yet, is answered (dismissed),
+/// so the app isn't left waiting for it.
+#[test]
+fn on_sway_an_apps_menu_is_answered_though_not_drawn() {
+    let Some(viewer) = binary("pw-viewer") else {
+        return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    let dir = private_dir("pwdm");
+    let Some(desk) = Compositor::Sway.start_with(&dir, &Setup::default()) else { return };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host(&runtime, &dir, "app");
+    let (answered, answer) = std::sync::mpsc::channel::<String>();
+    let socket = dir.join("app.sock");
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.MenuTest").unwrap();
+        let window = conn.create_window("Menus", 200, 100).unwrap();
+        let _ = conn.commit(window, 200, 100, 1.0, &[0x80; 200 * 100 * 4], &[], 0);
+        let mut shown = false;
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                // Sized by the viewer: it's showing the window.
+                Some(pw_libap::Event::Configure { .. }) if !shown => {
+                    shown = true;
+                    let items = pw_libap::Menu { items: vec![pw_libap::MenuItem { id: 1, label: "Copy".into(), ..Default::default() }] };
+                    let anchor = pw_libap::LogicalRect { x: 10.0, y: 10.0, width: 1.0, height: 1.0 };
+                    let _ = conn.show_menu(window, 7, items, anchor, 0);
+                }
+                Some(pw_libap::Event::MenuClosed { menu, .. }) => drop(answered.send(format!("closed {menu}"))),
+                Some(pw_libap::Event::MenuChosen { menu, item, .. }) => drop(answered.send(format!("chose {menu} {item}"))),
+                Some(pw_libap::Event::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der"));
+    cmd.args(["--audio", "off", "--no-notifications"]);
+    cmd.env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    let _viewer = spawn(cmd, &dir.join("viewer.log"));
+    let outcome = match answer.recv_timeout(GIVE_UP) {
+        Ok(said) if said == "closed 7" => Ok(()),
+        Ok(said) => Err(format!("the menu answered {said}")),
+        Err(_) => Err("the menu wasn't answered".into()),
+    };
+    finish(outcome, &dir, &["viewer.log", desk.log()]);
+}
+
 /// On a real compositor: a wheel turned over a window in desktop mode
 /// scrolls it at once, predicted, before the app has. Headless sway runs
 /// `pw-viewer --desktop`; the app (in this process, on libap) shows a
