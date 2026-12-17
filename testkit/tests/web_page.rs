@@ -1247,6 +1247,186 @@ fn the_page_shows_the_session_as_one_desktop() {
 /// its host for the certificate browsers pin, attaches to it, and pairs by
 /// the code (the app hears what it types: an unpaired browser is refused).
 /// Nothing the page does breaks the policy.
+/// Menus as data in the page: an app's window with a menu bar (File, Edit
+/// with Zoom's radio items, a disabled Help) drawn as an ARIA menubar, each
+/// item with its role and states; walked by F10 and arrows to Large, whose
+/// choice reaches the app; and its context menu, shown at a right click,
+/// chosen from by a click and dismissed by Escape and by the focus leaving,
+/// each answer the app's.
+#[test]
+fn the_pages_menus_are_aria_menus_whose_choices_reach_the_app() {
+    use pw_libap::{LogicalRect, Menu, MenuItem, MenuItemKind};
+    use serde_json::json;
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebmenu{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    let item = |id, label: &str| MenuItem { id, label: label.into(), ..Default::default() };
+    let kind = |kind: MenuItemKind, item: MenuItem| MenuItem { kind: kind as i32, ..item };
+    let sub = |id, label: &str, items| MenuItem { submenu: Some(Menu { items }), ..kind(MenuItemKind::Submenu, item(id, label)) };
+    let separator = kind(MenuItemKind::Separator, item(0, ""));
+    let zoom = sub(
+        102,
+        "Zoom",
+        vec![kind(MenuItemKind::Radio, item(20, "Small")), MenuItem { checked: true, ..kind(MenuItemKind::Radio, item(21, "Large")) }],
+    );
+    let bar = Menu {
+        items: vec![
+            sub(
+                100,
+                "File",
+                vec![item(1, "New"), MenuItem { accelerator: "Ctrl+O".into(), ..item(2, "Open…") }, separator.clone(), item(3, "Quit")],
+            ),
+            sub(
+                101,
+                "Edit",
+                vec![
+                    MenuItem { accelerator: "Ctrl+C".into(), ..item(10, "Copy") },
+                    MenuItem { disabled: true, ..item(11, "Paste") },
+                    separator,
+                    MenuItem { checked: true, ..kind(MenuItemKind::Check, item(12, "Word wrap")) },
+                    zoom,
+                ],
+            ),
+            MenuItem { disabled: true, ..sub(103, "Help", vec![item(30, "About")]) },
+        ],
+    };
+    let context = Menu { items: vec![MenuItem { disabled: true, ..item(40, "Cut") }, item(41, "Copy")] };
+    // What the app heard: "bar <item>", "menu <menu> <item>", "menu <menu> closed".
+    let (heard, hear) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebMenuTest").unwrap();
+        let window = conn.create_window("Menus", 200, 100).unwrap();
+        conn.set_menu_bar(window, bar).unwrap();
+        conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        let (mut at, mut shown) = ((0.0, 0.0), 0);
+        loop {
+            let said = match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event: InputEvent::PointerMotion { x, y }, .. }) => {
+                    at = (x, y);
+                    continue;
+                }
+                Some(AppEvent::Input { event: InputEvent::PointerButton { button: 2, pressed: true }, serial, .. }) => {
+                    shown += 1;
+                    let anchor = LogicalRect { x: at.0, y: at.1, width: 1.0, height: 1.0 };
+                    conn.show_menu(window, shown, context.clone(), anchor, serial).unwrap();
+                    continue;
+                }
+                Some(AppEvent::MenuBarChosen { item, .. }) => format!("bar {item}"),
+                Some(AppEvent::MenuChosen { menu, item, .. }) => format!("menu {menu} {item}"),
+                Some(AppEvent::MenuClosed { menu, .. }) => format!("menu {menu} closed"),
+                Some(AppEvent::Disconnected) => return,
+                _ => continue,
+            };
+            let _ = heard.send(said);
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=menus", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let next_heard = || hear.recv_timeout(WAIT).expect("the app heard the menus' answer");
+    let bar = reports.next("bar");
+    println!("web_page: bar {bar}");
+    let row = &bar["lists"][0];
+    assert_eq!((&row["role"], &row["label"]), (&json!("menubar"), &json!("Menu bar")));
+    let labels: Vec<_> = row["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["label"].as_str().unwrap(), i["disabled"].as_bool().unwrap(), i["expanded"].clone()))
+        .collect();
+    assert_eq!(
+        labels,
+        [("File", false, json!("false")), ("Edit", false, json!("false")), ("Help", true, json!("false"))],
+        "the row: each item opens a menu"
+    );
+    let walked = reports.next("walked");
+    println!("web_page: walked {walked}");
+    assert_eq!(
+        walked["walked"],
+        json!(["File", "New", "Copy", "Word wrap", "Zoom", "Small", "Large", "canvas"]),
+        "F10, Down, Right, Down, Down, Right, Down, Enter"
+    );
+    assert_eq!(walked["after"], 1, "only the bar's row left once chosen");
+    let open = walked["open"].as_array().unwrap();
+    assert_eq!(open.len(), 3, "the row, Edit and Zoom: {open:?}");
+    let edit = &open[1];
+    assert_eq!((&edit["role"], &edit["label"]), (&json!("menu"), &json!("Edit")));
+    let edit: Vec<_> = edit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["role"].as_str().unwrap(),
+                i["label"].as_str().unwrap(),
+                i["checked"].clone(),
+                i["disabled"].as_bool().unwrap(),
+                i["expanded"].clone(),
+                i["accel"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edit,
+        [
+            ("menuitem", "Copy", json!(null), false, json!(null), "Ctrl+C"),
+            ("menuitem", "Paste", json!(null), true, json!(null), ""),
+            ("separator", "", json!(null), false, json!(null), ""),
+            ("menuitemcheckbox", "Word wrap", json!("true"), false, json!(null), ""),
+            ("menuitem", "Zoom", json!(null), false, json!("true"), ""),
+        ]
+    );
+    let zoom: Vec<_> = open[2]["items"].as_array().unwrap().iter().map(|i| (i["role"].as_str().unwrap(), i["checked"].clone())).collect();
+    assert_eq!(zoom, [("menuitemradio", json!("false")), ("menuitemradio", json!("true"))]);
+    assert_eq!(next_heard(), "bar 21", "Large reached the app");
+    let popup = reports.next("popup");
+    println!("web_page: popup {popup}");
+    assert_eq!(popup["focused"], true, "the menu has the keys");
+    let at: Vec<f64> = popup["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!((at[0] - 40.0).abs() < 1.0 && (at[1] - 21.0).abs() < 1.0, "at the click, below its 1-pixel anchor: {at:?}");
+    let items: Vec<_> = popup["lists"][1]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["label"].as_str().unwrap(), i["disabled"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(items, [("Cut", true), ("Copy", false)]);
+    let left = reports.next("left");
+    println!("web_page: left {left}");
+    assert_eq!(
+        (&left["chosen"], &left["escaped"], &left["left"], &left["focused"]),
+        (&json!("canvas"), &json!(true), &json!(true), &json!("canvas"))
+    );
+    assert_eq!(next_heard(), "menu 1 41", "Copy reached the app");
+    assert_eq!(next_heard(), "menu 2 closed", "Escape dismissed it");
+    assert_eq!(next_heard(), "menu 3 closed", "the focus leaving dismissed it");
+    drop(_browser);
+    drop(runtime);
+}
+
 #[test]
 fn a_pairing_link_opens_the_page_the_host_serves_and_pairs_the_browser() {
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };

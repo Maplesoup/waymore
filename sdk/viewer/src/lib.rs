@@ -28,6 +28,7 @@ pub mod cursor;
 pub mod desktop;
 pub mod keys;
 pub mod magnify;
+pub mod menu;
 pub mod osk;
 pub mod place;
 pub mod predict;

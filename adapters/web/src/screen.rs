@@ -26,6 +26,7 @@ pub(crate) type Listener = Closure<dyn FnMut(web_sys::Event)>;
 use crate::{
     aria::{Aria, aria},
     clipboard::{Clipboard, OFFERED},
+    menus::{self, BarSlot, MenuView},
 };
 
 /// A mirrored node's element id: unique in the page.
@@ -224,6 +225,18 @@ struct Panel {
     mirror: Mirror,
     /// The window's cursor, as the app set it.
     cursor: pw_proto::common::Cursor,
+    canvas: HtmlCanvasElement,
+    /// The window's menu bar, if it has one, and what the canvas's F10 enters.
+    bar: Option<MenuView>,
+    bar_slot: BarSlot,
+    /// The menu the app last showed, while it's open.
+    popup: Option<MenuView>,
+}
+
+impl<'a> menus::Panel<'a> {
+    fn of(document: &'a Document, ui: &'a mpsc::UnboundedSender<UiEvent>, window: WindowId, panel: &'a Panel) -> Self {
+        menus::Panel { document, ui, window, frame: &panel.frame, canvas: panel.canvas.as_ref() }
+    }
 }
 
 /// What a predicted scroll uncovers that was never seen (RGBA).
@@ -510,7 +523,7 @@ fn typed(event: &web_sys::KeyboardEvent) -> Option<String> {
     (key.chars().count() == 1 && !shortcut).then_some(key)
 }
 
-fn listen(target: &web_sys::EventTarget, name: &str, listeners: &mut Vec<Listener>, f: impl FnMut(web_sys::Event) + 'static) {
+pub(crate) fn listen(target: &web_sys::EventTarget, name: &str, listeners: &mut Vec<Listener>, f: impl FnMut(web_sys::Event) + 'static) {
     let listener = Closure::<dyn FnMut(web_sys::Event)>::new(f);
     target.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref()).expect("listening");
     listeners.push(listener);
@@ -547,6 +560,18 @@ impl Presenter for Screen {
         let _ = frame.append_child(&canvas);
         let _ = self.root.append_child(&frame);
         let mut listeners = Vec::new();
+        // F10 enters the window's menu bar, if it has one (before the
+        // window's own keys, which then don't hear it).
+        let bar_slot = BarSlot::default();
+        let slot = bar_slot.clone();
+        listen(canvas.as_ref(), "keydown", &mut listeners, move |e| {
+            let k: &web_sys::KeyboardEvent = e.unchecked_ref();
+            let plain = !(k.shift_key() || k.ctrl_key() || k.alt_key() || k.meta_key());
+            if k.key() == "F10" && plain && crate::menus::enter(&slot) {
+                e.prevent_default();
+                e.stop_immediate_propagation();
+            }
+        });
         self.listen_input(&canvas, id, window.height, &mut listeners);
         let ui = self.ui.clone();
         listen(close.as_ref(), "click", &mut listeners, move |_| {
@@ -602,13 +627,45 @@ impl Presenter for Screen {
             Panel {
                 frame,
                 title: name,
-                picture: Painted::new(canvas),
+                picture: Painted::new(canvas.clone()),
                 _listeners: listeners,
                 resize: (resize, observer),
                 mirror: BTreeMap::new(),
                 cursor: Default::default(),
+                canvas,
+                bar: None,
+                bar_slot,
+                popup: None,
             },
         );
+        self.window_changed(window);
+    }
+
+    /// The window's menu bar drawn, changed or taken away as the app has it.
+    fn window_changed(&mut self, window: &RemoteWindow) {
+        let Some(panel) = self.panels.get_mut(&window.id) else { return };
+        let wanted = &window.menu_bar;
+        if panel.bar.as_ref().map(|b| b.menu()).as_ref() == Some(wanted) || (panel.bar.is_none() && wanted.items.is_empty()) {
+            return;
+        }
+        *panel.bar_slot.borrow_mut() = None;
+        panel.bar = None;
+        if !wanted.items.is_empty() {
+            let bar = MenuView::bar(&menus::Panel::of(&self.document, &self.ui, window.id, panel), wanted.clone());
+            *panel.bar_slot.borrow_mut() = Some(bar.slot());
+            panel.bar = Some(bar);
+        }
+    }
+
+    /// A menu the app shows, drawn at its anchor (any it showed before gone).
+    fn show_menu(&mut self, window: &RemoteWindow, menu: u32, items: &pw_proto::common::Menu, anchor: pw_proto::common::Rect) {
+        let Some(panel) = self.panels.get_mut(&window.id) else {
+            let _ = self.ui.send(UiEvent::MenuChoice { window: window.id, menu, item: 0 });
+            return;
+        };
+        panel.popup = None;
+        let view = MenuView::popup(&menus::Panel::of(&self.document, &self.ui, window.id, panel), menu, items.clone(), anchor);
+        panel.popup = Some(view);
     }
 
     fn window_removed(&mut self, id: WindowId) {

@@ -27,6 +27,20 @@
                 border: 1px solid GrayText; background: ButtonFace; color: ButtonText; opacity: 0.6; cursor: pointer; }
   .fullscreen:hover, .fullscreen:focus-visible { opacity: 1; }
   .fullscreen[hidden] { display: none; }
+  .menubar { display: flex; gap: 2px; padding: 2px 4px; background: ButtonFace; color: ButtonText;
+             border-bottom: 1px solid GrayText; user-select: none; outline: none; }
+  .menubar > [role^=menuitem] { padding: 2px 8px; border-radius: 4px; cursor: default; outline: none; }
+  .menu { position: fixed; z-index: 20; min-width: 160px; padding: 4px 0; background: Canvas; color: CanvasText;
+          border: 1px solid GrayText; border-radius: 6px; box-shadow: 0 4px 16px rgb(0 0 0 / 0.25);
+          user-select: none; outline: none; white-space: nowrap; }
+  .menu > [role^=menuitem] { position: relative; display: flex; gap: 24px; padding: 4px 12px 4px 26px; cursor: default; outline: none; }
+  .menu > [role=separator] { height: 1px; margin: 4px 0; background: GrayText; }
+  .menu .mark { position: absolute; left: 9px; }
+  .menu .accel { margin-left: auto; opacity: 0.7; }
+  .menu .arrow { margin-left: auto; }
+  .menu .accel + .arrow { margin-left: 0; }
+  .menus [role^=menuitem].active { background: Highlight; color: HighlightText; }
+  .menus [role^=menuitem][aria-disabled=true] { color: GrayText; }
 </style>
 </head>
 <body>

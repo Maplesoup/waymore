@@ -361,7 +361,71 @@ async function runNonVisual() {
   await report({ step: "typed", typed, field: field(), colours: colours(), repeated: globalThis.waymoreInputRepeated ?? 0 });
 }
 
+// With #selftest=menus: the window's menu bar and the menus its app shows,
+// as ARIA menus. The bar's lists reported; F10 and arrows walk it, as a
+// keyboard and screen reader user would, to Zoom's Large, chosen by Enter;
+// then the app's context menu (a right click) chosen from by a click, left
+// by Escape, and left by the focus going back to the window.
+async function runMenus() {
+  await waitFor(() => document.querySelector("#root .window .menubar [role=menuitem]"), () => "no menu bar");
+  await waitFor(() => firstCanvas()?.width > 1, () => "no window drawn");
+  const canvas = firstCanvas();
+  const item = (e) => ({
+    role: e.getAttribute("role"),
+    label: e.querySelector(":scope > span:not([class])")?.textContent ?? "",
+    checked: e.getAttribute("aria-checked"),
+    disabled: e.getAttribute("aria-disabled") === "true",
+    expanded: e.getAttribute("aria-expanded"),
+    accel: e.querySelector(".accel")?.textContent ?? "",
+  });
+  const lists = () =>
+    Array.from(document.querySelectorAll(".menus [role=menubar], .menus [role=menu]")).map((l) => ({
+      role: l.getAttribute("role"),
+      label: l.getAttribute("aria-label"),
+      items: Array.from(l.children).map(item),
+    }));
+  const focused = () => (document.activeElement === canvas ? "canvas" : item(document.activeElement).label);
+  const key = (target, k) => target.dispatchEvent(new KeyboardEvent("keydown", { key: k, code: k, bubbles: true, cancelable: true }));
+  await report({ step: "bar", lists: lists() });
+  canvas.focus();
+  key(canvas, "F10");
+  const walked = [focused()];
+  for (const k of ["ArrowDown", "ArrowRight", "ArrowDown", "ArrowDown", "ArrowRight"]) {
+    key(document.activeElement, k);
+    walked.push(focused());
+  }
+  const open = lists();
+  for (const k of ["ArrowDown", "Enter"]) {
+    key(document.activeElement, k);
+    walked.push(focused());
+  }
+  await report({ step: "walked", walked, open, after: lists().length });
+  // The app's context menu, at a right click.
+  const rect = canvas.getBoundingClientRect();
+  const popup = () => document.querySelector(".menus [role=menu]");
+  const rightClick = async () => {
+    for (const type of ["pointermove", "pointerdown", "pointerup"]) {
+      canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + 40, clientY: rect.top + 20, bubbles: true, pointerId: 1, button: 2 }));
+    }
+    await waitFor(popup, () => "no context menu");
+    return popup();
+  };
+  let menu = await rightClick();
+  const at = menu.getBoundingClientRect();
+  await report({ step: "popup", lists: lists(), at: [at.left - rect.left, at.top - rect.top], focused: document.activeElement === menu });
+  Array.from(menu.children).find((e) => item(e).label === "Copy").click();
+  await waitFor(() => !popup(), () => "the context menu stayed");
+  const chosen = focused();
+  menu = await rightClick();
+  key(document.activeElement, "Escape");
+  const escaped = !popup();
+  menu = await rightClick();
+  canvas.focus();
+  await report({ step: "left", chosen, escaped, left: !popup(), focused: focused() });
+}
+
 export async function run(mode) {
+  if (mode === "menus") return runMenus();
   if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();
   if (mode === "reconnect") return runReconnect();

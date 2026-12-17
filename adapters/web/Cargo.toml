@@ -24,7 +24,7 @@ web-sys = { workspace = true, features = [
     "DataTransfer",
     "ImageData", "CssStyleDeclaration", "DomTokenList", "Event", "EventTarget", "KeyboardEvent", "MouseEvent",
     "PointerEvent", "WheelEvent", "FocusEvent", "ReadableStream", "ReadableStreamDefaultReader", "WritableStream",
-    "WritableStreamDefaultWriter", "Location", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly",
+    "WritableStreamDefaultWriter", "Location", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly", "DomRect",
     "Node", "Text", "TextMetrics", "Request", "RequestInit", "RequestCache", "Response", "css",
 ] }
 

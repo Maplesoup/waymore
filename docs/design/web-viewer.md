@@ -377,6 +377,41 @@ The headless-Chromium test reads the mirror's roles, names and states and
 the focus pointer, and presses a mirrored button, which reaches the app as
 its click action.
 
+## Menus
+
+Menus as data (decision 26) are drawn by the page as ARIA menus
+(`adapters/web/src/menus.rs`), run by the viewer SDK's `menu` module
+(`sdk/viewer/src/menu.rs`, pure: which submenus are open and which item is
+highlighted, and what keys and the pointer do, as WAI-ARIA's menu and
+menubar patterns have them; any viewer that draws menus itself can use it):
+
+- A window's menu bar is a `menubar` across its panel under the title, its
+  items opening `menu`s beside them; a menu the app shows is a `menu` at
+  its anchor. Items are `menuitem`, `menuitemcheckbox` or `menuitemradio`
+  with `aria-checked`, `aria-disabled`, and `aria-haspopup` and
+  `aria-expanded` for submenus; accelerators are shown beside labels.
+- The highlighted item has the DOM focus, so the screen reader says each
+  as it's reached. F10 on a window's canvas enters its bar (as on Windows
+  and GTK), and browse mode reaches it in the DOM too.
+- Arrows move and open (Left and Right along the bar from inside its
+  menus), Home and End go to the ends, a letter to the next item starting
+  with it, Enter or Space chooses, Escape closes a level, Tab closes all;
+  separators and disabled items are passed over. The pointer opens the
+  bar's menus by click and moves between them by hover while one is open.
+- A choice goes to the session (`MenuBarChoice`, draft 44; `MenuChoice`)
+  and the focus back to the window. A popup left by Escape, a click
+  elsewhere or the focus leaving answers dismissed (item 0).
+- Lists are fixed to the page, so the panel (which clips its picture)
+  doesn't clip them; a submenu that won't fit to the right opens left.
+- Desktop mode doesn't draw menus yet.
+
+The headless-Chromium test
+(`the_pages_menus_are_aria_menus_whose_choices_reach_the_app`) reads the
+bar's and menus' roles, names, states and accelerators, walks the bar by
+F10 and arrows to a radio item whose choice reaches the app, and chooses
+from a context menu by a click and dismisses two by Escape and by the
+focus leaving, each answer the app's.
+
 ## Audio
 
 The SDK's playout (jitter buffers, concealment, slip, mixing; decision 20)
@@ -468,6 +503,7 @@ hears the offer before the shortcut and reads the browser's text).
 Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
-lossy windows through WebCodecs, predictive echo, desktop mode, cursors, and the
+lossy windows through WebCodecs, predictive echo, desktop mode, cursors,
+menus as ARIA menus, and the
 page served by the host with pairing links, and full screen with the
 keyboard locked in desktop mode (above).
