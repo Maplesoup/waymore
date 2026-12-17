@@ -30,7 +30,8 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   picture (null pixels: none), which viewers scale.
 - SDL's waymore driver: `SDL_SetWindowIcon`'s surface, premultiplied by
   `SDL_PremultiplyAlpha` and scaled down past 256 pixels a side.
-- pw-winit: winit's `set_window_icon` (an `RgbaIcon`), likewise.
+- pw-winit: winit's `set_window_icon` and `with_window_icon` (an
+  `RgbaIcon`), likewise.
 - The Wayland bridge (`bridges/wayland/src/icons.rs`): the icon its app's
   `.desktop` file names, found by the app id (or, for X11 classes, a file
   whose `StartupWMClass` is it), else an icon named as the app; found as
@@ -39,8 +40,13 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   pixels (else the biggest) are kept, each once. Set on toplevels and
   dialogs when they show and when their app id changes. Scalable (SVG)
   icons aren't drawn, and themes besides hicolor aren't searched.
-- Not yet: a toplevel's own `xdg-toplevel-icon-v1` icon, and X11's
-  `_NET_WM_ICON`.
+- A toplevel's own icon (`xdg-toplevel-icon-v1`, which winit, SDL, Qt and
+  GTK clients set) takes the app's place: its shared-memory pictures (at
+  most 256 a side, the sizes advertised 16, 32, 48 and 256), else the
+  theme icon it names, found as above (never a path). Sent when the
+  window shows and at the commit after it changes; taken away, the app's
+  again.
+- Not yet: X11's `_NET_WM_ICON`.
 
 ## Viewers
 
@@ -64,11 +70,18 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   suite's menus case; libap's suite (the call's message, its refusals).
 - `testkit/tests/icons.rs`: foot through the bridge with data directories
   of the test's own, whose `foot.desktop` names an icon the test drew at 16
-  and 48 pixels; the viewer is told those pictures exactly, premultiplied.
+  and 48 pixels, and with a `foot` icon in other colours. foot 1.28 names
+  `foot` as its window's own icon (`xdg-toplevel-icon-v1`), so the viewer
+  is told those pictures exactly, premultiplied; a foot without the
+  protocol, the desktop file's.
 - The web page's menus test reads the icon drawn in the panel's title.
 - SDL's cursor test app sets a 4x4 icon, read by the viewer exactly
   (`an_sdl_apps_cursors_and_text_input_area_reach_the_viewer`); pw-winit's
   conversion is unit tested.
+- The winit checkers app sets a 16x16 icon at its window's creation:
+  natively through pw-winit and, as the twin on real winit 0.31, through
+  the bridge's `xdg-toplevel-icon-v1`, the viewer is told the same picture
+  (`a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge`).
 - The adapter's picture choice and colour conversion, unit tested; on
   Windows, checked in the VM: `scripts/windows-vm.sh icon Menus` reads
   the menus example's window's icons through `WM_GETICON` on the desktop

@@ -39,8 +39,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use pw_libap::{
-    BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, InputEvent, LogicalRect, NewWindow, PixelFormat, Positioner,
-    Region, Source, TextCaret, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
+    BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, IconImage, InputEvent, LogicalRect, NewWindow, PixelFormat,
+    Positioner, Region, Source, TextCaret, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
 };
 
 use crate::{
@@ -225,6 +225,9 @@ pub(crate) struct Window {
     /// `XDG_ACTIVATION_TOKEN`) its app spent before the window showed:
     /// spent at the host once it does. Bound: one; a later one replaces it.
     token: Option<String>,
+    /// Its client set an icon of its own (xdg-toplevel-icon-v1), to send
+    /// at its next commit.
+    icon_set: bool,
 }
 
 impl Window {
@@ -243,6 +246,7 @@ impl Window {
             wanted: WindowStates::default(),
             scale: ratio,
             token: None,
+            icon_set: false,
         }
     }
 
@@ -495,6 +499,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
     // Clients' system bells (draft 36): a terminal's BEL, GTK's beep.
     let _system_bell = smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Bridge>(&dh);
     let _cursor_shape = CursorShapeManagerState::new::<Bridge>(&dh);
+    // Windows' own icons (draft 45), at the sizes viewers show.
+    let mut toplevel_icons = smithay::wayland::xdg_toplevel_icon::XdgToplevelIconManager::new::<Bridge>(&dh);
+    toplevel_icons.replace_icon_sizes([16, 32, 48, 256]);
 
     let mut seat_state = SeatState::new();
     let mut seat: Seat<Bridge> = seat_state.new_wl_seat(&dh, "post-wayland");
@@ -2078,14 +2085,38 @@ impl Bridge {
 
     /// Tells the window's app its icon: its app id's, if one's found (else
     /// none). Whether the app's still there.
-    fn send_icon(&mut self, client: &AppKey, ap: ApWindow, app_id: &str) -> bool {
-        let images = self.icons.of(app_id).unwrap_or_default();
+    fn send_icon(&mut self, client: &AppKey, ap: ApWindow, app_id: &str, surface: &WlSurface) -> bool {
+        let images = self.own_icon(surface).or_else(|| self.icons.of(app_id)).unwrap_or_default();
         let Some(app) = self.apps.get_mut(client) else { return false };
         if let Err(e) = app.conn.set_window_icon(ap, &images) {
             self.app_failed(client, e);
             return false;
         }
         true
+    }
+
+    /// The icon a window's client set for it (xdg-toplevel-icon-v1): its
+    /// pictures (shared memory), else the theme's icon it names; None if it
+    /// set none, or none that can be shown, so its app's serves.
+    fn own_icon(&self, surface: &WlSurface) -> Option<Vec<IconImage>> {
+        use smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState;
+        let (name, buffers) = with_states(surface, |states| {
+            let mut cached = states.cached_state.get::<ToplevelIconCachedState>();
+            let icon = cached.current();
+            (icon.icon_name().map(str::to_string), icon.buffers().to_vec())
+        });
+        let pictures: Vec<IconImage> = buffers
+            .iter()
+            // Bound: a few sizes' worth; viewers are sent four.
+            .take(16)
+            .filter_map(|(buffer, _)| cursor::read(buffer, 1.0))
+            .map(|p| IconImage { width: p.width, height: p.height, pixels: p.pixels.into() })
+            .collect();
+        if !pictures.is_empty() {
+            return Some(crate::icons::pick(pictures));
+        }
+        // A theme's name; never a path, which would read the bridge's files.
+        self.icons.named(name.as_deref().filter(|n| !n.starts_with('/'))?)
     }
 
     /// Makes a window's AP window, `width` x `height` picture pixels: a
@@ -2189,7 +2220,9 @@ impl Bridge {
         self.windows[index].handle = handle;
         self.windows[index].parent = (parent != 0).then_some(parent);
         // Its app's icon, on its own windows (popups have their parent's).
-        if role != WindowRole::Popup && role != WindowRole::Tooltip && !self.send_icon(&client, ap, &app_id) {
+        let surface = self.windows[index].surface().clone();
+        self.windows[index].icon_set = false;
+        if role != WindowRole::Popup && role != WindowRole::Tooltip && !self.send_icon(&client, ap, &app_id, &surface) {
             return None;
         }
         // Its app asked for the keyboard's shortcuts, or constrained the
@@ -2453,6 +2486,16 @@ impl CompositorHandler for Bridge {
 
     fn commit(&mut self, surface: &WlSurface) {
         self.constraints_dropped(surface);
+        // An icon its client set, now committed, on a window that shows.
+        if let Some(i) = self.window_index(surface)
+            && self.windows[i].icon_set
+            && let Some(ap) = self.windows[i].ap
+            && let Shell::Toplevel(t) = &self.windows[i].shell
+        {
+            let (client, app_id) = (self.windows[i].client.clone(), Self::app_id(t));
+            self.windows[i].icon_set = false;
+            self.send_icon(&client, ap, &app_id, surface);
+        }
         if let Some(i) = self.window_index(surface) {
             match &self.windows[i].shell {
                 Shell::Toplevel(t) if !t.is_initial_configure_sent() => {
@@ -2698,7 +2741,7 @@ impl XdgShellHandler for Bridge {
             self.app_failed(&client, e);
             return;
         }
-        self.send_icon(&client, ap, &app_id);
+        self.send_icon(&client, ap, &app_id, toplevel.wl_surface());
     }
 
     /// Placed by its rules alone until a viewer says where it put it (the
@@ -2987,6 +3030,15 @@ impl OutputHandler for Bridge {}
 /// A client rang the system bell: its app rings it at the host for the
 /// window (draft 36). A bell for no surface can't be told apart by client,
 /// so the bridge's own connection rings it for no window.
+/// A window's own icon (xdg-toplevel-icon-v1), sent once committed.
+impl smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler for Bridge {
+    fn set_icon(&mut self, _: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel, surface: WlSurface) {
+        if let Some(i) = self.window_index(&surface) {
+            self.windows[i].icon_set = true;
+        }
+    }
+}
+
 impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for Bridge {
     fn ring(&mut self, surface: Option<WlSurface>) {
         let shown = surface.as_ref().and_then(|s| self.shown(s));

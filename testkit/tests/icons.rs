@@ -1,8 +1,11 @@
 //! Windows' icons (draft 45, docs/design/window-icons.md) from a bridged
 //! app: foot through the Wayland bridge, with data directories of the
-//! test's own whose `foot.desktop` names an icon the test drew; the viewer
-//! is told the window's icon, those pictures exactly. Needs the bridge
-//! built (`cargo build -p pw-bridge-wayland`) and foot; skipped otherwise.
+//! test's own whose `foot.desktop` names an icon the test drew, and an icon
+//! named `foot` it drew in other colours. A foot that sets its window's own
+//! icon (`xdg-toplevel-icon-v1`, by the name `foot`) is shown with that;
+//! an older one with its desktop file's. Either way the viewer is told
+//! those pictures exactly. Needs the bridge built (`cargo build -p
+//! pw-bridge-wayland`) and foot; skipped otherwise.
 
 use std::{
     path::{Path, PathBuf},
@@ -62,6 +65,11 @@ fn a_bridged_apps_window_has_the_icon_its_desktop_file_names() {
         .unwrap();
     png(&data.join("icons/hicolor/16x16/apps/waymore-test-icon.png"), 16, [0xff, 0, 0, 0xff]);
     png(&data.join("icons/hicolor/48x48/apps/waymore-test-icon.png"), 48, [0, 0, 0xff, 0x80]);
+    // The icon foot names as its window's own (found before the system's).
+    png(&data.join("icons/hicolor/16x16/apps/foot.png"), 16, [0, 0xff, 0, 0xff]);
+    png(&data.join("icons/hicolor/48x48/apps/foot.png"), 48, [0xff, 0xff, 0, 0x80]);
+    let foot = String::from_utf8_lossy(&Command::new("sh").args(["-c", "command -v foot"]).output().unwrap().stdout).trim().to_string();
+    let own = std::fs::read(&foot).is_ok_and(|b| b.windows(b"xdg_toplevel_icon".len()).any(|w| w == b"xdg_toplevel_icon"));
     let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let addr = runtime.block_on(async {
@@ -105,7 +113,12 @@ fn a_bridged_apps_window_has_the_icon_its_desktop_file_names() {
     assert_eq!(app_id, "foot");
     let sides: Vec<(u32, u32)> = icon.images.iter().map(|i| (i.width, i.height)).collect();
     assert_eq!(sides, [(16, 16), (48, 48)], "16 for 16, 48 for 32, 48 and 256");
-    assert_eq!(&icon.images[0].pixels[..4], [0, 0, 0xff, 0xff], "red, as BGRA");
-    assert_eq!(&icon.images[1].pixels[..4], [0x80, 0, 0, 0x80], "half-transparent blue, premultiplied");
+    if own {
+        assert_eq!(&icon.images[0].pixels[..4], [0, 0xff, 0, 0xff], "foot's own: green, as BGRA");
+        assert_eq!(&icon.images[1].pixels[..4], [0, 0x80, 0x80, 0x80], "foot's own: half-transparent yellow, premultiplied");
+    } else {
+        assert_eq!(&icon.images[0].pixels[..4], [0, 0, 0xff, 0xff], "the desktop file's: red, as BGRA");
+        assert_eq!(&icon.images[1].pixels[..4], [0x80, 0, 0, 0x80], "the desktop file's: half-transparent blue, premultiplied");
+    }
     drop(runtime);
 }

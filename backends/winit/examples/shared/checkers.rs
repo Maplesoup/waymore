@@ -5,6 +5,7 @@
 //! tests:
 //!   ready winit W H | resized W H | click X Y | key CODE | text T | wheel Y | quit
 //!
+//! Its icon is 16 x 16 half-transparent green.
 //! Only presenting differs: [`Present`] puts BGRX pixels on the window.
 
 use winit_core::{
@@ -72,7 +73,12 @@ impl<P: Present> App<P> {
 
 impl<P: Present> ApplicationHandler for App<P> {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
-        let attributes = WindowAttributes::default().with_title("winit checkers").with_surface_size(dpi::LogicalSize::new(160.0, 128.0));
+        // Its icon: 16 x 16, half-transparent green.
+        let icon = winit_core::icon::RgbaIcon::new([0, 0xff, 0, 0x80].repeat(16 * 16), 16, 16).ok().map(winit_core::icon::Icon::from);
+        let attributes = WindowAttributes::default()
+            .with_title("winit checkers")
+            .with_surface_size(dpi::LogicalSize::new(160.0, 128.0))
+            .with_window_icon(icon);
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 self.window = Some(window.into());

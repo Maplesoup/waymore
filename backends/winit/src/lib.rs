@@ -389,6 +389,9 @@ impl ActiveEventLoop for Active {
             None => DEFAULT_SIZE,
         };
         let ap = self.shared.conn.lock().unwrap().create_window(&attributes.title, width, height).map_err(|e| os(&e))?;
+        if attributes.window_icon.is_some() {
+            send_icon(&mut self.shared.conn.lock().unwrap(), ap, attributes.window_icon.as_ref());
+        }
         let state = Arc::new(WindowState {
             id: WindowId::from_raw(ap as usize),
             ap,
@@ -768,6 +771,15 @@ fn premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// A CSS cursor name as the protocol's shape (the same list).
+/// A window's icon (draft 45): winit's RGBA picture, made to fit the
+/// protocol's 256 pixels a side if bigger; other kinds of icon (a
+/// platform's own) can't be sent, and take it away.
+fn send_icon(conn: &mut pw_libap::Connection, ap: pw_libap::Window, icon: Option<&Icon>) {
+    let picture = icon.and_then(|i| i.cast_ref::<winit_core::icon::RgbaIcon>());
+    let images: Vec<pw_libap::IconImage> = picture.map(icon_image).into_iter().collect();
+    let _ = conn.set_window_icon(ap, &images);
+}
+
 /// winit's straight RGBA icon as the protocol's premultiplied BGRA,
 /// sampled down to at most 256 pixels a side (nearest pixel) if bigger.
 fn icon_image(icon: &winit_core::icon::RgbaIcon) -> pw_libap::IconImage {
@@ -775,18 +787,19 @@ fn icon_image(icon: &winit_core::icon::RgbaIcon) -> pw_libap::IconImage {
     // The protocol's largest picture (`pw_proto::records::MAX_ICON_SIDE`).
     let max = 256;
     let shrink = f64::from(max) / f64::from(w.max(h));
-    let (tw, th) = if shrink < 1.0 { (((f64::from(w) * shrink) as u32).max(1), ((f64::from(h) * shrink) as u32).max(1)) } else { (w, h) };
-    let premultiply = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
-    let mut pixels = Vec::with_capacity((tw * th * 4) as usize);
+    if shrink >= 1.0 {
+        return pw_libap::IconImage { width: w, height: h, pixels: premultiplied_bgra(rgba).into() };
+    }
+    let (tw, th) = (((f64::from(w) * shrink) as u32).max(1), ((f64::from(h) * shrink) as u32).max(1));
+    let mut sampled = Vec::with_capacity((tw * th * 4) as usize);
     for y in 0..th {
         for x in 0..tw {
             let (sx, sy) = (u64::from(x) * u64::from(w) / u64::from(tw), u64::from(y) * u64::from(h) / u64::from(th));
             let i = ((sy * u64::from(w) + sx) * 4) as usize;
-            let [r, g, b, a] = rgba.get(i..i + 4).and_then(|p| <[u8; 4]>::try_from(p).ok()).unwrap_or_default();
-            pixels.extend_from_slice(&[premultiply(b, a), premultiply(g, a), premultiply(r, a), a]);
+            sampled.extend_from_slice(rgba.get(i..i + 4).unwrap_or(&[0; 4]));
         }
     }
-    pw_libap::IconImage { width: tw, height: th, pixels: pixels.into() }
+    pw_libap::IconImage { width: tw, height: th, pixels: premultiplied_bgra(&sampled).into() }
 }
 
 fn cursor_shape(icon: winit_core::cursor::CursorIcon) -> pw_libap::CursorShape {
@@ -985,13 +998,8 @@ impl CoreWindow for Window {
         true // viewers draw window chrome
     }
     fn set_window_level(&self, _: WindowLevel) {}
-    /// The window's icon (draft 45): winit's RGBA picture, made to fit the
-    /// protocol's 256 pixels a side if bigger; other kinds of icon (a
-    /// platform's own) can't be sent, and take it away.
     fn set_window_icon(&self, icon: Option<Icon>) {
-        let picture = icon.as_ref().and_then(|i| (i.0.as_ref() as &dyn std::any::Any).downcast_ref::<winit_core::icon::RgbaIcon>());
-        let images: Vec<pw_libap::IconImage> = picture.map(icon_image).into_iter().collect();
-        let _ = self.shared.conn.lock().unwrap().set_window_icon(self.state.ap, &images);
+        send_icon(&mut self.shared.conn.lock().unwrap(), self.state.ap, icon.as_ref());
     }
     /// The input method's text field: where the caret is (for the viewer's
     /// candidate window and predictive echo), its purpose and hints, and the

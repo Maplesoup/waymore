@@ -512,6 +512,15 @@ fn measured_in_turns(native: (&mut Rig, u32), bridged: (&mut Rig, u32), label: &
 }
 
 /// The viewer closes the app on `rig` (its stdout `rx`): it quits.
+/// The icon of the rig's window (draft 45), once it has one.
+fn icon_of(rig: &mut Rig) -> pw_proto::common::IconImage {
+    let window = rig.window.expect("a window");
+    while rig.viewer.window(window).is_none_or(|w| w.icon.images.is_empty()) {
+        assert!(rig.serve(b"", Box::new(|e| matches!(e, Some(Effect::WindowChanged(_))))), "the window's icon");
+    }
+    rig.viewer.window(window).unwrap().icon.images[0].clone()
+}
+
 fn closed(rig: &mut Rig, rx: &mpsc::Receiver<String>) {
     let close = rig.viewer.close(rig.window.unwrap());
     rig.host.outgoing.send(close).unwrap();
@@ -573,6 +582,9 @@ fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge()
     let rx = lines(&mut child);
     expect_line(&rx, "ready winit 160 128");
     let first = rig.until(None, |p| p.0 == 160 && p.1 == 128 && rgb(p, 0, 0) == LIGHT).expect("the picture");
+    // Its icon (winit's set_window_icon): half-transparent green, premultiplied BGRA.
+    let green = |i: &pw_proto::common::IconImage| (i.width, i.height, i.pixels[..4].to_vec());
+    assert_eq!(green(&icon_of(&mut rig)), (16, 16, vec![0, 0x80, 0, 0x80]), "pw-winit's icon");
     assert_eq!((rgb(&first, 0, 0), rgb(&first, 16, 0), rgb(&first, 16, 16)), (LIGHT, DARK, LIGHT), "checkers");
     rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
     rig.input(InputEvent::PointerButton { button: 0, pressed: true });
@@ -656,6 +668,8 @@ fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge()
     let differ =
         |a: &Picture, b: &Picture| a.2.as_chunks::<4>().0.iter().zip(b.2.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
     assert_eq!(differ(&bridged, &first), 0, "pixels differ between native and bridged");
+    // The same icon, through xdg-toplevel-icon-v1.
+    assert_eq!(green(&icon_of(&mut rig)), (16, 16, vec![0, 0x80, 0, 0x80]), "the bridged icon");
     rig.input(InputEvent::PointerMotion { x: 40.5, y: 70.5 });
     rig.input(InputEvent::PointerButton { button: 0, pressed: true });
     rig.input(InputEvent::PointerButton { button: 0, pressed: false });

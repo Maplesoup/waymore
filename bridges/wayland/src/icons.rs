@@ -64,7 +64,11 @@ impl Icons {
 
     fn find(&self, app_id: &str) -> Option<Vec<IconImage>> {
         // Its own desktop file's icon, else an icon named as the app.
-        let name = self.desktop_icon(app_id).unwrap_or_else(|| app_id.to_string());
+        self.named(&self.desktop_icon(app_id).unwrap_or_else(|| app_id.to_string()))
+    }
+
+    /// The pictures of the icon `name` (a theme's name, or a file's path).
+    pub fn named(&self, name: &str) -> Option<Vec<IconImage>> {
         if name.starts_with('/') {
             return Some(pick(vec![load(Path::new(&name))?]));
         }
@@ -170,7 +174,7 @@ fn load(path: &Path) -> Option<IconImage> {
 
 /// Up to four of `found`: for each wanted size the smallest at least that
 /// big, else the biggest; each once.
-fn pick(found: Vec<IconImage>) -> Vec<IconImage> {
+pub fn pick(found: Vec<IconImage>) -> Vec<IconImage> {
     let mut kept: Vec<IconImage> = Vec::with_capacity(WANTED.len());
     for want in WANTED {
         let side = |i: &&IconImage| i.width.min(i.height);
