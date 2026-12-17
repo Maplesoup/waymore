@@ -217,6 +217,15 @@ fn transport() -> Arc<quinn::TransportConfig> {
 /// A UDP socket with [`SOCKET_BUFFER`]-sized buffers (or what the kernel allows).
 fn udp_socket(bind: std::net::SocketAddr) -> Result<std::net::UdpSocket, QuicError> {
     use rustix::net::{AddressFamily, SocketType, sockopt};
+    // Windows' sockets need Winsock started, which std does only for its
+    // own sockets (a program whose first is this one would fail, 10093).
+    #[cfg(windows)]
+    {
+        static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = rustix::net::wsa_startup();
+        });
+    }
     let family = if bind.is_ipv6() { AddressFamily::INET6 } else { AddressFamily::INET };
     let fd = rustix::net::socket(family, SocketType::DGRAM, None).map_err(std::io::Error::from)?;
     // Best effort: the kernel clamps to net.core.rmem_max / wmem_max.

@@ -10,6 +10,10 @@
 //! one per window, each replacing the last; clicking one focuses its window,
 //! with the service's activation token when it gives one.
 
+// Elsewhere there's no service yet, so its bookkeeping goes unused.
+#![cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 use futures_util::StreamExt;
 use pw_proto::vp::WindowId;
 use pw_viewer_sdk::{Notification, UiEvent, status::Alert};
@@ -123,6 +127,13 @@ impl Ids {
     }
 }
 
+/// No notification service here (yet): notifications wait at the host.
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
+async fn run(_: UnboundedReceiver<Command>, _: UnboundedSender<UiEvent>) -> Result<(), &'static str> {
+    Err("no notification service on this platform")
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 async fn run(mut commands: UnboundedReceiver<Command>, ui: UnboundedSender<UiEvent>) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let service = zbus::Proxy::new(&conn, SERVICE, PATH, SERVICE).await?;

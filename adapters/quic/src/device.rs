@@ -66,8 +66,13 @@ impl DeviceCert {
     }
 }
 
-/// Where a device keeps its certificate: `$XDG_CONFIG_HOME/post-wayland`, else `~/.config/post-wayland`.
+/// Where a device keeps its certificate: `$XDG_CONFIG_HOME/post-wayland`,
+/// else `~/.config/post-wayland`; on Windows `%APPDATA%\post-wayland`.
 pub fn default_device_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(Path::new(&appdata).join("post-wayland"));
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))

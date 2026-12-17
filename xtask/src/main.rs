@@ -50,6 +50,9 @@ const SHELL_EXTERNAL: &[&str] = &["tokio", "tracing", "thiserror"];
 /// its window adapter, and the winit twin (a test app on real winit, never
 /// shipped, there only to be the bridge's Wayland client; decided 2026-12-11).
 const WAYLAND_EXCEPTIONS: &[&str] = &["pw-bridge-wayland", "pw-viewer-linux", "pw-desktop-window", "pw-winit-twin"];
+/// Crates built for one platform only, checked against what they link
+/// there: the window adapter they share reaches Wayland on Linux alone.
+const PLATFORM_CRATES: &[(&str, &str)] = &[("pw-viewer-windows", "x86_64-pc-windows-msvc")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Layer {
@@ -134,22 +137,62 @@ fn main() -> ExitCode {
     }
 }
 
-fn check_arch() -> ExitCode {
-    let output = match Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args(["metadata", "--format-version", "1"])
-        .output()
-    {
-        Ok(o) if o.status.success() => o.stdout,
+/// `cargo metadata`, for every platform or (`platform`) one.
+fn metadata(platform: Option<&str>) -> Option<Value> {
+    let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cmd.args(["metadata", "--format-version", "1"]);
+    if let Some(platform) = platform {
+        cmd.args(["--filter-platform", platform]);
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).expect("cargo metadata is JSON")),
         Ok(o) => {
             eprintln!("cargo metadata failed: {}", String::from_utf8_lossy(&o.stderr));
-            return ExitCode::FAILURE;
+            None
         }
         Err(e) => {
             eprintln!("running cargo metadata: {e}");
-            return ExitCode::FAILURE;
+            None
         }
-    };
-    let meta: Value = serde_json::from_slice(&output).expect("cargo metadata is JSON");
+    }
+}
+
+/// The first Wayland crate `id` links (normal dependencies, followed
+/// through every crate), if any.
+fn reaches_wayland<'m>(meta: &'m Value, id: &'m str) -> Option<&'m str> {
+    let nodes: BTreeMap<&str, &Value> =
+        meta["resolve"]["nodes"].as_array().expect("resolve").iter().map(|n| (n["id"].as_str().unwrap_or_default(), n)).collect();
+    let names: BTreeMap<&str, &str> = meta["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap_or_default(), p["name"].as_str().unwrap_or_default()))
+        .collect();
+    let mut stack = vec![id];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let dep_name = names.get(id).copied().unwrap_or_default();
+        if dep_name.starts_with("wayland-") || dep_name.starts_with("smithay") {
+            return Some(dep_name);
+        }
+        // Only workspace crates' dev and build dependencies are skipped;
+        // everything a crate links is followed.
+        let Some(node) = nodes.get(id) else { continue };
+        for dep in node["deps"].as_array().into_iter().flatten() {
+            let linked = dep["dep_kinds"].as_array().into_iter().flatten().any(|k| k["kind"].is_null());
+            if linked && let Some(pkg) = dep["pkg"].as_str() {
+                stack.push(pkg);
+            }
+        }
+    }
+    None
+}
+
+fn check_arch() -> ExitCode {
+    let Some(meta) = metadata(None) else { return ExitCode::FAILURE };
     let root = meta["workspace_root"].as_str().expect("workspace_root").to_string();
     let members: BTreeSet<&str> = meta["workspace_members"].as_array().expect("members").iter().filter_map(Value::as_str).collect();
     let packages = meta["packages"].as_array().expect("packages");
@@ -195,36 +238,23 @@ fn check_arch() -> ExitCode {
         }
     }
 
-    // The Wayland-free gate: walk each crate's resolved normal dependencies.
-    let nodes: BTreeMap<&str, &Value> =
-        meta["resolve"]["nodes"].as_array().expect("resolve").iter().map(|n| (n["id"].as_str().unwrap_or_default(), n)).collect();
-    let names: BTreeMap<&str, &str> =
-        packages.iter().map(|p| (p["id"].as_str().unwrap_or_default(), p["name"].as_str().unwrap_or_default())).collect();
+    // The Wayland-free gate: walk each crate's resolved normal dependencies
+    // (a platform's crate's, as resolved for that platform).
     for p in packages.iter().filter(|p| layers.contains_key(p["name"].as_str().unwrap_or_default())) {
         let name = p["name"].as_str().unwrap_or_default();
         if WAYLAND_EXCEPTIONS.contains(&name) {
             continue;
         }
-        let mut stack = vec![p["id"].as_str().unwrap_or_default()];
-        let mut seen = BTreeSet::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
+        let id = p["id"].as_str().unwrap_or_default();
+        let found = match PLATFORM_CRATES.iter().find(|c| c.0 == name) {
+            Some((_, platform)) => {
+                let Some(only) = metadata(Some(platform)) else { return ExitCode::FAILURE };
+                reaches_wayland(&only, id).map(str::to_string)
             }
-            let dep_name = names.get(id).copied().unwrap_or_default();
-            if dep_name.starts_with("wayland-") || dep_name.starts_with("smithay") {
-                violations.push(format!("{name} reaches {dep_name}: no Wayland outside the bridge and the guest viewer"));
-                break;
-            }
-            // Only workspace crates' dev and build dependencies are skipped;
-            // everything a crate links is followed.
-            let Some(node) = nodes.get(id) else { continue };
-            for dep in node["deps"].as_array().into_iter().flatten() {
-                let linked = dep["dep_kinds"].as_array().into_iter().flatten().any(|k| k["kind"].is_null());
-                if linked && let Some(pkg) = dep["pkg"].as_str() {
-                    stack.push(pkg);
-                }
-            }
+            None => reaches_wayland(&meta, id).map(str::to_string),
+        };
+        if let Some(dep_name) = found {
+            violations.push(format!("{name} reaches {dep_name}: no Wayland outside the bridge and the guest viewer"));
         }
     }
 

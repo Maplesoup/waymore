@@ -1,0 +1,30 @@
+[package]
+name = "pw-viewer-windows"
+description = "Reference windowed viewer for Windows: composition root wiring the viewer SDK to QUIC, the pure codecs and the desktop window adapter. No logic."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pw-viewer-windows"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pw-codec-ruzstd.workspace = true
+pw-codec-opus-pure.workspace = true
+pw-quic.workspace = true
+pw-fec-rs.workspace = true
+pw-audio.workspace = true
+pw-audio-cpal.workspace = true
+pw-viewer-sdk.workspace = true
+pw-viewer-shell = { workspace = true, features = ["runtime"] }
+pw-desktop-window.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

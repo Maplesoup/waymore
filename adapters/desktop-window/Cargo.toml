@@ -7,18 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
 pw-proto.workspace = true
 pw-viewer-sdk.workspace = true
 pw-a11y.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true
-accesskit_unix.workspace = true
-bytemuck.workspace = true
 bytes.workspace = true
-pw-keymap.workspace = true
-smithay-client-toolkit.workspace = true
 thiserror.workspace = true
 softbuffer.workspace = true
 fontdue.workspace = true
@@ -28,7 +22,16 @@ winit.workspace = true
 xcursor.workspace = true
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+accesskit_unix.workspace = true
+bytemuck.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+pw-keymap.workspace = true
+smithay-client-toolkit.workspace = true
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 x11rb = { workspace = true, features = ["xfixes", "shape", "image"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = { version = "5", features = ["monitor"] }
 
 [dev-dependencies]
 accesskit_consumer = "0.39"

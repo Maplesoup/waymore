@@ -3,7 +3,13 @@ rem Runs once, at the end of Windows' unattended install (dockur/windows
 rem copies this folder to C:\OEM). Turns on the OpenSSH server, so
 rem scripts/windows-vm.sh drives the VM over SSH, and admits the key that
 rem script made (C:\OEM\authorized_keys), as Windows wants for
-rem administrators.
+rem administrators. The time zone is UTC: QEMU's clock is, and Windows
+rem reads it as local time (Pacific, by default, put the clock 8 hours out
+rem and every build's outputs after any source synced, so none rebuilt).
+tzutil /s UTC
+sc config w32time start= auto
+net start w32time
+w32tm /resync /force
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0;" ^
   "Set-Service sshd -StartupType Automatic; Start-Service sshd;" ^

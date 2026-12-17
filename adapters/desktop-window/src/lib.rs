@@ -24,7 +24,12 @@
 //! scaled to the window by nearest neighbour when the window's scale isn't
 //! the picture's.
 
+// Elsewhere what only the Wayland backend reads (damage, app ids, its
+// keysyms and AccessKit adapters) goes unused.
+#![cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
+
 mod a11y;
+#[cfg(all(unix, not(target_vendor = "apple")))]
 pub mod appearance;
 mod cursor;
 pub mod desktop_mode;
@@ -33,7 +38,12 @@ mod files;
 mod keys;
 pub mod notify;
 mod paint;
+#[cfg(all(unix, not(target_vendor = "apple")))]
 mod wayland;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_clipboard;
 mod winit_app;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod x11;
@@ -200,15 +210,32 @@ impl From<accesskit_winit::Event> for Command {
 enum Sink {
     /// winit's, and whether it has the device's clipboard (an X display's).
     Winit(winit::event_loop::EventLoopProxy<Command>, bool),
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     Wayland(wayland::Sender),
 }
 
 impl Sink {
+    /// Whether the device's clipboard is this backend's.
+    fn has_clipboard(&self) -> bool {
+        match self {
+            Sink::Winit(_, clipboard) => *clipboard,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            Sink::Wayland(_) => true,
+        }
+    }
+
+    /// Whether the device's drags are: Wayland's, and X11's with its
+    /// clipboard (XDND's data is a selection); not yet Windows'.
+    fn has_drags(&self) -> bool {
+        cfg!(all(unix, not(target_vendor = "apple"))) && self.has_clipboard()
+    }
+
     fn send(&self, command: Command) {
         match self {
             Sink::Winit(proxy, _) => {
                 let _ = proxy.send_event(command);
             }
+            #[cfg(all(unix, not(target_vendor = "apple")))]
             Sink::Wayland(sender) => {
                 let _ = sender.send(command);
             }
@@ -403,10 +430,10 @@ impl Presenter for DesktopPresenter {
     }
 
     /// The Wayland backend has the desktop's clipboard, and winit an X
-    /// display's; winit elsewhere has none, but answers for files dragged
-    /// in from the desktop.
+    /// display's or Windows'; winit elsewhere has none, but answers for
+    /// files dragged in from the desktop.
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
-        let answers = matches!(self.sink, Sink::Wayland(_) | Sink::Winit(_, true)) || selection == Selection::Drag;
+        let answers = self.sink.has_clipboard() || selection == Selection::Drag;
         if answers {
             self.sink.send(Command::ClipboardRequest(request, selection, mime.to_string()));
         }
@@ -421,7 +448,7 @@ impl Presenter for DesktopPresenter {
     /// display (with its clipboard: XDND's data is a selection); winit
     /// elsewhere has none.
     fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, icon: Option<&pw_proto::common::CursorImage>) -> bool {
-        let runs = matches!(self.sink, Sink::Wayland(_) | Sink::Winit(_, true));
+        let runs = self.sink.has_drags();
         if runs {
             self.sink.send(Command::DragStarted(w.id, types.to_vec(), actions, icon.cloned()));
         }
@@ -520,6 +547,7 @@ mod tests {
 pub enum Error {
     #[error("winit: {0}")]
     Winit(#[from] winit::error::EventLoopError),
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[error("wayland: {0}")]
     Wayland(String),
 }
@@ -528,7 +556,9 @@ pub enum Error {
 /// and should start the connection on another thread; user input goes to
 /// `ui`. On a Wayland desktop the Wayland backend runs, else winit.
 pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresenter)) -> Result<(), Error> {
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     let forced_winit = std::env::var("PW_VIEWER_BACKEND").is_ok_and(|b| b == "winit");
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && !forced_winit {
         match wayland::connect() {
             Ok(connected) => return wayland::run(connected, ui, start),

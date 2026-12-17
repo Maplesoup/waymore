@@ -31,7 +31,7 @@ use std::{
 };
 
 use pw_proto::{
-    common::{InputEvent, Positioner, Rect},
+    common::{InputEvent, Positioner, Rect, TextEdit},
     vp::WindowId,
 };
 use pw_viewer_sdk::UiEvent;
@@ -39,7 +39,7 @@ use tokio::sync::mpsc;
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
-    event::{ElementState, KeyEvent as WinitKey, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, Ime, KeyEvent as WinitKey, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, PhysicalKey},
     window::{Window, WindowId as NativeId},
@@ -66,9 +66,12 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         let x11 = event_loop.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)));
         x11.then(|| crate::x11_clipboard::Clipboard::start(ui.clone())).flatten()
     };
-    #[cfg(all(unix, not(target_vendor = "apple")))]
+    // On Windows, its clipboard is (windows_clipboard).
+    #[cfg(windows)]
+    let clipboard = crate::windows_clipboard::Clipboard::start(ui.clone());
+    #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
     let has_clipboard = clipboard.is_some();
-    #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+    #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
     let has_clipboard = false;
     start(DesktopPresenter {
         sink: Sink::Winit(proxy.clone(), has_clipboard),
@@ -92,13 +95,16 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         unfocused: None,
         moved: Vec::new(),
         modifiers: ModifiersState::empty(),
+        composing: false,
         columns: Vec::new(),
         files: Default::default(),
         cursor_size: None,
         themed: Default::default(),
+        #[cfg(any(windows, target_vendor = "apple"))]
+        dark: None,
         #[cfg(all(unix, not(target_vendor = "apple")))]
         x11: Default::default(),
-        #[cfg(all(unix, not(target_vendor = "apple")))]
+        #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
         clipboard,
     };
     event_loop.run_app(&mut app)?;
@@ -154,6 +160,9 @@ struct App {
     /// `follow_parents`' scratch: the popups it moved.
     moved: Vec<(WindowId, LogicalPosition<f64>)>,
     modifiers: ModifiersState,
+    /// The device's input method is composing (its preedit is shown in the
+    /// app): keys are its, and type nothing themselves.
+    composing: bool,
     /// Painting's scratch.
     columns: Vec<Option<usize>>,
     /// Files dragged in from the desktop.
@@ -162,17 +171,35 @@ struct App {
     /// the theme's shapes drawn for it.
     cursor_size: Option<f64>,
     themed: cursor::Themed,
+    /// The desktop's light or dark as last told (Windows and macOS say it
+    /// through winit; on X11 the portal does, `appearance`).
+    #[cfg(any(windows, target_vendor = "apple"))]
+    dark: Option<bool>,
     /// What's said to X11's window manager beside winit.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     x11: crate::x11::X11,
     /// The X display's clipboard, if winit is on one.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     clipboard: Option<crate::x11_clipboard::Clipboard>,
+    /// Windows' clipboard.
+    #[cfg(windows)]
+    clipboard: Option<crate::windows_clipboard::Clipboard>,
 }
 
 impl App {
     fn send(&self, event: UiEvent) {
         let _ = self.ui.send(event);
+    }
+
+    /// Tells the session the desktop's light or dark when it's new (for a
+    /// theme that follows the device).
+    #[cfg(any(windows, target_vendor = "apple"))]
+    fn appearance(&mut self, theme: Option<winit::window::Theme>) {
+        let dark = theme.map(|t| t == winit::window::Theme::Dark);
+        if let Some(dark) = dark.filter(|_| dark != self.dark) {
+            self.dark = Some(dark);
+            self.send(UiEvent::Appearance { dark });
+        }
     }
 
     /// The session's drag runs on the X display: the pointer is the drag's.
@@ -256,6 +283,23 @@ impl App {
             attrs = WindowAttributesExtX11::with_name(attrs, new.app_id.clone(), new.app_id.clone());
             attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, new.app_id.clone(), new.app_id.clone());
         }
+        // On Windows popups and dialogs are owned by their window: kept
+        // above it, minimised with it and off the taskbar; tooltips don't
+        // take the keys.
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            let owner = match placed {
+                Some(_) => Some(new.parent),
+                None => dialog_of,
+            };
+            if let Some(hwnd) = owner.and_then(|o| self.native(o)).and_then(|n| crate::windows::hwnd(&n.window)) {
+                attrs = attrs.with_owner_window(hwnd).with_skip_taskbar(true);
+            }
+            if placed.is_some() && !new.grab {
+                attrs = attrs.with_active(false);
+            }
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => return tracing::error!(error = %e, "creating a window"),
@@ -265,8 +309,12 @@ impl App {
         if let Some(parent) = dialog_of.and_then(|p| self.native(p)).map(|n| n.window.clone()) {
             self.x11.transient_for(&window, &parent);
         }
-        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
         let _ = dialog_of;
+        #[cfg(any(windows, target_vendor = "apple"))]
+        self.appearance(window.theme());
+        // The device's input method composes for the session (decision 23).
+        window.set_ime_allowed(true);
         window.set_visible(true);
         let context = match &self.context {
             Some(c) => c,
@@ -426,7 +474,18 @@ impl App {
     }
 
     fn key(&self, window: WindowId, key: WinitKey) {
-        let PhysicalKey::Code(code) = key.physical_key else { return };
+        // A toplevel's keys go to its newest menu (override-redirect popups never have the keyboard).
+        let root = self.root(window);
+        let window = self.menus.iter().rev().copied().find(|&m| self.root(m) == root).unwrap_or(window);
+        let pressed = key.state == ElementState::Pressed;
+        let PhysicalKey::Code(code) = key.physical_key else {
+            // No key, only text (Windows' VK_PACKET: typing tools, remote
+            // desktops' Unicode): the text alone.
+            if let Some(text) = key.text.as_deref().filter(|t| pressed && !self.composing && !t.chars().any(char::is_control)) {
+                self.send(UiEvent::Input { window, event: InputEvent::Text(TextEdit::commit(0, text)) });
+            }
+            return;
+        };
         let logical = match &key.logical_key {
             Key::Character(s) => s.to_string(),
             Key::Named(n) => format!("{n:?}"),
@@ -438,13 +497,43 @@ impl App {
             "SuperRight" => "MetaRight".to_string(),
             other => other.to_string(),
         };
-        // A toplevel's keys go to its newest menu (override-redirect popups never have the keyboard).
-        let root = self.root(window);
-        let window = self.menus.iter().rev().copied().find(|&m| self.root(m) == root).unwrap_or(window);
-        let pressed = key.state == ElementState::Pressed;
-        for event in keys::events(code, logical, pressed, key.repeat, self.modifiers(), key.text.as_deref()) {
+        for mut event in keys::events(code, logical, pressed, key.repeat, self.modifiers(), key.text.as_deref()) {
+            // While the input method composes, its keys type nothing.
+            match &mut event {
+                InputEvent::Key(k) if self.composing => k.composing = true,
+                InputEvent::Text(_) if self.composing => continue,
+                _ => {}
+            }
             self.send(UiEvent::Input { window, event });
         }
+    }
+
+    /// The device's input method: its composition shown in the app as
+    /// preedit, its result committed (decision 23).
+    fn ime(&mut self, window: WindowId, ime: Ime) {
+        let edit = match ime {
+            Ime::Preedit(text, cursor) => {
+                let was = std::mem::replace(&mut self.composing, !text.is_empty());
+                if text.is_empty() && !was {
+                    return;
+                }
+                // winit's cursor is a byte offset; the protocol's counts characters.
+                let cursor = cursor.map_or(text.chars().count(), |(at, _)| text[..at.min(text.len())].chars().count());
+                TextEdit::Preedit { revision: 0, text, cursor: cursor as u32, segments: Vec::new() }
+            }
+            Ime::Commit(text) => {
+                self.composing = false;
+                TextEdit::commit(0, text)
+            }
+            Ime::Disabled if self.composing => {
+                self.composing = false;
+                TextEdit::Preedit { revision: 0, text: String::new(), cursor: 0, segments: Vec::new() }
+            }
+            Ime::Enabled | Ime::Disabled => return,
+        };
+        let root = self.root(window);
+        let window = self.menus.iter().rev().copied().find(|&m| self.root(m) == root).unwrap_or(window);
+        self.send(UiEvent::Input { window, event: InputEvent::Text(edit) });
     }
 
     fn accessibility(&mut self, id: NativeId, request: A11yRequest) {
@@ -651,18 +740,27 @@ impl ApplicationHandler<Command> for App {
                     c.request(request, selection, mime);
                 }
             }
+            // Windows' clipboard; a drag's reads are the files dragged in.
+            #[cfg(windows)]
+            Command::ClipboardRequest(request, selection, mime)
+                if selection != pw_proto::common::Selection::Drag && self.clipboard.is_some() =>
+            {
+                if let Some(c) = &self.clipboard {
+                    c.request(request, selection, mime);
+                }
+            }
             // A drag's reads elsewhere: the files dragged in.
             Command::ClipboardRequest(request, pw_proto::common::Selection::Drag, mime) => {
                 let data = self.files.read(&mime).map(bytes::Bytes::from);
                 self.send(UiEvent::ClipboardData { request, data });
             }
-            #[cfg(all(unix, not(target_vendor = "apple")))]
+            #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
             Command::ClipboardOffered(selection, types) => {
                 if let Some(c) = &self.clipboard {
                     c.offered(selection, types);
                 }
             }
-            #[cfg(all(unix, not(target_vendor = "apple")))]
+            #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
             Command::ClipboardContents(request, data) => {
                 if let Some(c) = &self.clipboard {
                     c.contents(request, data);
@@ -688,10 +786,10 @@ impl ApplicationHandler<Command> for App {
             }
             // winit has no keyboard grab: the desktop keeps its shortcuts.
             Command::Grab(..) | Command::Constrain(..) | Command::Accessibility(..) => {}
-            // No clipboard here (none elsewhere than X, or no X clipboard):
+            // No clipboard here (none on macOS yet, or no X clipboard):
             // the session's isn't carried to the device.
             Command::ClipboardRequest(request, ..) => self.send(UiEvent::ClipboardData { request, data: None }),
-            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
             Command::ClipboardOffered(..) | Command::ClipboardContents(..) => {}
             Command::Present(id, shown) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
@@ -773,6 +871,7 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.key(remote, event),
+            WindowEvent::Ime(ime) => self.ime(remote, ime),
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = logical(position);
                 self.files.pointer(remote, (x, y));
@@ -805,6 +904,8 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::HoveredFile(path) => self.files.hovered(remote, &path, |e| drop(self.ui.send(e))),
             WindowEvent::HoveredFileCancelled => self.files.cancelled(remote, |e| drop(self.ui.send(e))),
             WindowEvent::DroppedFile(path) => self.files.dropped(remote, &path, |e| drop(self.ui.send(e))),
+            #[cfg(any(windows, target_vendor = "apple"))]
+            WindowEvent::ThemeChanged(theme) => self.appearance(Some(theme)),
             _ => {}
         }
     }

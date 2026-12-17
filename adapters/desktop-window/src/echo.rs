@@ -32,9 +32,31 @@ impl Cache {
 }
 
 /// The font fontconfig picks for `name`.
-fn load(name: &str) -> Option<fontdue::Font> {
+#[cfg(not(windows))]
+fn path(name: &str) -> Option<String> {
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}", name]).output().ok()?;
-    let path = String::from_utf8(out.stdout).ok().filter(|p| !p.is_empty())?;
+    String::from_utf8(out.stdout).ok().filter(|p| !p.is_empty())
+}
+
+/// Windows' nearest font to `name`: by its generic family, the app's
+/// fonts being the session machine's, not this one's.
+#[cfg(windows)]
+fn path(name: &str) -> Option<String> {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    let name = name.to_ascii_lowercase();
+    let file = if ["mono", "code", "console", "courier", "terminal"].iter().any(|m| name.contains(m)) {
+        "consola.ttf"
+    } else if name.contains("serif") && !name.contains("sans") {
+        "times.ttf"
+    } else {
+        "segoeui.ttf"
+    };
+    Some(dir.join(file).to_string_lossy().into_owned())
+}
+
+/// The platform's font for `name`.
+fn load(name: &str) -> Option<fontdue::Font> {
+    let path = path(name)?;
     let bytes = std::fs::read(&path).ok()?;
     let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()?;
     tracing::info!(name, %path, "predictive echo font");

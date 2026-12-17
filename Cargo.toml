@@ -43,6 +43,7 @@ members = [
     "sdk/viewer/capi",
     "host",
     "viewers/reference-linux",
+    "viewers/reference-windows",
     "viewers/hostctl",
     "testkit",
     "testkit/winit-twin",

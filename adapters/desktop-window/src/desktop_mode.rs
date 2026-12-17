@@ -759,6 +759,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     fn the_cursor_is_the_windows_under_the_pointer() {
         use pw_proto::common::{Cursor, CursorKind, CursorShape};
         let shared = shared((200, 100), &[toplevel(1, 10, 10), toplevel(2, 10, 10)]);
