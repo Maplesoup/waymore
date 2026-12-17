@@ -111,6 +111,25 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   rows, all reaching the keys example, which asks for the grab; no Start
   menu, Run dialog or switcher, and the window not closed) and by QEMU's
   hardware Windows key, which reached the app with the Start menu shut.
+- **Menus as data are Windows' own** (decision 26, `windows_menu.rs`): a
+  window's menu bar (`SetMenuBar`) is its native menu bar, and a menu its
+  app shows (`ShowMenu`: a context menu, a dropdown) a native popup menu
+  below its anchor, so both open at once at any round trip, and the
+  keyboard (Alt, F10, arrows, Enter, Escape) and screen readers work them
+  as any program's (UI Automation reads an "Application" menu bar with the
+  app's menus). Accelerators show right-aligned, `&` stays a character,
+  checks and radio items are marked, disabled items greyed. A popup runs
+  in Windows' own modal loop and answers with the choice or a dismissal; a
+  menu bar's choices reach the app through AP/VP draft 44
+  (`MenuBarChoice` from the driving viewer, checked against the bar,
+  `MenuBarChosen` to apps speaking draft 44 or later only), since before
+  it nothing carried them. The window keeps its client area's size as a
+  bar comes or goes. Seen in the VM with the menus example (`cargo run -p
+  pw-libap --example menus` in the session): File > Open and Edit > Zoom >
+  Small chosen from the bar by keyboard, Cut and Copy from the context
+  menu, and a context menu dismissed with Escape, each reaching the app.
+  Menus are drawn on Windows only so far: the Linux viewer and the web
+  page show neither, and desktop mode's canvas doesn't either.
 - **Text without a key**: Windows' `VK_PACKET` (typing tools, remote
   desktops sending Unicode) has no physical key; its text is committed on
   its own.
@@ -178,7 +197,9 @@ scripts/windows-vm.sh shot screen.png
 - **Programs on the VM's desktop** run as a scheduled task in the signed-in
   session (`/it`); an SSH session has no desktop.
 - **Input** is Windows' own `SendInput` (`testkit/vm/windows/input.ps1`), as
-  a user's mouse and keys come. QEMU's monitor can't place the pointer: its
+  a user's mouse and keys come (a `right` step for a right click). Steps
+  for an open menu go in the same run as the steps that opened it:
+  starting another run takes the focus, and Windows closes the menu. QEMU's monitor can't place the pointer: its
   `mouse_move` is relative, went to the PS/2 mouse, and parked the pointer
   in the corner, where clicks show the desktop.
 - **Screenshots** are QEMU's picture of the display, through its monitor.

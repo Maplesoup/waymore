@@ -76,8 +76,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// viewers (trees, input and audio, no pictures; apps' commits taken for them
 /// at a display's pace); draft 43 the host's lost packets told to viewers,
 /// whose browsers don't say what they lose (input copied to datagrams while
-/// the path loses either way).
-pub const VERSION: u32 = 43;
+/// the path loses either way); draft 44 menu bars' choices (a viewer draws a
+/// window's menu bar natively, and its choices reach the app).
+pub const VERSION: u32 = 44;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

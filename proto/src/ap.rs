@@ -431,6 +431,11 @@ pub enum HostMessage {
         window: LocalWindow,
         menu: u32,
     },
+    /// An item of the window's menu bar was chosen (draft 44).
+    MenuBarChosen {
+        window: LocalWindow,
+        item: u32,
+    },
     PointerConstraintChanged {
         window: LocalWindow,
         active: bool,
@@ -1106,6 +1111,7 @@ impl Message for HostMessage {
             Msg::PopupConfigured(p) => HostMessage::PopupConfigured { window: p.window, geometry: rect(p.geometry, "popup geometry")? },
             Msg::MenuChosen(m) => HostMessage::MenuChosen { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuClosed(m) => HostMessage::MenuClosed { window: m.window, menu: m.menu },
+            Msg::MenuBarChosen(m) => HostMessage::MenuBarChosen { window: m.window, item: m.item },
             Msg::PointerConstraintChanged(c) => HostMessage::PointerConstraintChanged { window: c.window, active: c.active },
             Msg::ClipboardOffered(o) => {
                 HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: records::clipboard_types(o.types)? }
@@ -1262,6 +1268,7 @@ impl HostMessage {
             }
             HostMessage::MenuChosen { window, menu, item } => Msg::MenuChosen(w::MenuChosen { window: *window, menu: *menu, item: *item }),
             HostMessage::MenuClosed { window, menu } => Msg::MenuClosed(w::MenuClosed { window: *window, menu: *menu }),
+            HostMessage::MenuBarChosen { window, item } => Msg::MenuBarChosen(w::MenuBarChosen { window: *window, item: *item }),
             HostMessage::PointerConstraintChanged { window, active } => {
                 Msg::PointerConstraintChanged(w::PointerConstraintChanged { window: *window, active: *active })
             }

@@ -20,6 +20,7 @@ public static class In {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   static void Send(INPUT i) { SendInput(1, new[] { i }, Marshal.SizeOf(typeof(INPUT))); }
   public static void Button(bool down) { var i = new INPUT { type = 0 }; i.u.m.flags = down ? 2u : 4u; Send(i); }
+  public static void Right(bool down) { var i = new INPUT { type = 0 }; i.u.m.flags = down ? 8u : 16u; Send(i); }
   public static void Key(ushort vk, bool up) { var i = new INPUT { type = 1 }; i.u.k.vk = vk; i.u.k.flags = up ? 2u : 0u; Send(i); }
   [DllImport("user32.dll")] static extern short GetKeyState(int vk);
   public static void Scan(string sc, bool up) {
@@ -59,6 +60,7 @@ foreach ($step in Get-Content -Encoding UTF8 C:\src\input-steps.txt) {
     "move" { $xy = $p[1].Split(" "); [In]::SetCursorPos([int]$xy[0], [int]$xy[1]) | Out-Null }
     "down" { [In]::Button($true) }
     "up" { [In]::Button($false) }
+    "right" { [In]::Right($true); [In]::Right($false) }
     "key" { [In]::Key([uint16]$p[1], $false); [In]::Key([uint16]$p[1], $true) }
     "text" { foreach ($c in $p[1].ToCharArray()) { [In]::Char($c, $false); [In]::Char($c, $true) } }
     "press" { [In]::Scan($p[1], $false) }

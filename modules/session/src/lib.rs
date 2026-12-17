@@ -207,6 +207,8 @@ impl A11yBudget {
 #[derive(Debug, Default)]
 struct App {
     greeted: bool,
+    /// The draft its Hello spoke (0 until then).
+    version: u32,
     /// From its Hello (for the control channel's window list).
     app_id: String,
     /// Run by the host itself (see [`Event::SystemAppConnected`]).
@@ -996,6 +998,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             match msg {
                 ap::AppMessage::Hello { version, app_id } if (OLDEST_APP_VERSION..=VERSION).contains(&version) => {
                     state.greeted = true;
+                    state.version = version;
                     state.app_id = app_id;
                     out.push(Effect::ToApp(app, ap::HostMessage::Welcome { version, gpu_formats: self.gpu_formats.clone() }));
                     self.app_greeted(app, out);
@@ -2212,6 +2215,7 @@ fn names_window(msg: &vp::ViewerMessage) -> Option<WindowId> {
         | M::CloseWindow { window }
         | M::A11yAction { window, .. }
         | M::MenuChoice { window, .. }
+        | M::MenuBarChoice { window, .. }
         | M::PopupPlaced { window, .. }
         | M::ConstraintChanged { window, .. } => Some(*window),
         M::WindowShown { window, .. } if *window != 0 => Some(*window),

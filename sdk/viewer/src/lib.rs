@@ -591,6 +591,12 @@ pub enum UiEvent {
         menu: u32,
         item: u32,
     },
+    /// The user chose an item of the window's menu bar
+    /// ([`RemoteWindow::menu_bar`], drawn natively).
+    MenuBarChoice {
+        window: WindowId,
+        item: u32,
+    },
     /// Where the platform put a popup, in its parent's logical pixels, by
     /// which of its rules ([`RemoteWindow::rules`] when it placed it: the
     /// platform may answer rules that have since changed, and the host drops
@@ -1687,6 +1693,11 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// The user chose `item` of a menu the host showed (0: dismissed it).
     pub fn menu_choice(&self, window: WindowId, menu: u32, item: u32) -> ViewerMessage {
         ViewerMessage::MenuChoice { window, menu, item }
+    }
+
+    /// The user chose `item` of the window's menu bar (draft 44).
+    pub fn menu_bar_choice(&self, window: WindowId, item: u32) -> ViewerMessage {
+        ViewerMessage::MenuBarChoice { window, item }
     }
 
     /// Where this viewer put a popup, in its parent's logical pixels, by

@@ -648,6 +648,7 @@ message HostMessage {
     DragLeft drag_left = 38;
     Dropped dropped = 39;
     DragEnded drag_ended = 40;
+    MenuBarChosen menu_bar_chosen = 41;
   }
 }
 
@@ -805,6 +806,14 @@ message MenuChosen {
 message MenuClosed {
   uint32 window = 1;
   uint32 menu = 2;
+}
+
+// An item of the window's menu bar was chosen (draft 44), by the driving
+// viewer, which draws the bar natively. Sent to apps speaking draft 44 or
+// later only: one before can't tell it from a menu it showed.
+message MenuBarChosen {
+  uint32 window = 1;
+  uint32 item = 2;
 }
 
 // The viewer engaged or released the window's pointer constraint (the user

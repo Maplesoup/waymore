@@ -88,6 +88,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         notifier: None,
         focus: focus.clone(),
         filter: None,
+        menu_bars: HashMap::new(),
     });
     let mut app = App {
         focus,
@@ -512,6 +513,36 @@ impl App {
         self.key_events(window, code_name(code), key.key().to_string(), key.pressed, key.repeat, self.modifiers(), None);
     }
 
+    /// The window's menu bar, as Windows' own; its client area kept the
+    /// size it was as the bar comes or goes.
+    #[cfg(windows)]
+    fn menu_bar(&mut self, id: WindowId, menu: &pw_proto::common::Menu) {
+        let Some(native) = self.native(id) else { return };
+        let Some(hwnd) = crate::windows::hwnd(&native.window) else { return };
+        let size = native.window.inner_size();
+        if crate::windows_menu::set_bar(&self.ui, hwnd, id, menu) {
+            let _ = native.window.request_inner_size(size);
+        }
+    }
+
+    /// Elsewhere winit's desktops have no menu bars of their own (macOS's is
+    /// the program's, not yet the window's): not drawn.
+    #[cfg(not(windows))]
+    fn menu_bar(&mut self, _id: WindowId, _menu: &pw_proto::common::Menu) {}
+
+    /// A menu the window's app shows, as Windows' own, run until chosen from
+    /// or dismissed, and the answer sent.
+    #[cfg(windows)]
+    fn show_menu(&mut self, id: WindowId, menu: u32, items: &pw_proto::common::Menu, anchor: pw_proto::common::Rect) {
+        let shown = self.native(id).and_then(|n| crate::windows::hwnd(&n.window).map(|h| (h, n.window.scale_factor())));
+        let item = shown.map_or(0, |(hwnd, scale)| crate::windows_menu::show(hwnd, items, anchor, scale));
+        self.send(UiEvent::MenuChoice { window: id, menu, item });
+    }
+
+    /// Not shown elsewhere yet (as before menus were drawn on Windows).
+    #[cfg(not(windows))]
+    fn show_menu(&mut self, _id: WindowId, _menu: u32, _items: &pw_proto::common::Menu, _anchor: pw_proto::common::Rect) {}
+
     fn modifiers(&self) -> pw_proto::common::Modifiers {
         let m = self.modifiers;
         #[cfg(windows)]
@@ -745,6 +776,8 @@ impl ApplicationHandler<Command> for App {
             Command::Grab(id, on) => self.grab(id, on),
             #[cfg(windows)]
             Command::GrabbedKey(key) => self.grabbed_key(key),
+            Command::MenuBar(id, menu) => self.menu_bar(id, &menu),
+            Command::ShowMenu(id, menu, items, anchor) => self.show_menu(id, menu, &items, anchor),
             Command::Title(id, title) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.window.set_title(&title);

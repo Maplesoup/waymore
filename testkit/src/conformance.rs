@@ -399,7 +399,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "assistive apps: the grant, every tree, acting on a node", run: assistive_apps },
         Case { name: "notifications: the grant, the driving viewer, a click, closing", run: notifications },
         Case { name: "window status: OSC 7501 records to viewers, once per change, kept for a late one, cleared", run: window_status },
-        Case { name: "menus: menu bars, menus shown and answered by the driving viewer", run: menus },
+        Case { name: "menus: menu bars and their choices, menus shown and answered by the driving viewer", run: menus },
         Case { name: "popups: placed by the driving viewer", run: popups },
         Case { name: "text field: mirrored to the driving viewer", run: text_field },
         Case { name: "scroll areas and pointer: areas, constraints, warps, shortcut inhibit", run: scroll_and_pointer },
@@ -1274,6 +1274,9 @@ fn menus(h: &mut Harness) -> Verdict {
     let menu = Menu { items: vec![MenuItem { id: 4, label: "Copy".into(), ..Default::default() }] };
     let out = h.app_msg(app, ap::AppMessage::SetMenuBar { window: 1, menu: menu.clone() });
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowMenuBar { .. })), "menu bar: {out:?}");
+    // Draft 44: the bar drawn natively, its choices back to the app.
+    let out = h.viewer_msg(v, vp::ViewerMessage::MenuBarChoice { window: w, item: 4 });
+    check!(to_app(&out, app) == [&ap::HostMessage::MenuBarChosen { window: 1, item: 4 }], "bar's choice: {out:?}");
     let anchor = Rect { x: 1.0, y: 1.0, width: 1.0, height: 1.0 };
     let out = h.app_msg(app, ap::AppMessage::ShowMenu { window: 1, menu: 7, items: menu.clone(), anchor, input_serial: 0 });
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ShowMenu { menu: 7, .. })), "shown: {out:?}");

@@ -365,6 +365,7 @@ fn events(conn: &mut Connection, peer: &mut Peer) {
         (HostMessage::PopupConfigured { window: 13, geometry }, event!(PopupConfigured { window: 13, geometry: geometry })),
         (HostMessage::MenuChosen { window: 14, menu: 15, item: 16 }, event!(MenuChosen { window: 14, menu: 15, item: 16 })),
         (HostMessage::MenuClosed { window: 17, menu: 18 }, event!(MenuClosed { window: 17, menu: 18 })),
+        (HostMessage::MenuBarChosen { window: 17, item: 18 }, event!(MenuBarChosen { window: 17, item: 18 })),
         (HostMessage::PointerConstraintChanged { window: 19, active: true }, event!(PointerConstraintChanged { window: 19, active: true })),
         (
             HostMessage::ClipboardOffered { selection: Selection::Primary, types: vec!["text/plain".into()] },

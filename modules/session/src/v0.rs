@@ -608,6 +608,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                     out.push(Effect::ToApp(w.app, msg));
                 }
             }
+            // A menu bar's choice (draft 44): from the driving viewer, of an
+            // item the bar has that can be chosen, told to apps that can
+            // tell it from a menu's (an app before draft 44 can't).
+            vp::ViewerMessage::MenuBarChoice { window, item } => {
+                let Some(w) = self.windows.get(window).filter(|_| driving) else { return };
+                let speaks = self.apps.get(&w.app).is_some_and(|a| a.version >= MENU_BAR_DRAFT);
+                if speaks && choosable(&w.menu_bar, item, 0) {
+                    out.push(Effect::ToApp(w.app, ap::HostMessage::MenuBarChosen { window: w.local, item }));
+                }
+            }
             // A placement by rules since replaced crossed the new ones (it
             // would move the popup back, and GTK closes a popup told so);
             // the viewer places it again by them.
@@ -1021,6 +1031,29 @@ fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
     }
     let inner = Sha256::new().chain_update(inner).chain_update(message).finalize();
     Sha256::new().chain_update(outer).chain_update(inner).finalize().into()
+}
+
+/// The draft that brought menu bars' choices.
+const MENU_BAR_DRAFT: u32 = 44;
+
+/// The deepest a menu's submenus are searched for a choice; an item deeper
+/// isn't one (protobuf's own decoding stops at 100 levels).
+const MAX_MENU_DEPTH: usize = 16;
+
+/// Whether `item` is one of `menu`'s that can be chosen: there, enabled
+/// (and every submenu on the way), not a separator or a submenu.
+fn choosable(menu: &pw_proto::common::Menu, item: u32, depth: usize) -> bool {
+    use pw_proto::common::MenuItemKind;
+    if item == 0 || depth >= MAX_MENU_DEPTH {
+        return false;
+    }
+    menu.items.iter().filter(|i| !i.disabled).any(|i| {
+        let kind = MenuItemKind::try_from(i.kind).unwrap_or(MenuItemKind::Normal);
+        match i.submenu.as_ref().filter(|s| kind == MenuItemKind::Submenu || !s.items.is_empty()) {
+            Some(sub) => choosable(sub, item, depth + 1),
+            None => i.id == item && kind != MenuItemKind::Separator && kind != MenuItemKind::Submenu,
+        }
+    })
 }
 
 #[cfg(test)]

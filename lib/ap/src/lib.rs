@@ -239,6 +239,10 @@ pub enum Event {
     MenuChosen { window: Window, menu: u32, item: u32 },
     #[non_exhaustive]
     MenuClosed { window: Window, menu: u32 },
+    /// An item of the window's menu bar ([`Connection::set_menu_bar`]) was
+    /// chosen (draft 44).
+    #[non_exhaustive]
+    MenuBarChosen { window: Window, item: u32 },
     #[non_exhaustive]
     PointerConstraintChanged { window: Window, active: bool },
     /// The session's selection changed: these types can be read.
@@ -445,7 +449,8 @@ impl Connection {
         self.create(NewWindow { width, height, role: WindowRole::Popup, parent, positioner: Some(positioner), grab, ..Default::default() })
     }
 
-    /// The window's menu bar, as data (empty: none).
+    /// The window's menu bar, as data (empty: none). Viewers that draw it
+    /// natively tell its choices as [`Event::MenuBarChosen`].
     pub fn set_menu_bar(&mut self, window: Window, menu: Menu) -> Result<(), Error> {
         self.send(&AppMessage::SetMenuBar { window, menu })
     }
@@ -1171,6 +1176,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::PopupConfigured { window, geometry } => Event::PopupConfigured { window, geometry },
                 ap::HostMessage::MenuChosen { window, menu, item } => Event::MenuChosen { window, menu, item },
                 ap::HostMessage::MenuClosed { window, menu } => Event::MenuClosed { window, menu },
+                ap::HostMessage::MenuBarChosen { window, item } => Event::MenuBarChosen { window, item },
                 ap::HostMessage::PointerConstraintChanged { window, active } => Event::PointerConstraintChanged { window, active },
                 ap::HostMessage::ClipboardOffered { selection, types } => Event::ClipboardOffered { selection, types },
                 ap::HostMessage::ClipboardRequest { request, selection, mime } => Event::ClipboardRequest { request, selection, mime },

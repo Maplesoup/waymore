@@ -50,6 +50,8 @@ mod windows_clipboard;
 #[cfg(windows)]
 mod windows_grab;
 #[cfg(windows)]
+mod windows_menu;
+#[cfg(windows)]
 mod windows_notify;
 mod winit_app;
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -178,6 +180,12 @@ enum Command {
     GrabbedKey(windows_grab::Grabbed),
     /// The window's app locks or confines the pointer (or lets it go).
     Constrain(WindowId, pw_proto::common::ConstraintKind),
+    /// The window's menu bar (no items: none), drawn natively where the
+    /// desktop has menu bars (Windows).
+    MenuBar(WindowId, pw_proto::common::Menu),
+    /// Show a menu natively at the rectangle (the window's logical pixels)
+    /// and answer with the choice (Windows).
+    ShowMenu(WindowId, u32, pw_proto::common::Menu, pw_proto::common::Rect),
     Title(WindowId, String),
     Present(WindowId, Shown),
     A11y(WindowId, A11yUpdate),
@@ -270,6 +278,11 @@ pub struct DesktopPresenter {
     focus: Focus,
     /// The settings' colour filter, painted over every picture.
     filter: Option<pw_viewer_sdk::visual::Filter>,
+    /// The menu bars sent to the backend, so one is sent again only when it
+    /// changes (`window_changed` comes for every caret move too). Bound: one
+    /// per window with a menu bar (the session's windows are bounded), each
+    /// removed with its window.
+    menu_bars: HashMap<WindowId, pw_proto::common::Menu>,
 }
 
 /// Which of the session's windows has the device's keys (none: another
@@ -336,6 +349,7 @@ impl Presenter for DesktopPresenter {
     }
 
     fn window_removed(&mut self, id: WindowId) {
+        self.menu_bars.remove(&id);
         self.sink.send(Command::Remove(id));
         self.alert_gone(id);
     }
@@ -377,6 +391,19 @@ impl Presenter for DesktopPresenter {
     fn window_changed(&mut self, w: &RemoteWindow) {
         self.sink.send(Command::Grab(w.id, w.inhibit_shortcuts));
         self.sink.send(Command::Constrain(w.id, w.constraint.0));
+        let bar = &w.menu_bar;
+        if self.menu_bars.get(&w.id).map_or(!bar.items.is_empty(), |sent| sent != bar) {
+            if bar.items.is_empty() {
+                self.menu_bars.remove(&w.id);
+            } else {
+                self.menu_bars.insert(w.id, bar.clone());
+            }
+            self.sink.send(Command::MenuBar(w.id, bar.clone()));
+        }
+    }
+
+    fn show_menu(&mut self, w: &RemoteWindow, menu: u32, items: &pw_proto::common::Menu, anchor: pw_proto::common::Rect) {
+        self.sink.send(Command::ShowMenu(w.id, menu, items.clone(), anchor));
     }
 
     fn present(&mut self, w: &RemoteWindow) {

@@ -55,6 +55,7 @@ message ViewerMessage {
     DragLeave drag_leave = 27;
     Drop drop = 28;
     DragDone drag_done = 29;
+    MenuBarChoice menu_bar_choice = 30;
   }
 }
 
@@ -84,6 +85,13 @@ message MenuChoice {
   uint64 window = 1;
   uint32 menu = 2;
   uint32 item = 3;
+}
+
+// The user chose an item of the window's menu bar (draft 44: WindowMenuBar),
+// drawn natively by the viewer. Taken from the driving viewer only.
+message MenuBarChoice {
+  uint64 window = 1;
+  uint32 item = 2;
 }
 
 // Where this viewer put a popup, in its parent's logical pixels.

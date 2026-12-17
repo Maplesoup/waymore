@@ -770,6 +770,63 @@ mod v0 {
     }
 
     #[test]
+    fn a_menu_bars_choices_come_from_the_driving_viewer_and_only_its_items() {
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        attach(&mut s, V2); // V2 drives
+        use pw_proto::common::MenuItemKind;
+        let item = |id, kind: MenuItemKind, disabled| MenuItem { id, label: "x".into(), kind: kind as i32, disabled, ..Default::default() };
+        let edit = Menu {
+            items: vec![
+                item(4, MenuItemKind::Normal, false),
+                item(5, MenuItemKind::Normal, true),
+                item(6, MenuItemKind::Separator, false),
+                MenuItem {
+                    submenu: Some(Menu { items: vec![item(9, MenuItemKind::Normal, false)] }),
+                    ..item(8, MenuItemKind::Submenu, true)
+                },
+            ],
+        };
+        let bar = Menu { items: vec![MenuItem { submenu: Some(edit), ..item(1, MenuItemKind::Submenu, false) }] };
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetMenuBar { window: 1, menu: bar }));
+        assert_eq!(to_viewer(&out, V1).len(), 1, "every viewer shows the bar");
+        let choose = |s: &mut Session<Uncompressed>, viewer, item| {
+            s.handle(Event::FromViewer(viewer, ViewerMessage::MenuBarChoice { window: 1, item }))
+        };
+        assert!(choose(&mut s, V1, 4).is_empty(), "not driving");
+        assert_eq!(to_app(&choose(&mut s, V2, 4)), [&ap::HostMessage::MenuBarChosen { window: 1, item: 4 }]);
+        assert!(to_app(&choose(&mut s, V2, 4)).len() == 1, "chosen again: a bar stays");
+        for (id, why) in [
+            (5, "disabled"),
+            (6, "a separator"),
+            (8, "a submenu"),
+            (9, "in a disabled submenu"),
+            (1, "the bar's own"),
+            (77, "not there"),
+            (0, "none"),
+        ] {
+            assert!(to_app(&choose(&mut s, V2, id)).is_empty(), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_menu_bars_choices_reach_only_apps_that_can_tell_them() {
+        let mut s = session();
+        s.handle(Event::AppConnected(APP));
+        s.handle(Event::FromApp(APP, AppMessage::Hello { version: 43, app_id: "old".into() }));
+        s.handle(Event::FromApp(
+            APP,
+            AppMessage::CreateWindow(ap::NewWindow { window: 1, title: "T".into(), width: 4, height: 4, ..Default::default() }),
+        ));
+        attach(&mut s, V1);
+        let bar = Menu { items: vec![MenuItem { id: 4, label: "Quit".into(), ..Default::default() }] };
+        s.handle(Event::FromApp(APP, AppMessage::SetMenuBar { window: 1, menu: bar }));
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::MenuBarChoice { window: 1, item: 4 }));
+        assert!(to_app(&out).is_empty(), "draft 43 has no MenuBarChosen: {out:?}");
+    }
+
+    #[test]
     fn the_text_field_follows_the_driving_viewer() {
         let mut s = session();
         app_with_window(&mut s);

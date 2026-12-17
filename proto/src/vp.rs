@@ -91,6 +91,11 @@ pub enum ViewerMessage {
         menu: u32,
         item: u32,
     },
+    /// The user chose an item of the window's menu bar (draft 44).
+    MenuBarChoice {
+        window: WindowId,
+        item: u32,
+    },
     /// `rules`: which it was placed by (draft 41; 0: not said).
     PopupPlaced {
         window: WindowId,
@@ -848,6 +853,7 @@ impl Message for ViewerMessage {
             Msg::ScreenReader(s) => ViewerMessage::ScreenReader { active: s.active },
             Msg::AudioPreference(p) => ViewerMessage::AudioPreference { always: p.always },
             Msg::MenuChoice(m) => ViewerMessage::MenuChoice { window: m.window, menu: m.menu, item: m.item },
+            Msg::MenuBarChoice(m) => ViewerMessage::MenuBarChoice { window: m.window, item: m.item },
             Msg::PopupPlaced(p) => {
                 ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")?, rules: p.rules }
             }
@@ -989,6 +995,7 @@ impl ViewerMessage {
             ViewerMessage::MenuChoice { window, menu, item } => {
                 Msg::MenuChoice(w::MenuChoice { window: *window, menu: *menu, item: *item })
             }
+            ViewerMessage::MenuBarChoice { window, item } => Msg::MenuBarChoice(w::MenuBarChoice { window: *window, item: *item }),
             ViewerMessage::PopupPlaced { window, geometry, rules } => {
                 Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry), rules: *rules })
             }

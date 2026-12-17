@@ -18,7 +18,8 @@
 #   scripts/windows-vm.sh undesktop  ends what desktop started
 #   scripts/windows-vm.sh input STEP...  mouse and keys on its desktop, by SendInput
 #                                  (testkit/vm/windows/input.ps1: "move X Y", "down",
-#                                  "up", "key VK", "text STRING", "sleep MS", "copy STRING",
+#                                  "up", "right" (a right click), "key VK", "text STRING",
+#                                  "sleep MS", "copy STRING",
 #                                  "paste FILE")
 #   scripts/windows-vm.sh keys [TABLE [WINDOW]]  a keys table (testkit/vm/windows/
 #                                  keys*.txt: US, German, French, and keys-grab.txt, keys
