@@ -42,7 +42,10 @@ use tokio::sync::mpsc;
 use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlElement};
 
-use crate::screen::{Listener, Mirror, Painted, Screen, active_descendant, mirror_tree};
+use crate::{
+    menus::{self, MenuView},
+    screen::{Listener, Mirror, Painted, Screen, active_descendant, mirror_tree},
+};
 
 #[wasm_bindgen(module = "/js/fullscreen.js")]
 extern "C" {
@@ -84,6 +87,9 @@ struct Desk {
     cursor_size: Option<f64>,
     /// The window whose cursor the canvas shows (outer None: none yet).
     cursor_of: Option<Option<WindowId>>,
+    /// The menu an app last showed, while it's open (one at a time, as
+    /// desktops have them).
+    popup: Option<MenuView>,
 }
 
 impl Desk {
@@ -294,6 +300,7 @@ impl WebDesktop {
             cursors: BTreeMap::new(),
             cursor_size: None,
             cursor_of: None,
+            popup: None,
         }));
         let translator = desk.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -369,8 +376,32 @@ impl Presenter for WebDesktop {
             let mut d = self.desk.borrow_mut();
             d.windows.remove(&id);
             d.cursors.remove(&id);
+            if d.popup.as_ref().is_some_and(|p| p.window() == id) {
+                d.popup = None;
+            }
         }
         self.with(|c| c.window_removed(id));
+    }
+
+    /// A menu an app shows, drawn at its anchor in its window's place (the
+    /// SDK's `menu` module, as the panels' are; no menu bars here yet).
+    fn show_menu(&mut self, w: &RemoteWindow, menu: u32, items: &pw_proto::common::Menu, anchor: pw_proto::common::Rect) {
+        let (document, ui, canvas, shown) = {
+            let mut d = self.desk.borrow_mut();
+            d.popup = None;
+            let shown = d.core.window_on_canvas(w.id, anchor);
+            (d.document.clone(), d.ui.clone(), d.canvas.clone(), shown)
+        };
+        let Some(shown) = shown else {
+            let _ = ui.send(UiEvent::MenuChoice { window: w.id, menu, item: 0 });
+            return;
+        };
+        let page = canvas.get_bounding_client_rect();
+        let at = (page.left() + shown.x, page.top() + shown.y + shown.height);
+        // Built with the desk let go: its focus moving runs the page's listeners.
+        let panel = menus::Panel { document: &document, ui: &ui, window: w.id, frame: self.inner.root(), canvas: canvas.as_ref() };
+        let view = MenuView::popup(&panel, menu, items.clone(), at);
+        self.desk.borrow_mut().popup = Some(view);
     }
 
     fn title_changed(&mut self, w: &RemoteWindow) {

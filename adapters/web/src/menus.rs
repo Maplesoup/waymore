@@ -93,6 +93,14 @@ impl Panel<'_> {
     }
 }
 
+/// Where a popup at `anchor` (logical pixels in its window) goes on the
+/// page: below it, its window shown at `place` (the page's pixels) and
+/// drawn at `size` (logical pixels).
+pub(crate) fn below(anchor: Rect, place: Rect, size: (f64, f64)) -> (f64, f64) {
+    let (sx, sy) = (place.width / size.0.max(1.0), place.height / size.1.max(1.0));
+    (place.x + anchor.x * sx, place.y + (anchor.y + anchor.height) * sy)
+}
+
 /// What the canvas's F10 enters: the window's bar, if it has one.
 pub(crate) type BarSlot = Rc<RefCell<Option<Rc<RefCell<Inner>>>>>;
 
@@ -366,17 +374,20 @@ impl MenuView {
         view
     }
 
-    /// A menu the app shows, at `anchor` (logical pixels in its window,
-    /// which the canvas shows at that size), opened by the pointer.
-    pub(crate) fn popup(panel: &Panel, menu: u32, items: Menu, anchor: Rect) -> MenuView {
+    /// A menu the app shows, at `at` (the page's pixels: below its
+    /// anchor), opened by the pointer.
+    pub(crate) fn popup(panel: &Panel, menu: u32, items: Menu, at: (f64, f64)) -> MenuView {
         let container = element(panel.document, "div");
         container.set_class_name("menus");
         let _ = panel.frame.append_child(&container);
-        let place = panel.canvas.get_bounding_client_rect();
-        let at = (place.left() + anchor.x, place.top() + anchor.y + anchor.height);
         let view = MenuView::new(panel.inner(container, Kind::Popup(menu), Menus::popup(items), at));
         view.inner.borrow_mut().render();
         view
+    }
+
+    /// The window it's for.
+    pub(crate) fn window(&self) -> WindowId {
+        self.inner.borrow().window
     }
 
     /// The menu shown (to see whether the app's changed).

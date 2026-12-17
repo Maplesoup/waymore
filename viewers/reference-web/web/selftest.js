@@ -367,9 +367,12 @@ async function runNonVisual() {
 // then the app's context menu (a right click) chosen from by a click, left
 // by Escape, and left by the focus going back to the window.
 async function runMenus() {
-  await waitFor(() => document.querySelector("#root .window .menubar [role=menuitem]"), () => "no menu bar");
-  await waitFor(() => firstCanvas()?.width > 1, () => "no window drawn");
-  const canvas = firstCanvas();
+  const desktop = location.hash.includes("&desktop");
+  if (!desktop) await waitFor(() => document.querySelector("#root .window .menubar [role=menuitem]"), () => "no menu bar");
+  const find = () => (desktop ? document.querySelector("canvas.desktop") : firstCanvas());
+  await waitFor(() => find()?.width > 1, () => "no canvas");
+  const canvas = find();
+  await waitFor(() => canvas.width > 1 && picture(canvas).some((v, i) => i % 4 === 0 && v === 0xd0), () => "no window drawn");
   const item = (e) => ({
     role: e.getAttribute("role"),
     label: e.querySelector(":scope > span:not([class])")?.textContent ?? "",
@@ -386,6 +389,35 @@ async function runMenus() {
     }));
   const focused = () => (document.activeElement === canvas ? "canvas" : item(document.activeElement).label);
   const key = (target, k) => target.dispatchEvent(new KeyboardEvent("keydown", { key: k, code: k, bubbles: true, cancelable: true }));
+  if (!desktop) await walkBar(canvas, lists, focused, key);
+  // The app's context menu, at a right click.
+  const rect = canvas.getBoundingClientRect();
+  const popup = () => document.querySelector(".menus [role=menu]");
+  const [x, y] = desktop ? [rect.width / 2, rect.height / 2] : [40, 20];
+  const rightClick = async () => {
+    for (const type of ["pointermove", "pointerdown", "pointerup"]) {
+      canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + x, clientY: rect.top + y, bubbles: true, pointerId: 1, button: 2 }));
+    }
+    await waitFor(popup, () => "no context menu");
+    return popup();
+  };
+  let menu = await rightClick();
+  const at = menu.getBoundingClientRect();
+  const items = Array.from(menu.children).map(item);
+  await report({ step: "popup", items, at: [at.left - rect.left - x, at.top - rect.top - y], focused: document.activeElement === menu });
+  Array.from(menu.children).find((e) => item(e).label === "Copy").click();
+  await waitFor(() => !popup(), () => "the context menu stayed");
+  const chosen = focused();
+  menu = await rightClick();
+  key(document.activeElement, "Escape");
+  const escaped = !popup();
+  menu = await rightClick();
+  canvas.focus();
+  await report({ step: "left", chosen, escaped, left: !popup(), focused: focused() });
+}
+
+// The window's menu bar, reported, then walked by keys to Zoom's Large.
+async function walkBar(canvas, lists, focused, key) {
   await report({ step: "bar", lists: lists() });
   canvas.focus();
   key(canvas, "F10");
@@ -400,28 +432,6 @@ async function runMenus() {
     walked.push(focused());
   }
   await report({ step: "walked", walked, open, after: lists().length });
-  // The app's context menu, at a right click.
-  const rect = canvas.getBoundingClientRect();
-  const popup = () => document.querySelector(".menus [role=menu]");
-  const rightClick = async () => {
-    for (const type of ["pointermove", "pointerdown", "pointerup"]) {
-      canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + 40, clientY: rect.top + 20, bubbles: true, pointerId: 1, button: 2 }));
-    }
-    await waitFor(popup, () => "no context menu");
-    return popup();
-  };
-  let menu = await rightClick();
-  const at = menu.getBoundingClientRect();
-  await report({ step: "popup", lists: lists(), at: [at.left - rect.left, at.top - rect.top], focused: document.activeElement === menu });
-  Array.from(menu.children).find((e) => item(e).label === "Copy").click();
-  await waitFor(() => !popup(), () => "the context menu stayed");
-  const chosen = focused();
-  menu = await rightClick();
-  key(document.activeElement, "Escape");
-  const escaped = !popup();
-  menu = await rightClick();
-  canvas.focus();
-  await report({ step: "left", chosen, escaped, left: !popup(), focused: focused() });
 }
 
 export async function run(mode) {

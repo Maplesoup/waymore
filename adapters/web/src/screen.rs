@@ -664,7 +664,10 @@ impl Presenter for Screen {
             return;
         };
         panel.popup = None;
-        let view = MenuView::popup(&menus::Panel::of(&self.document, &self.ui, window.id, panel), menu, items.clone(), anchor);
+        let r = panel.canvas.get_bounding_client_rect();
+        let place = pw_proto::common::Rect { x: r.left(), y: r.top(), width: r.width(), height: r.height() };
+        let at = menus::below(anchor, place, (f64::from(window.width), f64::from(window.height)));
+        let view = MenuView::popup(&menus::Panel::of(&self.document, &self.ui, window.id, panel), menu, items.clone(), at);
         panel.popup = Some(view);
     }
 

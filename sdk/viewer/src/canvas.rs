@@ -336,6 +336,14 @@ impl Canvas {
         self.magnifier.view().shown_rect(self.on_screen(r))
     }
 
+    /// A rectangle in a shown window's coordinates (as its pointer events
+    /// have them) on the canvas, in logical pixels, through the magnifier:
+    /// where to show what the window anchors there (its menus).
+    pub fn window_on_canvas(&self, window: WindowId, r: Rect) -> Option<Rect> {
+        let p = self.scene.iter().find(|p| p.id == window)?;
+        Some(self.on_canvas(Rect { x: p.rect.x + r.x, y: p.rect.y + r.y, ..r }))
+    }
+
     /// A rectangle of the layout on the canvas unmagnified (the screen the
     /// magnifier views).
     fn on_screen(&self, r: Rect) -> Rect {
@@ -1011,6 +1019,21 @@ mod tests {
         // The display focused something else.
         assert_eq!(told(&mut c, E::KeyboardFocus { focused: false }), [(2, false)]);
         assert_eq!(told(&mut c, key("ArrowLeft", true)), [], "no keyboard, nothing told");
+    }
+
+    #[test]
+    fn a_point_in_a_window_is_shown_where_its_pointer_events_come_from() {
+        let mut c = authority((200, 100), &[(1, 10, 10), (2, 10, 10)]);
+        c.take_sent();
+        // The right tile's (5, 5), as the pointer there is told to it.
+        let told = c.translate(canvas_input(E::PointerMotion { x: 150.0, y: 20.0 })).into_iter().find_map(|e| match e {
+            UiEvent::Input { window, event: E::PointerMotion { x, y } } => Some((window, x, y)),
+            _ => None,
+        });
+        let (window, x, y) = told.expect("the pointer reached a window");
+        let shown = c.window_on_canvas(window, Rect { x, y, width: 1.0, height: 1.0 }).expect("shown");
+        assert_eq!((shown.x, shown.y), (150.0, 20.0));
+        assert_eq!(c.window_on_canvas(99, Rect::default()), None, "no such window");
     }
 
     #[test]

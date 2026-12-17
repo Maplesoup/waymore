@@ -403,14 +403,18 @@ menubar patterns have them; any viewer that draws menus itself can use it):
   elsewhere or the focus leaving answers dismissed (item 0).
 - Lists are fixed to the page, so the panel (which clips its picture)
   doesn't clip them; a submenu that won't fit to the right opens left.
-- Desktop mode doesn't draw menus yet.
+- Desktop mode draws apps' menus too, at their anchors in their windows'
+  places through the magnifier (the SDK canvas's `window_on_canvas`), one
+  at a time; it doesn't draw menu bars yet.
 
 The headless-Chromium test
 (`the_pages_menus_are_aria_menus_whose_choices_reach_the_app`) reads the
 bar's and menus' roles, names, states and accelerators, walks the bar by
 F10 and arrows to a radio item whose choice reaches the app, and chooses
 from a context menu by a click and dismisses two by Escape and by the
-focus leaving, each answer the app's.
+focus leaving, each answer the app's; and in desktop mode
+(`the_desktops_context_menus_are_aria_menus_whose_choices_reach_the_app`)
+the context menu likewise, at the click on the desktop's canvas.
 
 ## Audio
 

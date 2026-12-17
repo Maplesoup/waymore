@@ -1255,11 +1255,22 @@ fn the_page_shows_the_session_as_one_desktop() {
 /// each answer the app's.
 #[test]
 fn the_pages_menus_are_aria_menus_whose_choices_reach_the_app() {
+    menus(false);
+}
+
+/// The same context menus on the desktop's canvas (`&desktop`), at the
+/// click in the window's place.
+#[test]
+fn the_desktops_context_menus_are_aria_menus_whose_choices_reach_the_app() {
+    menus(true);
+}
+
+fn menus(desktop: bool) {
     use pw_libap::{LogicalRect, Menu, MenuItem, MenuItemKind};
     use serde_json::json;
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
-    let dir = std::env::temp_dir().join(format!("pwwebmenu{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pwwebmenu{}{}", if desktop { "desk" } else { "" }, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
@@ -1343,10 +1354,43 @@ fn the_pages_menus_are_aria_menus_whose_choices_reach_the_app() {
     });
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
-    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=menus", hash.trim());
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=menus{}",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     let next_heard = || hear.recv_timeout(WAIT).expect("the app heard the menus' answer");
+    if !desktop {
+        walked_bar(&mut reports);
+        assert_eq!(next_heard(), "bar 21", "Large reached the app");
+    }
+    let popup = reports.next("popup");
+    println!("web_page: popup {popup}");
+    assert_eq!(popup["focused"], true, "the menu has the keys");
+    let at: Vec<f64> = popup["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    // Below the click by its 1-pixel anchor (stretched with the window on the desktop).
+    assert!(at[0].abs() < 1.5 && (0.5..8.0).contains(&at[1]), "at the click, below its anchor: {at:?}");
+    let items: Vec<_> =
+        popup["items"].as_array().unwrap().iter().map(|i| (i["label"].as_str().unwrap(), i["disabled"].as_bool().unwrap())).collect();
+    assert_eq!(items, [("Cut", true), ("Copy", false)]);
+    let left = reports.next("left");
+    println!("web_page: left {left}");
+    assert_eq!(
+        (&left["chosen"], &left["escaped"], &left["left"], &left["focused"]),
+        (&json!("canvas"), &json!(true), &json!(true), &json!("canvas"))
+    );
+    assert_eq!(next_heard(), "menu 1 41", "Copy reached the app");
+    assert_eq!(next_heard(), "menu 2 closed", "Escape dismissed it");
+    assert_eq!(next_heard(), "menu 3 closed", "the focus leaving dismissed it");
+    drop(_browser);
+    drop(runtime);
+}
+
+/// The windowed page's menu bar: its ARIA, and its walk to Large.
+fn walked_bar(reports: &mut Reports) {
+    use serde_json::json;
     let bar = reports.next("bar");
     println!("web_page: bar {bar}");
     let row = &bar["lists"][0];
@@ -1401,30 +1445,6 @@ fn the_pages_menus_are_aria_menus_whose_choices_reach_the_app() {
     );
     let zoom: Vec<_> = open[2]["items"].as_array().unwrap().iter().map(|i| (i["role"].as_str().unwrap(), i["checked"].clone())).collect();
     assert_eq!(zoom, [("menuitemradio", json!("false")), ("menuitemradio", json!("true"))]);
-    assert_eq!(next_heard(), "bar 21", "Large reached the app");
-    let popup = reports.next("popup");
-    println!("web_page: popup {popup}");
-    assert_eq!(popup["focused"], true, "the menu has the keys");
-    let at: Vec<f64> = popup["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    assert!((at[0] - 40.0).abs() < 1.0 && (at[1] - 21.0).abs() < 1.0, "at the click, below its 1-pixel anchor: {at:?}");
-    let items: Vec<_> = popup["lists"][1]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|i| (i["label"].as_str().unwrap(), i["disabled"].as_bool().unwrap()))
-        .collect();
-    assert_eq!(items, [("Cut", true), ("Copy", false)]);
-    let left = reports.next("left");
-    println!("web_page: left {left}");
-    assert_eq!(
-        (&left["chosen"], &left["escaped"], &left["left"], &left["focused"]),
-        (&json!("canvas"), &json!(true), &json!(true), &json!("canvas"))
-    );
-    assert_eq!(next_heard(), "menu 1 41", "Copy reached the app");
-    assert_eq!(next_heard(), "menu 2 closed", "Escape dismissed it");
-    assert_eq!(next_heard(), "menu 3 closed", "the focus leaving dismissed it");
-    drop(_browser);
-    drop(runtime);
 }
 
 #[test]
