@@ -453,9 +453,12 @@ where
 }
 
 /// Stays attached: runs on each connection `connect` makes, and when one
-/// drops, keeps the windows on screen and connects again (after
-/// [`pw_viewer_sdk::reconnect_delay`]), until the UI goes away (Ok) or the
-/// host breaks the protocol (an error). Input while disconnected is dropped.
+/// drops, keeps the windows on screen and connects again, until the UI goes
+/// away (Ok) or the host breaks the protocol (an error). A connection the
+/// host welcomed is made again at once; one that couldn't be made, or that
+/// the host closed before welcoming (another draft, too many viewers), is
+/// tried again after [`pw_viewer_sdk::reconnect_delay`], longer each time.
+/// Input while disconnected is dropped.
 pub async fn run_reconnecting_on<R, D, V, P, S, C, F, E>(
     runtime: &R,
     mut viewer: Viewer<D, V>,
@@ -478,37 +481,50 @@ where
     let mut attempt = 0;
     loop {
         match connect().await {
-            Ok(host) => {
-                if attempt > 0 {
-                    tracing::info!(attempt, "reconnected");
-                }
-                attempt = 0;
-                match run_on(runtime, &mut viewer, name, host, &mut ui, &mut presenter, &mut speaker).await {
-                    Err(ShellError::Disconnected) => {
+            Ok(host) => match run_on(runtime, &mut viewer, name, host, &mut ui, &mut presenter, &mut speaker).await {
+                Err(ShellError::Disconnected) => {
+                    let welcomed = viewer.welcomed();
+                    viewer.reattaching();
+                    // The next host asks for the microphone again if it wants it.
+                    speaker.microphone(false, &[]);
+                    presenter.microphone_in_use(&[]);
+                    if welcomed {
+                        attempt = 0;
                         tracing::warn!("the connection to the host dropped; reconnecting");
-                        viewer.reattaching();
-                        // The next host asks for the microphone again if it wants it.
-                        speaker.microphone(false, &[]);
-                        presenter.microphone_in_use(&[]);
                         continue;
                     }
-                    other => return other,
-                }
-            }
-            Err(e) => {
-                let delay = pw_viewer_sdk::reconnect_delay(attempt);
-                tracing::warn!(error = %e, ?delay, "can't reach the host; trying again");
-                attempt += 1;
-                // Meanwhile the UI goes on: input is dropped, a closed UI ends it.
-                let wait = runtime.sleep_ms(delay.as_millis() as u64);
-                tokio::pin!(wait);
-                loop {
-                    tokio::select! {
-                        () = &mut wait => break,
-                        event = ui.recv() => if event.is_none() { return Ok(()) },
+                    // Closed before the host welcomed it (it speaks another
+                    // draft, or has all the viewers it takes): made again at
+                    // once, it would only be refused again, as fast as it can.
+                    tracing::warn!(?attempt, "the host closed the connection before welcoming this viewer; trying again");
+                    if wait(runtime, &mut ui, &mut attempt).await {
+                        return Ok(());
                     }
                 }
+                other => return other,
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "can't reach the host; trying again");
+                if wait(runtime, &mut ui, &mut attempt).await {
+                    return Ok(());
+                }
             }
+        }
+    }
+}
+
+/// Waits before attempt `attempt` (counted up), the UI going on meanwhile:
+/// input is dropped. True if the UI went away.
+async fn wait<R: Runtime>(runtime: &R, ui: &mut mpsc::UnboundedReceiver<UiEvent>, attempt: &mut u32) -> bool {
+    let delay = pw_viewer_sdk::reconnect_delay(*attempt);
+    tracing::debug!(?delay, "waiting to connect again");
+    *attempt += 1;
+    let wait = runtime.sleep_ms(delay.as_millis() as u64);
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            () = &mut wait => return false,
+            event = ui.recv() => if event.is_none() { return true },
         }
     }
 }

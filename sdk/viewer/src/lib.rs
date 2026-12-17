@@ -1303,6 +1303,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         self
     }
 
+    /// Whether the host has welcomed this connection (since
+    /// [`Viewer::reattaching`]).
+    pub fn welcomed(&self) -> bool {
+        self.welcomed
+    }
+
     pub fn reattaching(&mut self) {
         self.stale.extend(self.windows.keys().copied());
         self.windows.clear();
