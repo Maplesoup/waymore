@@ -329,6 +329,11 @@ impl App {
             Err(e) => return tracing::error!(error = %e, "creating a window"),
         };
         let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
+        // On the taskbar with its app's other windows, before it shows.
+        #[cfg(windows)]
+        if let Some(hwnd) = crate::windows::hwnd(&window) {
+            crate::windows_taskbar::group(hwnd, &new.app_id);
+        }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         if let Some(parent) = dialog_of.and_then(|p| self.native(p)).map(|n| n.window.clone()) {
             self.x11.transient_for(&window, &parent);

@@ -117,6 +117,14 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   Checked in the VM (`scripts/windows-vm.sh icon Menus`, the menus example,
   whose icon is a colour per size): `WM_GETICON` gives its 16-pixel red
   and 32-pixel blue, as the title bar and taskbar show.
+- **Grouped on the taskbar by app** (`windows_taskbar.rs`): each window's
+  AppUserModelID is `Waymore.<its app id>` (set through its property store
+  before it shows), so each remote app has a taskbar button of its own,
+  with its icon, rather than all sharing the viewer's. Windows without an
+  app id stay in the viewer's group. Checked in the VM with the menus and
+  paint examples: `scripts/windows-vm.sh icon` reads each window's group
+  (`Waymore.org.post-wayland.Menus`, `...Paint`), and the taskbar shows
+  two buttons.
 - **Menus as data are Windows' own** (decision 26, `windows_menu.rs`): a
   window's menu bar (`SetMenuBar`) is its native menu bar, and a menu its
   app shows (`ShowMenu`: a context menu, a dropdown) a native popup menu
