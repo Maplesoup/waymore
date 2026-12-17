@@ -1,32 +1,45 @@
 //! The session's clipboard on Windows, both ways, for the winit backend
 //! (decision 27: the driving viewer's device is a party to the session's
-//! broker), as text (Windows has no primary selection, and drags aren't
-//! carried yet). The X11 backend's counterpart is `x11_clipboard.rs`.
+//! broker): text, rich text and images (Windows has no primary selection,
+//! and drags aren't carried yet). The X11 backend's counterpart is
+//! `x11_clipboard.rs`.
+//!
+//! | session | Windows |
+//! |---|---|
+//! | `text/plain;charset=utf-8` | `CF_UNICODETEXT` |
+//! | `text/html` | "HTML Format" (its fragment; clipboard-win writes the header) |
+//! | `image/png` | "PNG" (browsers', Snipping Tool's) as is, else the bitmap (`clip_image.rs`) |
 //!
 //! - **Desktop to session.** A listener (`AddClipboardFormatListener`, on
-//!   a thread of its own) hears every change: one with text is offered to
-//!   the host as `text/plain;charset=utf-8`, and the host's reads of it are
-//!   answered from the clipboard as it is then.
-//! - **Session to desktop.** When the session's clipboard changes to one
-//!   with text, its text is read from the host at once and put on Windows'
-//!   clipboard (Windows' delayed rendering would answer a paste on the
-//!   thread of a window of ours, blocking it on the network). The change
-//!   this makes is known by the clipboard's sequence number and not
-//!   offered back.
+//!   a thread of its own) hears every change, and offers the host the types
+//!   it has; the host's reads are answered from the clipboard as it is then.
+//! - **Session to desktop.** When the session's clipboard changes, each type
+//!   above that it has is read from the host at once, and when all have come
+//!   they go on Windows' clipboard together (Windows' delayed rendering would
+//!   answer a paste on the thread of a window of ours, blocking it on the
+//!   network). An image goes as PNG and as a bitmap, for programs that take
+//!   only bitmaps (Paint, Office). The change this makes is known by the
+//!   clipboard's sequence number and not offered back.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
 };
 
+use clipboard_win::{formats, options::NoClear, raw};
 use pw_proto::common::Selection;
 use pw_viewer_sdk::UiEvent;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::clip_image;
+
 const TEXT: &str = "text/plain;charset=utf-8";
+const HTML: &str = "text/html";
+const PNG: &str = "image/png";
 
 /// How long after a change of Windows' clipboard more are taken as its.
 const COALESCE: std::time::Duration = std::time::Duration::from_millis(30);
@@ -34,22 +47,70 @@ const COALESCE: std::time::Duration = std::time::Duration::from_millis(30);
 /// Tries to open the clipboard, which another program may hold for a moment.
 const OPEN_ATTEMPTS: usize = 10;
 
-/// The largest text taken from Windows' clipboard for the session (the
-/// host's own limit on a selection's data is larger).
-const MAX_TEXT: usize = 16 << 20;
+/// The largest of any type taken from Windows' clipboard for the session
+/// (the host's own limit on a selection's data is larger).
+const MAX_DATA: usize = 16 << 20;
+
+/// The types carried, as Windows has them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Text,
+    Html,
+    Png,
+}
+
+/// Windows' registered formats for HTML and PNG.
+#[derive(Clone, Copy)]
+struct Formats {
+    html: Option<NonZeroU32>,
+    png: Option<NonZeroU32>,
+}
+
+impl Formats {
+    fn register() -> Self {
+        Formats { html: formats::Html::new().and_then(|h| NonZeroU32::new(h.code())), png: raw::register_format("PNG") }
+    }
+
+    fn has(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Text => raw::is_format_avail(formats::CF_UNICODETEXT),
+            Kind::Html => self.html.is_some_and(|f| raw::is_format_avail(f.get())),
+            Kind::Png => self.png.is_some_and(|f| raw::is_format_avail(f.get())) || raw::is_format_avail(formats::CF_BITMAP),
+        }
+    }
+
+    /// The session's types Windows' clipboard has now.
+    fn offer(&self) -> Vec<String> {
+        [(Kind::Text, TEXT), (Kind::Html, HTML), (Kind::Png, PNG)]
+            .into_iter()
+            .filter(|(k, _)| self.has(*k))
+            .map(|(_, m)| m.to_string())
+            .collect()
+    }
+}
+
+/// The session's types being read from the host for Windows' clipboard.
+#[derive(Default)]
+struct Reading {
+    /// Bound: one per kind (three); a newer offer replaces them all.
+    waiting: Vec<(u32, Kind)>,
+    /// Bound: one per kind.
+    got: Vec<(Kind, Vec<u8>)>,
+}
 
 pub(crate) struct Clipboard {
     ui: UnboundedSender<UiEvent>,
+    formats: Formats,
     /// The clipboard's sequence number after this viewer last set it.
     ours: Arc<AtomicU32>,
-    /// The host's read of the session's text, waiting (its request).
-    reading: Cell<Option<u32>>,
-    last_request: Cell<u32>,
+    reading: RefCell<Reading>,
+    last_request: std::cell::Cell<u32>,
 }
 
 impl Clipboard {
     /// Starts listening to Windows' clipboard; None if it can't be.
     pub(crate) fn start(ui: UnboundedSender<UiEvent>) -> Option<Clipboard> {
+        let formats = Formats::register();
         let ours = Arc::new(AtomicU32::new(0));
         let (listening, mine) = (ui.clone(), ours.clone());
         let (started, ready) = std::sync::mpsc::channel();
@@ -72,60 +133,127 @@ impl Clipboard {
                     // format at a time): one offer for the lot.
                     std::thread::sleep(COALESCE);
                     while let Ok(true) = monitor.try_recv() {}
-                    let now = clipboard_win::raw::seq_num().map_or(0, |n| n.get());
+                    let now = raw::seq_num().map_or(0, |n| n.get());
                     if now == mine.load(Ordering::Relaxed) {
                         continue; // our own
                     }
-                    if !clipboard_win::raw::is_format_avail(clipboard_win::formats::CF_UNICODETEXT) {
+                    let types = formats.offer();
+                    if types.is_empty() {
                         continue;
                     }
-                    tracing::debug!("Windows' clipboard has new text: offered to the session");
-                    let offer = UiEvent::ClipboardOffer { selection: Selection::Clipboard, types: vec![TEXT.to_string()] };
-                    if listening.send(offer).is_err() {
+                    tracing::debug!(?types, "Windows' clipboard changed: offered to the session");
+                    if listening.send(UiEvent::ClipboardOffer { selection: Selection::Clipboard, types }).is_err() {
                         break;
                     }
                 }
             })
             .ok()?;
         ready.recv().ok().filter(|&ok| ok)?;
-        Some(Clipboard { ui, ours, reading: Cell::new(None), last_request: Cell::new(0) })
+        Some(Clipboard { ui, formats, ours, reading: RefCell::default(), last_request: Default::default() })
     }
 
-    /// The session's clipboard changed: its text, if it has any, is read
-    /// from the host for Windows'.
+    /// The session's clipboard changed: what Windows can take of it is
+    /// read from the host.
     pub(crate) fn offered(&self, selection: Selection, types: Vec<String>) {
         if selection != Selection::Clipboard {
             return;
         }
         let text = types.iter().find(|t| *t == TEXT).or_else(|| types.iter().find(|t| t.starts_with("text/plain")));
-        let Some(mime) = text.cloned() else { return };
-        let request = self.last_request.get().wrapping_add(1);
-        self.last_request.set(request);
-        self.reading.set(Some(request));
-        let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime });
+        let html = types.iter().find(|t| *t == HTML || t.starts_with("text/html;"));
+        let png = types.iter().find(|t| *t == PNG);
+        let mut reading = self.reading.borrow_mut();
+        *reading = Reading::default();
+        for (kind, mime) in [(Kind::Text, text), (Kind::Html, html), (Kind::Png, png)] {
+            let Some(mime) = mime else { continue };
+            let request = self.last_request.get().wrapping_add(1);
+            self.last_request.set(request);
+            reading.waiting.push((request, kind));
+            let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime: mime.clone() });
+        }
     }
 
-    /// The host's answer to a read: put on Windows' clipboard, unless a
-    /// newer read has been asked since.
+    /// The host's answer to a read; when the last of an offer's has come,
+    /// they go on Windows' clipboard together.
     pub(crate) fn contents(&self, request: u32, data: Option<Vec<u8>>) {
-        if self.reading.get() != Some(request) {
+        let mut reading = self.reading.borrow_mut();
+        let Some(i) = reading.waiting.iter().position(|w| w.0 == request) else { return };
+        let (_, kind) = reading.waiting.remove(i);
+        if let Some(data) = data {
+            reading.got.push((kind, data));
+        }
+        if !reading.waiting.is_empty() {
             return;
         }
-        self.reading.set(None);
-        let Some(text) = data.and_then(|d| String::from_utf8(d).ok()) else { return };
-        let set = clipboard_win::Clipboard::new_attempts(OPEN_ATTEMPTS).and_then(|_open| clipboard_win::raw::set_string(&text));
-        match set {
-            Ok(()) => self.ours.store(clipboard_win::raw::seq_num().map_or(0, |n| n.get()), Ordering::Relaxed),
-            Err(e) => tracing::warn!(error = %e, "the session's text couldn't be put on Windows' clipboard"),
+        let got = std::mem::take(&mut reading.got);
+        drop(reading);
+        if !got.is_empty() {
+            self.put(got);
         }
     }
 
-    /// The host reads what this device offered: Windows' clipboard's text now.
+    fn put(&self, got: Vec<(Kind, Vec<u8>)>) {
+        // Converted before the clipboard is opened, so it's held briefly.
+        let bitmap = got.iter().find(|g| g.0 == Kind::Png).and_then(|g| clip_image::png_to_bmp(&g.1));
+        let set = clipboard_win::Clipboard::new_attempts(OPEN_ATTEMPTS).and_then(|_open| {
+            raw::empty()?;
+            for (kind, data) in &got {
+                match kind {
+                    Kind::Text => {
+                        if let Ok(text) = std::str::from_utf8(data) {
+                            raw::set_string_with(text, NoClear)?;
+                        }
+                    }
+                    Kind::Html => {
+                        if let (Some(f), Ok(html)) = (self.formats.html, std::str::from_utf8(data)) {
+                            raw::set_html_with(f.get(), html, NoClear)?;
+                        }
+                    }
+                    Kind::Png => {
+                        if let Some(f) = self.formats.png {
+                            raw::set_without_clear(f.get(), data)?;
+                        }
+                        if let Some(bitmap) = &bitmap {
+                            raw::set_bitmap_with(bitmap, NoClear)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+        match set {
+            Ok(()) => self.ours.store(raw::seq_num().map_or(0, |n| n.get()), Ordering::Relaxed),
+            Err(e) => tracing::warn!(error = %e, "the session's clipboard couldn't be put on Windows'"),
+        }
+    }
+
+    /// The host reads what this device offered: Windows' clipboard now.
     pub(crate) fn request(&self, request: u32, selection: Selection, mime: String) {
-        let text = (selection == Selection::Clipboard && mime.starts_with("text/plain"))
-            .then(|| clipboard_win::get_clipboard_string().ok())
-            .flatten()
-            .filter(|t| t.len() <= MAX_TEXT);
-        let _ = self.ui.send(UiEvent::ClipboardData { request, data: text.map(bytes::Bytes::from) });
+        let data = (selection == Selection::Clipboard).then(|| self.read(&mime)).flatten().filter(|d| d.len() <= MAX_DATA);
+        let _ = self.ui.send(UiEvent::ClipboardData { request, data: data.map(bytes::Bytes::from) });
+    }
+
+    fn read(&self, mime: &str) -> Option<Vec<u8>> {
+        if mime.starts_with("text/plain") {
+            return clipboard_win::get_clipboard_string().ok().map(String::into_bytes);
+        }
+        let _open = clipboard_win::Clipboard::new_attempts(OPEN_ATTEMPTS).ok()?;
+        let mut out = Vec::new();
+        match mime {
+            HTML => {
+                raw::get_html(self.formats.html?.get(), &mut out).ok()?;
+            }
+            PNG => match self.formats.png.filter(|f| raw::is_format_avail(f.get())) {
+                Some(f) => {
+                    raw::get_vec(f.get(), &mut out).ok()?;
+                }
+                None => {
+                    let mut bmp = Vec::new();
+                    raw::get_bitmap(&mut bmp).ok()?;
+                    out = clip_image::bmp_to_png(&bmp)?;
+                }
+            },
+            _ => return None,
+        }
+        Some(out)
     }
 }

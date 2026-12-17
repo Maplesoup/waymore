@@ -30,21 +30,31 @@ job builds and tests the adapter and the viewer on Windows and macOS.
 - **Popups and dialogs are owned windows** (`with_owner_window`): kept above
   the window they belong to, minimised with it, and off the taskbar.
   Tooltips (popups without a grab) are shown without taking the keys.
-- **The clipboard**, text both ways (`windows_clipboard.rs`, on
-  clipboard-win). A listener (`AddClipboardFormatListener`, on a thread of
-  its own) hears every change; a change with text is offered to the host as
-  `text/plain;charset=utf-8`, and the host's reads are answered from the
-  clipboard as it is then. Changes within 30 ms are one: a program's copy
-  may change it a format at a time, and each was offered. The session's
-  text is read from the host as soon as it's offered and put on Windows'
-  clipboard, rather than rendered when something pastes: Windows' delayed
-  rendering answers on a window's thread, which would wait on the network.
-  The change this makes is known by the clipboard's sequence number and not
-  offered back. Windows has no primary selection, so the session's stays
-  in the session (decision 27): the broker passes it between apps whatever
-  the viewer has, so selecting in one session window and middle-clicking in
-  another pastes, and the viewer never puts it on Windows' clipboard.
-  Drags aren't carried yet.
+- **The clipboard**, both ways (`windows_clipboard.rs`, on clipboard-win):
+  text (`text/plain;charset=utf-8` and `CF_UNICODETEXT`), rich text
+  (`text/html` and "HTML Format", its fragment, the header written and
+  read by clipboard-win) and images (`image/png` and the "PNG" format
+  browsers and Snipping Tool put there, else the bitmap, converted by
+  `clip_image.rs`: 24- and 32-bit, either way up, opaque when its alpha is
+  all 0 or all 255; the session's images go as PNG and as a bitmap, for
+  programs that take only bitmaps, such as Paint). A listener
+  (`AddClipboardFormatListener`, on a thread of its own) hears every
+  change and offers the host the types it has; the host's reads are
+  answered from the clipboard as it is then. Changes within 30 ms are one:
+  a program's copy may change it a format at a time, and each was offered.
+  The session's types are read from the host as soon as they're offered
+  and put on Windows' clipboard together, rather than rendered when
+  something pastes: Windows' delayed rendering answers on a window's
+  thread, which would wait on the network. The change this makes is known
+  by the clipboard's sequence number and not offered back. Seen both ways
+  in the VM (`windows-vm.sh clip`, at the clipboard example): HTML and its
+  text, and a 4 by 2 image as a bitmap and as a PNG, pixel for pixel,
+  alpha too where Windows keeps it (a bitmap has none). Files
+  (`CF_HDROP`, `text/uri-list`) aren't carried. Windows has no primary
+  selection, so the session's stays in the session (decision 27): the
+  broker passes it between apps whatever the viewer has, so selecting in
+  one session window and middle-clicking in another pastes, and the viewer
+  never puts it on Windows' clipboard. Drags aren't carried yet.
 - **The input method** (decision 23): windows allow the IME, its composition
   goes to the app as preedit and its result as a commit, and keys it uses
   are marked composing, typing nothing. This is the winit backend's, so X11
@@ -139,6 +149,8 @@ scripts/windows-vm.sh shot screen.png
   `mouse_move` is relative, went to the PS/2 mouse, and parked the pointer
   in the corner, where clicks show the desktop.
 - **Screenshots** are QEMU's picture of the display, through its monitor.
+- **Windows' clipboard** (`clip`: set text, HTML, a bitmap or a PNG
+  there, or read what's there).
 - **Keys by scan code** (`press`, `release`, `tap` and `lock` steps; `keys`
   runs the table and checks what the keys example printed).
 - **What a screen reader sees** (`uia WINDOW [MS]`,
@@ -195,6 +207,7 @@ run's from the centre.
   a GTK app through the bridge.
 - The plan's checks: input mapping on other layouts (AltGr, dead keys)
   and with the Windows key (which Windows keeps unless the keyboard is
-  locked), clipboard round trips of rich text, images and files, the UX
+  locked), files on the clipboard (a path on the device means nothing in
+  the session, so it needs the files' contents carried), the UX
   checklist (Alt-Tab, snapping, multiple monitors and scales), and latency
   on real hardware.

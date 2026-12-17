@@ -26,6 +26,9 @@
 #   scripts/windows-vm.sh uia WINDOW [MS]  what a screen reader sees of the window named
 #                                  WINDOW, through UI Automation: its tree, and the
 #                                  live-region changes (announcements) heard in MS ms
+#   scripts/windows-vm.sh clip STEP  Windows' clipboard on its desktop (testkit/vm/windows/
+#                                  clip.ps1): "text T", "html", "bitmap" or "png" set it,
+#                                  "dump" prints its formats, text, HTML and images' pixels
 #   scripts/windows-vm.sh shot FILE.png  the VM's screen, as QEMU shows it
 #   scripts/windows-vm.sh session [--codec auto|zstd|h264] [APP...]  a session for its
 #                                  viewer: a host and the apps (paths under target/debug,
@@ -144,6 +147,15 @@ uia)
   ssh_to '[IO.File]::WriteAllText("C:\src\uia.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/uia.ps1"
   printf '%s\r\n%s\r\n' "$win" "${3:-0}" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\uia-args.txt", [Console]::In.ReadToEnd())'
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\uia.txt; schtasks /create /f /tn waymore-uia /sc once /st 23:59 /it /ru waymore /tr "powershell -MTA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\uia.ps1" | Out-Null; schtasks /run /tn waymore-uia | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-uia /fo csv | ConvertFrom-Csv).Status -eq "Running"); [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\uia.txt'
+  ;;
+clip)
+  : "${2:?text T, html, bitmap, png or dump}"
+  shift
+  # As uia: the script and its step in files, run on the desktop (whose
+  # clipboard it is), waited for; then what it read.
+  ssh_to '[IO.File]::WriteAllText("C:\src\clip.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/clip.ps1"
+  printf '%s\r\n' "$*" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\clip-args.txt", [Console]::In.ReadToEnd())'
+  ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\clip.txt; schtasks /create /f /tn waymore-clip /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\clip.ps1" | Out-Null; schtasks /run /tn waymore-clip | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-clip /fo csv | ConvertFrom-Csv).Status -eq "Running"); [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\clip.txt'
   ;;
 shot)
   out=${2:?a PNG file to write}

@@ -3387,6 +3387,7 @@ dependencies = [
  "clipboard-win",
  "fontdue",
  "futures-util",
+ "png",
  "pw-a11y",
  "pw-keymap",
  "pw-proto",
@@ -3515,6 +3516,7 @@ version = "1.0.0"
 dependencies = [
  "bytes",
  "cbindgen",
+ "png",
  "pw-proto",
  "pw-status",
  "rustix 1.1.6",

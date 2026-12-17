@@ -42,6 +42,9 @@ mod paint;
 mod wayland;
 #[cfg(windows)]
 mod windows;
+// Windows' clipboard images (tested everywhere).
+#[cfg(any(windows, test))]
+mod clip_image;
 #[cfg(windows)]
 mod windows_clipboard;
 #[cfg(windows)]
