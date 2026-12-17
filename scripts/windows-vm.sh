@@ -29,6 +29,8 @@
 #   scripts/windows-vm.sh uia WINDOW [MS]  what a screen reader sees of the window named
 #                                  WINDOW, through UI Automation: its tree, and the
 #                                  live-region changes (announcements) heard in MS ms
+#   scripts/windows-vm.sh icon WINDOW  the small and big icons (WM_GETICON) of the window
+#                                  whose title has WINDOW: sizes and centre pixels
 #   scripts/windows-vm.sh clip STEP  Windows' clipboard on its desktop (testkit/vm/windows/
 #                                  clip.ps1): "text T", "html", "bitmap" or "png" set it,
 #                                  "dump" prints its formats, text, HTML and images' pixels
@@ -143,6 +145,13 @@ keys)
   IFS=$old_ifs; set +f
   "$engine" exec "$name-session" cat /home/session/keys.log | tail -n +$((before + 1)) |
     python3 -I "$root/testkit/vm/windows/keys.py" check "$table"
+  ;;
+icon)
+  win=${2:?the window, by its title}
+  # As uia: on the desktop (windows of other sessions aren't seen).
+  ssh_to '[IO.File]::WriteAllText("C:\src\icon.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/icon.ps1"
+  printf '%s\r\n' "$win" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\icon-args.txt", [Console]::In.ReadToEnd())'
+  ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\icon.txt; schtasks /create /f /tn waymore-icon /sc once /st 23:59 /it /ru waymore /tr "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\icon.ps1" | Out-Null; schtasks /run /tn waymore-icon | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-icon /fo csv | ConvertFrom-Csv).Status -eq "Running"); Get-Content C:\src\icon.txt'
   ;;
 uia)
   win=${2:?the window to read, by name}

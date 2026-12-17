@@ -64,4 +64,7 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   and 48 pixels; the viewer is told those pictures exactly, premultiplied.
 - The web page's menus test reads the icon drawn in the panel's title.
 - The adapter's picture choice and colour conversion, unit tested; on
-  Windows, checked in the VM (`scripts/windows-vm.sh`).
+  Windows, checked in the VM: `scripts/windows-vm.sh icon Menus` reads
+  the menus example's window's icons through `WM_GETICON` on the desktop
+  (`testkit/vm/windows/icon.ps1`), the example's 16-pixel picture as its
+  small icon and its 32-pixel one as its big (each a colour of its own).

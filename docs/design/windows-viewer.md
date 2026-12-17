@@ -114,6 +114,9 @@ job builds and tests the adapter and the viewer on Windows and macOS.
 - **Windows' icons** (draft 45, `docs/design/window-icons.md`): each
   window's small icon (title bar) and big icon (taskbar, Alt+Tab) are its
   app's, the pictures nearest 16 and 32 logical pixels at its scale.
+  Checked in the VM (`scripts/windows-vm.sh icon Menus`, the menus example,
+  whose icon is a colour per size): `WM_GETICON` gives its 16-pixel red
+  and 32-pixel blue, as the title bar and taskbar show.
 - **Menus as data are Windows' own** (decision 26, `windows_menu.rs`): a
   window's menu bar (`SetMenuBar`) is its native menu bar, and a menu its
   app shows (`ShowMenu`: a context menu, a dropdown) a native popup menu

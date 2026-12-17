@@ -9,12 +9,14 @@
 //! The bar: File (New 1, Open 2, Quit 3), Edit (Copy 10, Paste 11
 //! disabled, Word wrap 12 checked, Zoom: Small 20, Large 21 chosen); the
 //! context menu: Cut 30, Copy 31. (Submenus have ids too: 100 to 102.)
+//! Its icon (draft 45) is a square of one colour per size, so a viewer's
+//! choice shows: 16 red, 32 blue, 48 green.
 //!
 //!     cargo run -p pw-libap --example menus
 
 use std::time::Duration;
 
-use pw_libap::{Connection, Event, InputEvent, LogicalRect, Menu, MenuItem, MenuItemKind};
+use pw_libap::{Connection, Event, IconImage, InputEvent, LogicalRect, Menu, MenuItem, MenuItemKind};
 
 const W: u32 = 360;
 const H: u32 = 200;
@@ -65,6 +67,9 @@ fn main() -> Result<(), pw_libap::Error> {
     let window = conn.create_window("Menus", W, H)?;
     conn.commit(window, W, H, 1.0, &[0xd0; (W * H * 4) as usize], &[], 0)?;
     conn.set_menu_bar(window, bar())?;
+    // Premultiplied BGRA: red, blue, green.
+    let square = |side: u32, bgra: [u8; 4]| IconImage { width: side, height: side, pixels: bgra.repeat((side * side) as usize).into() };
+    conn.set_window_icon(window, &[square(16, [0, 0, 0xff, 0xff]), square(32, [0xff, 0, 0, 0xff]), square(48, [0, 0xff, 0, 0xff])])?;
     let (mut x, mut y, mut shown) = (0.0, 0.0, 0);
     loop {
         match conn.wait_event(Duration::from_millis(100)) {
