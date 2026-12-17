@@ -44,6 +44,8 @@ mod wayland;
 mod windows;
 #[cfg(windows)]
 mod windows_clipboard;
+#[cfg(windows)]
+mod windows_notify;
 mod winit_app;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod x11;

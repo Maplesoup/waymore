@@ -32,6 +32,8 @@ x11rb = { workspace = true, features = ["xfixes", "shape", "image"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5", features = ["monitor"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+windows-registry = "0.6"
 
 [dev-dependencies]
 accesskit_consumer = "0.39"

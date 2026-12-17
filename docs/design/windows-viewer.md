@@ -19,7 +19,7 @@ is what Windows has and what it lacks.
 | reaching the host | QUIC, or its Unix socket | QUIC |
 | the device's certificate | `~/.config/post-wayland` | `%APPDATA%\post-wayland` |
 | light or dark | the settings portal | Windows', through winit (`ThemeChanged`) |
-| notifications | the desktop's service | wait at the host (toasts: not yet) |
+| notifications | the desktop's service | Windows' toasts (`windows_notify.rs`) |
 
 The adapter's Linux-only parts (the Wayland backend, the X11 window manager
 and clipboard, D-Bus) are compiled only on Linux and the BSDs; CI's portable
@@ -40,8 +40,11 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   clipboard, rather than rendered when something pastes: Windows' delayed
   rendering answers on a window's thread, which would wait on the network.
   The change this makes is known by the clipboard's sequence number and not
-  offered back. Windows has no primary selection, and drags aren't carried
-  yet.
+  offered back. Windows has no primary selection, so the session's stays
+  in the session (decision 27): the broker passes it between apps whatever
+  the viewer has, so selecting in one session window and middle-clicking in
+  another pastes, and the viewer never puts it on Windows' clipboard.
+  Drags aren't carried yet.
 - **The input method** (decision 23): windows allow the IME, its composition
   goes to the app as preedit and its result as a commit, and keys it uses
   are marked composing, typing nothing. This is the winit backend's, so X11
@@ -58,6 +61,19 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   apps' labels were read as nothing, since AccessKit names a label by its
   value (on AT-SPI too) and AP's name is its label; the window adapter now
   gives a label its name as its value.
+- **Notifications are toasts** (`windows_notify.rs`, WinRT through the
+  `windows` crate, no `unsafe`): apps' notifications and windows' alerts,
+  with the app's id as the attribution, under the viewer's own app id
+  (`Waymore.Viewer`), which it registers in
+  `HKCU\Software\Classes\AppUserModelId` (an unpackaged program's toasts
+  show only under one Windows knows). Clicking one, on its banner or in
+  the notification centre, answers it; closing its banner dismisses it and
+  takes it out of the centre too (Windows keeps it there otherwise); one
+  that times out into the centre stays up at the host. The toasts' own
+  events carry the answers, so they reach the session while the viewer
+  runs; leftovers from an earlier run are cleared at start, since the host
+  shows what's still up on the driving viewer again. `--no-notifications`
+  leaves them at the host.
 - **Fonts** for predictive echo: no fontconfig, so a generic family maps to
   Windows' fonts (monospace to Consolas, serif to Times New Roman, else
   Segoe UI). Apps' fonts are the session machine's, as in the browser.
@@ -136,13 +152,22 @@ live: Tick 83
 live: Tick 84
 ```
 
+Notifications, with the notify example (`session examples/notify`; the
+session lets it notify): its toast shown as Windows' own; clicked on the
+banner and in the notification centre (after it timed out there), both
+reaching the app as clicked; closed with the banner's X, reaching it as
+dismissed and gone from the centre; a restarted viewer clearing the last
+run's from the centre.
+
 ## Not yet
 
 - Lossy pictures decode in software: the decoder could use the GPU
   (DXVA, through a Direct3D 11 device manager) and hand the presenter a
   texture; neither is measured yet.
-- Windows' notifications (toasts), drag and drop, middle-click paste
-  between session windows (decision 27's emulated primary selection).
+- Drag and drop.
+- A notification cleared from inside the notification centre: Windows
+  isn't known to tell a running program, so it may stay up at the host
+  until its app closes it (not seen either way).
 - Screen readers by ear: Narrator and NVDA speaking the windows (a UI
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as

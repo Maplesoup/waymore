@@ -9,8 +9,10 @@
 //! failed while another window has the keys; VP draft 24) go the same way,
 //! one per window, each replacing the last; clicking one focuses its window,
 //! with the service's activation token when it gives one.
+//!
+//! On Windows they're toasts (`windows_notify.rs`).
 
-// Elsewhere there's no service yet, so its bookkeeping goes unused.
+// Off Linux the service's bookkeeping goes unused.
 #![cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -24,7 +26,7 @@ const PATH: &str = "/org/freedesktop/Notifications";
 
 /// Notifications this device tracks at once; past it the oldest's answer
 /// isn't reported (it stays up at the host until its app closes it).
-const TRACKED: usize = 256;
+pub(crate) const TRACKED: usize = 256;
 
 /// Why the service closed one (the spec's reasons).
 const EXPIRED: u32 = 1;
@@ -127,8 +129,48 @@ impl Ids {
     }
 }
 
+/// A toast's XML (Windows' notifications): the summary, the body, and the
+/// app's id as its attribution; critical ones stay up longer, low ones make
+/// no sound. (Windows 11's `scenario="urgent"`, through do-not-disturb,
+/// isn't asked for: older Windows may refuse the whole toast.)
+#[cfg(any(windows, test))]
+pub(crate) fn toast_xml(summary: &str, body: &str, app_id: &str, urgency: u32) -> String {
+    fn escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                // XML 1.0 has no other control characters.
+                c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let (duration, audio) = match urgency {
+        0 => ("short", r#"<audio silent="true"/>"#),
+        1 => ("short", ""),
+        _ => ("long", ""),
+    };
+    format!(
+        r#"<toast duration="{duration}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text><text placement="attribution">{}</text></binding></visual>{audio}</toast>"#,
+        escape(summary),
+        escape(body),
+        escape(app_id),
+    )
+}
+
+#[cfg(windows)]
+async fn run(commands: UnboundedReceiver<Command>, ui: UnboundedSender<UiEvent>) -> windows::core::Result<()> {
+    crate::windows_notify::run(commands, ui).await
+}
+
 /// No notification service here (yet): notifications wait at the host.
-#[cfg(not(all(unix, not(target_vendor = "apple"))))]
+#[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
 async fn run(_: UnboundedReceiver<Command>, _: UnboundedSender<UiEvent>) -> Result<(), &'static str> {
     Err("no notification service on this platform")
 }
@@ -218,6 +260,16 @@ async fn run(mut commands: UnboundedReceiver<Command>, ui: UnboundedSender<UiEve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_toast_says_what_the_app_said_escaped() {
+        let xml = super::toast_xml("Build <done> & \"ok\"", "it's\u{7} fine", "org.example.Make", 1);
+        assert!(xml.contains("<text>Build &lt;done&gt; &amp; &quot;ok&quot;</text><text>it&apos;s fine</text>"), "{xml}");
+        assert!(xml.contains(r#"<text placement="attribution">org.example.Make</text>"#));
+        assert!(xml.starts_with(r#"<toast duration="short">"#));
+        assert!(super::toast_xml("a", "b", "c", 0).contains(r#"<audio silent="true"/>"#));
+        assert!(super::toast_xml("a", "b", "c", 2).starts_with(r#"<toast duration="long">"#));
+    }
+
     #[test]
     fn ids_pair_host_and_service_and_forget_the_oldest_past_the_limit() {
         let mut ids = super::Ids::default();

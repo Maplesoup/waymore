@@ -11,8 +11,8 @@
 //! Unlike the Linux viewer: lossy windows are decoded by Windows' own H.264
 //! decoder (Media Foundation; without it, the Hello says no lossy frames and
 //! the host keeps every window lossless), lossless ones and sound in pure
-//! Rust (ruzstd, opus-pure); apps' notifications wait at
-//! the host; the desktop's light or dark comes from Windows through winit.
+//! Rust (ruzstd, opus-pure); apps' notifications are Windows' toasts; the
+//! desktop's light or dark comes from Windows through winit.
 //! The device's certificate and remembered hosts are in `%APPDATA%\post-wayland`.
 
 use std::{net::SocketAddr, path::PathBuf};
@@ -60,6 +60,10 @@ struct Args {
     /// (draft 42), for a screen reader (Narrator, NVDA, JAWS) on a poor link.
     #[arg(long, conflicts_with = "desktop")]
     non_visual: bool,
+    /// Don't show apps' notifications as Windows' (toasts): they wait at
+    /// the host instead.
+    #[arg(long)]
+    no_notifications: bool,
     /// Only check that the host can be reached over QUIC, and say what's in
     /// the way if not (exit status 1); attaches nothing and pairs nothing.
     #[arg(long, conflicts_with_all = ["pair", "desktop"])]
@@ -127,12 +131,20 @@ fn main() -> anyhow::Result<()> {
     };
     // Desktop mode: the native window's events pass through the canvas's
     // translator on their way to the shell.
+    let (notifier, notifications) = pw_desktop_window::notify::Notifier::new(ui_tx.clone());
+    let notify = !args.no_notifications;
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::unbounded_channel();
     let canvas = pw_desktop_window::desktop_mode::canvas(ui_tx.clone());
     let to_backend = if args.desktop { backend_tx } else { ui_tx };
-    pw_desktop_window::run(to_backend, move |presenter| {
+    pw_desktop_window::run(to_backend, move |mut presenter| {
+        if notify {
+            presenter.set_notifier(notifier);
+        }
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
+            if notify {
+                runtime.spawn(notifications);
+            }
             let quit = presenter.clone();
             let result: anyhow::Result<()> = runtime.block_on(async {
                 let connect = move || {
