@@ -431,6 +431,39 @@ pub unsafe extern "C" fn pw_ap_set_cursor_image(
     c.set_cursor_image(window, width, height, scale, (hotspot_x, hotspot_y), pixels).map_or_else(fail, |()| 0)
 }
 
+/// Sets a window's icon (draft 45) to one picture: `pixels` is `width` x
+/// `height` (1 to 256) premultiplied BGRA (stride `width` * 4); viewers
+/// scale it to the sizes they show. Null `pixels` takes the icon away.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `pixels` is null or points to
+/// `width * height * 4` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_set_window_icon(
+    conn: *mut PwApConnection,
+    window: u32,
+    width: u32,
+    height: u32,
+    pixels: *const u8,
+) -> c_int {
+    // SAFETY: as documented.
+    let c = match unsafe { connection(conn) } {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if pixels.is_null() {
+        return c.set_window_icon(window, &[]).map_or_else(fail, |()| 0);
+    }
+    let len = width as usize * height as usize * 4;
+    if len == 0 || width > 256 || height > 256 {
+        return fail("an icon picture is 1 to 256 pixels a side");
+    }
+    // SAFETY: as documented; the size is checked to be at most 256 KiB.
+    let pixels = unsafe { std::slice::from_raw_parts(pixels, len) };
+    let picture = crate::IconImage { width, height, pixels: pixels.to_vec().into() };
+    c.set_window_icon(window, &[picture]).map_or_else(fail, |()| 0)
+}
+
 /// Shows new pixels: `pixels` is `width` x `height` BGRX (stride `width` *
 /// 4), at `scale` buffer pixels per logical pixel; only the `damage`
 /// rectangles changed (all of it if `n_damage` is 0). `input_serial` is the

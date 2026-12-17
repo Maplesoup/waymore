@@ -111,6 +111,9 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   rows, all reaching the keys example, which asks for the grab; no Start
   menu, Run dialog or switcher, and the window not closed) and by QEMU's
   hardware Windows key, which reached the app with the Start menu shut.
+- **Windows' icons** (draft 45, `docs/design/window-icons.md`): each
+  window's small icon (title bar) and big icon (taskbar, Alt+Tab) are its
+  app's, the pictures nearest 16 and 32 logical pixels at its scale.
 - **Menus as data are Windows' own** (decision 26, `windows_menu.rs`): a
   window's menu bar (`SetMenuBar`) is its native menu bar, and a menu its
   app shows (`ShowMenu`: a context menu, a dropdown) a native popup menu

@@ -72,6 +72,9 @@ pub struct Window {
     /// (with the input serial it reflects), scroll areas, a pointer
     /// constraint, whether shortcuts go to it.
     pub menu_bar: Menu,
+    /// Its icon (draft 45; no pictures: none). Bound: MAX_ICON_IMAGES,
+    /// checked on decode.
+    pub icon: pw_proto::common::Icon,
     pub text_field: Option<(TextField, u64)>,
     /// Bound: MAX_SCROLL_AREAS, checked on decode.
     pub scroll_areas: Vec<ScrollArea>,
@@ -354,6 +357,7 @@ impl Windows {
                 positioner,
                 grab,
                 menu_bar: Menu::default(),
+                icon: Default::default(),
                 text_field: None,
                 scroll_areas: Vec::new(),
                 constraint: (ConstraintKind::None, None),

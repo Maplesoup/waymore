@@ -90,7 +90,7 @@ pub use pw_proto::{
         WindowStates,
     },
     common::{BlockedKind, StatusRecord, WorkState},
-    common::{Cursor, CursorImage, CursorKind, CursorShape},
+    common::{Cursor, CursorImage, CursorKind, CursorShape, IconImage},
 };
 
 /// The activation token this app was launched with (`XDG_ACTIVATION_TOKEN`), if any.
@@ -453,6 +453,15 @@ impl Connection {
     /// natively tell its choices as [`Event::MenuBarChosen`].
     pub fn set_menu_bar(&mut self, window: Window, menu: Menu) -> Result<(), Error> {
         self.send(&AppMessage::SetMenuBar { window, menu })
+    }
+
+    /// The window's icon (draft 45): pictures of it at up to 4 sizes, each
+    /// 1 to 256 pixels a side, premultiplied BGRA rows top to bottom; none
+    /// takes it away. Viewers show it as their platform shows a window's.
+    pub fn set_window_icon(&mut self, window: Window, images: &[IconImage]) -> Result<(), Error> {
+        let icon = pw_proto::common::Icon { images: images.to_vec() };
+        pw_proto::records::icon(&icon).map_err(|_| Error::Invalid("an icon is up to 4 pictures, each 1 to 256 pixels a side, filled"))?;
+        self.send(&AppMessage::SetWindowIcon { window, icon })
     }
 
     /// Shows `items` natively at `anchor`; the answer comes as

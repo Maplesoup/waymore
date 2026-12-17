@@ -48,7 +48,7 @@ export function capture() {
 }
 
 function firstCanvas() {
-  return document.querySelector("#root .window canvas");
+  return document.querySelector("#root .window > canvas");
 }
 
 // The page's whole picture of the first window, as RGBA.
@@ -246,7 +246,7 @@ async function runReconnect() {
   // The panel showing the window in `red` or else green (the first's may
   // stay beside the second's).
   const shown = (red) =>
-    Array.from(document.querySelectorAll("#root .window canvas")).find((canvas) => {
+    Array.from(document.querySelectorAll("#root .window > canvas")).find((canvas) => {
       if (!(canvas.width > 1)) return false;
       const [r, g] = canvas.getContext("2d").getImageData(0, 0, 1, 1).data;
       return red ? r === 0xc0 && g === 0 : r === 0 && g === 0xc0;
@@ -297,7 +297,7 @@ async function runCursors() {
     const cursorOf = (title) =>
       Array.from(document.querySelectorAll("#root .window"))
         .find((w) => w.querySelector("header span")?.textContent === title)
-        ?.querySelector("canvas")?.style.cursor ?? "";
+        ?.querySelector(":scope > canvas")?.style.cursor ?? "";
     await waitFor(
       () => isPicture(cursorOf("Picture")) && isShape(cursorOf("Shape")),
       () => `Picture's ${cursorOf("Picture").slice(0, 40)}, Shape's ${cursorOf("Shape").slice(0, 40)}`,
@@ -418,7 +418,12 @@ async function runMenus() {
 
 // The window's menu bar, reported, then walked by keys to Zoom's Large.
 async function walkBar(canvas, lists, focused, key) {
-  await report({ step: "bar", lists: lists() });
+  // The window's icon in its title, too.
+  const shown = () => document.querySelector("#root .window header canvas.icon:not([hidden])");
+  await waitFor(shown, () => "no icon in the title");
+  const icon = shown();
+  const iconPixel = Array.from(icon.getContext("2d").getImageData(0, 0, 1, 1).data);
+  await report({ step: "bar", lists: lists(), icon: [icon.width, icon.height, ...iconPixel] });
   canvas.focus();
   key(canvas, "F10");
   const walked = [focused()];

@@ -257,6 +257,19 @@ int pw_ap_set_cursor_image(struct PwApConnection *conn,
                            uint32_t hotspot_y,
                            const uint8_t *pixels);
 
+// Sets a window's icon (draft 45) to one picture: `pixels` is `width` x
+// `height` (1 to 256) premultiplied BGRA (stride `width` * 4); viewers
+// scale it to the sizes they show. Null `pixels` takes the icon away.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `pixels` is null or points to
+// `width * height * 4` bytes.
+int pw_ap_set_window_icon(struct PwApConnection *conn,
+                          uint32_t window,
+                          uint32_t width,
+                          uint32_t height,
+                          const uint8_t *pixels);
+
 // Shows new pixels: `pixels` is `width` x `height` BGRX (stride `width` *
 // 4), at `scale` buffer pixels per logical pixel; only the `damage`
 // rectangles changed (all of it if `n_damage` is 0). `input_serial` is the

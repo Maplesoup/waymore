@@ -82,6 +82,7 @@ message AppMessage {
     FinishDrop finish_drop = 47;
     RequestWindowState request_window_state = 48;
     RingBell ring_bell = 49;
+    SetWindowIcon set_window_icon = 50;
   }
 }
 
@@ -152,6 +153,13 @@ message RequestWindowState {
 // closer together than the session's interval are dropped.
 message RingBell {
   uint32 window = 1;
+}
+
+// The window's icon (draft 45), or none (no pictures). Viewers show it as
+// their platform shows a window's: its title bar, taskbar, window list.
+message SetWindowIcon {
+  uint32 window = 1;
+  common.v0.Icon icon = 2;
 }
 
 // While the window has focus, the viewer passes its shortcuts (Alt+Tab, Super)

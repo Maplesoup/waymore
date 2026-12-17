@@ -206,10 +206,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         }
     }
 
-    /// A window's menus, scroll areas, constraint and shortcut inhibition, to one viewer.
+    /// A window's menus, icon, scroll areas, constraint and shortcut inhibition, to one viewer.
     fn window_extras_to(&self, viewer: ViewerId, w: &crate::Window, out: &mut Vec<Effect>) {
         if !w.menu_bar.items.is_empty() {
             out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowMenuBar { window: w.id, menu: w.menu_bar.clone() }));
+        }
+        if !w.icon.images.is_empty() {
+            out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowIcon { window: w.id, icon: w.icon.clone() }));
         }
         if !w.scroll_areas.is_empty() {
             out.push(Effect::ToViewer(viewer, vp::HostMessage::ScrollAreas { window: w.id, areas: w.scroll_areas.clone() }));
@@ -414,6 +417,10 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             ap::AppMessage::SetMenuBar { window, menu } => {
                 let id = self.windows.update(app, window, |w| w.menu_bar = menu.clone()).map_err(|e| e.to_string())?;
                 self.to_viewers_of(id, out, |_| vp::HostMessage::WindowMenuBar { window: id, menu: menu.clone() });
+            }
+            ap::AppMessage::SetWindowIcon { window, icon } => {
+                let id = self.windows.update(app, window, |w| w.icon = icon.clone()).map_err(|e| e.to_string())?;
+                self.to_viewers_of(id, out, |_| vp::HostMessage::WindowIcon { window: id, icon: icon.clone() });
             }
             ap::AppMessage::ShowMenu { window, menu, items, anchor, input_serial } => {
                 let id = id_of(self, window)?;

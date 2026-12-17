@@ -35,6 +35,7 @@ mod cursor;
 pub mod desktop_mode;
 pub mod echo;
 mod files;
+mod icon;
 mod keys;
 pub mod notify;
 mod paint;
@@ -183,6 +184,9 @@ enum Command {
     /// The window's menu bar (no items: none), drawn natively where the
     /// desktop has menu bars (Windows).
     MenuBar(WindowId, pw_proto::common::Menu),
+    /// The window's icon (no pictures: none), shown as the desktop shows a
+    /// window's (Windows' title bar and taskbar, X11's `_NET_WM_ICON`).
+    Icon(WindowId, pw_proto::common::Icon),
     /// Show a menu natively at the rectangle (the window's logical pixels)
     /// and answer with the choice (Windows).
     ShowMenu(WindowId, u32, pw_proto::common::Menu, pw_proto::common::Rect),
@@ -283,6 +287,9 @@ pub struct DesktopPresenter {
     /// per window with a menu bar (the session's windows are bounded), each
     /// removed with its window.
     menu_bars: HashMap<WindowId, pw_proto::common::Menu>,
+    /// The icons sent to the backend, likewise. Bound: one per window with
+    /// an icon, each removed with its window.
+    icons: HashMap<WindowId, pw_proto::common::Icon>,
 }
 
 /// Which of the session's windows has the device's keys (none: another
@@ -350,6 +357,7 @@ impl Presenter for DesktopPresenter {
 
     fn window_removed(&mut self, id: WindowId) {
         self.menu_bars.remove(&id);
+        self.icons.remove(&id);
         self.sink.send(Command::Remove(id));
         self.alert_gone(id);
     }
@@ -399,6 +407,15 @@ impl Presenter for DesktopPresenter {
                 self.menu_bars.insert(w.id, bar.clone());
             }
             self.sink.send(Command::MenuBar(w.id, bar.clone()));
+        }
+        let icon = &w.icon;
+        if self.icons.get(&w.id).map_or(!icon.images.is_empty(), |sent| sent != icon) {
+            if icon.images.is_empty() {
+                self.icons.remove(&w.id);
+            } else {
+                self.icons.insert(w.id, icon.clone());
+            }
+            self.sink.send(Command::Icon(w.id, icon.clone()));
         }
     }
 

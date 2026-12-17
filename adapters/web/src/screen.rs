@@ -231,12 +231,37 @@ struct Panel {
     bar_slot: BarSlot,
     /// The menu the app last showed, while it's open.
     popup: Option<MenuView>,
+    /// The window's icon in its title (hidden without one), and the icon
+    /// drawn there.
+    icon: (HtmlCanvasElement, pw_proto::common::Icon),
 }
 
 impl<'a> menus::Panel<'a> {
     fn of(document: &'a Document, ui: &'a mpsc::UnboundedSender<UiEvent>, window: WindowId, panel: &'a Panel) -> Self {
         menus::Panel { document, ui, window, frame: &panel.frame, canvas: panel.canvas.as_ref() }
     }
+}
+
+/// Draws a window's icon in its title: the picture nearest 16 logical
+/// pixels at the page's density (the smallest at least that big, else the
+/// biggest), or hides it.
+fn show_icon(canvas: &HtmlCanvasElement, icon: &pw_proto::common::Icon) {
+    let side = 16.0 * web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
+    let size = |i: &&pw_proto::common::IconImage| i.width.min(i.height);
+    let big_enough = icon.images.iter().filter(|i| f64::from(size(i)) >= side).min_by_key(size);
+    let Some(image) = big_enough.or_else(|| icon.images.iter().max_by_key(size)) else {
+        canvas.set_hidden(true);
+        return;
+    };
+    canvas.set_width(image.width);
+    canvas.set_height(image.height);
+    let mut rgba = vec![0; image.pixels.len()];
+    to_rgba(&mut rgba, &image.pixels, true);
+    let drawn = ImageData::new_with_u8_clamped_array_and_sh(Clamped(&rgba), image.width, image.height)
+        .ok()
+        .zip(canvas.get_context("2d").ok().flatten().and_then(|c| c.dyn_into::<CanvasRenderingContext2d>().ok()))
+        .map(|(data, context)| context.put_image_data(&data, 0.0, 0.0));
+    canvas.set_hidden(drawn.is_none());
 }
 
 /// What a predicted scroll uncovers that was never seen (RGBA).
@@ -539,6 +564,11 @@ impl Presenter for Screen {
         let _ = style.set_property("left", &px(left));
         let _ = style.set_property("top", &px(top));
         let title: HtmlElement = element(&self.document, "header");
+        let icon: HtmlCanvasElement = element(&self.document, "canvas");
+        icon.set_class_name("icon");
+        let _ = icon.set_attribute("aria-hidden", "true");
+        icon.set_hidden(true);
+        let _ = title.append_child(&icon);
         let name: HtmlElement = element(&self.document, "span");
         name.set_text_content(Some(&window.title));
         let close: HtmlElement = element(&self.document, "button");
@@ -636,6 +666,7 @@ impl Presenter for Screen {
                 bar: None,
                 bar_slot,
                 popup: None,
+                icon: (icon, Default::default()),
             },
         );
         self.window_changed(window);
@@ -644,6 +675,10 @@ impl Presenter for Screen {
     /// The window's menu bar drawn, changed or taken away as the app has it.
     fn window_changed(&mut self, window: &RemoteWindow) {
         let Some(panel) = self.panels.get_mut(&window.id) else { return };
+        if panel.icon.1 != window.icon {
+            panel.icon.1 = window.icon.clone();
+            show_icon(&panel.icon.0, &window.icon);
+        }
         let wanted = &window.menu_bar;
         if panel.bar.as_ref().map(|b| b.menu()).as_ref() == Some(wanted) || (panel.bar.is_none() && wanted.items.is_empty()) {
             return;

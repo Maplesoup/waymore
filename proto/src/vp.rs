@@ -215,6 +215,11 @@ pub enum HostMessage {
         window: WindowId,
         menu: Menu,
     },
+    /// The window's icon (no pictures: none; draft 45).
+    WindowIcon {
+        window: WindowId,
+        icon: common::Icon,
+    },
     ShowMenu {
         window: WindowId,
         menu: u32,
@@ -1220,6 +1225,11 @@ impl Message for HostMessage {
             },
             Msg::Bell(b) => HostMessage::Bell { window: b.window },
             Msg::PathLoss(p) => HostMessage::PathLoss { lost_packets: p.lost_packets },
+            Msg::WindowIcon(m) => {
+                let icon = m.icon.unwrap_or_default();
+                records::icon(&icon)?;
+                HostMessage::WindowIcon { window: m.window, icon }
+            }
             Msg::WindowStateRequested(r) => {
                 HostMessage::WindowStateRequested { window: r.window, state: common::window_state(r.state)?, on: r.on }
             }
@@ -1363,6 +1373,7 @@ impl HostMessage {
             }
             HostMessage::Bell { window } => Msg::Bell(w::Bell { window: *window }),
             HostMessage::PathLoss { lost_packets } => Msg::PathLoss(w::PathLoss { lost_packets: *lost_packets }),
+            HostMessage::WindowIcon { window, icon } => Msg::WindowIcon(w::WindowIcon { window: *window, icon: Some(icon.clone()) }),
             HostMessage::WindowStateRequested { window, state, on } => {
                 Msg::WindowStateRequested(w::WindowStateRequested { window: *window, state: *state as i32, on: *on })
             }
@@ -1800,6 +1811,17 @@ mod tests {
         round_trip(HostMessage::AppsInControl { apps: vec!["org.waymore.claude".into()] });
         round_trip(HostMessage::Bell { window: 3 });
         round_trip(HostMessage::PathLoss { lost_packets: 12 });
+        let picture = |side: u32| common::IconImage { width: side, height: side, pixels: vec![7; (side * side * 4) as usize].into() };
+        round_trip(HostMessage::WindowIcon { window: 3, icon: common::Icon { images: vec![picture(16), picture(32)] } });
+        for bad in [
+            common::Icon { images: vec![picture(16); crate::records::MAX_ICON_IMAGES + 1] },
+            common::Icon { images: vec![picture(crate::records::MAX_ICON_SIDE + 1)] },
+            common::Icon { images: vec![common::IconImage { width: 2, height: 2, pixels: vec![0; 15].into() }] },
+            common::Icon { images: vec![common::IconImage { width: 0, height: 2, pixels: Bytes::new() }] },
+        ] {
+            let message = HostMessage::WindowIcon { window: 3, icon: bad };
+            assert!(HostMessage::decode(Bytes::from(message.encode())).is_err(), "icons are checked");
+        }
         let crowd = HostMessage::AppsInControl { apps: vec!["a".into(); MAX_IN_CONTROL + 1] };
         assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps in control are bounded");
         round_trip(HostMessage::Notification {

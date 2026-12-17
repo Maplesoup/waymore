@@ -77,8 +77,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// at a display's pace); draft 43 the host's lost packets told to viewers,
 /// whose browsers don't say what they lose (input copied to datagrams while
 /// the path loses either way); draft 44 menu bars' choices (a viewer draws a
-/// window's menu bar natively, and its choices reach the app).
-pub const VERSION: u32 = 44;
+/// window's menu bar natively, and its choices reach the app); draft 45
+/// windows' icons (pictures at up to 4 sizes, shown as each platform shows
+/// a window's).
+pub const VERSION: u32 = 45;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

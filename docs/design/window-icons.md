@@ -1,0 +1,67 @@
+# Window icons (AP/VP draft 45)
+
+Stage 4 asks every remote window to behave like a native one. A native
+window has its app's icon: in its title bar, the taskbar or dock, Alt+Tab
+and the window list. Until draft 45 the session had no icons, so a Windows
+viewer showed every remote window with its own program's icon.
+
+## The protocol
+
+- `common.Icon`: up to 4 pictures of the same icon at different sizes
+  (`IconImage`: `width` x `height`, each 1 to 256, premultiplied BGRA rows
+  packed top to bottom, as cursors' pictures). No pictures: no icon of its
+  own (the viewer's default). Checked by `pw_proto::records::icon`.
+- AP `SetWindowIcon { window, icon }`: an app sets a window's icon, or
+  takes it away. Apps that want one icon for all their windows set it on
+  each.
+- VP `WindowIcon { window, icon }`: the host tells each viewer shown the
+  window when it changes, and after attaching (with the window's menu bar
+  and the rest of what it shows besides pixels).
+- The host keeps the latest per window, gone with it.
+
+Icons are pictures, not names: viewers on Windows, macOS and the web have
+no freedesktop icon theme, and apps never see the viewer's platform (rule
+2). Names are resolved where they mean something, on the Linux side.
+
+## Who sets them
+
+- libap: `Connection::set_window_icon(window, &[IconImage])`; its C ABI
+  `pw_ap_set_window_icon(conn, window, width, height, pixels)`, one
+  picture (null pixels: none), which viewers scale.
+- The Wayland bridge (`bridges/wayland/src/icons.rs`): the icon its app's
+  `.desktop` file names, found by the app id (or, for X11 classes, a file
+  whose `StartupWMClass` is it), else an icon named as the app; found as
+  PNGs in hicolor's fixed sizes or `pixmaps` in the XDG data directories,
+  the user's first. Of those, the smallest at least 16, 32, 48 and 256
+  pixels (else the biggest) are kept, each once. Set on toplevels and
+  dialogs when they show and when their app id changes. Scalable (SVG)
+  icons aren't drawn, and themes besides hicolor aren't searched.
+- Not yet: a toplevel's own `xdg-toplevel-icon-v1` icon, and X11's
+  `_NET_WM_ICON`.
+
+## Viewers
+
+- Windows and X11 (the desktop window adapter's winit backend,
+  `adapters/desktop-window/src/icon.rs`): on Windows the window's small
+  icon (title bar, at 16 logical pixels) and big icon (taskbar and Alt+Tab,
+  at 32), each the smallest picture at least that big at the window's
+  scale, else the biggest; on X11 the biggest, as `_NET_WM_ICON`. No
+  pictures: the program's own again.
+- The Wayland desktop (the adapter's smithay-client-toolkit backend):
+  not shown yet (`xdg-toplevel-icon-v1` on the desktop).
+- The web page: the panel's title shows the picture nearest 16 pixels at
+  the page's density, hidden from screen readers (the title names the
+  window).
+
+## Testing
+
+- The schema's round trips and refusals (too many pictures, too big,
+  short of pixels), in `pw-proto`; the session core telling viewers shown
+  the window, those attaching later, and taking it away; the conformance
+  suite's menus case; libap's suite (the call's message, its refusals).
+- `testkit/tests/icons.rs`: foot through the bridge with data directories
+  of the test's own, whose `foot.desktop` names an icon the test drew at 16
+  and 48 pixels; the viewer is told those pictures exactly, premultiplied.
+- The web page's menus test reads the icon drawn in the panel's title.
+- The adapter's picture choice and colour conversion, unit tested; on
+  Windows, checked in the VM (`scripts/windows-vm.sh`).

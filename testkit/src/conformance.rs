@@ -1274,6 +1274,11 @@ fn menus(h: &mut Harness) -> Verdict {
     let menu = Menu { items: vec![MenuItem { id: 4, label: "Copy".into(), ..Default::default() }] };
     let out = h.app_msg(app, ap::AppMessage::SetMenuBar { window: 1, menu: menu.clone() });
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::WindowMenuBar { .. })), "menu bar: {out:?}");
+    // Draft 45: the window's icon, beside its menu bar.
+    let icon =
+        pw_proto::common::Icon { images: vec![pw_proto::common::IconImage { width: 1, height: 1, pixels: vec![0, 0, 0xff, 0xff].into() }] };
+    let out = h.app_msg(app, ap::AppMessage::SetWindowIcon { window: 1, icon: icon.clone() });
+    check!(to_viewer(&out, v) == [&vp::HostMessage::WindowIcon { window: w, icon }], "icon: {out:?}");
     // Draft 44: the bar drawn natively, its choices back to the app.
     let out = h.viewer_msg(v, vp::ViewerMessage::MenuBarChoice { window: w, item: 4 });
     check!(to_app(&out, app) == [&ap::HostMessage::MenuBarChosen { window: 1, item: 4 }], "bar's choice: {out:?}");

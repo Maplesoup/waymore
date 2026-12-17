@@ -15,6 +15,7 @@ mod cast;
 mod clipboard;
 mod cursor;
 mod gpu;
+mod icons;
 mod settings;
 mod status;
 mod text_input;

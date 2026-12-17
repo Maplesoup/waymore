@@ -119,10 +119,12 @@ pub struct RemoteWindow {
     /// rules it placed by in [`UiEvent::PopupPlaced`].
     pub rules: u32,
     pub grab: bool,
-    /// What it shows besides pixels: its menu bar as data, its focused text
-    /// field and caret (on the driving viewer, with the input it reflects),
-    /// its scroll areas, a pointer constraint, whether shortcuts go to it.
+    /// What it shows besides pixels: its menu bar as data, its icon (draft
+    /// 45; no pictures: none), its focused text field and caret (on the
+    /// driving viewer, with the input it reflects), its scroll areas, a
+    /// pointer constraint, whether shortcuts go to it.
     pub menu_bar: Menu,
+    pub icon: pw_proto::common::Icon,
     pub text_field: Option<(TextField, u64)>,
     /// Bound: MAX_SCROLL_AREAS, checked on decode.
     pub scroll_areas: Vec<ScrollArea>,
@@ -189,6 +191,7 @@ impl RemoteWindow {
             rules: a.rules,
             grab: a.grab,
             menu_bar: Menu::default(),
+            icon: Default::default(),
             text_field: None,
             scroll_areas: Vec::new(),
             constraint: (ConstraintKind::None, None),
@@ -759,7 +762,7 @@ pub trait Presenter {
     fn gpu_buffer_gone(&mut self, _window: WindowId, _slot: u32) {}
     /// The window's accessibility tree changed by `update` (valid: the core checked it).
     fn accessibility_changed(&mut self, window: &RemoteWindow, update: &A11yUpdate);
-    /// The window's menu bar, text field, scroll areas, constraint or
+    /// The window's menu bar, icon, text field, scroll areas, constraint or
     /// shortcut inhibit changed.
     fn window_changed(&mut self, _window: &RemoteWindow) {}
     /// Show a menu natively; the platform answers through
@@ -1508,6 +1511,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 }
             }
             HostMessage::WindowMenuBar { window, menu } => self.change(window, |w| w.menu_bar = menu, out),
+            HostMessage::WindowIcon { window, icon } => self.change(window, |w| w.icon = icon, out),
             HostMessage::TextField { window, field, input_seq } => {
                 if let Some(w) = self.windows.get_mut(&window) {
                     let before = w.text_prediction.clone();

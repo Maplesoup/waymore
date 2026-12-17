@@ -770,6 +770,25 @@ mod v0 {
     }
 
     #[test]
+    fn a_windows_icon_reaches_its_viewers_and_those_attaching_later() {
+        use pw_proto::common::{Icon, IconImage};
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        let icon = Icon { images: vec![IconImage { width: 1, height: 1, pixels: vec![1, 2, 3, 4].into() }] };
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetWindowIcon { window: 1, icon: icon.clone() }));
+        assert_eq!(to_viewer(&out, V1), [&V::WindowIcon { window: 1, icon: icon.clone() }]);
+        let out = attach(&mut s, V2);
+        assert!(to_viewer(&out, V2).contains(&&V::WindowIcon { window: 1, icon }), "told after attaching");
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetWindowIcon { window: 1, icon: Icon::default() }));
+        assert_eq!(to_viewer(&out, V2), [&V::WindowIcon { window: 1, icon: Icon::default() }], "taken away");
+        let out = attach(&mut s, ViewerId(3));
+        assert!(!to_viewer(&out, ViewerId(3)).iter().any(|m| matches!(m, V::WindowIcon { .. })), "none to tell");
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetWindowIcon { window: 9, icon: Icon::default() }));
+        assert!(!out.iter().any(|e| matches!(e, Effect::ToViewer(_, V::WindowIcon { .. }))), "no such window");
+    }
+
+    #[test]
     fn a_menu_bars_choices_come_from_the_driving_viewer_and_only_its_items() {
         let mut s = session();
         app_with_window(&mut s);

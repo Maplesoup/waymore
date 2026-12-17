@@ -3280,6 +3280,7 @@ dependencies = [
  "clap",
  "futures-util",
  "pipewire",
+ "png",
  "pw-a11y",
  "pw-cast",
  "pw-keymap",

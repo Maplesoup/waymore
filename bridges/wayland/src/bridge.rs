@@ -463,6 +463,8 @@ pub struct Bridge {
     /// Surfaces whose clients hold the keyboard's shortcuts (Bound: one
     /// inhibitor per surface and seat, as the protocol allows; gone with it).
     inhibited: Vec<WlSurface>,
+    /// Apps' icons by app id, from their desktop files (draft 45).
+    icons: crate::icons::Icons,
     /// Windows shared through the screen-cast portal, by the bridge's
     /// number for each (Bound: one per screen-cast session, which the bus
     /// bounds; the host allows each app 4 captures, the PipeWire thread
@@ -670,6 +672,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         recording: HashMap::new(),
         mic_pts: 0,
         inhibited: Vec::new(),
+        icons: crate::icons::Icons::new(),
         sharing: HashMap::new(),
         last_sharing: 0,
     };
@@ -2073,6 +2076,18 @@ impl Bridge {
         self.windows[index].sent = Some((width, height));
     }
 
+    /// Tells the window's app its icon: its app id's, if one's found (else
+    /// none). Whether the app's still there.
+    fn send_icon(&mut self, client: &AppKey, ap: ApWindow, app_id: &str) -> bool {
+        let images = self.icons.of(app_id).unwrap_or_default();
+        let Some(app) = self.apps.get_mut(client) else { return false };
+        if let Err(e) = app.conn.set_window_icon(ap, &images) {
+            self.app_failed(client, e);
+            return false;
+        }
+        true
+    }
+
     /// Makes a window's AP window, `width` x `height` picture pixels: a
     /// toplevel (a dialog if it has a parent) or a popup beside its parent.
     fn create(&mut self, index: usize, width: u32, height: u32) -> Option<ApWindow> {
@@ -2173,6 +2188,10 @@ impl Bridge {
         self.windows[index].ap = Some(ap);
         self.windows[index].handle = handle;
         self.windows[index].parent = (parent != 0).then_some(parent);
+        // Its app's icon, on its own windows (popups have their parent's).
+        if role != WindowRole::Popup && role != WindowRole::Tooltip && !self.send_icon(&client, ap, &app_id) {
+            return None;
+        }
         // Its app asked for the keyboard's shortcuts, or constrained the
         // pointer, before it showed.
         let surface = self.windows[index].surface().clone();
@@ -2674,9 +2693,12 @@ impl XdgShellHandler for Bridge {
     fn app_id_changed(&mut self, toplevel: ToplevelSurface) {
         let Some((client, ap)) = self.shown(toplevel.wl_surface()) else { return };
         let Some(app) = self.apps.get_mut(&client) else { return };
-        if let Err(e) = app.conn.set_app_id(ap, &Self::app_id(&toplevel)) {
+        let app_id = Self::app_id(&toplevel);
+        if let Err(e) = app.conn.set_app_id(ap, &app_id) {
             self.app_failed(&client, e);
+            return;
         }
+        self.send_icon(&client, ap, &app_id);
     }
 
     /// Placed by its rules alone until a viewer says where it put it (the

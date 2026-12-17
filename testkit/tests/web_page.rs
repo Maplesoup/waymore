@@ -1329,6 +1329,9 @@ fn menus(desktop: bool) {
         let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebMenuTest").unwrap();
         let window = conn.create_window("Menus", 200, 100).unwrap();
         conn.set_menu_bar(window, bar).unwrap();
+        let picture =
+            |side: u32| pw_libap::IconImage { width: side, height: side, pixels: [0, 0x80, 0, 0x80].repeat((side * side) as usize).into() };
+        conn.set_window_icon(window, &[picture(16), picture(32)]).unwrap();
         conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
         let (mut at, mut shown) = ((0.0, 0.0), 0);
         loop {
@@ -1392,6 +1395,8 @@ fn menus(desktop: bool) {
 fn walked_bar(reports: &mut Reports) {
     use serde_json::json;
     let bar = reports.next("bar");
+    // Chromium's headless screen is 1:1, so the 16-pixel picture, green at half strength unpremultiplied.
+    assert_eq!(bar["icon"], json!([16, 16, 0, 0xff, 0, 0x80]), "the window's icon in its title");
     println!("web_page: bar {bar}");
     let row = &bar["lists"][0];
     assert_eq!((&row["role"], &row["label"]), (&json!("menubar"), &json!("Menu bar")));

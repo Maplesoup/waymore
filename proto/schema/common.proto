@@ -259,6 +259,21 @@ enum CursorShape {
   CURSOR_SHAPE_ZOOM_OUT = 34;
 }
 
+// A window's icon (draft 45): pictures of it at different sizes, up to 4
+// (none: no icon of its own; the viewer's default). Viewers pick the size
+// nearest what they show. See docs/design/window-icons.md.
+message Icon {
+  repeated IconImage images = 1;
+}
+
+// One size of an icon: `width` x `height` pixels (each 1 to 256),
+// premultiplied BGRA rows packed top to bottom, as a cursor's picture.
+message IconImage {
+  uint32 width = 1;
+  uint32 height = 2;
+  bytes pixels = 3;
+}
+
 // An app's own cursor picture: `width` x `height` buffer pixels (each 1 to
 // 256) at `scale` buffer pixels per logical pixel, premultiplied BGRA rows
 // packed top to bottom; the hotspot is the pixel that points, from the top

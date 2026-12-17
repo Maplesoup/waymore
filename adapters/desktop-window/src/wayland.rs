@@ -161,6 +161,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         focus: focus.clone(),
         filter: None,
         menu_bars: Default::default(),
+        icons: Default::default(),
     });
     let mut state = State {
         registry: RegistryState::new(&globals),
@@ -502,7 +503,7 @@ impl State {
             Command::Constrain(id, kind) => self.constrain(id, kind),
             // A Wayland desktop has no menu bars or menus of its own to show
             // them in: not drawn here yet.
-            Command::MenuBar(..) | Command::ShowMenu(..) => {}
+            Command::MenuBar(..) | Command::ShowMenu(..) | Command::Icon(..) => {}
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
                     if let Shell::Window(w) = &n.shell {

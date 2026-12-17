@@ -47,6 +47,26 @@ pub fn cursor(c: &crate::common::Cursor) -> Result<(), DecodeError> {
     }
 }
 
+/// The most pictures an icon has (draft 45).
+pub const MAX_ICON_IMAGES: usize = 4;
+/// The largest icon picture, in pixels a side.
+pub const MAX_ICON_SIDE: u32 = 256;
+
+/// An icon: up to [`MAX_ICON_IMAGES`] pictures, each 1 to
+/// [`MAX_ICON_SIDE`] a side, whose pixels fill it exactly.
+pub fn icon(i: &crate::common::Icon) -> Result<(), DecodeError> {
+    if i.images.len() > MAX_ICON_IMAGES {
+        return Err(DecodeError::Invalid("icon pictures"));
+    }
+    for p in &i.images {
+        let sides = (1..=MAX_ICON_SIDE).contains(&p.width) && (1..=MAX_ICON_SIDE).contains(&p.height);
+        if !sides || p.pixels.len() != p.width as usize * p.height as usize * 4 {
+            return Err(DecodeError::Invalid("icon picture size"));
+        }
+    }
+    Ok(())
+}
+
 /// Drag actions' bits (draft 33): copy, move, ask.
 pub const DRAG_ACTIONS: u32 = 7;
 

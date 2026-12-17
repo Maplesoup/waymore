@@ -508,6 +508,6 @@ Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
 lossy windows through WebCodecs, predictive echo, desktop mode, cursors,
-menus as ARIA menus, and the
+menus as ARIA menus, windows' icons in their titles (draft 45), and the
 page served by the host with pairing links, and full screen with the
 keyboard locked in desktop mode (above).

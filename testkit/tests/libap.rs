@@ -33,8 +33,8 @@ use std::{
 use bytes::Bytes;
 use pw_libap::{
     A11yAction, A11yUpdate, AccessibilitySettings, Capability, CaptureCandidate, Connection, ConstraintKind, CursorShape, Error, Event,
-    GpuBuffer, GpuFormat, GpuPlane, GrantScope, KeyboardLayout, LogicalRect, Menu, MenuItem, PendingCapability, Positioner, Region,
-    ScrollArea, Seat, Selection, SharedBuffer, Source, TextField, Theme, WindowRole, WindowState, WindowStates, control,
+    GpuBuffer, GpuFormat, GpuPlane, GrantScope, IconImage, KeyboardLayout, LogicalRect, Menu, MenuItem, PendingCapability, Positioner,
+    Region, ScrollArea, Seat, Selection, SharedBuffer, Source, TextField, Theme, WindowRole, WindowState, WindowStates, control,
 };
 use pw_proto::{
     Deframer, Message, VERSION,
@@ -254,6 +254,9 @@ fn calls(conn: &mut Connection, peer: &mut Peer) {
 
     let menu = Menu { items: vec![MenuItem { id: 4, label: "Copy".into(), ..Default::default() }] };
     sends!(peer, conn.set_menu_bar(w, menu.clone()), AppMessage::SetMenuBar { window, menu: m } if window == w && m == menu);
+    let picture = IconImage { width: 2, height: 1, pixels: vec![0xff; 8].into() };
+    sends!(peer, conn.set_window_icon(w, std::slice::from_ref(&picture)),
+        AppMessage::SetWindowIcon { window, icon } if window == w && icon.images == [picture]);
     let anchor = LogicalRect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
     sends!(peer, conn.show_menu(w, 7, menu.clone(), anchor, 9),
         AppMessage::ShowMenu { window, menu: 7, items, anchor: a, input_serial: 9 } if window == w && items == menu && a == anchor);
@@ -486,6 +489,7 @@ fn limits(conn: &mut Connection, peer: &mut Peer) -> Vec<String> {
     let long = "a".repeat(records::MAX_NAME + 1);
     let many = |n: usize| (0..n).map(|i| format!("type/{i}")).collect::<Vec<_>>();
     let items = |n: u32| Menu { items: (0..n).map(|id| MenuItem { id, label: "x".into(), ..Default::default() }).collect() };
+    let icon = |side: u32| IconImage { width: side, height: side, pixels: vec![0; (side * side * 4) as usize].into() };
     type Try<'a> = (&'a str, Box<dyn FnOnce(&mut Connection) -> Result<(), Error>>);
     let tries: Vec<Try> = vec![
         ("a title too long", Box::new(move |c| c.set_title(w, &"t".repeat(records::MAX_TITLE + 1)))),
@@ -527,6 +531,12 @@ fn limits(conn: &mut Connection, peer: &mut Peer) -> Vec<String> {
         ("drag actions beyond the three", Box::new(move |c| c.start_drag(w, vec!["text/plain".into()], 0xff, None))),
         ("a drop's action beyond the three", Box::new(move |c| c.finish_drop(w, 0xff))),
         ("too many menu items", Box::new(move |c| c.set_menu_bar(w, items(records::MAX_MENU_ITEMS as u32 + 1)))),
+        ("too many icon pictures", Box::new(move |c| c.set_window_icon(w, &vec![icon(1); records::MAX_ICON_IMAGES + 1]))),
+        ("an icon picture too big", Box::new(move |c| c.set_window_icon(w, &[icon(records::MAX_ICON_SIDE + 1)]))),
+        (
+            "an icon picture short of its pixels",
+            Box::new(move |c| c.set_window_icon(w, &[IconImage { width: 2, height: 2, pixels: vec![0; 15].into() }])),
+        ),
         (
             "too many items in a shown menu",
             Box::new(move |c| {

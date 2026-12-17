@@ -536,6 +536,13 @@ message Bell {
   uint64 window = 1;
 }
 
+// A window's icon (draft 45), as its app set it (no pictures: none), when
+// it changes and after attaching.
+message WindowIcon {
+  uint64 window = 1;
+  common.v0.Icon icon = 2;
+}
+
 // The user asked to close the window (the app decides).
 message CloseWindow {
   uint64 window = 1;
@@ -586,6 +593,7 @@ message HostMessage {
     PassedBuffer passed_buffer = 40;
     PassedBufferGone passed_buffer_gone = 41;
     PathLoss path_loss = 42;
+    WindowIcon window_icon = 43;
   }
 }
 

@@ -89,6 +89,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         focus: focus.clone(),
         filter: None,
         menu_bars: HashMap::new(),
+        icons: HashMap::new(),
     });
     let mut app = App {
         focus,
@@ -530,6 +531,24 @@ impl App {
     #[cfg(not(windows))]
     fn menu_bar(&mut self, _id: WindowId, _menu: &pw_proto::common::Menu) {}
 
+    /// The window's icon as the desktop shows a window's: on Windows its
+    /// small icon (the title bar, at 16 logical pixels) and big one (the
+    /// taskbar and Alt+Tab, at 32); on X11 the biggest (`_NET_WM_ICON`,
+    /// which desktops scale). No pictures: the program's own again.
+    fn icon(&mut self, id: WindowId, icon: &pw_proto::common::Icon) {
+        let Some(native) = self.native(id) else { return };
+        let scale = native.window.scale_factor();
+        let at = |side: f64| crate::icon::nearest(icon, side * scale).and_then(crate::icon::to_winit);
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowExtWindows;
+            native.window.set_window_icon(at(16.0));
+            native.window.set_taskbar_icon(at(32.0));
+        }
+        #[cfg(not(windows))]
+        native.window.set_window_icon(at(f64::from(pw_proto::records::MAX_ICON_SIDE)));
+    }
+
     /// A menu the window's app shows, as Windows' own, run until chosen from
     /// or dismissed, and the answer sent.
     #[cfg(windows)]
@@ -777,6 +796,7 @@ impl ApplicationHandler<Command> for App {
             #[cfg(windows)]
             Command::GrabbedKey(key) => self.grabbed_key(key),
             Command::MenuBar(id, menu) => self.menu_bar(id, &menu),
+            Command::Icon(id, icon) => self.icon(id, &icon),
             Command::ShowMenu(id, menu, items, anchor) => self.show_menu(id, menu, &items, anchor),
             Command::Title(id, title) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {

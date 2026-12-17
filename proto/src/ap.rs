@@ -114,6 +114,11 @@ pub enum AppMessage {
     RingBell {
         window: LocalWindow,
     },
+    /// The window's icon (no pictures: none; draft 45).
+    SetWindowIcon {
+        window: LocalWindow,
+        icon: common::Icon,
+    },
     FinishDrop {
         window: LocalWindow,
         action: u32,
@@ -845,6 +850,11 @@ impl Message for AppMessage {
             Msg::Activate(a) => AppMessage::Activate { window: a.window, token: a.token },
             Msg::RequestAttention(r) => AppMessage::RequestAttention { window: r.window },
             Msg::RingBell(r) => AppMessage::RingBell { window: r.window },
+            Msg::SetWindowIcon(m) => {
+                let icon = m.icon.unwrap_or_default();
+                records::icon(&icon)?;
+                AppMessage::SetWindowIcon { window: m.window, icon }
+            }
             Msg::RequestCapability(r) => AppMessage::RequestCapability {
                 capability: Capability::try_from(r.capability)
                     .ok()
@@ -1032,6 +1042,9 @@ impl AppMessage {
             AppMessage::Activate { window, token } => Msg::Activate(w::Activate { window: *window, token: token.clone() }),
             AppMessage::RequestAttention { window } => Msg::RequestAttention(w::RequestAttention { window: *window }),
             AppMessage::RingBell { window } => Msg::RingBell(w::RingBell { window: *window }),
+            AppMessage::SetWindowIcon { window, icon } => {
+                Msg::SetWindowIcon(w::SetWindowIcon { window: *window, icon: Some(icon.clone()) })
+            }
             AppMessage::RequestCapability { capability, reason, scope } => Msg::RequestCapability(w::RequestCapability {
                 capability: *capability as i32,
                 reason: reason.clone(),
@@ -1391,6 +1404,11 @@ mod tests {
             AppMessage::Hello { version: crate::VERSION, app_id: "a".into() },
             AppMessage::RingBell { window: 2 },
             AppMessage::RingBell { window: 0 },
+            AppMessage::SetWindowIcon {
+                window: 2,
+                icon: common::Icon { images: vec![common::IconImage { width: 2, height: 1, pixels: vec![9; 8].into() }] },
+            },
+            AppMessage::SetWindowIcon { window: 2, icon: common::Icon::default() },
             AppMessage::AddBuffer { buffer: 3, gpu: None },
             AppMessage::AddBuffer {
                 buffer: 4,
