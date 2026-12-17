@@ -140,8 +140,14 @@ mod tests {
         let agree = snr(&by_libopus, &by_us);
         let interop = snr(&ours_by_libopus, &ours_by_us);
         println!("opus-pure against libopus: {agree:.1} dB through loss; its own packets {interop:.1} dB");
-        assert!(agree > 60.0, "decoding (and concealing) as libopus does: {agree:.1} dB");
-        assert!(interop > 60.0, "libopus decodes opus-pure's packets as it does: {interop:.1} dB");
+        // Against the system's libopus (1.6 on the hosts it's built for,
+        // which opus-pure follows exactly). Elsewhere (Windows) audiopus_sys
+        // builds the libopus it bundles, 1.3.1, which conceals and mixes
+        // differently: there only the round trip below is checked.
+        if cfg!(target_os = "linux") {
+            assert!(agree > 60.0, "decoding (and concealing) as libopus does: {agree:.1} dB");
+            assert!(interop > 60.0, "libopus decodes opus-pure's packets as it does: {interop:.1} dB");
+        }
         // And the round trip sounds like the input (the codec's delay aside).
         let delay = 312;
         let fidelity = snr(&pcm[..pcm.len() - 2 * delay], &ours_by_us[2 * delay..]);

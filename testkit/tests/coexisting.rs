@@ -5761,9 +5761,11 @@ fn bridged_apps_read_the_sessions_theme_through_the_settings_portal() {
         let call = |method: &'static str, args: (String, String)| {
             let app = app.clone();
             async move {
-                let reply = app
-                    .call_method(Some("org.freedesktop.portal.Desktop"), "/org/freedesktop/portal/desktop", Some("org.freedesktop.portal.Settings"), method, &args)
+                // Answered in time (a call the bridge lost would wait forever).
+                let call = app.call_method(Some("org.freedesktop.portal.Desktop"), "/org/freedesktop/portal/desktop", Some("org.freedesktop.portal.Settings"), method, &args);
+                let reply = tokio::time::timeout(Duration::from_secs(10), call)
                     .await
+                    .map_err(|_| format!("{method} unanswered"))?
                     .map_err(|e| e.to_string())?;
                 reply.body().deserialize::<OwnedValue>().map_err(|e| e.to_string())
             }
@@ -5772,15 +5774,17 @@ fn bridged_apps_read_the_sessions_theme_through_the_settings_portal() {
         let read_all = |namespaces: Vec<&'static str>| {
             let app = app.clone();
             async move {
-                let reply = app
-                    .call_method(
-                        Some("org.freedesktop.portal.Desktop"),
-                        "/org/freedesktop/portal/desktop",
-                        Some("org.freedesktop.portal.Settings"),
-                        "ReadAll",
-                        &(namespaces,),
-                    )
+                let args = (namespaces,);
+                let call = app.call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Settings"),
+                    "ReadAll",
+                    &args,
+                );
+                let reply = tokio::time::timeout(Duration::from_secs(10), call)
                     .await
+                    .map_err(|_| "ReadAll unanswered".to_string())?
                     .map_err(|e| e.to_string())?;
                 reply.body().deserialize::<SettingsMap>().map_err(|e| e.to_string())
             }

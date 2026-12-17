@@ -606,6 +606,9 @@ struct Portals {
 
 async fn forward_all(private: Connection, desktop: Connection, names: Vec<String>, portals: Portals) {
     let Portals { sessions, pipewire, out, .. } = portals.clone();
+    // Listening before holding any name: a call that came between the two
+    // would be lost, and its caller would wait for an answer forever.
+    let mut incoming = MessageStream::from(&private);
     tokio::spawn(follow_callers(private.clone(), sessions.clone(), out.clone()));
     match zbus::fdo::DBusProxy::new(&desktop).await {
         Ok(dbus) => {
@@ -630,7 +633,6 @@ async fn forward_all(private: Connection, desktop: Connection, names: Vec<String
             }
         });
     }
-    let mut incoming = MessageStream::from(&private);
     while let Some(Ok(msg)) = incoming.next().await {
         let header = msg.header();
         if header.message_type() != Type::MethodCall {

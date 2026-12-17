@@ -158,6 +158,13 @@ fn probe_packet() -> [u8; 1200] {
     packet
 }
 
+/// Whether a connected UDP socket's error says the machine refused the
+/// probe: ICMP port unreachable, which Linux reports as refused and
+/// Windows as reset (WSAECONNRESET).
+fn refused(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset)
+}
+
 /// A version negotiation packet answering ours: long header, version 0,
 /// our source id as its destination.
 fn answers_probe(reply: &[u8]) -> bool {
@@ -185,13 +192,13 @@ async fn probe(addr: SocketAddr, wait: Duration) -> std::io::Result<Probe> {
             _ = tokio::time::sleep_until(deadline) => return Ok(Probe::Silent),
             _ = every.tick() => match socket.send(&packet).await {
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(Probe::NothingListening),
+                Err(e) if refused(&e) => return Ok(Probe::NothingListening),
                 Err(e) => return Err(e),
             },
             got = socket.recv(&mut reply) => match got {
                 Ok(n) if answers_probe(&reply[..n]) => return Ok(Probe::Answered),
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(Probe::NothingListening),
+                Err(e) if refused(&e) => return Ok(Probe::NothingListening),
                 Err(e) => return Err(e),
             },
         }

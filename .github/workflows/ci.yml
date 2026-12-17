@@ -1,5 +1,11 @@
 # Runs scripts/ci.sh, plus the Kani proofs. Performance numbers never come
 # from these shared runners (CLAUDE.md); perf CI needs bare-metal runners.
+#
+# The check job runs in an archlinux container, so it builds against the
+# FFmpeg, Opus and PipeWire the developers' systems have (Ubuntu's FFmpeg is
+# too old for ffmpeg-sys-next, and Opus bundled by audiopus_sys doesn't
+# build with CMake 4). .github/ci/local.sh runs the same on a developer's
+# machine.
 name: ci
 on:
   push:
@@ -8,24 +14,37 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    container: docker.io/library/archlinux:latest
+    steps:
+      - name: Install Arch's packages
+        run: |
+          pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@v4
+      - run: sh .github/ci/arch-deps.sh
+      - run: sh .github/ci/buf.sh
+      # As a user: some tests (Chromium's, the bridge's) won't run as root.
+      - name: scripts/ci.sh
+        run: |
+          useradd -m ci
+          chown -R ci "$GITHUB_WORKSPACE"
+          su ci -c "cd '$GITHUB_WORKSPACE' && PATH=/usr/local/bin:\$PATH scripts/ci.sh"
+
+  # The crates Windows and macOS viewers build on (.github/ci/portable.sh),
+  # where they'll run. scripts/windows-vm.sh portable runs the same in a
+  # local Windows VM.
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-      # buf, for the schema's compatibility check (cargo xtask check-schema),
-      # pinned by version and checksum.
-      - name: Install buf
-        run: |
-          curl -sSfL -o "$RUNNER_TEMP/buf" https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Linux-x86_64
-          echo "a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8  $RUNNER_TEMP/buf" | sha256sum -c -
-          mkdir -p "$HOME/.local/bin"
-          install -m 755 "$RUNNER_TEMP/buf" "$HOME/.local/bin/buf"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - run: scripts/ci.sh
+          components: clippy
+      - run: bash .github/ci/portable.sh
+        shell: bash
 
   kani:
     runs-on: ubuntu-latest

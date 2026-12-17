@@ -216,8 +216,11 @@ mod tests {
         let first = HostKey::load_or_create(&dir).unwrap();
         let again = HostKey::load_or_create(&dir).unwrap();
         assert_eq!(first.cert, again.cert);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(dir.join("host.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("host.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

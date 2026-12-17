@@ -738,6 +738,11 @@ fn an_sdl_apps_gpu_pictures_reach_a_compositor_uncopied() {
     if !app.exists() {
         return println!("devices: SDL with the waymore driver isn't built (backends/sdl/build.sh): skipped");
     }
+    // SDL's GL makes GBM buffers on a render node; without one (Mesa's
+    // software EGL alone, as in a container) its swaps are memory.
+    if pw_ap_socket::render_node().is_none() {
+        return println!("devices: no render node for SDL's GBM buffers: skipped");
+    }
     let mut gpu = match pw_ap_socket::Gpu::new() {
         Ok(gpu) => gpu,
         Err(e) => return println!("devices: no GPU to import with ({e}): skipped"),

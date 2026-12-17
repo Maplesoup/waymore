@@ -41,6 +41,8 @@ In a browser: build the page once (`scripts/web.sh`, which needs Rust's wasm32 t
 
 ```sh
 scripts/ci.sh            # format, clippy, tests, architecture rules, cargo-deny (and Kani if installed)
+.github/ci/local.sh      # scripts/ci.sh as GitHub runs it: in an archlinux container, on the working tree (--keep-going: every test)
+scripts/windows-vm.sh    # a Windows 11 VM (KVM, through dockur/windows): start, tools, portable (CI's Windows checks there), ssh, stop
 cargo xtask check-arch   # the ports-and-adapters layer rules and the Wayland-free gate alone
 cargo run --release --bin pw-probe                            # type into the first window, report input-to-picture latency
 cargo run --release --bin pw-probe -- --audio --count 60 --interval-ms 300   # with the click app: keypress to sound, and its sync with the picture

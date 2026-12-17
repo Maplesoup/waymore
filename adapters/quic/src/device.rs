@@ -113,17 +113,26 @@ pub fn key_of(cert: &[u8]) -> [u8; 32] {
     Sha256::digest(cert).into()
 }
 
+/// Makes `dir`, readable only by this user (on Windows, a directory in the
+/// user's profile already is, by its inherited ACL).
 pub(crate) fn private_dir(dir: &Path) -> Result<(), QuicError> {
     std::fs::create_dir_all(dir)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 
+/// Writes `path`, readable only by this user (as [`private_dir`]).
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), QuicError> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(path)?;
-    file.write_all(bytes)?;
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)?;
     Ok(())
 }
 
@@ -213,8 +222,11 @@ mod tests {
         let first = DeviceCert::load_or_create(&dir).unwrap();
         let again = DeviceCert::load_or_create(&dir).unwrap();
         assert_eq!(first.key(), again.key(), "made once, then read back");
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(dir.join("device.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("device.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -387,7 +387,11 @@ fn an_sdl_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge() 
     };
     let mut cmd = Command::new(bridge);
     bus.apply(&mut cmd);
-    cmd.arg("--socket")
+    // The bridge's Wayland socket, and its app's, in the case's own runtime
+    // directory (never the desktop's; and there may be none).
+    cmd.env("XDG_RUNTIME_DIR", &case)
+        .env_remove("WAYLAND_DISPLAY")
+        .arg("--socket")
         .arg(&rig.socket)
         .args(["--x11", "off", "--"])
         .arg(&system)
@@ -628,7 +632,11 @@ fn a_winit_app_runs_natively_on_the_host_and_matches_itself_through_the_bridge()
     };
     let mut cmd = Command::new(bridge);
     bus.apply(&mut cmd);
-    cmd.arg("--socket")
+    // The bridge's Wayland socket, and its app's, in the case's own runtime
+    // directory (never the desktop's; and there may be none).
+    cmd.env("XDG_RUNTIME_DIR", &case)
+        .env_remove("WAYLAND_DISPLAY")
+        .arg("--socket")
         .arg(&rig.socket)
         .args(["--x11", "off", "--"])
         .arg(&twin)

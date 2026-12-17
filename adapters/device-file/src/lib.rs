@@ -15,7 +15,6 @@
 
 use std::{
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -114,7 +113,12 @@ impl StateFiles {
     fn write_bytes(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let (path, temporary) = (self.dir.join(name), self.dir.join(format!("{name}.new")));
-        let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temporary)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        // Readable only by the user (on Windows, its profile's ACL already says so).
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temporary, &path)
@@ -173,8 +177,11 @@ mod tests {
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].name, "laptop with a tab");
         assert_eq!((back[1].key, back[1].role, back[1].paired_at), ([1; 32], Role::View, 9));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::fs::write(&path, "garbage\n").unwrap();
         assert!(load(&path).is_empty(), "lines that don't parse are skipped");
         std::fs::remove_dir_all(&dir).unwrap();
