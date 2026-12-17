@@ -139,14 +139,38 @@ mod tests {
         }
         let agree = snr(&by_libopus, &by_us);
         let interop = snr(&ours_by_libopus, &ours_by_us);
-        println!("opus-pure against libopus: {agree:.1} dB through loss; its own packets {interop:.1} dB");
+        // The machine, since libopus and opus-pure each choose their code
+        // paths by its CPU: agreement through loss was 27.4 dB on one of
+        // GitHub's runners on AWS (2026-12-17) and 65 to 79 dB everywhere
+        // else tried, emulated CPUs included.
+        let cpu = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|c| c.lines().find(|l| l.starts_with("model name")).map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string()))
+            .unwrap_or_default();
+        #[cfg(target_arch = "x86_64")]
+        let features = ["sse4.1", "avx", "avx2", "fma", "avx512f", "avx512vl"]
+            .into_iter()
+            .filter(|f| match *f {
+                "sse4.1" => std::arch::is_x86_feature_detected!("sse4.1"),
+                "avx" => std::arch::is_x86_feature_detected!("avx"),
+                "avx2" => std::arch::is_x86_feature_detected!("avx2"),
+                "fma" => std::arch::is_x86_feature_detected!("fma"),
+                "avx512f" => std::arch::is_x86_feature_detected!("avx512f"),
+                _ => std::arch::is_x86_feature_detected!("avx512vl"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        #[cfg(not(target_arch = "x86_64"))]
+        let features = String::new();
+        let machine = format!("{cpu} [{features}]");
+        println!("opus-pure against libopus: {agree:.1} dB through loss; its own packets {interop:.1} dB; on {machine}");
         // Against the system's libopus (1.6 on the hosts it's built for,
         // which opus-pure follows exactly). Elsewhere (Windows) audiopus_sys
         // builds the libopus it bundles, 1.3.1, which conceals and mixes
         // differently: there only the round trip below is checked.
         if cfg!(target_os = "linux") {
-            assert!(agree > 60.0, "decoding (and concealing) as libopus does: {agree:.1} dB");
-            assert!(interop > 60.0, "libopus decodes opus-pure's packets as it does: {interop:.1} dB");
+            assert!(agree > 60.0, "decoding (and concealing) as libopus does: {agree:.1} dB on {machine}");
+            assert!(interop > 60.0, "libopus decodes opus-pure's packets as it does: {interop:.1} dB on {machine}");
         }
         // And the round trip sounds like the input (the codec's delay aside).
         let delay = 312;
