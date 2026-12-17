@@ -41,7 +41,8 @@ use winit::{
     dpi::{LogicalPosition, LogicalSize, PhysicalPosition},
     event::{ElementState, Ime, KeyEvent as WinitKey, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::{Key, ModifiersState, PhysicalKey},
+    keyboard::{Key, ModifiersState, NamedKey, PhysicalKey},
+    platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::{Window, WindowId as NativeId},
 };
 
@@ -486,18 +487,33 @@ impl App {
             }
             return;
         };
-        let logical = match &key.logical_key {
-            Key::Character(s) => s.to_string(),
-            Key::Named(n) => format!("{n:?}"),
+        // winit's names are W3C's, but for the space bar (W3C's key is " ").
+        // A key the layout gives nothing with these modifiers (Ctrl+Alt+A on
+        // a US layout) is its key without them, as browsers have it.
+        let logical = match (&key.logical_key, key.key_without_modifiers()) {
+            (Key::Named(NamedKey::Space), _) => " ".to_string(),
+            (Key::Character(s), _) => s.to_string(),
+            (Key::Named(n), _) => format!("{n:?}"),
+            (Key::Dead(_), _) => "Dead".to_string(),
+            (_, Key::Character(s)) => s.to_string(),
             _ => "Unidentified".to_string(),
         };
+        // The text with every modifier applied: winit's `text` ignores
+        // Control, so Ctrl+C typed "c" (control characters aren't text).
+        // Alt alone types nothing but on macOS, whose Option types; both
+        // together are Windows' AltGr, which types.
+        let m = self.modifiers();
+        let alt_alone = m.contains(pw_proto::common::Modifiers::ALT)
+            && !m.contains(pw_proto::common::Modifiers::CONTROL)
+            && !cfg!(target_vendor = "apple");
+        let text = key.text_with_all_modifiers().filter(|_| !alt_alone);
         // winit names its key codes after W3C KeyboardEvent.code, except Super for Meta.
         let code = match format!("{code:?}").as_str() {
             "SuperLeft" => "MetaLeft".to_string(),
             "SuperRight" => "MetaRight".to_string(),
             other => other.to_string(),
         };
-        for mut event in keys::events(code, logical, pressed, key.repeat, self.modifiers(), key.text.as_deref()) {
+        for mut event in keys::events(code, logical, pressed, key.repeat, m, text) {
             // While the input method composes, its keys type nothing.
             match &mut event {
                 InputEvent::Key(k) if self.composing => k.composing = true,

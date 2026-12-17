@@ -5,11 +5,28 @@
 
 use pw_proto::common::{InputEvent, Key, Modifiers, TextEdit};
 
-/// The key's character in a US (Latin) layout, for shortcuts: "KeyZ" is "z"
-/// whatever the user's layout puts there.
+/// The key's character in a US (Latin) layout, unshifted, for shortcuts:
+/// "KeyZ" is "z" and "Minus" is "-" whatever the user's layout puts there.
 pub fn shortcut_key(code: &str) -> Option<String> {
-    let rest = code.strip_prefix("Key").or_else(|| code.strip_prefix("Digit"))?;
-    (rest.len() == 1).then(|| rest.to_ascii_lowercase())
+    if let Some(rest) = code.strip_prefix("Key").or_else(|| code.strip_prefix("Digit")) {
+        return (rest.len() == 1).then(|| rest.to_ascii_lowercase());
+    }
+    let c = match code {
+        "Minus" => "-",
+        "Equal" => "=",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Backslash" | "IntlBackslash" => "\\",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Backquote" => "`",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        "Space" => " ",
+        _ => return None,
+    };
+    Some(c.to_string())
 }
 
 /// The protocol's modifier bits.
@@ -50,5 +67,16 @@ mod tests {
         // Released, or a control character (Enter's "\r"): no text.
         assert_eq!(super::events("KeyZ".into(), "y".into(), false, false, Modifiers::default(), Some("y")).len(), 1);
         assert_eq!(super::events("Enter".into(), "Enter".into(), true, false, Modifiers::default(), Some("\r")).len(), 1);
+    }
+
+    #[test]
+    fn punctuations_shortcut_key_is_unshifted() {
+        let shifted = modifiers(true, false, false, false);
+        let events = events("Minus".into(), "_".into(), true, false, shifted, Some("_"));
+        let InputEvent::Key(k) = &events[0] else { panic!("{events:?}") };
+        assert_eq!((k.key.as_str(), k.shortcut_key.as_str()), ("_", "-"));
+        assert_eq!(shortcut_key("Slash").as_deref(), Some("/"));
+        assert_eq!(shortcut_key("Space").as_deref(), Some(" "));
+        assert_eq!(shortcut_key("F1"), None, "named keys keep their name");
     }
 }

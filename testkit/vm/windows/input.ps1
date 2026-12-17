@@ -1,7 +1,10 @@
 # Mouse and keys on the VM's desktop, by SendInput, as a user's would come:
 # each line of C:\src\input-steps.txt a step, "move X Y" (screen pixels), "down", "up", "key VK"
 # (a virtual-key code, pressed and released), "text STRING", "sleep MS",
-# "copy STRING" (onto the clipboard), "paste FILE" (the clipboard's text, to FILE).
+# "copy STRING" (onto the clipboard), "paste FILE" (the clipboard's text, to FILE);
+# by scan code (set 1, hex, "e0" first for extended keys, as a keyboard sends
+# them): "press SC", "release SC", "tap SC"; "lock numlock|capslock on|off";
+# "focus TITLE" (the window so titled to the front, with the keys).
 # Run hidden on the signed-in desktop (scripts/windows-vm.sh input); its
 # window still takes the keys as it starts, so begin with a click.
 Add-Type -TypeDefinition @"
@@ -17,6 +20,26 @@ public static class In {
   static void Send(INPUT i) { SendInput(1, new[] { i }, Marshal.SizeOf(typeof(INPUT))); }
   public static void Button(bool down) { var i = new INPUT { type = 0 }; i.u.m.flags = down ? 2u : 4u; Send(i); }
   public static void Key(ushort vk, bool up) { var i = new INPUT { type = 1 }; i.u.k.vk = vk; i.u.k.flags = up ? 2u : 0u; Send(i); }
+  [DllImport("user32.dll")] static extern short GetKeyState(int vk);
+  public static void Scan(string sc, bool up) {
+    var i = new INPUT { type = 1 };
+    bool ext = sc.Length > 2 && sc.StartsWith("e0");
+    i.u.k.scan = Convert.ToUInt16(ext ? sc.Substring(2) : sc, 16);
+    i.u.k.flags = 8u | (ext ? 1u : 0u) | (up ? 2u : 0u);
+    Send(i);
+  }
+  // A lock key as a keyboard sends it (Num Lock is an extended key: without
+  // the flag it reads as Pause).
+  static void LockKey(int vk, bool up) {
+    var i = new INPUT { type = 1 };
+    i.u.k.vk = (ushort)vk;
+    i.u.k.scan = (ushort)(vk == 0x90 ? 0x45 : 0x3a);
+    i.u.k.flags = (vk == 0x90 ? 1u : 0u) | (up ? 2u : 0u);
+    Send(i);
+  }
+  public static void Lock(int vk, bool on) {
+    if (((GetKeyState(vk) & 1) != 0) != on) { LockKey(vk, false); LockKey(vk, true); }
+  }
   public static void Char(char c, bool up) { var i = new INPUT { type = 1 }; i.u.k.scan = c; i.u.k.flags = 4u | (up ? 2u : 0u); Send(i); }
 }
 "@
@@ -28,6 +51,11 @@ foreach ($step in Get-Content -Encoding UTF8 C:\src\input-steps.txt) {
     "up" { [In]::Button($false) }
     "key" { [In]::Key([uint16]$p[1], $false); [In]::Key([uint16]$p[1], $true) }
     "text" { foreach ($c in $p[1].ToCharArray()) { [In]::Char($c, $false); [In]::Char($c, $true) } }
+    "press" { [In]::Scan($p[1], $false) }
+    "release" { [In]::Scan($p[1], $true) }
+    "tap" { [In]::Scan($p[1], $false); [In]::Scan($p[1], $true) }
+    "lock" { $l = $p[1].Split(" "); [In]::Lock($(if ($l[0] -eq "numlock") { 0x90 } else { 0x14 }), $l[1] -eq "on") }
+    "focus" { (New-Object -ComObject WScript.Shell).AppActivate($p[1]) | Out-Null }
     "sleep" { Start-Sleep -Milliseconds ([int]$p[1]) }
     "copy" { Set-Clipboard -Value $p[1] }
     "paste" { Get-Clipboard -Raw | Set-Content -Encoding utf8 -NoNewline $p[1] }

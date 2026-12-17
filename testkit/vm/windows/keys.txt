@@ -1,0 +1,102 @@
+# What an app should get for each key on Windows, with the US layout
+# (scripts/windows-vm.sh keys, checked against the keys example).
+#
+# Each row: the scan codes (set 1, hex, e0 first for extended keys; keys
+# held before it joined with +), then the key event the app gets: its
+# W3C code, key (␠ for a space), modifiers (S shift, C control, A alt, M
+# meta, - none) and shortcut key; then optionally the text it types
+# ("text X") or that it types none ("notext"). "lock numlock on" and the
+# like set a lock first. Keys Windows keeps (the Windows key, Alt+Tab,
+# Alt+F4, Alt alone, which opens the window menu) aren't here.
+
+# Letters, digits and Shift
+1e              KeyA a - a text a
+2a+1e           KeyA A S a text A
+36+1e           KeyA A S a text A
+10              KeyQ q - q text q
+2c              KeyZ z - z
+02              Digit1 1 - 1 text 1
+2a+02           Digit1 ! S 1 text !
+0b              Digit0 0 - 0
+2a+0b           Digit0 ) S 0 text )
+
+# Punctuation
+0c              Minus - - - text -
+2a+0c           Minus _ S - text _
+0d              Equal = - =
+1a              BracketLeft [ - [
+2a+1b           BracketRight } S ]
+27              Semicolon ; - ;
+28              Quote ' - '
+2a+28           Quote " S ' text "
+29              Backquote ` - `
+2b              Backslash \ - \
+33              Comma , - ,
+34              Period . - .
+35              Slash / - /
+2a+35           Slash ? S / text ?
+56              IntlBackslash \ - \
+39              Space ␠ - ␠ text ␠
+
+# Editing and whitespace keys
+01              Escape Escape - Escape notext
+0e              Backspace Backspace - Backspace notext
+0f              Tab Tab - Tab
+1c              Enter Enter - Enter
+e052            Insert Insert - Insert
+e053            Delete Delete - Delete notext
+e047            Home Home - Home
+e04f            End End - End
+e049            PageUp PageUp - PageUp
+e051            PageDown PageDown - PageDown
+e048            ArrowUp ArrowUp - ArrowUp
+e050            ArrowDown ArrowDown - ArrowDown
+e04b            ArrowLeft ArrowLeft - ArrowLeft
+e04d            ArrowRight ArrowRight - ArrowRight
+2a+e04b         ArrowLeft ArrowLeft S ArrowLeft
+1d+e04d         ArrowRight ArrowRight C ArrowRight
+1d+2a+e04d      ArrowRight ArrowRight SC ArrowRight
+e05d            ContextMenu ContextMenu - ContextMenu
+
+# Function keys
+3b              F1 F1 - F1
+3f              F5 F5 - F5
+57              F11 F11 - F11
+58              F12 F12 - F12
+
+# Shortcuts: the key as unshifted, no text
+1d+2e           KeyC c C c notext
+1d+2f           KeyV v C v notext
+1d+2a+2e        KeyC C SC c notext
+e01d+1e         KeyA a C a notext
+38+21           KeyF f A f notext
+e038+21         KeyF f A f notext
+1d+38+1e        KeyA a CA a notext
+1d+02           Digit1 1 C 1 notext
+
+# The numeric keypad, Num Lock on, then off
+lock numlock on
+4f              Numpad1 1 - 1 text 1
+52              Numpad0 0 - 0
+53              NumpadDecimal . - .
+37              NumpadMultiply * - *
+4a              NumpadSubtract - - -
+4e              NumpadAdd + - +
+e035            NumpadDivide / - /
+e01c            NumpadEnter Enter - Enter
+lock numlock off
+4f              Numpad1 End - End
+48              Numpad8 ArrowUp - ArrowUp
+53              NumpadDecimal Delete - Delete
+lock numlock on
+
+# Caps Lock
+lock capslock on
+1e              KeyA A - a text A
+2a+1e           KeyA a S a text a
+02              Digit1 1 - 1 text 1
+lock capslock off
+
+# F10, which Windows makes a menu key: keys after it still arrive
+44              F10 F10 - F10
+1e              KeyA a - a text a

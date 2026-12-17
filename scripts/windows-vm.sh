@@ -20,6 +20,9 @@
 #                                  (testkit/vm/windows/input.ps1: "move X Y", "down",
 #                                  "up", "key VK", "text STRING", "sleep MS", "copy STRING",
 #                                  "paste FILE")
+#   scripts/windows-vm.sh keys [TABLE]  the keys table (testkit/vm/windows/keys.txt) typed
+#                                  at the keys example (in the session) by scan code, and
+#                                  what it got checked
 #   scripts/windows-vm.sh uia WINDOW [MS]  what a screen reader sees of the window named
 #                                  WINDOW, through UI Automation: its tree, and the
 #                                  live-region changes (announcements) heard in MS ms
@@ -118,6 +121,21 @@ undesktop)
   # Ending the task leaves what its batch file started: those are stopped
   # too (anything running from the VM's build tree).
   ssh_to 'schtasks /end /tn waymore-desktop | Out-Null; Get-Process | Where-Object { $_.Path -like "C:\src\waymore\target\*" } | Stop-Process -Force'
+  ;;
+keys)
+  # The keys table (testkit/vm/windows/keys.txt) typed at the keys example's
+  # window, as a keyboard's scan codes, and what it got checked against it.
+  table=${2:-$root/testkit/vm/windows/keys.txt}
+  before=$("$engine" exec "$name-session" cat /home/session/keys.log | wc -l)
+  steps=$(python3 -I "$root/testkit/vm/windows/keys.py" steps "$table")
+  set -f
+  old_ifs=$IFS; IFS='
+'
+  # shellcheck disable=SC2086
+  "$0" input "focus Keys" "sleep 300" $steps "sleep 500"
+  IFS=$old_ifs; set +f
+  "$engine" exec "$name-session" cat /home/session/keys.log | tail -n +$((before + 1)) |
+    python3 -I "$root/testkit/vm/windows/keys.py" check "$table"
   ;;
 uia)
   win=${2:?the window to read, by name}

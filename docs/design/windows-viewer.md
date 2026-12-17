@@ -49,6 +49,25 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   goes to the app as preedit and its result as a commit, and keys it uses
   are marked composing, typing nothing. This is the winit backend's, so X11
   gains it too. Not yet tried with a real CJK input method.
+- **Keys, checked by a table** (`testkit/vm/windows/keys.txt`, typed by
+  scan code as a keyboard sends them, at the keys example, by
+  `windows-vm.sh keys`): letters, digits and punctuation with and without
+  Shift, editing, arrow and function keys, shortcuts with Control and Alt,
+  the keypad with Num Lock on and off, Caps Lock, and keys after F10
+  (Windows' menu key); 71 rows, all as an app should get them. Its first
+  run found, beyond its own harness's lock keys:
+  - shortcuts typed their letter (Ctrl+C typed "c" as well as being the
+    shortcut), since winit's `text` ignores Control, on every platform
+    (the Linux viewer on X11 too): the text is now winit's
+    `text_with_all_modifiers()`, Ctrl+C a control character, which isn't
+    text, and Alt alone types nothing (but on macOS, where Option types;
+    Control and Alt together are Windows' AltGr, which types);
+  - the space bar's key was "Space", where W3C's is " ";
+  - Ctrl+Alt+A's key was "Unidentified" (the US layout gives nothing
+    there): it is now the key without modifiers, "a", as browsers have it;
+  - punctuation's shortcut key was the shifted character (Shift+Minus gave
+    "_", where Shift+A gave "a"): the SDK gives every viewer the US
+    layout's unshifted character for punctuation's codes too.
 - **Text without a key**: Windows' `VK_PACKET` (typing tools, remote
   desktops sending Unicode) has no physical key; its text is committed on
   its own.
@@ -120,6 +139,8 @@ scripts/windows-vm.sh shot screen.png
   `mouse_move` is relative, went to the PS/2 mouse, and parked the pointer
   in the corner, where clicks show the desktop.
 - **Screenshots** are QEMU's picture of the display, through its monitor.
+- **Keys by scan code** (`press`, `release`, `tap` and `lock` steps; `keys`
+  runs the table and checks what the keys example printed).
 - **What a screen reader sees** (`uia WINDOW [MS]`,
   `testkit/vm/windows/uia.ps1`): a UI Automation client on the desktop, as
   Narrator and NVDA are, prints the window's tree (raw view) and the
@@ -172,6 +193,8 @@ run's from the centre.
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as
   a GTK app through the bridge.
-- The plan's checks: input mapping tables, clipboard round trips of rich
-  text, images and files, the UX checklist (Alt-Tab, snapping, multiple
-  monitors and scales), and latency on real hardware.
+- The plan's checks: input mapping on other layouts (AltGr, dead keys)
+  and with the Windows key (which Windows keeps unless the keyboard is
+  locked), clipboard round trips of rich text, images and files, the UX
+  checklist (Alt-Tab, snapping, multiple monitors and scales), and latency
+  on real hardware.
