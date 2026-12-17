@@ -3322,6 +3322,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-codec-mf"
+version = "0.0.0"
+dependencies = [
+ "pw-frame",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "pw-codec-opus"
 version = "0.0.0"
 dependencies = [
@@ -3809,6 +3818,7 @@ dependencies = [
  "clap",
  "pw-audio",
  "pw-audio-cpal",
+ "pw-codec-mf",
  "pw-codec-opus-pure",
  "pw-codec-ruzstd",
  "pw-desktop-window",

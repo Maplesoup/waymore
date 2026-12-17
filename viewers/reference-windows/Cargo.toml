@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 pw-codec-ruzstd.workspace = true
+pw-codec-mf.workspace = true
 pw-codec-opus-pure.workspace = true
 pw-quic.workspace = true
 pw-fec-rs.workspace = true

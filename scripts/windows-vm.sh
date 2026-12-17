@@ -21,10 +21,12 @@
 #                                  "up", "key VK", "text STRING", "sleep MS", "copy STRING",
 #                                  "paste FILE")
 #   scripts/windows-vm.sh shot FILE.png  the VM's screen, as QEMU shows it
-#   scripts/windows-vm.sh session [APP...]  a session for its viewer: a host and the apps
-#                                  (paths under target/debug, e.g. examples/paint) in a
-#                                  container on the VM's network, at 172.30.0.1:4434, which
-#                                  only the VM reaches; logs: session-log NAME (host, paint...)
+#   scripts/windows-vm.sh session [--codec auto|zstd|h264] [APP...]  a session for its
+#                                  viewer: a host and the apps (paths under target/debug,
+#                                  e.g. examples/paint) in a container on the VM's network,
+#                                  at 172.30.0.1:4434, which only the VM reaches; the GPU's
+#                                  render node for lossy windows; logs: session-log NAME
+#                                  (host, paint...)
 #   scripts/windows-vm.sh unsession  ends it
 #   scripts/windows-vm.sh stop     shuts Windows down
 #   scripts/windows-vm.sh reset    stops it and deletes its disk
@@ -129,13 +131,19 @@ open(sys.argv[1], "wb").write(png)
   ;;
 session)
   shift
+  codec=auto
+  if [ "${1:-}" = --codec ]; then codec=$2; shift 2; fi
+  # The GPU's render node, for the host's VA-API encoder (lossy windows).
+  gpu=""
+  [ -e /dev/dri/renderD128 ] && gpu="--device /dev/dri/renderD128"
   # Arch's libraries, as the workspace was built against (this machine's).
   "$engine" rm -f "$name-session" >/dev/null 2>&1 || true
-  "$engine" run -d --name "$name-session" --network "container:$name" \
+  # shellcheck disable=SC2086
+  "$engine" run -d --name "$name-session" --network "container:$name" $gpu \
     -v "$root/target/debug:/pw:ro" -v "$root/testkit/vm/windows/session.sh:/session.sh:ro" \
     docker.io/library/archlinux:latest sleep infinity >/dev/null
   "$engine" exec "$name-session" sh -c 'pacman -Sy --noconfirm --needed ffmpeg opus libdrm libva mesa systemd-libs >/dev/null 2>&1 && useradd -m session'
-  "$engine" exec -d -u session "$name-session" sh /session.sh "$@"
+  "$engine" exec -d -u session -e "PW_CODEC=$codec" "$name-session" sh /session.sh "$@"
   fp=""
   while [ -z "$fp" ]; do
     sleep 0.5

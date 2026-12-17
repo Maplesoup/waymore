@@ -14,7 +14,7 @@ is what Windows has and what it lacks.
 |---|---|---|
 | windows | Wayland (sctk) or winit on X11 | winit (Win32), drawn by softbuffer |
 | lossless pictures | zstd (C) | ruzstd (pure Rust, as the web page) |
-| lossy pictures | FFmpeg's H.264 | none yet: the Hello says no lossy frames, so the host keeps its windows lossless |
+| lossy pictures | FFmpeg's H.264 (VA-API, else software) | Media Foundation's H.264 decoder (`adapters/codec-mf`) |
 | audio | libopus | opus-pure, played and recorded through cpal (WASAPI) |
 | reaching the host | QUIC, or its Unix socket | QUIC |
 | the device's certificate | `~/.config/post-wayland` | `%APPDATA%\post-wayland` |
@@ -52,6 +52,18 @@ job builds and tests the adapter and the viewer on Windows and macOS.
 - **Fonts** for predictive echo: no fontconfig, so a generic family maps to
   Windows' fonts (monospace to Consolas, serif to Times New Roman, else
   Segoe UI). Apps' fonts are the session machine's, as in the browser.
+- **Lossy pictures** are decoded by Microsoft's H.264 decoder, a Media
+  Foundation transform (`adapters/codec-mf`), driven synchronously in
+  low-latency mode so each access unit's picture comes straight out, as the
+  port asks. Its NV12 is converted to BGRX in pure Rust by the matrix the
+  host's encoder declares (BT.601, limited range), so lossy windows look as
+  they do on Linux. It is COM, so the crate allows `unsafe` (2026-12-17),
+  in `mf.rs` alone. COM's threads: the crate keeps the process's
+  multithreaded apartment (`CoIncrementMTAUsage`) and joins no thread to
+  it, since joining winit's thread first made OLE (drag and drop) panic;
+  the decoder works from either kind. Without Media Foundation (Windows'
+  N editions without the Media Feature Pack) the Hello says no lossy
+  frames and the host keeps the windows lossless.
 - **Winsock**: our UDP socket is made with rustix, which (unlike std) needs
   Winsock started; a viewer whose first socket was ours failed with 10093.
   `pw_quic` starts it once.
@@ -64,6 +76,7 @@ checks there, it drives the viewer end to end:
 
 ```sh
 scripts/windows-vm.sh session examples/paint examples/clipboard   # a host and apps the VM reaches
+scripts/windows-vm.sh session --codec h264 examples/paint          # its windows always lossy
 scripts/windows-vm.sh cargo build --release -p pw-viewer-windows
 scripts/windows-vm.sh desktop 'C:\src\waymore\target\release\pw-viewer-windows.exe --connect 172.30.0.1:4434 --fingerprint …'
 scripts/windows-vm.sh input "move 300 300" "down" "move 500 400" "up" "text Hello" "copy some text"
@@ -74,6 +87,7 @@ scripts/windows-vm.sh shot screen.png
   `--network container:`), at the VM's gateway address: nothing on this
   machine is opened, and its firewall (which drops containers' traffic to it)
   stays as it is. The host admits any device, since only the VM reaches it.
+  It is given the GPU's render node, for its VA-API encoder.
 - **Programs on the VM's desktop** run as a scheduled task in the signed-in
   session (`/it`); an SSH session has no desktop.
 - **Input** is Windows' own `SendInput` (`testkit/vm/windows/input.ps1`), as
@@ -89,12 +103,18 @@ What was seen this way, at a 6.4 ms round trip: windows shown with
 Windows' frames, drawing with the mouse, keys and typed text (accented and
 symbols), the clipboard both ways (text with accents and ✓), the viewer
 restarted and the session as it was, and desktop mode tiling two windows.
+With `--codec h264`: drawing on lossy pictures, 99.3% of pixels within 3
+levels of the host's own picture (`hostctl screenshot`) and a uniform
+−0.85 from limited range's rounding, and the window maximised to 1280 by
+727 (a new decoder, its height padded to whole macroblocks by the
+decoder). `adapters/codec-mf/tests/decode.rs` decodes two pictures the
+host's encoder made, on Windows, in CI's portable job.
 
 ## Not yet
 
-- Lossy pictures: Media Foundation's H.264 decoder (hardware where there
-  is one) needs `unsafe` (COM), which this project allows only by name; or
-  openh264's, in software, without.
+- Lossy pictures decode in software: the decoder could use the GPU
+  (DXVA, through a Direct3D 11 device manager) and hand the presenter a
+  texture; neither is measured yet.
 - Windows' notifications (toasts), drag and drop, middle-click paste
   between session windows (decision 27's emulated primary selection).
 - Screen readers: AccessKit serves the windows' trees through UI Automation

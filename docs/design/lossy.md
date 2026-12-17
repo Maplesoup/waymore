@@ -20,7 +20,8 @@
   - **Decoding:** VA-API through libavcodec's hwaccel, falling back to libavcodec's software decoder.
   - **Colours:** swscale converts BGRX with BT.601's matrix at limited range, and the encoder says so in the stream's VUI (with sRGB's primaries and transfer). Before it did (2026-12-12), FFmpeg's decoder guessed BT.601 and matched, but browsers guess BT.709 and showed every colour shifted (R 96, G 20 came back 102, 27): 26 dB against 47 dB after.
 - **Decoders that answer later** (2026-12-12; the browser's WebCodecs). A decoder may answer `Decoded::Later`; the SDK then keeps the window's picture, holds that frame and those behind it (`ViewerLimits::frames_waiting`, past which is an error), acknowledges none of them, and goes on when the picture comes (`Viewer::video_decoded`, `UiEvent::VideoDecoded` through the shell). A picture for a window gone or reattached is dropped.
-  - **Safety:** the one crate that allows `unsafe`, for FFmpeg's C API.
+  - **Safety:** it allows `unsafe`, for FFmpeg's C API.
+- **Adapter on Windows** (`adapters/codec-mf`, 2026-12-17): decoding only, by Media Foundation's H.264 decoder in low-latency mode, its NV12 converted by the same BT.601 limited-range matrix; `unsafe` allowed for COM. See `docs/design/windows-viewer.md`.
 - **Session.**
   - **Time.** It takes the time with each event (`handle_at`) and asks its shell to wake it when a band is due (`Effect::WakeAt`).
   - **Path state.** It keeps each viewer's path state from the transport (`Event::ViewerPath`: rate, queued bytes, late).

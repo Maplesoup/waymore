@@ -32,6 +32,7 @@ members = [
     "adapters/codec-opus",
     "adapters/fec-rs",
     "adapters/codec-ffmpeg",
+    "adapters/codec-mf",
     "adapters/audio-cpal",
     "adapters/desktop-window",
     "adapters/device-file",
@@ -142,6 +143,7 @@ pw-web = { path = "adapters/web" }
 pw-codec-opus = { path = "adapters/codec-opus" }
 pw-fec-rs = { path = "adapters/fec-rs" }
 pw-codec-ffmpeg = { path = "adapters/codec-ffmpeg" }
+pw-codec-mf = { path = "adapters/codec-mf" }
 pw-audio-cpal = { path = "adapters/audio-cpal" }
 pw-desktop-window = { path = "adapters/desktop-window" }
 pw-libap = { path = "lib/ap" }

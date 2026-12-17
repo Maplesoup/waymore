@@ -8,9 +8,10 @@
 //!     pw-viewer-windows --connect 192.0.2.5:4433 --desktop
 //!     pw-viewer-windows --connect 192.0.2.5:4433 --check   # can QUIC get there?
 //!
-//! Unlike the Linux viewer: pictures are lossless only (the Hello says no
-//! lossy frames, so the host keeps every window lossless), decoded and
-//! played in pure Rust (ruzstd, opus-pure); apps' notifications wait at
+//! Unlike the Linux viewer: lossy windows are decoded by Windows' own H.264
+//! decoder (Media Foundation; without it, the Hello says no lossy frames and
+//! the host keeps every window lossless), lossless ones and sound in pure
+//! Rust (ruzstd, opus-pure); apps' notifications wait at
 //! the host; the desktop's light or dark comes from Windows through winit.
 //! The device's certificate and remembered hosts are in `%APPDATA%\post-wayland`.
 
@@ -103,6 +104,8 @@ fn main() -> anyhow::Result<()> {
     // One client for every connection: reconnects resume with 0-RTT.
     let client = std::sync::Arc::new(pw_quic::client::Client::trusting(&trust, Some(&device), pw_fec_rs::ReedSolomon::default)?);
     let addr = args.connect;
+    // Started once: each window's decoder is made as its lossy pictures come.
+    let video = pw_codec_mf::MediaFoundation::new();
     let (ui_tx, ui_rx) = tokio::sync::mpsc::unbounded_channel();
     if args.audio == Audio::Always {
         ui_tx.send(pw_viewer_sdk::UiEvent::AudioPreference { always: true })?;
@@ -144,7 +147,7 @@ fn main() -> anyhow::Result<()> {
                         })
                     }
                 };
-                let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_ruzstd::Ruzstd::default());
+                let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_ruzstd::Ruzstd::default(), video);
                 viewer.set_text_measure(Box::new(presenter.fonts()));
                 viewer.set_credentials(Vec::new(), args.pair.unwrap_or_default());
                 viewer.set_own_seat(args.own_seat);
