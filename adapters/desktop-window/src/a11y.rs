@@ -256,6 +256,11 @@ fn node(a: &A11yNode, scale: f64) -> Node {
     // A text run always has a value, empty or not (AccessKit unwraps it).
     if !a.value.is_empty() || role == Role::TextRun {
         n.set_value(a.value.as_str());
+    } else if role == Role::Label {
+        // AccessKit's platform adapters (UI Automation's and AT-SPI's alike)
+        // name a label by its value, while AP's name is the label: without
+        // this a screen reader read apps' labels as nothing.
+        n.set_value(a.label.as_str());
     }
     let [x, y, w, h] = a.bounds;
     if w > 0.0 && h > 0.0 {
@@ -444,6 +449,20 @@ mod tests {
             tree.update_and_process_changes(u, &mut Quiet);
         }
         assert_eq!((label(&tree, 7), label(&tree, 8).as_deref()), (None, Some("Eight")));
+    }
+
+    #[test]
+    fn a_labels_text_is_its_name_as_screen_readers_read_it() {
+        let mut tree = Tree::default();
+        let label = A11yNode { id: 2, role: "Label".into(), label: "Press any key".into(), ..Default::default() };
+        let root = A11yNode { id: 1, role: "Pane".into(), children: vec![2], ..Default::default() };
+        let nodes = [root, label].iter().map(pw_a11y::whole).collect();
+        tree.apply(&A11yUpdate { nodes, removed: vec![], root: 1, focus: 0, reset: true }).unwrap();
+        let tree = accesskit_consumer::Tree::new(full(&tree, "Announcer", &Announcer::default(), 1.0), true);
+        let label = tree.state().node_by_tree_local_id(NodeId(2), TreeId::ROOT).unwrap();
+        // What UI Automation's Name and AT-SPI's name are made from.
+        assert!(label.label_comes_from_value());
+        assert_eq!(label.value().as_deref(), Some("Press any key"));
     }
 
     #[test]

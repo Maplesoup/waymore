@@ -49,6 +49,15 @@ job builds and tests the adapter and the viewer on Windows and macOS.
 - **Text without a key**: Windows' `VK_PACKET` (typing tools, remote
   desktops sending Unicode) has no physical key; its text is committed on
   its own.
+- **Screen readers** read the session's windows through UI Automation:
+  AccessKit's Windows adapter, as accesskit_winit gives it to every
+  backend. A screen reader's first question switches the viewer's screen
+  reader mode on, so the host starts sending the window's tree; the
+  window's announcements are a live region whose changes UI Automation
+  raises (`LiveRegionChanged`), which Narrator and NVDA speak. Found here:
+  apps' labels were read as nothing, since AccessKit names a label by its
+  value (on AT-SPI too) and AP's name is its label; the window adapter now
+  gives a label its name as its value.
 - **Fonts** for predictive echo: no fontconfig, so a generic family maps to
   Windows' fonts (monospace to Consolas, serif to Times New Roman, else
   Segoe UI). Apps' fonts are the session machine's, as in the browser.
@@ -95,6 +104,10 @@ scripts/windows-vm.sh shot screen.png
   `mouse_move` is relative, went to the PS/2 mouse, and parked the pointer
   in the corner, where clicks show the desktop.
 - **Screenshots** are QEMU's picture of the display, through its monitor.
+- **What a screen reader sees** (`uia WINDOW [MS]`,
+  `testkit/vm/windows/uia.ps1`): a UI Automation client on the desktop, as
+  Narrator and NVDA are, prints the window's tree (raw view) and the
+  live-region changes heard in MS milliseconds.
 - **The clock**: Windows reads QEMU's clock (UTC) as local time, and its
   default zone (Pacific) put it 8 hours ahead, so every build's outputs were
   newer than any source synced and nothing rebuilt. The VM's zone is UTC.
@@ -108,7 +121,20 @@ levels of the host's own picture (`hostctl screenshot`) and a uniform
 −0.85 from limited range's rounding, and the window maximised to 1280 by
 727 (a new decoder, its height padded to whole macroblocks by the
 decoder). `adapters/codec-mf/tests/decode.rs` decodes two pictures the
-host's encoder made, on Windows, in CI's portable job.
+host's encoder made, on Windows, in CI's portable job. Read through UI
+Automation, the announce example's window (`uia Announcer 4500`):
+
+```
+Window "Announcer" focused
+  TitleBar "Announcer"
+    ...
+  Window "Announcer"
+    Text "Press any key"
+  Text "Tick 82"
+live: Tick 82
+live: Tick 83
+live: Tick 84
+```
 
 ## Not yet
 
@@ -117,8 +143,10 @@ host's encoder made, on Windows, in CI's portable job.
   texture; neither is measured yet.
 - Windows' notifications (toasts), drag and drop, middle-click paste
   between session windows (decision 27's emulated primary selection).
-- Screen readers: AccessKit serves the windows' trees through UI Automation
-  as on the other platforms, but Narrator and NVDA haven't read them yet.
+- Screen readers by ear: Narrator and NVDA speaking the windows (a UI
+  Automation client reads them; nobody has listened), and actions from
+  them (Invoke, focus, values) on a richer app than the examples, such as
+  a GTK app through the bridge.
 - The plan's checks: input mapping tables, clipboard round trips of rich
   text, images and files, the UX checklist (Alt-Tab, snapping, multiple
   monitors and scales), and latency on real hardware.
