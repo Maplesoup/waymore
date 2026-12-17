@@ -21,7 +21,8 @@
 #                                  "up", "key VK", "text STRING", "sleep MS", "copy STRING",
 #                                  "paste FILE")
 #   scripts/windows-vm.sh keys [TABLE [WINDOW]]  a keys table (testkit/vm/windows/
-#                                  keys*.txt: US, German, French) typed at the
+#                                  keys*.txt: US, German, French, and keys-grab.txt, keys
+#                                  Windows keeps) typed at the
 #                                  keys example (in the session) by scan code, and what it
 #                                  got checked
 #   scripts/windows-vm.sh uia WINDOW [MS]  what a screen reader sees of the window named

@@ -56,6 +56,12 @@ const FOCUS_SETTLES: Duration = Duration::from_millis(100);
 
 pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresenter)) -> Result<(), Error> {
     let event_loop = EventLoop::<Command>::with_user_event().build()?;
+    // Nothing here reads device events, and on Windows the raw keyboard
+    // input winit registers for them keeps the process's own low-level
+    // keyboard hook from being called for keys to its windows, so the
+    // keyboard grab (windows_grab) would never see a key.
+    #[cfg(windows)]
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let proxy = event_loop.create_proxy();
     let fonts = echo::Fonts::default();
     let focus = crate::Focus::default();
@@ -105,6 +111,8 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         dark: None,
         #[cfg(all(unix, not(target_vendor = "apple")))]
         x11: Default::default(),
+        #[cfg(windows)]
+        meta_grabbed: false,
         #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
         clipboard,
     };
@@ -136,6 +144,15 @@ struct Native {
     flash_until: Option<Instant>,
     /// The session's cursor for it, kept to show again at a new size.
     cursor: Option<pw_proto::common::Cursor>,
+}
+
+/// winit names its key codes after W3C KeyboardEvent.code, except Super for Meta.
+fn code_name(code: winit::keyboard::KeyCode) -> String {
+    match format!("{code:?}").as_str() {
+        "SuperLeft" => "MetaLeft".to_string(),
+        "SuperRight" => "MetaRight".to_string(),
+        other => other.to_string(),
+    }
 }
 
 struct App {
@@ -179,6 +196,10 @@ struct App {
     /// What's said to X11's window manager beside winit.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     x11: crate::x11::X11,
+    /// A Windows key the keyboard grab took is down (Windows, and so
+    /// winit, never saw it): Meta is held for the session.
+    #[cfg(windows)]
+    meta_grabbed: bool,
     /// The X display's clipboard, if winit is on one.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     clipboard: Option<crate::x11_clipboard::Clipboard>,
@@ -469,9 +490,35 @@ impl App {
         }
     }
 
+    /// The window grabs the keyboard while it's in front, or no longer.
+    #[cfg(windows)]
+    fn grab(&mut self, id: WindowId, on: bool) {
+        if let Some(hwnd) = self.native(id).and_then(|n| crate::windows::hwnd(&n.window)) {
+            crate::windows_grab::set(&self.proxy, hwnd, on);
+        }
+    }
+
+    /// A key the grab took from Windows, for the window it was pressed in.
+    #[cfg(windows)]
+    fn grabbed_key(&mut self, key: crate::windows_grab::Grabbed) {
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        if key.is_meta() {
+            self.meta_grabbed = key.pressed;
+        }
+        let window = self.windows.values().find(|n| crate::windows::hwnd(&n.window) == Some(key.hwnd)).map(|n| n.remote);
+        let (Some(window), PhysicalKey::Code(code)) = (window, PhysicalKey::from_scancode(key.scan)) else { return };
+        let root = self.root(window);
+        let window = self.menus.iter().rev().copied().find(|&m| self.root(m) == root).unwrap_or(window);
+        self.key_events(window, code_name(code), key.key().to_string(), key.pressed, key.repeat, self.modifiers(), None);
+    }
+
     fn modifiers(&self) -> pw_proto::common::Modifiers {
         let m = self.modifiers;
-        keys::modifiers(m.shift_key(), m.control_key(), m.alt_key(), m.super_key())
+        #[cfg(windows)]
+        let meta = m.super_key() || self.meta_grabbed;
+        #[cfg(not(windows))]
+        let meta = m.super_key();
+        keys::modifiers(m.shift_key(), m.control_key(), m.alt_key(), meta)
     }
 
     fn key(&self, window: WindowId, key: WinitKey) {
@@ -511,13 +558,22 @@ impl App {
             && !cfg!(target_vendor = "apple");
         let shortcut = alt_alone || m.contains(pw_proto::common::Modifiers::META);
         let text = key.text_with_all_modifiers().filter(|_| !shortcut);
-        // winit names its key codes after W3C KeyboardEvent.code, except Super for Meta.
-        let code = match format!("{code:?}").as_str() {
-            "SuperLeft" => "MetaLeft".to_string(),
-            "SuperRight" => "MetaRight".to_string(),
-            other => other.to_string(),
-        };
-        for mut event in keys::events(code, logical, pressed, key.repeat, m, text) {
+        self.key_events(window, code_name(code), logical, pressed, key.repeat, m, text);
+    }
+
+    /// A key's events for the session, from `window`.
+    #[allow(clippy::too_many_arguments)]
+    fn key_events(
+        &self,
+        window: WindowId,
+        code: String,
+        logical: String,
+        pressed: bool,
+        repeat: bool,
+        m: pw_proto::common::Modifiers,
+        text: Option<&str>,
+    ) {
+        for mut event in keys::events(code, logical, pressed, repeat, m, text) {
             // While the input method composes, its keys type nothing.
             match &mut event {
                 InputEvent::Key(k) if self.composing => k.composing = true,
@@ -654,6 +710,8 @@ impl ApplicationHandler<Command> for App {
                 self.send(UiEvent::PopupPlaced { window: id, geometry: rect, rules });
             }
             Command::Remove(id) => {
+                #[cfg(windows)]
+                self.grab(id, false);
                 self.menus.retain(|&m| m != id);
                 if let Some(native) = self.by_remote.remove(&id).and_then(|n| self.windows.remove(&n)) {
                     #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -678,7 +736,15 @@ impl ApplicationHandler<Command> for App {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get(n)) {
                     native.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
                 }
+                // The keyboard grab, as on Wayland: while it's in front, the
+                // desktop's own shortcuts reach the session.
+                #[cfg(windows)]
+                self.grab(id, true);
             }
+            #[cfg(windows)]
+            Command::Grab(id, on) => self.grab(id, on),
+            #[cfg(windows)]
+            Command::GrabbedKey(key) => self.grabbed_key(key),
             Command::Title(id, title) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {
                     native.window.set_title(&title);
@@ -804,8 +870,11 @@ impl ApplicationHandler<Command> for App {
                 #[cfg(not(all(unix, not(target_vendor = "apple"))))]
                 let _ = (accepted, action);
             }
-            // winit has no keyboard grab: the desktop keeps its shortcuts.
-            Command::Grab(..) | Command::Constrain(..) | Command::Accessibility(..) => {}
+            // winit has no keyboard grab (Windows' is this backend's own):
+            // the desktop keeps its shortcuts.
+            #[cfg(not(windows))]
+            Command::Grab(..) => {}
+            Command::Constrain(..) | Command::Accessibility(..) => {}
             // No clipboard here (none on macOS yet, or no X clipboard):
             // the session's isn't carried to the device.
             Command::ClipboardRequest(request, ..) => self.send(UiEvent::ClipboardData { request, data: None }),

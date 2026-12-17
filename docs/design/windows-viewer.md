@@ -92,6 +92,25 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   Control and Alt. Two things beside the tables: Super's key was "Super",
   where W3C's is "Meta" (on X11 too), and Meta's keys typed their
   letters, as Control's had; neither does now.
+- **The keyboard grab** (`windows_grab.rs`): the keys Windows keeps for
+  itself (the Windows keys, alone and with others; Alt+Tab, Alt+Escape,
+  Alt+F4; Ctrl+Escape) go to the session while a window that grabs is in
+  front: desktop mode's canvas, and windows whose apps asked for the
+  desktop's shortcuts (keyboard-shortcuts-inhibit on Wayland, Keyboard
+  Lock in the web page). A low-level keyboard hook (`WH_KEYBOARD_LL`), on
+  a thread of its own so it always answers in time, takes them before
+  Windows acts on them and hands them to winit's loop. Nothing pressed
+  with Control and Alt both held is taken (Ctrl+Alt+Delete and
+  Ctrl+Alt+Tab stay Windows'), and a taken key's release is taken
+  wherever the keys are by then, so nothing sticks. Found on the way: the
+  process's own hook was never called for keys to its windows while winit
+  had raw keyboard input registered for device events (a bare Win32
+  window in the same process, or winit's with device events off, and the
+  hook was called), so the winit backend turns device events off on
+  Windows; nothing used them. Checked by a table (`keys-grab.txt`: 9
+  rows, all reaching the keys example, which asks for the grab; no Start
+  menu, Run dialog or switcher, and the window not closed) and by QEMU's
+  hardware Windows key, which reached the app with the Start menu shut.
 - **Text without a key**: Windows' `VK_PACKET` (typing tools, remote
   desktops sending Unicode) has no physical key; its text is committed on
   its own.
@@ -221,17 +240,6 @@ run's from the centre.
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as
   a GTK app through the bridge.
-- The keyboard grab: the Windows key, Alt+Tab and the rest of what
-  Windows keeps, for desktop mode's canvas and apps that ask for the
-  desktop's shortcuts (Wayland's keyboard-shortcuts-inhibit, the web
-  page's Keyboard Lock). Tried with a low-level keyboard hook in the
-  viewer: it is never called while a window of the viewer is in front
-  (set on winit's thread or one of its own, set again at focus, for
-  SendInput's keys and QEMU's hardware keys alike), though it is when
-  another program is, and a hook in another process sees those keys. Not
-  raw input, the clipboard listener or toasts; AccessKit, Media
-  Foundation and the input method are still to rule out, or the hook
-  could live in a small helper process.
 - The plan's checks: files on the clipboard (a path on the device means nothing in
   the session, so it needs the files' contents carried), the UX
   checklist (Alt-Tab, snapping, multiple monitors and scales), and latency

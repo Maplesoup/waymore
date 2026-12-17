@@ -5,7 +5,9 @@
 //!
 //! (modifiers as letters: S shift, C control, A alt, M meta; "-" for none),
 //! for checking a viewer's keyboard against what apps should get
-//! (`scripts/windows-vm.sh keys`). Spaces in a key are written as `␠`.
+//! (`scripts/windows-vm.sh keys`). Spaces in a key are written as `␠`. It
+//! asks for the desktop's shortcuts, as a VM client would, so the keys a
+//! desktop keeps for itself (the Windows key, Alt+Tab) reach it too.
 //!
 //!     cargo run -p pw-libap --example keys
 
@@ -24,6 +26,7 @@ fn main() -> Result<(), pw_libap::Error> {
     let mut conn = Connection::connect("org.post-wayland.Keys")?;
     let window = conn.create_window("Keys", W, H)?;
     conn.commit(window, W, H, 1.0, &[0xc0; (W * H * 4) as usize], &[], 0)?;
+    conn.inhibit_shortcuts(window, true)?;
     loop {
         match conn.wait_event(Duration::from_millis(100)) {
             Some(Event::Input { event: InputEvent::Key(k), .. }) if k.pressed => {

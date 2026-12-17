@@ -1,0 +1,19 @@
+# The keys Windows keeps, taken for the session by the keyboard grab while
+# a window that grabs is in front (the keys example asks for it, as a VM
+# client would; desktop mode's canvas grabs too, but Super's keys are its
+# window manager's there): as keys.txt, whose format this is. Windows does
+# nothing with them: no Start menu, Run dialog or switcher, and the window
+# isn't closed.
+
+# The Windows keys, alone and with letters (Meta's keys type nothing)
+e05b            MetaLeft Meta M Meta notext
+e05c            MetaRight Meta M Meta notext
+e05b+13         KeyR r M r notext
+e05b+20         KeyD d M d notext
+e05b+11         KeyW w M w notext
+
+# Switching and closing windows, and the Start menu
+38+0f           Tab Tab A Tab notext
+38+01           Escape Escape A Escape notext
+38+3e           F4 F4 A F4 notext
+1d+01           Escape Escape C Escape notext

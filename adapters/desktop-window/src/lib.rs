@@ -48,6 +48,8 @@ mod clip_image;
 #[cfg(windows)]
 mod windows_clipboard;
 #[cfg(windows)]
+mod windows_grab;
+#[cfg(windows)]
 mod windows_notify;
 mod winit_app;
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -171,6 +173,9 @@ enum Command {
     /// The window takes the desktop's keyboard shortcuts while it has the
     /// keys (its app asked: a VM client's, a remote desktop's), or no longer.
     Grab(WindowId, bool),
+    /// A key Windows keeps, taken for the session by the keyboard grab.
+    #[cfg(windows)]
+    GrabbedKey(windows_grab::Grabbed),
     /// The window's app locks or confines the pointer (or lets it go).
     Constrain(WindowId, pw_proto::common::ConstraintKind),
     Title(WindowId, String),
