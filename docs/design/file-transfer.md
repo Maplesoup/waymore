@@ -1,0 +1,84 @@
+# Big selections and files (drafts 46 and 47)
+
+Status: part 1 (draft 46, selection data in parts) built; part 2 (draft
+47, files) designed, device to session first, session to device after.
+Decided 2026-12-18: files' contents are carried, in bounded pieces, when
+an app pastes or drops them, into a folder of the receiving side's.
+
+## The problem
+
+The clipboard broker (decision 27, `modules/clipboard`) keeps up to 16 MiB
+of each type, but two of the four directions its data crosses were capped
+far lower, at the message limits:
+
+| direction | message | limit |
+|---|---|---|
+| app to host | AP `AppMessage` | 256 MiB |
+| host to app | AP `HostMessage` | **1 MiB** |
+| viewer to host | VP `ViewerMessage` | **1 MiB** |
+| host to viewer | VP `HostMessage` | 256 MiB |
+
+A paste past the cap (a screenshot copied on the device, say) was a
+message past the limit: a protocol error that closed the viewer's or the
+app's connection. Files had a second problem: a device's file list is
+`text/uri-list` of the device's paths, which mean nothing in the session
+(`file:///C:/Users/...` to a Linux app), and the other way about.
+
+## Part 1: selection data in parts (draft 46)
+
+Data too big for one message goes as parts: `ClipboardPart { request,
+data }` messages, each at most [`CLIPBOARD_PART`] (256 KiB), then the
+usual final message (`ClipboardData` or `ClipboardContents`) with the
+rest. The receiver joins them. Only the two capped directions have it:
+
+- **VP `ClipboardPart`, viewer to host:** a `ClipboardData` answer's
+  leading parts. The viewer SDK cuts any answer bigger than a part.
+- **AP `ClipboardPart`, host to app:** a `ClipboardContents` answer's
+  leading parts, to apps speaking draft 46 or later; libap joins them, so
+  every app on libap (the bridge, SDL, pw-winit, pw-cpal, the portal
+  backend) takes up to the broker's 16 MiB. An app speaking an older
+  draft is answered as before when the data fits a message, and told the
+  type is missing when it doesn't (never a message past its limit).
+
+Limits (decision 31): a request's parts together at most the broker's
+16 MiB per type (more and the answer is missing); parts of at most 64
+answers at once per viewer at the host, and per connection in libap
+(more and the oldest is dropped, its answer missing). Parts of an answer
+nobody asked for, or for a request that has been answered, are dropped.
+The host cuts nothing for viewers: VP's host messages already take 256
+MiB.
+
+## Part 2: files (draft 47, designed)
+
+A file list's contents are carried when an app actually pastes or drops
+it, pulled by the receiving side in bounded reads, and written into a
+folder of its own; the app is handed that folder's paths.
+
+- **The list.** Whoever offers files also offers
+  `application/vnd.waymore.file-list`: a small record (protobuf,
+  `common.FileList`) naming a transfer (a number of the offerer's) and its
+  entries: each a relative path, a size and whether it's a folder. At most
+  4096 entries, names of at most 4096 bytes. The offerer keeps the paths
+  behind its last few transfers.
+- **Reads.** The receiving side asks `FileRead { transfer, entry, offset,
+  length }` (at most 256 KiB), answered `FileData { read, data }` or
+  missing; a few reads in flight at once (a window), so a big file never
+  holds the stream that carries input and pictures' control, and the
+  transport's own flow control paces it. Pull-based, it's the same over
+  QUIC, local VP and the browser's WebTransport.
+- **Device to session.** When an app reads `text/uri-list` (or GNOME's
+  `x-special/gnome-copied-files`) from a selection the device owns that
+  has a file list, the host pulls the files into
+  `$XDG_RUNTIME_DIR/waymore/transfers/<n>/` (a storage adapter; the pure
+  transfer core decides what to read and when) and answers with those
+  paths. Transfers are kept until the host ends, the oldest dropped past a
+  byte budget.
+- **Session to device.** The viewer pulls from the host, which reads the
+  owning app's files (the app's `text/uri-list`, read by the host's
+  storage adapter, never sent as paths), and hands the device's program
+  its own paths: on Windows, at the paste (`CF_HDROP` written once the
+  files are in), or as virtual files (`CFSTR_FILEDESCRIPTOR` and
+  `CFSTR_FILECONTENTS`, pulled as Explorer reads them).
+- **Who may.** Only the driving viewer's device, as for the clipboard.
+  Pasting or dropping is the consent; a file list never leaves the
+  session unless an app offered it to the session's selection.

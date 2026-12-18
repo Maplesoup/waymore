@@ -196,8 +196,11 @@ impl Rig {
                     match &effect {
                         Effect::Send(m) => host.outgoing.send(m.clone()).unwrap(),
                         Effect::ClipboardRequest { request, .. } => {
+                            // In parts past one message (draft 46).
                             let data = Some(bytes::Bytes::copy_from_slice(answer));
-                            host.outgoing.send(viewer.clipboard_data(*request, data)).unwrap();
+                            for m in viewer.clipboard_answer(*request, data) {
+                                host.outgoing.send(m).unwrap();
+                            }
                         }
                         _ => {}
                     }
@@ -835,6 +838,51 @@ fn an_sdl_apps_clipboard_and_drops_cross_the_session() {
 /// the viewer core standing for the device: the app's copy and primary
 /// selection read on the device and the device's copy pasted in it; the device's files and text
 /// dropped on its window; its own drag read and moved by the device.
+#[test]
+fn a_paste_bigger_than_a_message_reaches_the_app_in_parts() {
+    use pw_proto::common::Selection;
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/clipboard")).find(|p| p.exists())
+    else {
+        return println!("big paste: the example isn't built (cargo build -p pw-libap --example clipboard): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwbigp{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rig = Rig::start(&dir);
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    rig.until(None, |_| true).expect("the window's picture");
+    // 3 MiB copied on the device: three times what one viewer's message
+    // and one app's message take. The app reads it as it's offered.
+    let big: Vec<u8> = (0..3 << 20).map(|i| (i % 253) as u8).collect();
+    let msg = rig.viewer.clipboard_offer(Selection::Clipboard, vec!["image/png".into()]);
+    rig.send(msg);
+    let want = format!("clipboard image/png {} bytes: not a PNG", big.len());
+    let (tx, heard) = mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if let Ok(line) = rx.recv_timeout(Duration::from_millis(100))
+                && line.starts_with(&want)
+            {
+                return tx.send(()).is_ok();
+            }
+        }
+        false
+    });
+    assert!(rig.serve(&big, Box::new(|_| heard.try_recv().is_ok())), "the app had the whole paste");
+    assert!(watcher.join().unwrap());
+    drop(child);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_winit_apps_clipboard_and_drags_cross_the_session() {
     use pw_proto::common::Selection;

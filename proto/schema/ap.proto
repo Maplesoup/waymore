@@ -22,7 +22,9 @@
 //   sends A11yResync; past a byte limit it ignores that window's changes
 //   until a whole tree that fits arrives, asking again at most every 30 s;
 // - menus shown and unanswered: 16 per window (past it, MenuClosed at once);
-// - live activation tokens: 16 per app (minting another drops its oldest).
+// - live activation tokens: 16 per app (minting another drops its oldest);
+// - selection data (draft 46): a ClipboardPart at most 256 KiB; an answer
+//   joined from parts at most 16 MiB (past it, missing).
 syntax = "proto3";
 
 package ap.v0;
@@ -657,6 +659,7 @@ message HostMessage {
     Dropped dropped = 39;
     DragEnded drag_ended = 40;
     MenuBarChosen menu_bar_chosen = 41;
+    ClipboardPart clipboard_part = 42;
   }
 }
 
@@ -842,6 +845,15 @@ message ClipboardRequest {
   uint32 request = 1;
   common.v0.Selection selection = 2;
   string type = 3;
+}
+
+// A leading part of the answer to the app's ClipboardRead, too big for one
+// message (draft 46; docs/design/file-transfer.md): at most 256 KiB; the
+// ClipboardContents with the same request number brings the rest. Sent to
+// apps speaking draft 46 or later only.
+message ClipboardPart {
+  uint32 request = 1;
+  bytes data = 2;
 }
 
 // The answer to the app's ClipboardRead (`missing` if there's no such type).

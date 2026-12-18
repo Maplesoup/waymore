@@ -19,6 +19,15 @@ pub const MAX_NAME: usize = 256;
 pub const MAX_TITLE: usize = 4_096;
 /// The most MIME types one clipboard offer lists.
 pub const MAX_CLIPBOARD_TYPES: usize = 64;
+/// The most bytes of one `ClipboardPart` (draft 46): a leading part of
+/// selection data too big for one message.
+pub const CLIPBOARD_PART: usize = 256 << 10;
+/// The most bytes of one answer joined from parts (the clipboard broker's
+/// most kept of a type); past it the answer is missing.
+pub const MAX_CLIPBOARD_JOINED: usize = 16 << 20;
+/// The most answers whose parts one receiver joins at once; past it the
+/// oldest is dropped, its answer missing.
+pub const MAX_CLIPBOARD_JOINING: usize = 64;
 
 /// The largest cursor picture, in pixels a side.
 pub const MAX_CURSOR_SIDE: u32 = 256;
@@ -232,6 +241,11 @@ pub fn clipboard_types(types: Vec<String>) -> Result<Vec<String>, DecodeError> {
         return Err(DecodeError::Invalid("clipboard types"));
     }
     Ok(types)
+}
+
+/// A `ClipboardPart`'s data: at most [`CLIPBOARD_PART`] bytes.
+pub fn clipboard_part(data: bytes::Bytes) -> Result<bytes::Bytes, DecodeError> {
+    if data.len() > CLIPBOARD_PART { Err(DecodeError::Invalid("clipboard part")) } else { Ok(data) }
 }
 
 fn finite(v: f64) -> Result<f64, DecodeError> {

@@ -444,6 +444,21 @@ fn events(conn: &mut Connection, peer: &mut Peer) {
         let got = conn.wait_event(Duration::from_secs(5));
         assert!(got.as_ref().is_some_and(&want), "after {what}: {got:?}");
     }
+    // An answer in parts (draft 46) is one event, joined; parts of another
+    // answer between them don't mix.
+    let part = |request, b: u8| HostMessage::ClipboardPart { request, data: Bytes::from(vec![b; records::CLIPBOARD_PART]) };
+    peer.send(part(42, 1));
+    peer.send(part(43, 7));
+    peer.send(part(42, 2));
+    peer.send(HostMessage::ClipboardContents { request: 42, data: Some(Bytes::from_static(b"end")) });
+    let got = conn.wait_event(Duration::from_secs(5));
+    let mut want = vec![1; records::CLIPBOARD_PART];
+    want.extend(vec![2; records::CLIPBOARD_PART]);
+    want.extend_from_slice(b"end");
+    assert!(matches!(&got, Some(Event::ClipboardContents { request: 42, data: Some(d), .. }) if *d == want), "joined");
+    peer.send(HostMessage::ClipboardContents { request: 43, data: None });
+    let got = conn.wait_event(Duration::from_secs(5));
+    assert!(matches!(got, Some(Event::ClipboardContents { request: 43, data: None, .. })), "missing, parts dropped: {got:?}");
     assert_eq!(conn.poll_event(), None, "nothing more");
 }
 

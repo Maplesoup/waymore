@@ -343,7 +343,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
 
     pub(crate) fn deliver_clipboard(&self, effects: Vec<Clip<AppId, ViewerId>>, out: &mut Vec<Effect>) {
         for e in effects {
-            out.push(match e {
+            let effect = match e {
                 Clip::Fetch { from: Party::App(a), request, selection, mime } => {
                     Effect::ToApp(a, ap::HostMessage::ClipboardRequest { request, selection: from_clip(selection), mime })
                 }
@@ -356,13 +356,28 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Clip::Offered { to: Party::Viewer(v), selection, types } => {
                     Effect::ToViewer(v, vp::HostMessage::ClipboardOffered { selection: from_clip(selection), types })
                 }
+                // Too big for one message: in parts to apps that join them
+                // (draft 46), missing to those that can't.
+                Clip::Contents { to: Party::App(a), request, data: Some(data) } if data.len() > CLIPBOARD_PART => {
+                    if self.apps.get(&a).is_some_and(|app| app.version >= PARTS_DRAFT) {
+                        let (parts, last) = pw_proto::parts::split(&data);
+                        for part in parts {
+                            out.push(Effect::ToApp(a, ap::HostMessage::ClipboardPart { request, data: part }));
+                        }
+                        Effect::ToApp(a, ap::HostMessage::ClipboardContents { request, data: Some(last) })
+                    } else {
+                        let fits = data.len() <= <ap::HostMessage as pw_proto::Message>::MAX_LEN - CONTENTS_OVERHEAD;
+                        Effect::ToApp(a, ap::HostMessage::ClipboardContents { request, data: fits.then_some(data) })
+                    }
+                }
                 Clip::Contents { to: Party::App(a), request, data } => {
                     Effect::ToApp(a, ap::HostMessage::ClipboardContents { request, data })
                 }
                 Clip::Contents { to: Party::Viewer(v), request, data } => {
                     Effect::ToViewer(v, vp::HostMessage::ClipboardContents { request, data })
                 }
-            });
+            };
+            out.push(effect);
         }
     }
 
@@ -663,7 +678,17 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 );
                 self.deliver_clipboard(clip, out);
             }
+            // An answer too big for one message, in parts (draft 46).
+            vp::ViewerMessage::ClipboardPart { request, data } => {
+                if let Some(state) = self.viewers.get_mut(&viewer) {
+                    state.joining.part(request, &data);
+                }
+            }
             vp::ViewerMessage::ClipboardData { request, data } => {
+                let data = match self.viewers.get_mut(&viewer) {
+                    Some(state) => state.joining.last(request, data),
+                    None => data,
+                };
                 let mut clip = Vec::new();
                 self.clipboard.data(Party::Viewer(viewer), request, data, &mut clip);
                 self.deliver_clipboard(clip, out);
@@ -1042,6 +1067,11 @@ fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
 
 /// The draft that brought menu bars' choices.
 const MENU_BAR_DRAFT: u32 = 44;
+/// The draft whose apps join selection data sent in parts.
+const PARTS_DRAFT: u32 = 46;
+/// More than a ClipboardContents' fields and framing take besides its data.
+const CONTENTS_OVERHEAD: usize = 64;
+use pw_proto::records::CLIPBOARD_PART;
 
 /// The deepest a menu's submenus are searched for a choice; an item deeper
 /// isn't one (protobuf's own decoding stops at 100 levels).

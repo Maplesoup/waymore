@@ -324,6 +324,13 @@ impl Dispatch {
             }
             return Ok(());
         }
+        // Any size: in parts past one message (draft 46).
+        if let UiEvent::ClipboardData { request, data } = event {
+            for msg in viewer.clipboard_answer(request, data) {
+                send(msg)?;
+            }
+            return Ok(());
+        }
         if let UiEvent::Microphone(data) = event {
             if let Some(msg) = viewer.microphone(data) {
                 send(msg)?;
@@ -337,7 +344,9 @@ impl Dispatch {
                 tracing::warn!(window, "a decoded picture passed to Dispatch::ui: dropped");
                 return Ok(());
             }
-            UiEvent::Input { .. } | UiEvent::Shown { .. } | UiEvent::Resize { .. } => unreachable!("handled above"),
+            UiEvent::Input { .. } | UiEvent::Shown { .. } | UiEvent::Resize { .. } | UiEvent::ClipboardData { .. } => {
+                unreachable!("handled above")
+            }
             UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
             UiEvent::Close { window } => viewer.close(window),
             UiEvent::A11yAction { window, action } => viewer.a11y_action(window, action),
@@ -351,7 +360,6 @@ impl Dispatch {
             UiEvent::Appearance { dark } => viewer.device_appearance(dark),
             UiEvent::SetLayout(record) => viewer.set_layout(record),
             UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
-            UiEvent::ClipboardData { request, data } => viewer.clipboard_data(request, data),
             UiEvent::ClipboardRead { request, selection, mime } => viewer.clipboard_read(request, selection, mime),
             UiEvent::DragOver { window, x, y, types, actions } => viewer.drag_over(window, x, y, types, actions),
             UiEvent::DragLeave { window } => viewer.drag_leave(window),

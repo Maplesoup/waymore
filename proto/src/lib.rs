@@ -10,6 +10,7 @@
 
 pub mod ap;
 pub mod common;
+pub mod parts;
 pub mod records;
 #[cfg(test)]
 mod tests_v0;
@@ -79,8 +80,9 @@ use bytes::{Buf, Bytes, BytesMut};
 /// the path loses either way); draft 44 menu bars' choices (a viewer draws a
 /// window's menu bar natively, and its choices reach the app); draft 45
 /// windows' icons (pictures at up to 4 sizes, shown as each platform shows
-/// a window's).
-pub const VERSION: u32 = 45;
+/// a window's); draft 46 selection data too big for one message sent in
+/// parts (viewers' answers, and the host's to apps on draft 46 or later).
+pub const VERSION: u32 = 46;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

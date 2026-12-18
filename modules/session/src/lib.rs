@@ -303,6 +303,10 @@ struct Viewer<E> {
     /// formats it imports, each once (checked on decode), MAX_GPU_LAYOUTS
     /// layouts each.
     passes: vp::PassedBuffers,
+    /// Its clipboard answers arriving in parts (draft 46). Bound:
+    /// `records::MAX_CLIPBOARD_JOINING` answers, each at most
+    /// `records::MAX_CLIPBOARD_JOINED` bytes (`pw_proto::parts::Joiner`).
+    joining: pw_proto::parts::Joiner,
 }
 
 /// A key or button a viewer holds down, or the keyboard it gave a window.
@@ -946,6 +950,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                         lossy: false,
                         non_visual: false,
                         paced_at: 0,
+                        joining: Default::default(),
                         screen_reader: false,
                         audio_always: false,
                         listening: false,

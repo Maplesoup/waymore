@@ -1757,9 +1757,27 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         ViewerMessage::DragDone { action: one_action(action) }
     }
 
-    /// Answers [`Effect::ClipboardRequest`].
+    /// Answers [`Effect::ClipboardRequest`] with data that fits one
+    /// message; [`Viewer::clipboard_answer`] takes any.
     pub fn clipboard_data(&self, request: u32, data: Option<bytes::Bytes>) -> ViewerMessage {
         ViewerMessage::ClipboardData { request, data }
+    }
+
+    /// Answers [`Effect::ClipboardRequest`]: the messages to send, in order.
+    /// Data bigger than a part goes as `ClipboardPart`s and a last
+    /// `ClipboardData` (draft 46), which the host joins.
+    pub fn clipboard_answer(&self, request: u32, data: Option<bytes::Bytes>) -> impl Iterator<Item = ViewerMessage> {
+        let (parts, last) = match &data {
+            Some(d) => {
+                let (parts, last) = pw_proto::parts::split(d);
+                (parts.collect::<Vec<_>>(), Some(last))
+            }
+            None => (Vec::new(), None),
+        };
+        parts
+            .into_iter()
+            .map(move |data| ViewerMessage::ClipboardPart { request, data })
+            .chain(std::iter::once(ViewerMessage::ClipboardData { request, data: last }))
     }
 
     /// The device pastes the session's selection.

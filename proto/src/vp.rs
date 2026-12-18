@@ -96,6 +96,12 @@ pub enum ViewerMessage {
         window: WindowId,
         item: u32,
     },
+    /// A leading part of a `ClipboardData` answer (draft 46), at most
+    /// [`records::CLIPBOARD_PART`] bytes.
+    ClipboardPart {
+        request: u32,
+        data: Bytes,
+    },
     /// `rules`: which it was placed by (draft 41; 0: not said).
     PopupPlaced {
         window: WindowId,
@@ -859,6 +865,7 @@ impl Message for ViewerMessage {
             Msg::AudioPreference(p) => ViewerMessage::AudioPreference { always: p.always },
             Msg::MenuChoice(m) => ViewerMessage::MenuChoice { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuBarChoice(m) => ViewerMessage::MenuBarChoice { window: m.window, item: m.item },
+            Msg::ClipboardPart(p) => ViewerMessage::ClipboardPart { request: p.request, data: records::clipboard_part(p.data)? },
             Msg::PopupPlaced(p) => {
                 ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")?, rules: p.rules }
             }
@@ -1001,6 +1008,9 @@ impl ViewerMessage {
                 Msg::MenuChoice(w::MenuChoice { window: *window, menu: *menu, item: *item })
             }
             ViewerMessage::MenuBarChoice { window, item } => Msg::MenuBarChoice(w::MenuBarChoice { window: *window, item: *item }),
+            ViewerMessage::ClipboardPart { request, data } => {
+                Msg::ClipboardPart(w::ClipboardPart { request: *request, data: data.clone() })
+            }
             ViewerMessage::PopupPlaced { window, geometry, rules } => {
                 Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry), rules: *rules })
             }

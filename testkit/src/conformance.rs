@@ -405,6 +405,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "scroll areas and pointer: areas, constraints, warps, shortcut inhibit", run: scroll_and_pointer },
         Case { name: "records: keyboard layout, theme, accessibility settings", run: records },
         Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
+        Case { name: "clipboard: answers too big for one message go in parts (draft 46)", run: clipboard_parts },
         Case { name: "drag and drop: from a held button, run by the driving viewer, read from the source, both ways", run: drag_and_drop },
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
         Case {
@@ -1485,6 +1486,59 @@ fn clipboard(h: &mut Harness) -> Verdict {
     check!(
         to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ClipboardContents { request: 9, .. })),
         "the device got it: {out:?}"
+    );
+    Ok(())
+}
+
+fn clipboard_parts(h: &mut Harness) -> Verdict {
+    use pw_proto::records::CLIPBOARD_PART;
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    // An app on draft 45, which can't join parts.
+    let old = AppId(2);
+    h.event(Event::AppConnected(old));
+    h.app_msg(old, ap::AppMessage::Hello { version: 45, app_id: "org.example.Old".into() });
+    let png = || vec!["image/png".to_string()];
+    // Twice the viewers' message limit, from the device in parts (fetched
+    // as it's offered, or as it's read).
+    let big: Vec<u8> = (0..(2 << 20) + 5).map(|i| (i % 251) as u8).collect();
+    let fetch = |out: &[Effect]| {
+        to_viewer(out, v).iter().find_map(|m| if let vp::HostMessage::ClipboardRequest { request, .. } = m { Some(*request) } else { None })
+    };
+    let offered = h.viewer_msg(v, vp::ViewerMessage::ClipboardOffer { selection: Selection::Clipboard, types: png() });
+    let read = ap::AppMessage::ClipboardRead { request: 5, selection: Selection::Clipboard, mime: "image/png".into() };
+    let out = h.app_msg(app, read.clone());
+    let request = fetch(&offered).or_else(|| fetch(&out)).ok_or_else(|| format!("no fetch from the device: {out:?}"))?;
+    h.app_msg(old, read);
+    let mut out = Vec::new();
+    for part in big.chunks(CLIPBOARD_PART).take(big.len() / CLIPBOARD_PART) {
+        out = h.viewer_msg(v, vp::ViewerMessage::ClipboardPart { request, data: Bytes::copy_from_slice(part) });
+        check!(to_app(&out, app).is_empty(), "a part answered a read: {out:?}");
+    }
+    let last = Bytes::copy_from_slice(&big[big.len() / CLIPBOARD_PART * CLIPBOARD_PART..]);
+    out.extend(h.viewer_msg(v, vp::ViewerMessage::ClipboardData { request, data: Some(last) }));
+    // To the app on draft 46: in parts again, joined the device's data.
+    let mut joined = Vec::new();
+    let mut ended = false;
+    for m in to_app(&out, app) {
+        match m {
+            ap::HostMessage::ClipboardPart { request: 5, data } if !ended => {
+                check!(data.len() <= CLIPBOARD_PART, "a part past the limit");
+                joined.extend_from_slice(data);
+            }
+            ap::HostMessage::ClipboardContents { request: 5, data: Some(data) } if !ended => {
+                joined.extend_from_slice(data);
+                ended = true;
+            }
+            m => return Err(format!("unexpected: {m:?}")),
+        }
+    }
+    check!(ended && joined == big, "joined {} of {} bytes", joined.len(), big.len());
+    // To the app before it: missing, not a message past its limit.
+    check!(
+        to_app(&out, old) == [&ap::HostMessage::ClipboardContents { request: 5, data: None }],
+        "the old app: {:?}",
+        to_app(&out, old).iter().map(|m| std::mem::discriminant(*m)).collect::<Vec<_>>()
     );
     Ok(())
 }

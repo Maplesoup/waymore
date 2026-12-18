@@ -15,7 +15,10 @@
 //   at most as many repair symbols as source symbols (at least one), and
 //   at most 64 frames past a window's next undelivered one;
 // - input numbered more than the host's reorder window (4096) ahead of the
-//   next expected number is dropped (its copy on the stream comes in order).
+//   next expected number is dropped (its copy on the stream comes in order);
+// - selection data (draft 46): a ClipboardPart at most 256 KiB; an answer
+//   joined from parts at most 16 MiB (past it, missing), parts of at most
+//   64 answers at once per viewer (past it, the oldest's are dropped).
 syntax = "proto3";
 
 package vp.v0;
@@ -56,6 +59,7 @@ message ViewerMessage {
     Drop drop = 28;
     DragDone drag_done = 29;
     MenuBarChoice menu_bar_choice = 30;
+    ClipboardPart clipboard_part = 31;
   }
 }
 
@@ -126,6 +130,14 @@ message ClipboardData {
   uint32 request = 1;
   bytes data = 2;
   bool missing = 3;
+}
+
+// A leading part of the answer to a ClipboardRequest too big for one
+// message (draft 46; docs/design/file-transfer.md): at most 256 KiB; the
+// ClipboardData with the same request number brings the rest.
+message ClipboardPart {
+  uint32 request = 1;
+  bytes data = 2;
 }
 
 // The device wants to paste the session's selection in this type.

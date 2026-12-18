@@ -1149,6 +1149,8 @@ pub fn default_socket_path() -> Option<PathBuf> {
 fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)>, mut on_event: impl FnMut(Event)) {
     let mut deframer = Deframer::for_message::<HostMessage>();
     let mut buf = vec![0u8; 64 << 10];
+    // Answers to the app's ClipboardReads arriving in parts (draft 46).
+    let mut parts = pw_proto::parts::Joiner::default();
     loop {
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -1189,8 +1191,12 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::PointerConstraintChanged { window, active } => Event::PointerConstraintChanged { window, active },
                 ap::HostMessage::ClipboardOffered { selection, types } => Event::ClipboardOffered { selection, types },
                 ap::HostMessage::ClipboardRequest { request, selection, mime } => Event::ClipboardRequest { request, selection, mime },
+                ap::HostMessage::ClipboardPart { request, data } => {
+                    parts.part(request, &data);
+                    continue;
+                }
                 ap::HostMessage::ClipboardContents { request, data } => {
-                    Event::ClipboardContents { request, data: data.map(|d| d.to_vec()) }
+                    Event::ClipboardContents { request, data: parts.last(request, data).map(|d| d.to_vec()) }
                 }
                 ap::HostMessage::ActivationToken { request, token } => Event::ActivationToken { request, token },
                 ap::HostMessage::CapabilityResult { capability, granted } => Event::CapabilityResult { capability, granted },

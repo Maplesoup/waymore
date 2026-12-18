@@ -441,6 +441,12 @@ pub enum HostMessage {
         window: LocalWindow,
         item: u32,
     },
+    /// A leading part of a `ClipboardContents` answer (draft 46), at most
+    /// [`records::CLIPBOARD_PART`] bytes.
+    ClipboardPart {
+        request: u32,
+        data: Bytes,
+    },
     PointerConstraintChanged {
         window: LocalWindow,
         active: bool,
@@ -1125,6 +1131,7 @@ impl Message for HostMessage {
             Msg::MenuChosen(m) => HostMessage::MenuChosen { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuClosed(m) => HostMessage::MenuClosed { window: m.window, menu: m.menu },
             Msg::MenuBarChosen(m) => HostMessage::MenuBarChosen { window: m.window, item: m.item },
+            Msg::ClipboardPart(p) => HostMessage::ClipboardPart { request: p.request, data: records::clipboard_part(p.data)? },
             Msg::PointerConstraintChanged(c) => HostMessage::PointerConstraintChanged { window: c.window, active: c.active },
             Msg::ClipboardOffered(o) => {
                 HostMessage::ClipboardOffered { selection: selection(o.selection)?, types: records::clipboard_types(o.types)? }
@@ -1282,6 +1289,7 @@ impl HostMessage {
             HostMessage::MenuChosen { window, menu, item } => Msg::MenuChosen(w::MenuChosen { window: *window, menu: *menu, item: *item }),
             HostMessage::MenuClosed { window, menu } => Msg::MenuClosed(w::MenuClosed { window: *window, menu: *menu }),
             HostMessage::MenuBarChosen { window, item } => Msg::MenuBarChosen(w::MenuBarChosen { window: *window, item: *item }),
+            HostMessage::ClipboardPart { request, data } => Msg::ClipboardPart(w::ClipboardPart { request: *request, data: data.clone() }),
             HostMessage::PointerConstraintChanged { window, active } => {
                 Msg::PointerConstraintChanged(w::PointerConstraintChanged { window: *window, active: *active })
             }
