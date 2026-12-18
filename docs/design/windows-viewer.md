@@ -49,12 +49,33 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   by the clipboard's sequence number and not offered back. Seen both ways
   in the VM (`windows-vm.sh clip`, at the clipboard example): HTML and its
   text, and a 4 by 2 image as a bitmap and as a PNG, pixel for pixel,
-  alpha too where Windows keeps it (a bitmap has none). Files
-  (`CF_HDROP`, `text/uri-list`) aren't carried. Windows has no primary
+  alpha too where Windows keeps it (a bitmap has none). Files on the
+  clipboard (`CF_HDROP`) aren't carried (dragged, they are). Windows has no primary
   selection, so the session's stays in the session (decision 27): the
   broker passes it between apps whatever the viewer has, so selecting in
   one session window and middle-clicking in another pastes, and the viewer
-  never puts it on Windows' clipboard. Drags aren't carried yet.
+  never puts it on Windows' clipboard.
+- **Drag and drop** (draft 33, `windows_drag.rs`), both ways, by OLE on
+  the event loop's thread: text as `CF_UNICODETEXT`, HTML as "HTML
+  Format" (`cf_html.rs`) and, in only, files (`CF_HDROP`) as
+  `text/uri-list` of `file:///C:/...` URIs. A session app's drag has its
+  text and HTML read from the host first, as the clipboard's are (Windows
+  asks a drag's data on a window's thread, which mustn't wait on the
+  network), then runs as Windows' own (`SHDoDragDrop`: the shell's data
+  object, drop source, cursors and drag image), and ends as Windows says:
+  dropped (copy or move), cancelled (Escape, or nowhere that takes it),
+  or on a session window, whose app ends it. Each window is a drop target
+  of ours rather than winit's (which takes files only): a Windows
+  program's drag over one is the window's `DragOver` with the types it
+  has, and Windows is answered with the app's `DragStatus`, which the
+  presenter keeps where the targets read it, since a session drag runs in
+  Windows' modal loop, where the backend's commands wait. A drop's data is
+  taken at the drop, for the host's reads after. Seen in the VM
+  (`windows-vm.sh drag`, a WinForms window that drags and takes drops, at
+  the drag example): the session's text and HTML dropped on it, its text
+  and a file dropped in the session, a session drag cancelled with Escape
+  (0) and one dropped on its own window. The session's drag icon isn't
+  shown (Windows' own is), and desktop mode doesn't take drags yet.
 - **The input method** (decision 23): windows allow the IME, its composition
   goes to the app as preedit and its result as a commit, and keys it uses
   are marked composing, typing nothing. This is the winit backend's, so X11
@@ -268,7 +289,8 @@ run's from the centre.
 - Lossy pictures decode in software: the decoder could use the GPU
   (DXVA, through a Direct3D 11 device manager) and hand the presenter a
   texture; neither is measured yet.
-- Drag and drop.
+- Drags in desktop mode (one window for the session: a drop needs the
+  canvas's window under the pointer), and the session's drag icons.
 - A notification cleared from inside the notification centre: Windows
   isn't known to tell a running program, so it may stay up at the host
   until its app closes it (not seen either way).

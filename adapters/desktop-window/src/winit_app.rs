@@ -76,6 +76,9 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
     // On Windows, its clipboard is (windows_clipboard).
     #[cfg(windows)]
     let clipboard = crate::windows_clipboard::Clipboard::start(ui.clone());
+    // And its drags (windows_drag), by OLE on this thread.
+    #[cfg(windows)]
+    let drags = crate::windows_drag::Drags::start(ui.clone());
     #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
     let has_clipboard = clipboard.is_some();
     #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
@@ -117,6 +120,8 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         meta_grabbed: false,
         #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
         clipboard,
+        #[cfg(windows)]
+        drags,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -208,6 +213,10 @@ struct App {
     /// Windows' clipboard.
     #[cfg(windows)]
     clipboard: Option<crate::windows_clipboard::Clipboard>,
+    /// Windows' drags: the session's run there, and its windows are drop
+    /// targets of ours.
+    #[cfg(windows)]
+    drags: Option<crate::windows_drag::Drags>,
 }
 
 impl App {
@@ -323,16 +332,22 @@ impl App {
             if placed.is_some() && !new.grab {
                 attrs = attrs.with_active(false);
             }
+            // Its drop target is ours (windows_drag), not winit's (files only).
+            attrs = attrs.with_drag_and_drop(false);
         }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => return tracing::error!(error = %e, "creating a window"),
         };
         let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
-        // On the taskbar with its app's other windows, before it shows.
+        // On the taskbar with its app's other windows, before it shows; a
+        // drop target for the session's window.
         #[cfg(windows)]
         if let Some(hwnd) = crate::windows::hwnd(&window) {
             crate::windows_taskbar::group(hwnd, &new.app_id);
+            if let Some(d) = &self.drags {
+                d.add(hwnd, new.id);
+            }
         }
         #[cfg(all(unix, not(target_vendor = "apple")))]
         if let Some(parent) = dialog_of.and_then(|p| self.native(p)).map(|n| n.window.clone()) {
@@ -776,6 +791,10 @@ impl ApplicationHandler<Command> for App {
                     if let (Some(c), Some(xid)) = (&self.clipboard, crate::x11::id(&native.window)) {
                         c.window(xid, None);
                     }
+                    #[cfg(windows)]
+                    if let (Some(d), Some(hwnd)) = (&self.drags, crate::windows::hwnd(&native.window)) {
+                        d.remove(hwnd);
+                    }
                     drop(native);
                 }
             }
@@ -896,6 +915,12 @@ impl ApplicationHandler<Command> for App {
                     c.request(request, selection, mime);
                 }
             }
+            // A drag's reads on Windows: what a Windows program dropped.
+            #[cfg(windows)]
+            Command::ClipboardRequest(request, pw_proto::common::Selection::Drag, mime) if self.drags.is_some() => {
+                let data = self.drags.as_ref().and_then(|d| d.read(&mime)).map(bytes::Bytes::from);
+                self.send(UiEvent::ClipboardData { request, data });
+            }
             // A drag's reads elsewhere: the files dragged in.
             Command::ClipboardRequest(request, pw_proto::common::Selection::Drag, mime) => {
                 let data = self.files.read(&mime).map(bytes::Bytes::from);
@@ -905,6 +930,15 @@ impl ApplicationHandler<Command> for App {
             Command::ClipboardOffered(selection, types) => {
                 if let Some(c) = &self.clipboard {
                     c.offered(selection, types);
+                }
+            }
+            // The session's drag's data, read before Windows runs it; on
+            // Windows its drag runs here then, in Windows' modal loop.
+            #[cfg(windows)]
+            Command::ClipboardContents(request, data) if request >= crate::windows_drag::FIRST_REQUEST => {
+                if let Some(d) = &self.drags {
+                    let hwnd_of = |id| self.native(id).and_then(|n| crate::windows::hwnd(&n.window));
+                    d.contents(request, data, hwnd_of);
                 }
             }
             #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
@@ -918,7 +952,12 @@ impl ApplicationHandler<Command> for App {
                 Some(c) => c.drag_start(window, types, actions, icon),
                 None => self.send(UiEvent::DragDone { action: 0 }),
             },
-            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            #[cfg(windows)]
+            Command::DragStarted(window, types, actions, _icon) => match &self.drags {
+                Some(d) => d.start_drag(window, &types, actions),
+                None => self.send(UiEvent::DragDone { action: 0 }),
+            },
+            #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
             Command::DragStarted(..) => self.send(UiEvent::DragDone { action: 0 }),
             Command::DragStatus(window, accepted, action, finished) => {
                 if finished {

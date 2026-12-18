@@ -45,9 +45,13 @@ mod wayland;
 mod windows;
 // Windows' clipboard images (tested everywhere).
 #[cfg(any(windows, test))]
+mod cf_html;
+#[cfg(any(windows, test))]
 mod clip_image;
 #[cfg(windows)]
 mod windows_clipboard;
+#[cfg(windows)]
+mod windows_drag;
 #[cfg(windows)]
 mod windows_grab;
 #[cfg(windows)]
@@ -248,10 +252,10 @@ impl Sink {
         }
     }
 
-    /// Whether the device's drags are: Wayland's, and X11's with its
-    /// clipboard (XDND's data is a selection); not yet Windows'.
+    /// Whether the device's drags are: Wayland's, X11's with its
+    /// clipboard (XDND's data is a selection), and Windows' (OLE's).
     fn has_drags(&self) -> bool {
-        cfg!(all(unix, not(target_vendor = "apple"))) && self.has_clipboard()
+        (cfg!(all(unix, not(target_vendor = "apple"))) && self.has_clipboard()) || cfg!(windows)
     }
 
     fn send(&self, command: Command) {
@@ -501,8 +505,8 @@ impl Presenter for DesktopPresenter {
     }
 
     /// The Wayland backend runs drags on the desktop, and winit on an X
-    /// display (with its clipboard: XDND's data is a selection); winit
-    /// elsewhere has none.
+    /// display (with its clipboard: XDND's data is a selection) and on
+    /// Windows; winit elsewhere has none.
     fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, icon: Option<&pw_proto::common::CursorImage>) -> bool {
         let runs = self.sink.has_drags();
         if runs {
@@ -512,6 +516,10 @@ impl Presenter for DesktopPresenter {
     }
 
     fn drag_status(&mut self, window: WindowId, accepted: bool, action: u32, finished: bool) {
+        // Read by Windows' drop targets, which may be answering in Windows'
+        // modal loop, where the command below waits.
+        #[cfg(windows)]
+        windows_drag::status(window, accepted, action);
         self.sink.send(Command::DragStatus(window, accepted, action, finished));
     }
 

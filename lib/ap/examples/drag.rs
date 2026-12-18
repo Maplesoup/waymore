@@ -1,0 +1,109 @@
+//! Drag and drop from an app (draft 33): press in the left half (blue) and
+//! move to drag "dragged from the session" out, as text and HTML; drop
+//! text, HTML or files anywhere on the window to see what came. Each step
+//! is printed, and what was dropped goes in the title.
+//!
+//!     cargo run -p pw-libap --example drag
+
+use std::time::Duration;
+
+use pw_libap::{Connection, Event, InputEvent, Selection};
+
+const TEXT: &str = "text/plain;charset=utf-8";
+const HTML: &str = "text/html";
+const URIS: &str = "text/uri-list";
+const DRAGGED: &str = "dragged from the session";
+const DRAGGED_HTML: &str = "<b>dragged</b> from the <i>session</i>";
+const W: u32 = 360;
+const H: u32 = 160;
+
+/// How far the pointer moves with the button held before it's a drag.
+const SLOP: f64 = 4.0;
+
+fn picture() -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((W * H * 4) as usize);
+    for _ in 0..H {
+        for x in 0..W {
+            pixels.extend_from_slice(if x < W / 2 { &[200, 120, 40, 255] } else { &[60, 160, 60, 255] });
+        }
+    }
+    pixels
+}
+
+/// The type of a drop's to read: text, else HTML, else files.
+fn wanted(types: &[String]) -> Option<String> {
+    let text = types.iter().find(|t| *t == TEXT).or_else(|| types.iter().find(|t| t.starts_with("text/plain")));
+    text.or_else(|| types.iter().find(|t| t.starts_with(HTML))).or_else(|| types.iter().find(|t| *t == URIS)).cloned()
+}
+
+fn main() {
+    let mut conn = Connection::connect("org.waymore.Drag").expect("connect");
+    let window = conn.create_window("Drags", W, H).expect("window");
+    conn.commit(window, W, H, 1.0, &picture(), &[], 0).expect("commit");
+    println!("ready");
+    // Where the button went down in the source half; the dragged types once
+    // started; the type a drop over the window would be read as.
+    let (mut pressed, mut pointer, mut dragging) = (None::<(f64, f64)>, (0.0, 0.0), false);
+    let mut over: Option<String> = None;
+    let mut next_request = 0;
+    loop {
+        match conn.wait_event(Duration::from_secs(1)) {
+            Some(Event::Input { event: InputEvent::PointerMotion { x, y }, .. }) => {
+                pointer = (x, y);
+                if let Some((px, py)) = pressed
+                    && !dragging
+                    && ((x - px).abs() > SLOP || (y - py).abs() > SLOP)
+                {
+                    dragging = true;
+                    conn.start_drag(window, vec![TEXT.into(), HTML.into()], 1 | 2, None).expect("start_drag");
+                    println!("dragging");
+                }
+            }
+            Some(Event::Input { event: InputEvent::PointerButton { button: 0, pressed: down }, .. }) => {
+                pressed = (down && pointer.0 < f64::from(W) / 2.0).then_some(pointer);
+            }
+            Some(Event::ClipboardRequest { request, selection: Selection::Drag, mime, .. }) => {
+                let data = if mime.starts_with("text/plain") {
+                    Some(DRAGGED.as_bytes().to_vec())
+                } else if mime.starts_with(HTML) {
+                    Some(DRAGGED_HTML.as_bytes().to_vec())
+                } else {
+                    None
+                };
+                println!("read as {mime}");
+                conn.clipboard_data(request, data).expect("clipboard_data");
+            }
+            Some(Event::DragEnded { action, .. }) => {
+                println!("drag ended {action}");
+                dragging = false;
+            }
+            Some(Event::DragEntered { types, actions, .. }) => {
+                println!("drag entered: {}", types.join(" "));
+                over = wanted(&types);
+                let action = if actions & 1 != 0 { 1 } else { actions & 2 };
+                conn.drag_feedback(window, over.as_deref(), action).expect("drag_feedback");
+            }
+            Some(Event::DragMotion { .. }) => {
+                conn.drag_feedback(window, over.as_deref(), 1).expect("drag_feedback");
+            }
+            Some(Event::DragLeft { .. }) => over = None,
+            Some(Event::Dropped { action, .. }) => match &over {
+                Some(mime) => {
+                    next_request += 1;
+                    conn.clipboard_read(next_request, Selection::Drag, mime).expect("clipboard_read");
+                    println!("dropped ({action}), reading {mime}");
+                }
+                None => conn.finish_drop(window, 0).expect("finish_drop"),
+            },
+            Some(Event::ClipboardContents { data, .. }) => {
+                let text = data.map(|d| String::from_utf8_lossy(&d).trim_end().to_string()).unwrap_or_default();
+                println!("dropped: {text}");
+                let _ = conn.set_title(window, &format!("Dropped: {}", text.chars().take(80).collect::<String>()));
+                conn.finish_drop(window, if text.is_empty() { 0 } else { 1 }).expect("finish_drop");
+                over = None;
+            }
+            Some(Event::Disconnected) => return,
+            _ => {}
+        }
+    }
+}

@@ -124,10 +124,23 @@ impl FileDrag {
 /// `paths` as a `text/uri-list` (RFC 2483): `file://` URIs, CRLF-ended,
 /// bytes outside RFC 3986's unreserved set (and `/`) percent-encoded.
 pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
+    uri_list_for(paths, cfg!(windows))
+}
+
+/// As [`uri_list`]; `windows`: paths are Windows' (`C:\dir\a.txt` is
+/// `file:///C:/dir/a.txt`, its separators slashes and its drive kept).
+fn uri_list_for(paths: &[PathBuf], windows: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for path in paths {
         out.extend_from_slice(b"file://");
-        for &b in path.as_os_str().as_encoded_bytes() {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let drive = windows && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if drive {
+            out.push(b'/');
+            out.extend_from_slice(&bytes[..2]);
+        }
+        for &b in &bytes[if drive { 2 } else { 0 }..] {
+            let b = if windows && b == b'\\' { b'/' } else { b };
             if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
                 out.push(b);
             } else {
@@ -142,6 +155,12 @@ pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_paths_are_file_uris_with_their_drive() {
+        let paths = [PathBuf::from("C:\\Users\\me\\a b.txt")];
+        assert_eq!(uri_list_for(&paths, true), b"file:///C:/Users/me/a%20b.txt\r\n");
+    }
 
     fn run(f: impl FnOnce(&mut FileDrag, &mut Vec<UiEvent>)) -> (FileDrag, Vec<UiEvent>) {
         let (mut drag, mut out) = (FileDrag::default(), Vec::new());

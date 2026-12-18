@@ -34,6 +34,10 @@
 #   scripts/windows-vm.sh clip STEP  Windows' clipboard on its desktop (testkit/vm/windows/
 #                                  clip.ps1): "text T", "html", "bitmap" or "png" set it,
 #                                  "dump" prints its formats, text, HTML and images' pixels
+#   scripts/windows-vm.sh drag [log]  a Windows program's drags on its desktop
+#                                  (testkit/vm/windows/drag.ps1: a window at (900, 100)
+#                                  dragging text and HTML, or a file, and taking drops),
+#                                  started; "log": what it has seen
 #   scripts/windows-vm.sh shot FILE.png  the VM's screen, as QEMU shows it
 #   scripts/windows-vm.sh session [--codec auto|zstd|h264] [APP...]  a session for its
 #                                  viewer: a host and the apps (paths under target/debug,
@@ -169,6 +173,15 @@ clip)
   ssh_to '[IO.File]::WriteAllText("C:\src\clip.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/clip.ps1"
   printf '%s\r\n' "$*" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\clip-args.txt", [Console]::In.ReadToEnd())'
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\clip.txt; schtasks /create /f /tn waymore-clip /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\clip.ps1" | Out-Null; schtasks /run /tn waymore-clip | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-clip /fo csv | ConvertFrom-Csv).Status -eq "Running"); [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\clip.txt'
+  ;;
+drag)
+  if [ "${2:-}" = log ]; then
+    ssh_to '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\drag.txt'
+    exit
+  fi
+  # On the desktop (an STA thread, as OLE's drags want), left running.
+  ssh_to '[IO.File]::WriteAllText("C:\src\drag.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/drag.ps1"
+  ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\drag.txt; schtasks /create /f /tn waymore-drag /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\drag.ps1" | Out-Null; schtasks /run /tn waymore-drag | Out-Null; while (-not (Test-Path C:\src\drag.txt)) { Start-Sleep -Milliseconds 300 }'
   ;;
 shot)
   out=${2:?a PNG file to write}

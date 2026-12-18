@@ -3399,6 +3399,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows",
+ "windows-core",
  "windows-registry",
  "winit 0.30.13",
  "x11rb 0.13.2",
