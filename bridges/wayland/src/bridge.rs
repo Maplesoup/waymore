@@ -2053,6 +2053,10 @@ impl Bridge {
                 // Each window's surface is its own space: (0, 0) at its surface's origin.
                 let location = (x + f64::from(origin.0), y + f64::from(origin.1));
                 let target = self.pointer_target(&surface);
+                // Where the pointer went, and whether a grab (a drag's) had it.
+                if pointer.current_focus().as_ref() != Some(&target) {
+                    debug!(?client, window, grabbed = pointer.is_grabbed(), "the pointer moved into a window");
+                }
                 pointer.motion(self, Some((target, (0.0, 0.0).into())), &MotionEvent { location: location.into(), serial, time });
                 pointer.frame(self);
             }
@@ -2068,6 +2072,7 @@ impl Bridge {
                     self.focus(&surface, serial, seat);
                 }
                 let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+                debug!(?client, window, button, pressed, grabbed = pointer.is_grabbed(), "pointer button");
                 pointer.button(self, &ButtonEvent { button, state, serial, time });
                 pointer.frame(self);
             }
