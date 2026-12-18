@@ -543,7 +543,9 @@ impl Presenter for DesktopPresenter {
     fn drag_started(&mut self, w: &RemoteWindow, types: &[String], actions: u32, icon: Option<&pw_proto::common::CursorImage>) -> bool {
         let runs = self.sink.has_drags();
         if runs {
-            self.sink.send(Command::DragStarted(w.id, types.to_vec(), actions, icon.cloned()));
+            // The file list is the viewer's to read, as the clipboard's.
+            let types = types.iter().filter(|t| *t != pw_proto::records::FILE_LIST).cloned().collect();
+            self.sink.send(Command::DragStarted(w.id, types, actions, icon.cloned()));
         }
         runs
     }

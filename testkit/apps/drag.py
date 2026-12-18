@@ -6,7 +6,10 @@ red icon whose hotspot is (4, 6), and prints
 "Target" takes dropped text and prints "dropped: <text>"; each prints
 "pointer-in <title>" when the pointer comes in. `drag.py
 PREFIX` puts PREFIX and a space before both titles (the desktop's own
-copy of it, beside the session's)."""
+copy of it, beside the session's). With DRAG_FILES set to a folder,
+Source drags the files in it instead (a Gdk.FileList, as a file manager
+drags them), and Target prints "dropped-files: <path>|<path>" for a list
+of files dropped."""
 
 import sys
 
@@ -14,6 +17,8 @@ import gi
 
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
+import os  # noqa: E402
+
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 TEXT = "dragged from the session"
@@ -35,7 +40,16 @@ def window(app, title, child):
 def activate(app):
     source = Gtk.Label(label="Source")
     drag = Gtk.DragSource(actions=Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
-    drag.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(TEXT))
+    files = os.environ.get("DRAG_FILES")
+
+    def prepare(*_):
+        if not files:
+            return Gdk.ContentProvider.new_for_value(TEXT)
+        listed = [Gio.File.new_for_path(os.path.join(files, n)) for n in sorted(os.listdir(files))]
+        value = GObject.Value(Gdk.FileList, Gdk.FileList.new_from_list(listed))
+        return Gdk.ContentProvider.new_for_value(value)
+
+    drag.connect("prepare", prepare)
     # Premultiplied BGRA: opaque red.
     red = Gdk.MemoryTexture.new(24, 16, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, GLib.Bytes.new(b"\x00\x00\xff\xff" * 24 * 16), 24 * 4)
     drag.set_icon(red, 4, 6)
@@ -46,10 +60,14 @@ def activate(app):
     window(app, PREFIX + "Source", source)
 
     target = Gtk.Label(label="Target")
-    drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+    drop = Gtk.DropTarget.new(GObject.TYPE_NONE, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+    drop.set_gtypes([Gdk.FileList, GObject.TYPE_STRING])
 
     def dropped(_target, value, _x, _y):
-        print(f"dropped: {value}", flush=True)
+        if isinstance(value, Gdk.FileList):
+            print("dropped-files: " + "|".join(f.get_path() or f.get_uri() for f in value.get_files()), flush=True)
+        else:
+            print(f"dropped: {value}", flush=True)
         return True
 
     drop.connect("drop", dropped)

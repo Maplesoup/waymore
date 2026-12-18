@@ -82,6 +82,17 @@ $form.Add_DragDrop({
     $m = [regex]::Match([string]$html, "<!--StartFragment-->(.*)<!--EndFragment-->")
     Say ("dropped html: " + $m.Groups[1].Value)
   }
+  # Files (the session's are the viewer's copies, draft 48): each path,
+  # and each file under it with its size and SHA-256.
+  $files = $e.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
+  foreach ($p in @($files)) {
+    if (-not $p) { continue }
+    Say "dropped file: $p"
+    Get-ChildItem -Recurse -File -LiteralPath $p | ForEach-Object {
+      $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
+      Say "  $($_.Name) $($_.Length) $hash"
+    }
+  }
 })
 
 $timer = New-Object Windows.Forms.Timer

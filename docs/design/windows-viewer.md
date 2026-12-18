@@ -66,9 +66,11 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   never puts it on Windows' clipboard.
 - **Drag and drop** (draft 33, `windows_drag.rs`), both ways, by OLE on
   the event loop's thread: text as `CF_UNICODETEXT`, HTML as "HTML
-  Format" (`cf_html.rs`) and, in only, files (`CF_HDROP`) as their
-  contents (draft 47) and as `text/uri-list` of `file:///C:/...` URIs. A session app's drag has its
-  text and HTML read from the host first, as the clipboard's are (Windows
+  Format" (`cf_html.rs`) and files (`CF_HDROP`): in, as their contents
+  (draft 47) and as `text/uri-list` of `file:///C:/...` URIs; out, the
+  session's pulled into the viewer's transfers folder first (draft 48). A
+  session app's drag has its text, HTML and files read from the host
+  first, as the clipboard's are (Windows
   asks a drag's data on a window's thread, which mustn't wait on the
   network), then runs as Windows' own (`SHDoDragDrop`: the shell's data
   object, drop source, cursors and drag image), and ends as Windows says:
@@ -308,7 +310,6 @@ run's from the centre.
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as
   a GTK app through the bridge.
-- The plan's checks: the session's files dragged out to Windows (the
-  clipboard carries them, draft 48), the UX
+- The plan's checks: the UX
   checklist (Alt-Tab, snapping, multiple monitors and scales), and latency
   on real hardware.

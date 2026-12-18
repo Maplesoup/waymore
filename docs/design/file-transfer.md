@@ -2,8 +2,8 @@
 
 Status: part 1 (draft 46, selection data in parts) built; part 2, files,
 built both ways (2026-12-18): device to session (draft 47) and session to
-device (draft 48), on Linux's Wayland desktops and Windows' clipboard;
-Windows' drags of the session's files and the web page are next.
+device (draft 48), by the clipboard and by drags, on Linux's Wayland
+desktops and on Windows; the web page and local viewers are next.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
 an app pastes or drops them, into a folder of the receiving side's.
 
@@ -190,3 +190,17 @@ folder of its own; the app is handed that folder's paths.
   byte for byte; and in the Windows VM (`windows-vm.sh session
   "examples/clipboard @files"`, then `clip dump`): the paste's paths in the
   viewer's transfers folder, their SHA-256s the session's.
+- **Drags.** An app's drag of files is offered to the driving viewer with
+  the file list too (`DragStarted`'s types), and a drop's read of their
+  paths pulls them as a paste does (the SDK keeps the drag's types for
+  `Viewer::paste`'s `Selection::Drag`). Wayland desktops read a drop's
+  data from the viewer's drag source as they paste, so nothing waits;
+  Windows asks a drag's data on a window's thread in its modal loop, so
+  there the files are pulled before Windows runs the drag, which starts
+  once they've come (`windows_drag.rs`; `CF_HDROP` of the copies'
+  paths). Seen on headless sway and KWin (`coexisting.rs`'s
+  `on_*_an_apps_dragged_files_drop_on_the_desktop`: `drag.py` dragging a
+  `Gdk.FileList` through the bridge onto the desktop's own GTK window,
+  given the viewer's copies, equal byte for byte) and in the Windows VM
+  (`session "examples/drag @files"`, dropped on `drag.ps1`'s window: the
+  copies' SHA-256s the session's).

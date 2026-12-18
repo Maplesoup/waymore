@@ -1666,7 +1666,27 @@ fn on_gnome_x11_drags_with_the_pointer_cross_every_way() {
     drags_with_the_pointer(Compositor::Gnome, true);
 }
 
+/// Draft 48: on sway, the session's Source dragging files (a note, and a
+/// folder holding a file of 1 MiB) dropped on the desktop's Target, which
+/// is given the viewer's copies of them, pulled at the drop.
+#[test]
+fn on_sway_an_apps_dragged_files_drop_on_the_desktop() {
+    drags_with_the_pointer_of(Compositor::Sway, false, true);
+}
+
+/// As [`on_sway_an_apps_dragged_files_drop_on_the_desktop`], on KWin.
+#[test]
+fn on_kwin_an_apps_dragged_files_drop_on_the_desktop() {
+    drags_with_the_pointer_of(Compositor::Kwin, false, true);
+}
+
 fn drags_with_the_pointer(compositor: Compositor, x11: bool) {
+    drags_with_the_pointer_of(compositor, x11, false)
+}
+
+/// As [`drags_with_the_pointer`]; `files`, only the session's Source on
+/// the desktop's Target, dragging files.
+fn drags_with_the_pointer_of(compositor: Compositor, x11: bool, files: bool) {
     let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
         return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
     };
@@ -1685,7 +1705,17 @@ fn drags_with_the_pointer(compositor: Compositor, x11: bool) {
         return finish(Err("pointer.py found no virtual pointer".into()), &dir, &["pointer.log", desk.log()]);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let (_running, _) = on_desktop_as(&runtime, &dir, &bridge, &viewer, &*desk, "drag", x11);
+    let big: Vec<u8> = (0..(1 << 20) + 7).map(|i| (i % 241) as u8).collect();
+    let dragged = dir.join("session-files");
+    let (_running, _) = if files {
+        std::fs::create_dir_all(dragged.join("photos")).unwrap();
+        std::fs::write(dragged.join("photos/big.raw"), &big).unwrap();
+        std::fs::write(dragged.join("a note.txt"), b"remember the bread").unwrap();
+        let env = [("DRAG_FILES", dragged.to_str().expect("a path"))];
+        on_desktop_full(&runtime, &dir, &bridge, &viewer, &*desk, "drag", x11, &env)
+    } else {
+        on_desktop_as(&runtime, &dir, &bridge, &viewer, &*desk, "drag", x11)
+    };
     let mut native = if x11 { desk.x11_command("python3").expect("said above") } else { desk.command("python3") };
     native.arg(root().join("testkit/apps/drag.py")).arg("Desk").env("PYTHONUNBUFFERED", "1");
     if x11 {
@@ -1805,6 +1835,34 @@ fn drags_with_the_pointer(compositor: Compositor, x11: bool) {
             }
             done()
         };
+        if files {
+            drag(
+                ("Source", &session_log),
+                "Desk Target",
+                &|| count(&session_log, "drag-begin") >= 1,
+                "the session's files to Desk Target",
+                &anything,
+            )?;
+            if !wait(&|| count(&desk_log, "dropped-files: ") >= 1) {
+                return Err(format!(
+                    "Desk Target never took the session's files (the session's Source: {} ended, {} cancelled)",
+                    count(&session_log, "drag-end"),
+                    count(&session_log, "drag-cancel")
+                ));
+            }
+            let log = std::fs::read_to_string(&desk_log).unwrap_or_default();
+            let line = log.lines().find_map(|l| l.strip_prefix("dropped-files: ")).unwrap_or_default();
+            let paths: Vec<PathBuf> = line.split('|').map(PathBuf::from).collect();
+            let cache = dir.join("cache");
+            return match &paths[..] {
+                [note, photos] if note.starts_with(&cache) => {
+                    let note_ok = std::fs::read(note).ok().as_deref() == Some(b"remember the bread".as_slice());
+                    let big_ok = std::fs::read(photos.join("big.raw")).ok() == Some(big.clone());
+                    if note_ok && big_ok { Ok(()) } else { Err(format!("the copies differ: note {note_ok}, big.raw {big_ok}")) }
+                }
+                _ => Err(format!("Desk Target was given {line:?}, not the viewer's copies")),
+            };
+        }
         // 1. The desktop's Source to the session's Target.
         drag(
             ("Desk Source", &desk_log),
@@ -2187,11 +2245,27 @@ fn on_desktop_as(
     app: &str,
     x11: bool,
 ) -> (Vec<Running>, SocketAddr) {
-    let addr = host(runtime, dir, "app");
+    on_desktop_full(runtime, dir, bridge, viewer, desk, app, x11, &[])
+}
+
+/// As [`on_desktop_as`]; with `env` for the app, given to it, and the host
+/// serving files (draft 48) if there is any.
+#[allow(clippy::too_many_arguments)]
+fn on_desktop_full(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    bridge: &Path,
+    viewer: &Path,
+    desk: &dyn Desktop,
+    app: &str,
+    x11: bool,
+    env: &[(&str, &str)],
+) -> (Vec<Running>, SocketAddr) {
+    let addr = if env.is_empty() { host(runtime, dir, "app") } else { host_serving_files(runtime, dir, "app") };
     let mut words = app.split(' ');
     let script = root().join(format!("testkit/apps/{}.py", words.next().unwrap_or_default()));
     let command: Vec<std::ffi::OsString> = ["python3".into(), script.into_os_string()].into_iter().chain(words.map(Into::into)).collect();
-    let running = vec![bridged_command(bridge, dir, "app", &command)];
+    let running = vec![bridged_command_with(bridge, dir, "app", &command, env)];
     let program = viewer.to_str().expect("a path");
     let mut cmd = if x11 { desk.x11_command(program).expect("an X display") } else { desk.command(program) };
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);

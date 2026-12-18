@@ -1697,6 +1697,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 out.push(Effect::FileRead { read, transfer, entry, offset, length })
             }
             HostMessage::DragStarted { window, types, actions, icon } => {
+                // The drop's reads of the paths pull files listed (draft 48).
+                self.session_types[selection_index(Selection::Drag)] = types.clone();
                 if self.windows.contains_key(&window) {
                     out.push(Effect::DragStarted { window, types, actions, icon });
                 } else {

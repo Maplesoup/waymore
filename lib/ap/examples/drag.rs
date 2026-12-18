@@ -1,9 +1,12 @@
 //! Drag and drop from an app (draft 33): press in the left half (blue) and
 //! move to drag "dragged from the session" out, as text and HTML; drop
 //! text, HTML or files anywhere on the window to see what came. Each step
-//! is printed, and what was dropped goes in the title.
+//! is printed, and what was dropped goes in the title. Given files as its
+//! arguments, it drags those instead (their `text/uri-list`, as a file
+//! manager drags them; dropped on a device, their contents go too, draft
+//! 48).
 //!
-//!     cargo run -p pw-libap --example drag
+//!     cargo run -p pw-libap --example drag [FILE...]
 
 use std::time::Duration;
 
@@ -37,6 +40,24 @@ fn wanted(types: &[String]) -> Option<String> {
 }
 
 fn main() {
+    // The files dragged, as file:// URIs (their paths' bytes outside a
+    // URI's unreserved ones escaped).
+    let files: String = std::env::args()
+        .skip(1)
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .map(|p| {
+            let mut uri = String::from("file://");
+            for &b in p.as_os_str().as_encoded_bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                    uri.push(b as char);
+                } else {
+                    uri.push_str(&format!("%{b:02X}"));
+                }
+            }
+            uri + "\r\n"
+        })
+        .collect();
+    let dragged: Vec<String> = if files.is_empty() { vec![TEXT.into(), HTML.into()] } else { vec![URIS.into()] };
     let mut conn = Connection::connect("org.waymore.Drag").expect("connect");
     let window = conn.create_window("Drags", W, H).expect("window");
     conn.commit(window, W, H, 1.0, &picture(), &[], 0).expect("commit");
@@ -55,7 +76,7 @@ fn main() {
                     && ((x - px).abs() > SLOP || (y - py).abs() > SLOP)
                 {
                     dragging = true;
-                    conn.start_drag(window, vec![TEXT.into(), HTML.into()], 1 | 2, None).expect("start_drag");
+                    conn.start_drag(window, dragged.clone(), 1 | 2, None).expect("start_drag");
                     println!("dragging");
                 }
             }
@@ -67,6 +88,8 @@ fn main() {
                     Some(DRAGGED.as_bytes().to_vec())
                 } else if mime.starts_with(HTML) {
                     Some(DRAGGED_HTML.as_bytes().to_vec())
+                } else if mime == URIS && !files.is_empty() {
+                    Some(files.as_bytes().to_vec())
                 } else {
                     None
                 };

@@ -4136,6 +4136,32 @@ mod drag {
         assert_eq!(to(&out, TARGET), [&ap::HostMessage::ClipboardContents { request: 5, data: None }]);
     }
 
+    /// Draft 48: an app's dragged files are offered to the device as their
+    /// contents too when the session serves files, and the device's read of
+    /// the list is the session's: the source asked for its paths.
+    #[test]
+    fn an_apps_dragged_files_are_offered_to_the_device_as_a_file_list() {
+        let list = pw_proto::records::FILE_LIST;
+        for serving in [false, true] {
+            let mut s = if serving { session().with_file_serving() } else { session() };
+            let (w1, _) = two_apps(&mut s);
+            press(&mut s, w1, 1, true);
+            let uris = vec!["text/uri-list".to_string()];
+            let out = s.handle(Event::FromApp(SOURCE, AppMessage::StartDrag { window: 1, types: uris.clone(), actions: 1, icon: None }));
+            let offered = if serving { vec![list.to_string(), uris[0].clone()] } else { uris.clone() };
+            assert_eq!(to_viewer(&out), [&V::DragStarted { window: w1, types: offered, actions: 1, icon: None }]);
+            if serving {
+                let read = ViewerMessage::ClipboardRead { request: 9, selection: Selection::Drag, mime: list.into() };
+                let out = s.handle(Event::FromViewer(VIEWER, read));
+                let asked = to(&out, SOURCE);
+                assert!(
+                    matches!(asked[..], [ap::HostMessage::ClipboardRequest { selection: Selection::Drag, mime, .. }] if mime == "text/uri-list"),
+                    "{out:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_device_drag_into_the_session_is_read_from_the_device_and_its_outcome_reported() {
         let mut s = session();

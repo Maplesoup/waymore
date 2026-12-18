@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `text/plain;charset=utf-8` | `CF_UNICODETEXT` |
 //! | `text/html` | "HTML Format" (`cf_html.rs`) |
-//! | `text/uri-list` (in only) | `CF_HDROP`: the files' paths as `file://` URIs |
+//! | `text/uri-list` | `CF_HDROP`: the files' paths as `file://` URIs |
 //!
 //! - **The session's drag.** Its text and HTML are read from the host
 //!   first (Windows asks a drag's data on the thread of a window of ours,
@@ -15,6 +15,9 @@
 //!   (`SHDoDragDrop`: the shell's data object and drop source, its cursors
 //!   and its drag image), and its outcome is the session's `DragDone`,
 //!   unless it was dropped on a session window, whose app finishes it.
+//!   Its files (draft 48) are read the same way: their paths read through
+//!   the SDK, which pulls them into this device's transfers folder first,
+//!   so a drag of files starts once they've come.
 //! - **Windows programs' drags** onto a session window: each window is a
 //!   drop target of ours (winit's, which takes files only, is off). It
 //!   offers the session the types above that the drag has, and answers
@@ -108,9 +111,9 @@ fn effect_of(actions: u32) -> DROPEFFECT {
 struct Pending {
     window: WindowId,
     actions: u32,
-    /// Bound: the two types carried.
+    /// Bound: the three types carried.
     waiting: Vec<(u32, &'static str)>,
-    /// Bound: the two types carried.
+    /// Bound: the three types carried.
     got: Vec<(&'static str, Vec<u8>)>,
 }
 
@@ -181,8 +184,9 @@ impl Drags {
     pub(crate) fn start_drag(&self, window: WindowId, types: &[String], actions: u32) {
         let text = types.iter().find(|t| *t == TEXT).or_else(|| types.iter().find(|t| t.starts_with("text/plain")));
         let html = types.iter().find(|t| *t == HTML || t.starts_with("text/html;"));
+        let uris = types.iter().find(|t| *t == URIS);
         let mut pending = Pending { window, actions, waiting: Vec::new(), got: Vec::new() };
-        for (kind, mime) in [(TEXT, text), (HTML, html)] {
+        for (kind, mime) in [(TEXT, text), (HTML, html), (URIS, uris)] {
             let Some(mime) = mime else { continue };
             let request = self.last_request.get().wrapping_add(1).max(FIRST_REQUEST);
             self.last_request.set(request);
@@ -243,6 +247,11 @@ impl Drags {
                     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
                     (CF_UNICODETEXT.0, wide.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>())
                 }
+                // This device's copies (the host's own paths are left out).
+                URIS => match drop_files(&crate::files::windows_paths_of(bytes)) {
+                    Some(files) => (CF_HDROP.0, files),
+                    None => continue,
+                },
                 _ if self.shared.html != 0 => {
                     let mut html = crate::cf_html::encode(&String::from_utf8_lossy(bytes));
                     html.push(0);
@@ -283,6 +292,24 @@ impl Drags {
         };
         self.shared.dropped.borrow().iter().find(|d| d.0 == kind).map(|d| d.1.clone())
     }
+}
+
+/// `paths` as `CF_HDROP` has them: a `DROPFILES` header, then each path in
+/// UTF-16 ending in a NUL, then a NUL. None if there are none.
+fn drop_files(paths: &[String]) -> Option<Vec<u8>> {
+    if paths.is_empty() {
+        return None;
+    }
+    // pFiles (the list's offset: the header's size), pt (x, y), fNC, fWide.
+    let mut out = Vec::new();
+    for field in [20u32, 0, 0, 0, 1] {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    for path in paths {
+        out.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    out.extend_from_slice(&[0, 0]);
+    Some(out)
 }
 
 /// Puts `payload` in the data object as `format`, in global memory it owns.

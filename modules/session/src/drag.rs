@@ -59,6 +59,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.clipboard.offer_drag(Party::App(app), types.clone(), &mut clip);
         self.deliver_clipboard(clip, out);
         self.drag = Some(Drag { source: Source::App(app, id), viewer, actions, over: None, dropped: None, last: self.now });
+        // Dragged files, offered as their contents too (draft 48), as an
+        // app's copied files are.
+        let mut types = types;
+        let list = pw_proto::records::FILE_LIST;
+        if self.serving.is_some() && pw_files::serve::Serving::<ViewerId>::paths_type(&types).is_some() && !types.iter().any(|t| t == list)
+        {
+            types.insert(0, list.to_string());
+        }
         out.push(Effect::ToViewer(viewer, vp::HostMessage::DragStarted { window: id, types, actions, icon }));
     }
 
