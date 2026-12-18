@@ -69,6 +69,21 @@ ssh_to() {
     -o ConnectTimeout=5 -o LogLevel=ERROR "waymore@127.0.0.1" "$@"
 }
 
+# Copies a file (or, with "-", what comes in) to a path in the VM, by scp:
+# piping files into PowerShell's ReadToEnd over ssh sometimes never ends
+# (seen 2026-12-18, one upload in five).
+put() {
+  src=$1
+  if [ "$src" = - ]; then
+    src=$(mktemp "$dir/put.XXXXXX")
+    cat >"$src"
+  fi
+  scp -q -i "$key" -P 2222 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$dir/ssh/known_hosts" \
+    -o ConnectTimeout=5 -o LogLevel=ERROR "$src" "waymore@127.0.0.1:$2"
+  [ "$1" = - ] && rm -f -- "$src"
+  return 0
+}
+
 case "${1:-}" in
 start)
   mkdir -p "$dir/storage" "$dir/ssh" "$dir/oem" "$dir/shared"
@@ -122,14 +137,14 @@ desktop)
   shift
   # A task run at once in the interactive session (/it), as the VM's user:
   # the command in a batch file (quotes don't survive PowerShell to schtasks).
-  printf '@%s > C:\\src\\desktop.log 2>&1\r\n' "$*" |
-    ssh_to '[IO.File]::WriteAllText("C:\src\desktop.cmd", [Console]::In.ReadToEnd()); schtasks /create /f /tn waymore-desktop /sc once /st 23:59 /it /ru waymore /tr C:\src\desktop.cmd | Out-Null; schtasks /run /tn waymore-desktop'
+  printf '@%s > C:\\src\\desktop.log 2>&1\r\n' "$*" | put - C:/src/desktop.cmd
+  ssh_to 'schtasks /create /f /tn waymore-desktop /sc once /st 23:59 /it /ru waymore /tr C:\src\desktop.cmd | Out-Null; schtasks /run /tn waymore-desktop'
   ;;
 input)
   shift
   # The script and its steps in files, then run hidden on the desktop, waited for.
-  ssh_to '[IO.File]::WriteAllText("C:\src\input.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/input.ps1"
-  printf '%s\r\n' "$@" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\input-steps.txt", [Console]::In.ReadToEnd())'
+  put "$root/testkit/vm/windows/input.ps1" C:/src/input.ps1
+  printf '%s\r\n' "$@" | put - C:/src/input-steps.txt
   ssh_to 'schtasks /create /f /tn waymore-input /sc once /st 23:59 /it /ru waymore /tr "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\input.ps1" | Out-Null; schtasks /run /tn waymore-input | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-input /fo csv | ConvertFrom-Csv).Status -eq "Running")'
   ;;
 undesktop)
@@ -156,16 +171,16 @@ keys)
 icon)
   win=${2:?the window, by its title}
   # As uia: on the desktop (windows of other sessions aren't seen).
-  ssh_to '[IO.File]::WriteAllText("C:\src\icon.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/icon.ps1"
-  printf '%s\r\n' "$win" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\icon-args.txt", [Console]::In.ReadToEnd())'
+  put "$root/testkit/vm/windows/icon.ps1" C:/src/icon.ps1
+  printf '%s\r\n' "$win" | put - C:/src/icon-args.txt
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\icon.txt; schtasks /create /f /tn waymore-icon /sc once /st 23:59 /it /ru waymore /tr "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\icon.ps1" | Out-Null; schtasks /run /tn waymore-icon | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-icon /fo csv | ConvertFrom-Csv).Status -eq "Running"); Get-Content C:\src\icon.txt'
   ;;
 uia)
   win=${2:?the window to read, by name}
   # As input: the script and its arguments in files, run on the desktop
   # (UI Automation sees only its own desktop), waited for; then its answer.
-  ssh_to '[IO.File]::WriteAllText("C:\src\uia.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/uia.ps1"
-  printf '%s\r\n%s\r\n' "$win" "${3:-0}" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\uia-args.txt", [Console]::In.ReadToEnd())'
+  put "$root/testkit/vm/windows/uia.ps1" C:/src/uia.ps1
+  printf '%s\r\n%s\r\n' "$win" "${3:-0}" | put - C:/src/uia-args.txt
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\uia.txt; schtasks /create /f /tn waymore-uia /sc once /st 23:59 /it /ru waymore /tr "powershell -MTA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\uia.ps1" | Out-Null; schtasks /run /tn waymore-uia | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-uia /fo csv | ConvertFrom-Csv).Status -eq "Running"); [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\uia.txt'
   ;;
 clip)
@@ -173,8 +188,8 @@ clip)
   shift
   # As uia: the script and its step in files, run on the desktop (whose
   # clipboard it is), waited for; then what it read.
-  ssh_to '[IO.File]::WriteAllText("C:\src\clip.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/clip.ps1"
-  printf '%s\r\n' "$*" | ssh_to '[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText("C:\src\clip-args.txt", [Console]::In.ReadToEnd())'
+  put "$root/testkit/vm/windows/clip.ps1" C:/src/clip.ps1
+  printf '%s\r\n' "$*" | put - C:/src/clip-args.txt
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\clip.txt; schtasks /create /f /tn waymore-clip /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\clip.ps1" | Out-Null; schtasks /run /tn waymore-clip | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-clip /fo csv | ConvertFrom-Csv).Status -eq "Running"); [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\clip.txt'
   ;;
 drag)
@@ -183,7 +198,7 @@ drag)
     exit
   fi
   # On the desktop (an STA thread, as OLE's drags want), left running.
-  ssh_to '[IO.File]::WriteAllText("C:\src\drag.ps1", [Console]::In.ReadToEnd())' <"$root/testkit/vm/windows/drag.ps1"
+  put "$root/testkit/vm/windows/drag.ps1" C:/src/drag.ps1
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\drag.txt; schtasks /create /f /tn waymore-drag /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\drag.ps1" | Out-Null; schtasks /run /tn waymore-drag | Out-Null; while (-not (Test-Path C:\src\drag.txt)) { Start-Sleep -Milliseconds 300 }'
   ;;
 shot)

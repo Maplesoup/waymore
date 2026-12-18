@@ -119,6 +119,10 @@ pub enum AppMessage {
         window: LocalWindow,
         icon: common::Icon,
     },
+    /// The app's actions, replacing any before (draft 49).
+    SetActions {
+        actions: Vec<common::AppAction>,
+    },
     FinishDrop {
         window: LocalWindow,
         action: u32,
@@ -440,6 +444,12 @@ pub enum HostMessage {
     MenuBarChosen {
         window: LocalWindow,
         item: u32,
+    },
+    /// One of the app's actions was invoked (draft 49), with an activation
+    /// token (empty: none).
+    ActionInvoked {
+        action: String,
+        token: String,
     },
     /// A leading part of a `ClipboardContents` answer (draft 46), at most
     /// [`records::CLIPBOARD_PART`] bytes.
@@ -861,6 +871,7 @@ impl Message for AppMessage {
                 records::icon(&icon)?;
                 AppMessage::SetWindowIcon { window: m.window, icon }
             }
+            Msg::SetActions(m) => AppMessage::SetActions { actions: records::actions(m.actions)? },
             Msg::RequestCapability(r) => AppMessage::RequestCapability {
                 capability: Capability::try_from(r.capability)
                     .ok()
@@ -1051,6 +1062,7 @@ impl AppMessage {
             AppMessage::SetWindowIcon { window, icon } => {
                 Msg::SetWindowIcon(w::SetWindowIcon { window: *window, icon: Some(icon.clone()) })
             }
+            AppMessage::SetActions { actions } => Msg::SetActions(w::SetActions { actions: actions.clone() }),
             AppMessage::RequestCapability { capability, reason, scope } => Msg::RequestCapability(w::RequestCapability {
                 capability: *capability as i32,
                 reason: reason.clone(),
@@ -1131,6 +1143,10 @@ impl Message for HostMessage {
             Msg::MenuChosen(m) => HostMessage::MenuChosen { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuClosed(m) => HostMessage::MenuClosed { window: m.window, menu: m.menu },
             Msg::MenuBarChosen(m) => HostMessage::MenuBarChosen { window: m.window, item: m.item },
+            Msg::ActionInvoked(a) => HostMessage::ActionInvoked {
+                action: records::name(a.action, "action")?,
+                token: records::name(a.token, "activation token")?,
+            },
             Msg::ClipboardPart(p) => HostMessage::ClipboardPart { request: p.request, data: records::clipboard_part(p.data)? },
             Msg::PointerConstraintChanged(c) => HostMessage::PointerConstraintChanged { window: c.window, active: c.active },
             Msg::ClipboardOffered(o) => {
@@ -1289,6 +1305,9 @@ impl HostMessage {
             HostMessage::MenuChosen { window, menu, item } => Msg::MenuChosen(w::MenuChosen { window: *window, menu: *menu, item: *item }),
             HostMessage::MenuClosed { window, menu } => Msg::MenuClosed(w::MenuClosed { window: *window, menu: *menu }),
             HostMessage::MenuBarChosen { window, item } => Msg::MenuBarChosen(w::MenuBarChosen { window: *window, item: *item }),
+            HostMessage::ActionInvoked { action, token } => {
+                Msg::ActionInvoked(w::ActionInvoked { action: action.clone(), token: token.clone() })
+            }
             HostMessage::ClipboardPart { request, data } => Msg::ClipboardPart(w::ClipboardPart { request: *request, data: data.clone() }),
             HostMessage::PointerConstraintChanged { window, active } => {
                 Msg::PointerConstraintChanged(w::PointerConstraintChanged { window: *window, active: *active })
@@ -1417,6 +1436,8 @@ mod tests {
                 icon: common::Icon { images: vec![common::IconImage { width: 2, height: 1, pixels: vec![9; 8].into() }] },
             },
             AppMessage::SetWindowIcon { window: 2, icon: common::Icon::default() },
+            AppMessage::SetActions { actions: vec![common::AppAction { id: "new-window".into(), label: "New Window".into() }] },
+            AppMessage::SetActions { actions: Vec::new() },
             AppMessage::AddBuffer { buffer: 3, gpu: None },
             AppMessage::AddBuffer {
                 buffer: 4,

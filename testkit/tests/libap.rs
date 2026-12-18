@@ -257,6 +257,8 @@ fn calls(conn: &mut Connection, peer: &mut Peer) {
     let picture = IconImage { width: 2, height: 1, pixels: vec![0xff; 8].into() };
     sends!(peer, conn.set_window_icon(w, std::slice::from_ref(&picture)),
         AppMessage::SetWindowIcon { window, icon } if window == w && icon.images == [picture]);
+    let actions = vec![pw_libap::AppAction { id: "new".into(), label: "New Window".into() }];
+    sends!(peer, conn.set_actions(&actions), AppMessage::SetActions { actions: a } if a == actions);
     let anchor = LogicalRect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
     sends!(peer, conn.show_menu(w, 7, menu.clone(), anchor, 9),
         AppMessage::ShowMenu { window, menu: 7, items, anchor: a, input_serial: 9 } if window == w && items == menu && a == anchor);
@@ -369,6 +371,10 @@ fn events(conn: &mut Connection, peer: &mut Peer) {
         (HostMessage::MenuChosen { window: 14, menu: 15, item: 16 }, event!(MenuChosen { window: 14, menu: 15, item: 16 })),
         (HostMessage::MenuClosed { window: 17, menu: 18 }, event!(MenuClosed { window: 17, menu: 18 })),
         (HostMessage::MenuBarChosen { window: 17, item: 18 }, event!(MenuBarChosen { window: 17, item: 18 })),
+        (
+            HostMessage::ActionInvoked { action: "new".into(), token: "t".into() },
+            event!(ActionInvoked { action: "new".to_string(), token: "t".to_string() }),
+        ),
         (HostMessage::PointerConstraintChanged { window: 19, active: true }, event!(PointerConstraintChanged { window: 19, active: true })),
         (
             HostMessage::ClipboardOffered { selection: Selection::Primary, types: vec!["text/plain".into()] },
@@ -505,6 +511,7 @@ fn limits(conn: &mut Connection, peer: &mut Peer) -> Vec<String> {
     let many = |n: usize| (0..n).map(|i| format!("type/{i}")).collect::<Vec<_>>();
     let items = |n: u32| Menu { items: (0..n).map(|id| MenuItem { id, label: "x".into(), ..Default::default() }).collect() };
     let icon = |side: u32| IconImage { width: side, height: side, pixels: vec![0; (side * side * 4) as usize].into() };
+    let action = |id: &str| pw_libap::AppAction { id: id.into(), label: "A".into() };
     type Try<'a> = (&'a str, Box<dyn FnOnce(&mut Connection) -> Result<(), Error>>);
     let tries: Vec<Try> = vec![
         ("a title too long", Box::new(move |c| c.set_title(w, &"t".repeat(records::MAX_TITLE + 1)))),
@@ -548,6 +555,9 @@ fn limits(conn: &mut Connection, peer: &mut Peer) -> Vec<String> {
         ("too many menu items", Box::new(move |c| c.set_menu_bar(w, items(records::MAX_MENU_ITEMS as u32 + 1)))),
         ("too many icon pictures", Box::new(move |c| c.set_window_icon(w, &vec![icon(1); records::MAX_ICON_IMAGES + 1]))),
         ("an icon picture too big", Box::new(move |c| c.set_window_icon(w, &[icon(records::MAX_ICON_SIDE + 1)]))),
+        ("too many actions", Box::new(move |c| c.set_actions(&(0..17).map(|i| action(&i.to_string())).collect::<Vec<_>>()))),
+        ("an action without a label", Box::new(move |c| c.set_actions(&[pw_libap::AppAction { id: "a".into(), label: String::new() }]))),
+        ("actions with one id", Box::new(move |c| c.set_actions(&[action("a"), action("a")]))),
         (
             "an icon picture short of its pixels",
             Box::new(move |c| c.set_window_icon(w, &[IconImage { width: 2, height: 2, pixels: vec![0; 15].into() }])),

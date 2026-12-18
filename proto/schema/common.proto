@@ -262,6 +262,15 @@ enum CursorShape {
 // A window's icon (draft 45): pictures of it at different sizes, up to 4
 // (none: no icon of its own; the viewer's default). Viewers pick the size
 // nearest what they show. See docs/design/window-icons.md.
+// Something an app offers to do beyond its windows (draft 49), as a
+// program's jump list or dock menu offers: "New window", "New private
+// window". `id` is the app's own name for it (1 to 64 bytes); `label` the
+// words shown for it (1 to 256 bytes).
+message AppAction {
+  string id = 1;
+  string label = 2;
+}
+
 message Icon {
   repeated IconImage images = 1;
 }

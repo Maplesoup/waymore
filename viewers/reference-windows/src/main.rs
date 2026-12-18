@@ -8,6 +8,10 @@
 //!     pw-viewer-windows --connect 192.0.2.5:4433 --desktop
 //!     pw-viewer-windows --connect 192.0.2.5:4433 --check   # can QUIC get there?
 //!
+//! Apps' actions (draft 49) are their taskbar buttons' jump lists' tasks,
+//! which run this viewer again with `--action APP ACTION`: handed to the
+//! viewer already running with the same arguments, else run as it.
+//!
 //! Unlike the Linux viewer: lossy windows are decoded by Windows' own H.264
 //! decoder (Media Foundation; without it, the Hello says no lossy frames and
 //! the host keeps every window lossless), lossless ones and sound in pure
@@ -68,6 +72,11 @@ struct Args {
     /// the way if not (exit status 1); attaches nothing and pairs nothing.
     #[arg(long, conflicts_with_all = ["pair", "desktop"])]
     check: bool,
+    /// Invoke an app's action (draft 49), as its jump list's tasks do:
+    /// handed to the viewer already running with these arguments, else
+    /// invoked by this one once attached.
+    #[arg(long, num_args = 2, value_names = ["APP_ID", "ACTION"], conflicts_with = "check")]
+    action: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -99,6 +108,16 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.check {
         return check(&args);
+    }
+    // A jump list's task: to the viewer already running, if one is.
+    let given: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let relaunch = pw_desktop_window::jump_list::relaunch_args(&given);
+    let pending = args.action.as_ref().and_then(|a| Some((a.first()?.clone(), a.get(1)?.clone())));
+    if let Some((app_id, action)) = &pending
+        && pw_desktop_window::jump_list::pass_on(&relaunch, app_id, action)
+    {
+        tracing::info!(%app_id, %action, "handed to the viewer already running");
+        return Ok(());
     }
     // This device's own certificate (made on first use) and the host it trusts.
     let device_dir = pw_quic::device::default_device_dir().context("no place for this device's certificate: set APPDATA")?;
@@ -132,6 +151,8 @@ fn main() -> anyhow::Result<()> {
     // Desktop mode: the native window's events pass through the canvas's
     // translator on their way to the shell.
     let (notifier, notifications) = pw_desktop_window::notify::Notifier::new(ui_tx.clone());
+    // Apps' actions in their jump lists, and the pipe their tasks reach this viewer on.
+    let jump_lists = pw_desktop_window::jump_list::JumpLists::new(ui_tx.clone(), relaunch, pending);
     let notify = !args.no_notifications;
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::unbounded_channel();
     let canvas = pw_desktop_window::desktop_mode::canvas(ui_tx.clone());
@@ -144,6 +165,7 @@ fn main() -> anyhow::Result<()> {
         if notify {
             presenter.set_notifier(notifier);
         }
+        presenter.set_jump_lists(jump_lists);
         if let Some(mut dir) = transfers {
             presenter.set_file_store(Box::new(move |op| dir.apply(op)));
         }

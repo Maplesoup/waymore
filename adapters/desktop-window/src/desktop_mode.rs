@@ -628,6 +628,10 @@ impl Presenter for DesktopMode {
         self.inner.notification(n);
     }
 
+    fn app_actions(&mut self, app_id: &str, actions: &[pw_proto::common::AppAction]) {
+        self.inner.app_actions(app_id, actions);
+    }
+
     fn notification_withdrawn(&mut self, id: u64) {
         self.inner.notification_withdrawn(id);
     }

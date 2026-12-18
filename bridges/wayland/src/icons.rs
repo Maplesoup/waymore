@@ -30,6 +30,9 @@ pub struct Icons {
     dirs: Vec<PathBuf>,
     /// Bound: MAX_CACHED; cleared when full.
     cache: HashMap<String, Option<Vec<IconImage>>>,
+    /// Apps' actions (draft 49) by app id, found once.
+    /// Bound: MAX_CACHED; cleared when full.
+    actions: HashMap<String, Vec<crate::actions::DesktopAction>>,
 }
 
 impl Icons {
@@ -43,7 +46,7 @@ impl Icons {
     }
 
     pub fn in_dirs(dirs: Vec<PathBuf>) -> Icons {
-        Icons { dirs, cache: HashMap::new() }
+        Icons { dirs, cache: HashMap::new(), actions: HashMap::new() }
     }
 
     /// The pictures of `app_id`'s icon (none found: None).
@@ -64,7 +67,21 @@ impl Icons {
 
     fn find(&self, app_id: &str) -> Option<Vec<IconImage>> {
         // Its own desktop file's icon, else an icon named as the app.
-        self.named(&self.desktop_icon(app_id).unwrap_or_else(|| app_id.to_string()))
+        let icon = self.desktop_files(app_id).find_map(|text| entry(&text, "Icon"));
+        self.named(&icon.unwrap_or_else(|| app_id.to_string()))
+    }
+
+    /// The app's actions (draft 49), from the first of its desktop files
+    /// that declares some.
+    pub fn actions(&mut self, app_id: &str) -> &[crate::actions::DesktopAction] {
+        if !self.actions.contains_key(app_id) {
+            let found = self.desktop_files(app_id).map(|text| crate::actions::of_desktop_file(&text)).find(|a| !a.is_empty());
+            if self.actions.len() >= MAX_CACHED {
+                self.actions.clear();
+            }
+            self.actions.insert(app_id.to_string(), found.unwrap_or_default());
+        }
+        &self.actions[app_id]
     }
 
     /// The pictures of the icon `name` (a theme's name, or a file's path).
@@ -91,29 +108,30 @@ impl Icons {
         (!found.is_empty()).then(|| pick(found))
     }
 
-    /// The `Icon` of the app's desktop file: `<app id>.desktop` (or in
-    /// lower case), else one whose `StartupWMClass` is the app id.
-    fn desktop_icon(&self, app_id: &str) -> Option<String> {
-        if app_id.contains('/') || app_id.starts_with('.') {
-            return None;
-        }
+    /// The app's desktop files' contents, read as asked for: `<app
+    /// id>.desktop` (or in lower case), then any whose `StartupWMClass` is
+    /// the app id.
+    fn desktop_files<'a>(&'a self, app_id: &'a str) -> impl Iterator<Item = String> + 'a {
+        let safe = !app_id.contains('/') && !app_id.starts_with('.');
         let named = [app_id.to_string(), app_id.to_lowercase()];
-        let direct = self.dirs.iter().flat_map(|d| named.iter().map(move |n| d.join("applications").join(format!("{n}.desktop"))));
-        if let Some(icon) = direct.filter_map(|p| read(&p)).find_map(|text| entry(&text, "Icon")) {
-            return Some(icon);
-        }
-        let files = self
+        let direct = self
             .dirs
             .iter()
+            .filter(move |_| safe)
+            .flat_map(move |d| named.clone().into_iter().map(move |n| d.join("applications").join(format!("{n}.desktop"))))
+            .filter_map(|p| read(&p));
+        let by_class = self
+            .dirs
+            .iter()
+            .filter(move |_| safe)
             .filter_map(|d| std::fs::read_dir(d.join("applications")).ok())
             .flatten()
             .flatten()
             .take(MAX_SEARCHED)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "desktop"));
-        files.filter_map(|e| read(&e.path())).find_map(|text| {
-            let class = entry(&text, "StartupWMClass")?;
-            if class.eq_ignore_ascii_case(app_id) { entry(&text, "Icon") } else { None }
-        })
+            .filter(|e| e.path().extension().is_some_and(|x| x == "desktop"))
+            .filter_map(|e| read(&e.path()))
+            .filter(move |text| entry(text, "StartupWMClass").is_some_and(|c| c.eq_ignore_ascii_case(app_id)));
+        direct.chain(by_class)
     }
 }
 

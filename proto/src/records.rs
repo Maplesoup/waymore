@@ -62,6 +62,29 @@ pub fn cursor(c: &crate::common::Cursor) -> Result<(), DecodeError> {
     }
 }
 
+/// The most actions an app offers (draft 49), and the longest id and
+/// label of one.
+pub const MAX_ACTIONS: usize = 16;
+pub const MAX_ACTION_ID: usize = 64;
+
+/// An app's actions: at most [`MAX_ACTIONS`], each with an id of 1 to
+/// [`MAX_ACTION_ID`] bytes and a label of 1 to [`MAX_NAME`], their ids
+/// different.
+pub fn actions(a: Vec<crate::common::AppAction>) -> Result<Vec<crate::common::AppAction>, DecodeError> {
+    if a.len() > MAX_ACTIONS {
+        return Err(DecodeError::Invalid("too many actions"));
+    }
+    for (i, x) in a.iter().enumerate() {
+        if !(1..=MAX_ACTION_ID).contains(&x.id.len()) || !(1..=MAX_NAME).contains(&x.label.len()) {
+            return Err(DecodeError::Invalid("action id or label"));
+        }
+        if a[..i].iter().any(|y| y.id == x.id) {
+            return Err(DecodeError::Invalid("action ids repeated"));
+        }
+    }
+    Ok(a)
+}
+
 /// The most pictures an icon has (draft 45).
 pub const MAX_ICON_IMAGES: usize = 4;
 /// The largest icon picture, in pixels a side.

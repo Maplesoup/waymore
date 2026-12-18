@@ -199,6 +199,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !self.in_control.is_empty() {
             self.tell_in_control(Some(viewer), out);
         }
+        self.actions_to(viewer, out);
         for (&window, records) in self.statuses.iter().filter(|(w, _)| shown.contains_key(w)) {
             for record in records.iter() {
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::WindowStatus { window, record: record.clone() }));
@@ -488,6 +489,11 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if !recent {
             return None;
         }
+        Some(self.issue_token(app, driver))
+    }
+
+    /// A new token for `app`, for the driving viewer `driver`.
+    pub(crate) fn issue_token(&mut self, app: AppId, driver: ViewerId) -> String {
         self.tokens_minted += 1;
         let n = self.tokens_minted;
         // 128 bits of HMAC-SHA256 under the session's secret key: knowing
@@ -502,7 +508,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             self.tokens.remove(&oldest);
         }
         self.tokens.insert(token.clone(), (driver, self.now, app));
-        Some(token)
+        token
     }
 
     /// Spends a token: the viewer it was minted for, if it's still valid and
@@ -520,6 +526,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let id = self.windows.update(app, window, |w| w.menu_bar = menu.clone()).map_err(|e| e.to_string())?;
                 self.to_viewers_of(id, out, |_| vp::HostMessage::WindowMenuBar { window: id, menu: menu.clone() });
             }
+            ap::AppMessage::SetActions { actions } => self.set_actions(app, actions, out),
             ap::AppMessage::SetWindowIcon { window, icon } => {
                 let id = self.windows.update(app, window, |w| w.icon = icon.clone()).map_err(|e| e.to_string())?;
                 self.to_viewers_of(id, out, |_| vp::HostMessage::WindowIcon { window: id, icon: icon.clone() });
@@ -730,6 +737,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             // A menu bar's choice (draft 44): from the driving viewer, of an
             // item the bar has that can be chosen, told to apps that can
             // tell it from a menu's (an app before draft 44 can't).
+            vp::ViewerMessage::InvokeAction { app_id, action } => self.invoke_action(viewer, &app_id, &action, out),
             vp::ViewerMessage::MenuBarChoice { window, item } => {
                 let Some(w) = self.windows.get(window).filter(|_| driving) else { return };
                 let speaks = self.apps.get(&w.app).is_some_and(|a| a.version >= MENU_BAR_DRAFT);

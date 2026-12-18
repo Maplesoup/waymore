@@ -36,6 +36,7 @@ pub mod desktop_mode;
 pub mod echo;
 mod files;
 mod icon;
+pub mod jump_list;
 mod keys;
 pub mod notify;
 mod paint;
@@ -55,6 +56,8 @@ mod windows_clipboard;
 mod windows_drag;
 #[cfg(windows)]
 mod windows_grab;
+#[cfg(windows)]
+mod windows_jump;
 #[cfg(windows)]
 mod windows_menu;
 #[cfg(windows)]
@@ -304,6 +307,9 @@ pub struct DesktopPresenter {
     /// Where apps' files pulled for the device's pastes go (draft 48), if
     /// the viewer pulls them. Shared by the clones.
     file_store: Option<std::sync::Arc<std::sync::Mutex<FileStore>>>,
+    /// Where apps' actions are offered (draft 49: Windows' jump lists), if
+    /// given. Shared by the clones.
+    jump_lists: Option<std::sync::Arc<jump_list::JumpLists>>,
 }
 
 /// Carries out the transfers folder's operations (the viewer's storage).
@@ -336,6 +342,11 @@ impl DesktopPresenter {
     /// Shows apps' notifications through the desktop's notification service.
     pub fn set_notifier(&mut self, notifier: notify::Notifier) {
         self.notifier = Some(notifier);
+    }
+
+    /// Offers apps' actions in their jump lists (draft 49; Windows).
+    pub fn set_jump_lists(&mut self, lists: jump_list::JumpLists) {
+        self.jump_lists = Some(std::sync::Arc::new(lists));
     }
 
     /// Where apps' files pulled for the device's pastes go (draft 48; with
@@ -407,6 +418,12 @@ impl Presenter for DesktopPresenter {
         }
     }
 
+    fn app_actions(&mut self, app_id: &str, actions: &[pw_proto::common::AppAction]) {
+        if let Some(lists) = &self.jump_lists {
+            lists.set(app_id, actions);
+        }
+    }
+
     fn notification(&mut self, n: &pw_viewer_sdk::Notification) {
         if let Some(notifier) = &self.notifier {
             notifier.send(notify::Command::Show(n.clone()));
@@ -472,6 +489,14 @@ impl Presenter for DesktopPresenter {
 
     fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {
         self.sink.send(Command::Announce(w.id, text.to_string(), assertive));
+    }
+
+    /// The app spent an activation token the person's act gave it (a
+    /// launch, an action invoked): the window comes forward as the desktop
+    /// allows (Windows: winit takes the foreground; Wayland: a token is
+    /// asked for, so the desktop may only mark it).
+    fn focus(&mut self, w: &RemoteWindow) {
+        self.sink.send(Command::Activate(w.id, None));
     }
 
     fn demand_attention(&mut self, w: &RemoteWindow) {

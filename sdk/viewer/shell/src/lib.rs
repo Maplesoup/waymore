@@ -145,6 +145,7 @@ impl Dispatch {
                 }
                 Effect::Notification(n) => presenter.notification(&n),
                 Effect::NotificationWithdrawn(id) => presenter.notification_withdrawn(id),
+                Effect::AppActions { app_id, actions } => presenter.app_actions(&app_id, &actions),
                 Effect::AppsInControl(apps) => {
                     presenter.apps_in_control(&apps);
                     // Presenters that mark titles mark them again.
@@ -380,6 +381,7 @@ impl Dispatch {
             UiEvent::AudioPreference { always } => viewer.audio_preference(always),
             UiEvent::MenuChoice { window, menu, item } => viewer.menu_choice(window, menu, item),
             UiEvent::MenuBarChoice { window, item } => viewer.menu_bar_choice(window, item),
+            UiEvent::InvokeAction { app_id, action } => viewer.invoke_action(app_id, action),
             UiEvent::PopupPlaced { window, geometry, rules } => viewer.popup_placed(window, geometry, rules),
             UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
             UiEvent::WindowShown { window, shown } => viewer.window_shown(window, shown),

@@ -1287,6 +1287,26 @@ fn menus(h: &mut Harness) -> Verdict {
     // Draft 44: the bar drawn natively, its choices back to the app.
     let out = h.viewer_msg(v, vp::ViewerMessage::MenuBarChoice { window: w, item: 4 });
     check!(to_app(&out, app) == [&ap::HostMessage::MenuBarChosen { window: 1, item: 4 }], "bar's choice: {out:?}");
+    // Draft 49: the app's actions, offered to viewers by its app id and
+    // invoked from there, with a token for the window it opens.
+    let actions = vec![pw_proto::common::AppAction { id: "new".into(), label: "New Window".into() }];
+    let out = h.app_msg(app, ap::AppMessage::SetActions { actions: actions.clone() });
+    check!(
+        to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::AppActions { actions: a, .. } if *a == actions)),
+        "actions: {out:?}"
+    );
+    let app_id = to_viewer(&out, v)
+        .iter()
+        .find_map(|m| match m {
+            vp::HostMessage::AppActions { app_id, .. } => Some(app_id.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let out = h.viewer_msg(v, vp::ViewerMessage::InvokeAction { app_id, action: "new".into() });
+    check!(
+        to_app(&out, app).iter().any(|m| matches!(m, ap::HostMessage::ActionInvoked { action, .. } if action == "new")),
+        "invoked: {out:?}"
+    );
     let anchor = Rect { x: 1.0, y: 1.0, width: 1.0, height: 1.0 };
     let out = h.app_msg(app, ap::AppMessage::ShowMenu { window: 1, menu: 7, items: menu.clone(), anchor, input_serial: 0 });
     check!(to_viewer(&out, v).iter().any(|m| matches!(m, vp::HostMessage::ShowMenu { menu: 7, .. })), "shown: {out:?}");

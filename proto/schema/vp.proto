@@ -63,6 +63,7 @@ message ViewerMessage {
     FileData file_data = 32;
     // Bytes of a file the session offered (draft 48), answered FileData.
     FileRead file_read = 33;
+    InvokeAction invoke_action = 34;
   }
 }
 
@@ -92,6 +93,14 @@ message MenuChoice {
   uint64 window = 1;
   uint32 menu = 2;
   uint32 item = 3;
+}
+
+// The person invoked one of an app's actions (draft 49: AppActions), from
+// the device's own place for them (a jump list). Taken from a viewer that
+// may control, as input is: it drives from then on.
+message InvokeAction {
+  string app_id = 1;
+  string action = 2;
 }
 
 // The user chose an item of the window's menu bar (draft 44: WindowMenuBar),
@@ -561,6 +570,14 @@ message Bell {
   uint64 window = 1;
 }
 
+// The actions of the apps named `app_id` (draft 49), as the one that set
+// them last set them, when they change and after attaching; none when it
+// has none or has gone. At most 16.
+message AppActions {
+  string app_id = 1;
+  repeated common.v0.AppAction actions = 2;
+}
+
 // A window's icon (draft 45), as its app set it (no pictures: none), when
 // it changes and after attaching.
 message WindowIcon {
@@ -634,6 +651,7 @@ message HostMessage {
     FileRead file_read = 44;
     // The answer to the viewer's FileRead (draft 48).
     FileData file_data = 45;
+    AppActions app_actions = 46;
   }
 }
 

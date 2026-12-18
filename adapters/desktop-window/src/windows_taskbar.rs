@@ -52,7 +52,18 @@ pub(crate) fn group(hwnd: isize, app_id: &str) {
 unsafe fn set_id(hwnd: HWND, id: &str) -> windows::core::Result<()> {
     // SAFETY: as the caller says.
     let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd)? };
-    let wide: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    let mut value = string_variant(id)?;
+    // SAFETY: the key is Windows' constant; the value is the string above.
+    let set = unsafe { store.SetValue(&PKEY_AppUserModel_ID, &value).and_then(|()| store.Commit()) };
+    // SAFETY: frees the string the variant owns.
+    let _ = unsafe { PropVariantClear(&mut value) };
+    set
+}
+
+/// A string as a property's value, its text in COM's memory: free it with
+/// `PropVariantClear`.
+pub(crate) fn string_variant(text: &str) -> windows::core::Result<PROPVARIANT> {
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
     // A string PROPVARIANT owns its text in COM's memory (PropVariantClear frees it).
     // SAFETY: a plain allocation, checked.
     let text = unsafe { CoTaskMemAlloc(wide.len() * 2) }.cast::<u16>();
@@ -68,11 +79,7 @@ unsafe fn set_id(hwnd: HWND, id: &str) -> windows::core::Result<()> {
         inner.vt = VT_LPWSTR;
         inner.Anonymous.pwszVal = PWSTR(text);
     }
-    // SAFETY: the key is Windows' constant; the value is the string above.
-    let set = unsafe { store.SetValue(&PKEY_AppUserModel_ID, &value).and_then(|()| store.Commit()) };
-    // SAFETY: frees the string the variant owns.
-    let _ = unsafe { PropVariantClear(&mut value) };
-    set
+    Ok(value)
 }
 
 #[cfg(test)]

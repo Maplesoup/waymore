@@ -770,6 +770,47 @@ mod v0 {
     }
 
     #[test]
+    fn apps_actions_reach_viewers_by_app_id_and_invoking_one_reaches_its_app() {
+        use pw_proto::common::AppAction;
+        const APP2: AppId = AppId(2);
+        let action = |id: &str| AppAction { id: id.into(), label: format!("Do {id}") };
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetActions { actions: vec![action("new")] }));
+        let told = V::AppActions { app_id: "test".into(), actions: vec![action("new")] };
+        assert_eq!(to_viewer(&out, V1), [&told]);
+        let out = attach(&mut s, V2);
+        assert!(to_viewer(&out, V2).contains(&&told), "told after attaching");
+        // V2 attached last, so drives; V1 invoking takes the session over,
+        // and the app gets a token for the window it opens.
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::InvokeAction { app_id: "test".into(), action: "new".into() }));
+        let [ap::HostMessage::ActionInvoked { action: invoked, token }] = &to_app(&out)[..] else { panic!("{out:?}") };
+        assert_eq!(invoked, "new");
+        assert_eq!(token.len(), 32, "a token was minted");
+        let out = s.handle(Event::FromApp(APP, AppMessage::Activate { window: 1, token: token.clone() }));
+        assert!(to_viewer(&out, V1).contains(&&V::FocusWindow { window: 1 }), "the token is V1's");
+        for (app_id, action) in [("test", "nope"), ("other", "new")] {
+            let out = s.handle(Event::FromViewer(V1, ViewerMessage::InvokeAction { app_id: app_id.into(), action: action.into() }));
+            assert!(to_app(&out).is_empty(), "{app_id} {action}: no such action");
+        }
+        // A second connection of the same app id: its actions are shown,
+        // invokes go to it, and when it goes the first's are shown again.
+        s.handle(Event::AppConnected(APP2));
+        s.handle(Event::FromApp(APP2, AppMessage::Hello { version: VERSION, app_id: "test".into() }));
+        let out = s.handle(Event::FromApp(APP2, AppMessage::SetActions { actions: vec![action("other")] }));
+        assert_eq!(to_viewer(&out, V2), [&V::AppActions { app_id: "test".into(), actions: vec![action("other")] }]);
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::InvokeAction { app_id: "test".into(), action: "other".into() }));
+        assert!(out.iter().any(|e| matches!(e, Effect::ToApp(APP2, ap::HostMessage::ActionInvoked { .. }))), "{out:?}");
+        let out = s.handle(Event::AppGone(APP2));
+        assert_eq!(to_viewer(&out, V2), [&told], "the first's again");
+        let out = s.handle(Event::FromApp(APP, AppMessage::SetActions { actions: Vec::new() }));
+        assert_eq!(to_viewer(&out, V2), [&V::AppActions { app_id: "test".into(), actions: Vec::new() }], "none now");
+        let out = attach(&mut s, ViewerId(3));
+        assert!(!to_viewer(&out, ViewerId(3)).iter().any(|m| matches!(m, V::AppActions { .. })), "none to tell");
+    }
+
+    #[test]
     fn a_windows_icon_reaches_its_viewers_and_those_attaching_later() {
         use pw_proto::common::{Icon, IconImage};
         let mut s = session();

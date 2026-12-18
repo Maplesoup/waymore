@@ -210,6 +210,13 @@ int pw_ap_destroy_window(struct PwApConnection *conn, uint32_t window);
 // `conn` is from `pw_ap_connect`.
 int pw_ap_activate_with_startup_token(struct PwApConnection *conn, uint32_t window);
 
+// Takes focus for a window with an activation token the host gave the
+// app (such as `PwApEventActionInvoked`'s; decision 28).
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `token` a NUL-terminated string.
+int pw_ap_activate(struct PwApConnection *conn, uint32_t window, const char *token);
+
 // Sets a window's title.
 //
 // # Safety
@@ -559,6 +566,29 @@ int pw_ap_clipboard_offer(struct PwApConnection *conn,
                           uint32_t selection,
                           const char *types,
                           bool sensitive);
+
+// Sets the app's actions (draft 49), replacing any before: `actions` has
+// one per line, its id, a tab, then its label (empty: none). At most 16;
+// ids 1 to 64 bytes, each different; labels 1 to 256. Invoking one comes
+// as a `PwApEventOther` for which `pw_ap_last_action` says which.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `actions` a NUL-terminated string.
+int pw_ap_set_actions(struct PwApConnection *conn, const char *actions);
+
+// If the latest event (a `PwApEventOther`) was the person invoking one of
+// the app's actions (draft 49): 1, with its id copied into `action` and
+// the activation token for the window it opens into `token` (empty: none;
+// for `pw_ap_activate`), each NUL-terminated and cut to fit. Else 0.
+//
+// # Safety
+// `conn` is from `pw_ap_connect`; `action` and `token` point to
+// `action_len` and `token_len` (each at least 1) bytes.
+int pw_ap_last_action(struct PwApConnection *conn,
+                      char *action,
+                      uintptr_t action_len,
+                      char *token,
+                      uintptr_t token_len);
 
 // Pastes: asks for type `mime` of `selection` (2: the drop's drag, after
 // `PwApEventDropped`); the answer comes as `PwApEventClipboardContents`

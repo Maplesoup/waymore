@@ -339,6 +339,10 @@ pub struct GpuPicture {
     pub y: u32,
 }
 
+/// The most app ids whose actions (draft 49) a viewer keeps: more than a
+/// device offers places for.
+pub const MAX_ACTION_APPS: usize = 256;
+
 /// What the viewer must do after a host message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -394,6 +398,13 @@ pub enum Effect {
     /// it plainly while it isn't empty. [`Viewer::take_back`] gives the user
     /// a key to revoke their control.
     AppsInControl(Vec<String>),
+    /// The actions of the apps named `app_id` changed (draft 49; none: they
+    /// have none): offer them where the device offers a program's, and
+    /// send the person's choice as [`UiEvent::InvokeAction`].
+    AppActions {
+        app_id: String,
+        actions: Vec<pw_proto::common::AppAction>,
+    },
     /// A window's status record was set or cleared (draft 24; the window's
     /// records are in [`RemoteWindow::status`]): the report, and the record
     /// with its id before.
@@ -614,6 +625,11 @@ pub enum UiEvent {
         window: WindowId,
         item: u32,
     },
+    /// The person invoked one of an app's actions ([`Effect::AppActions`]).
+    InvokeAction {
+        app_id: String,
+        action: String,
+    },
     /// Where the platform put a popup, in its parent's logical pixels, by
     /// which of its rules ([`RemoteWindow::rules`] when it placed it: the
     /// platform may answer rules that have since changed, and the host drops
@@ -823,6 +839,10 @@ pub trait Presenter {
     /// plainly, as the microphone in use is shown (decision 8), and say how
     /// to take control back ([`TAKE_BACK`]).
     fn apps_in_control(&mut self, _apps: &[String]) {}
+    /// The actions of the apps named `app_id` (draft 49; none: they have
+    /// none): offer them where the device offers a program's (Windows' jump
+    /// lists), and send the person's choice as [`UiEvent::InvokeAction`].
+    fn app_actions(&mut self, _app_id: &str, _actions: &[pw_proto::common::AppAction]) {}
     /// A window's status record was set or cleared (`record`; `before`,
     /// the record with its id before; all of them in
     /// [`RemoteWindow::status`]): show the most pressing ([`status::mark`]),
@@ -1019,6 +1039,10 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     /// Bound: vp::MAX_IN_CONTROL (checked on decode).
     /// Apps in control now (draft 25), as the host last said.
     in_control: Vec<String>,
+    /// Apps' actions (draft 49), by app id, as the host last said.
+    /// Bound: MAX_ACTION_APPS app ids, each records::MAX_ACTIONS (checked on
+    /// decode); past it a new app id's are left out (not offered).
+    actions: BTreeMap<String, Vec<pw_proto::common::AppAction>>,
     /// The take-back key was pressed: its release is swallowed.
     taking_back: bool,
     /// Numbers the control requests the viewer sends itself.
@@ -1170,6 +1194,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             audio_always: false,
             capturing: false,
             in_control: Vec::new(),
+            actions: BTreeMap::new(),
             taking_back: false,
             control_id: 0,
             mic_seq: 0,
@@ -1581,6 +1606,16 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.in_control.clone_from(&apps);
                 out.push(Effect::AppsInControl(apps));
             }
+            HostMessage::AppActions { app_id, actions } => {
+                if actions.is_empty() {
+                    self.actions.remove(&app_id);
+                } else if self.actions.len() < MAX_ACTION_APPS || self.actions.contains_key(&app_id) {
+                    self.actions.insert(app_id.clone(), actions.clone());
+                } else {
+                    return Ok(());
+                }
+                out.push(Effect::AppActions { app_id, actions });
+            }
             HostMessage::WindowStatus { window, record } => {
                 if let Some(w) = self.windows.get_mut(&window)
                     && let pw_status::Applied::Changed { before, .. } = w.status.apply(record.clone())
@@ -1970,6 +2005,17 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// The apps in control now (draft 25), as the host last said.
     pub fn apps_in_control(&self) -> &[String] {
         &self.in_control
+    }
+
+    /// The actions of the apps named `app_id` (draft 49), as the host last
+    /// said.
+    pub fn app_actions(&self, app_id: &str) -> &[pw_proto::common::AppAction] {
+        self.actions.get(app_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The person invoked `action` of the apps named `app_id` (draft 49).
+    pub fn invoke_action(&self, app_id: String, action: String) -> ViewerMessage {
+        ViewerMessage::InvokeAction { app_id, action }
     }
 
     pub fn input(&mut self, window: WindowId, event: InputEvent) -> ViewerMessage {
@@ -2549,6 +2595,30 @@ mod tests {
         assert!(!v.greeting("v").iter().any(|m| matches!(m, ViewerMessage::WindowShown { .. })), "a window gone is forgotten");
         v.device_appearance(true);
         assert!(v.greeting("v").contains(&ViewerMessage::DeviceAppearance { dark: true }), "its appearance too");
+    }
+
+    #[test]
+    fn apps_actions_are_kept_by_app_id_and_invoked() {
+        let mut v = welcomed();
+        let action = |id: &str| pw_proto::common::AppAction { id: id.into(), label: id.to_uppercase() };
+        let set = |v: &mut Viewer<Uncompressed>, app: &str, actions: Vec<_>| {
+            v.handle(HostMessage::AppActions { app_id: app.into(), actions }).unwrap()
+        };
+        let out = set(&mut v, "editor", vec![action("new")]);
+        assert_eq!(out, [Effect::AppActions { app_id: "editor".into(), actions: vec![action("new")] }]);
+        assert_eq!(v.app_actions("editor"), [action("new")]);
+        assert_eq!(
+            v.invoke_action("editor".into(), "new".into()),
+            ViewerMessage::InvokeAction { app_id: "editor".into(), action: "new".into() }
+        );
+        set(&mut v, "editor", Vec::new());
+        assert!(v.app_actions("editor").is_empty(), "none now");
+        for i in 0..MAX_ACTION_APPS {
+            set(&mut v, &format!("app{i}"), vec![action("a")]);
+        }
+        assert!(set(&mut v, "one-too-many", vec![action("a")]).is_empty(), "past the bound: left out");
+        assert!(v.app_actions("one-too-many").is_empty());
+        assert_eq!(set(&mut v, "app0", vec![action("b")]).len(), 1, "a known app id's still change");
     }
 
     fn welcomed() -> Viewer<Uncompressed> {

@@ -281,6 +281,9 @@ struct App {
     /// Bound: 32 (the host's limit for an app's global shortcuts; more aren't bound).
     /// Global shortcuts its portal sessions bound, registered with the host.
     shortcuts: Vec<PortalShortcut>,
+    /// Bound: records::MAX_ACTIONS (actions.rs keeps no more).
+    /// Its actions (draft 49), from its desktop file: run when invoked.
+    actions: Vec<crate::actions::DesktopAction>,
     /// The global-shortcut capability was asked for.
     shortcuts_asked: bool,
     next_shortcut: u32,
@@ -382,6 +385,8 @@ pub struct Bridge {
     pub(crate) xwm: Option<X11Wm>,
     /// Its display, whose lock and sockets are removed on the way out.
     pub(crate) x11_display: Option<u32>,
+    /// What apps the bridge launches are run with (its displays aside).
+    launch: Launch,
     pub(crate) xwayland_shell_state: XWaylandShellState,
     /// The window the pointer was last over (an app's cursor is for it), and
     /// the cursor surface it uses, if a picture.
@@ -649,6 +654,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         windows: Vec::new(),
         xwm: None,
         x11_display: None,
+        launch: Launch { socket_name: socket_name.clone(), audio: None, bus: None },
         xwayland_shell_state,
         pointer_window: None,
         cursor_surface: None,
@@ -700,7 +706,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             Err(e) => warn!(error = %e, "audio: couldn't start a PipeWire (is it installed?); apps' sound stays on this machine"),
         }
     }
-    let audio_env = bridge.audio.as_ref().map(|a| (a.remote.clone(), a.pulse.clone()));
+    bridge.launch.audio = bridge.audio.as_ref().map(|a| (a.remote.clone(), a.pulse.clone()));
     // Apps' session bus: notifications to the session, the desktop's services forwarded.
     if options.bus
         && let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
@@ -721,7 +727,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             Err(e) => warn!(error = %e, "bus: no session bus of the bridge's own (is dbus-daemon installed?); apps use the desktop's"),
         }
     }
-    let bus_env = bridge.bus.as_ref().map(|b| b.address.clone());
+    bridge.launch.bus = bridge.bus.as_ref().map(|b| b.address.clone());
+    let env = bridge.launch.clone();
     // Program status from relays inside bridged terminals.
     let status_socket = std::env::var_os("XDG_RUNTIME_DIR").map(|d| status::path(std::path::Path::new(&d), &socket_name.to_string_lossy()));
     if let Some(path) = &status_socket {
@@ -749,10 +756,10 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
             {
                 warn!(error = %e, "writing the X11 display beside the Wayland socket");
             }
-            launch(&command, &socket_name, display, audio_env.as_ref(), bus_env.as_deref());
+            launch(&command, &env, display, None);
         });
     } else {
-        launch(&command, &socket_name, None, audio_env.as_ref(), bus_env.as_deref());
+        launch(&command, &env, None, None);
     }
     event_loop.run(None, &mut bridge, |bridge| {
         let _ = bridge.display_handle.flush_clients();
@@ -785,17 +792,31 @@ fn parent_pid(pid: u32) -> Option<u32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// What apps the bridge launches are run with: its Wayland display, and
+/// its PipeWire (native and PulseAudio) and session bus if it runs them.
+#[derive(Clone)]
+struct Launch {
+    socket_name: OsString,
+    audio: Option<(String, PathBuf)>,
+    bus: Option<String>,
+}
+
 /// Runs the command on the bridge's display, its X11 display if it has one,
-/// and its PipeWire (native and PulseAudio) if it runs one.
-fn launch(command: &[String], socket_name: &OsString, x11: Option<u32>, audio: Option<&(String, PathBuf)>, bus: Option<&str>) {
+/// and its PipeWire and bus if it runs them; with an activation token for
+/// the window it opens, if it has one (draft 31).
+fn launch(command: &[String], env: &Launch, x11: Option<u32>, token: Option<&str>) {
     if let Some((program, args)) = command.split_first() {
         let mut cmd = std::process::Command::new(program);
-        cmd.args(args).env("WAYLAND_DISPLAY", socket_name);
-        if let Some(bus) = bus {
+        cmd.args(args).env("WAYLAND_DISPLAY", &env.socket_name);
+        if let Some(bus) = &env.bus {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
         }
-        if let Some((remote, pulse)) = audio {
+        if let Some((remote, pulse)) = &env.audio {
             cmd.env("PIPEWIRE_REMOTE", remote).env("PULSE_SERVER", format!("unix:{}", pulse.display()));
+        }
+        // Without one, the bridge's own goes on (hostrun's, for its launch).
+        if let Some(token) = token {
+            cmd.env("XDG_ACTIVATION_TOKEN", token);
         }
         match x11 {
             Some(display) => cmd.env("DISPLAY", format!(":{display}")),
@@ -911,7 +932,7 @@ impl Bridge {
         }) {
             Ok(conn) => {
                 info!(?client, app = %name, "a client connected to the host as an app of its own");
-                let app = App {
+                let mut app = App {
                     conn,
                     input_serial: 0,
                     buffer_ids: HashMap::new(),
@@ -921,7 +942,15 @@ impl Bridge {
                     shortcuts: Vec::new(),
                     shortcuts_asked: false,
                     next_shortcut: 0,
+                    actions: self.icons.actions(&name).to_vec(),
                 };
+                // Its desktop file's actions, offered by viewers (draft 49).
+                if !app.actions.is_empty() {
+                    let offered: Vec<_> = app.actions.iter().map(|a| a.action.clone()).collect();
+                    if let Err(e) = app.conn.set_actions(&offered) {
+                        warn!(?client, error = %e, "the app's actions weren't offered");
+                    }
+                }
                 self.apps.insert(client.clone(), app);
                 true
             }
@@ -930,6 +959,15 @@ impl Bridge {
                 false
             }
         }
+    }
+
+    /// The person invoked one of an app's actions (draft 49): its desktop
+    /// file's command runs, as a launcher would run it, with the token for
+    /// the window it opens.
+    fn action_invoked(&mut self, client: &AppKey, action: &str, token: &str) {
+        let Some(found) = self.apps.get(client).and_then(|a| a.actions.iter().find(|x| x.action.id == action)) else { return };
+        info!(?client, %action, command = ?found.command, "an app's action invoked");
+        launch(&found.command, &self.launch, self.x11_display, Some(token).filter(|t| !t.is_empty()));
     }
 
     /// What the bridge's PipeWire heard.
@@ -1688,6 +1726,7 @@ impl Bridge {
             | ApEvent::A11yWatchEnded { .. }
             // The bridge's own connection hears of seats for all.
             | ApEvent::Seats(_) => {}
+            ApEvent::ActionInvoked { action, token, .. } => self.action_invoked(&client, &action, &token),
             ApEvent::CapabilityResult { capability, granted, .. } => self.capability_result(&client, capability, granted),
             // A window shared through the portal: its pictures feed its source.
             ApEvent::CaptureStarted { stream, title, .. } => debug!(?client, stream, %title, "cast: the user picked a window to share"),

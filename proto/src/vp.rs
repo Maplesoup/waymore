@@ -96,6 +96,11 @@ pub enum ViewerMessage {
         window: WindowId,
         item: u32,
     },
+    /// The person invoked one of an app's actions (draft 49).
+    InvokeAction {
+        app_id: String,
+        action: String,
+    },
     /// A leading part of a `ClipboardData` answer (draft 46), at most
     /// [`records::CLIPBOARD_PART`] bytes.
     ClipboardPart {
@@ -240,6 +245,12 @@ pub enum HostMessage {
     WindowIcon {
         window: WindowId,
         icon: common::Icon,
+    },
+    /// The actions of the apps named `app_id` (none: they have none;
+    /// draft 49).
+    AppActions {
+        app_id: String,
+        actions: Vec<common::AppAction>,
     },
     /// Bytes of a file the device offered (draft 47): `length` (at most
     /// [`records::CLIPBOARD_PART`]) from `offset` of `transfer`'s `entry`.
@@ -895,6 +906,9 @@ impl Message for ViewerMessage {
             Msg::AudioPreference(p) => ViewerMessage::AudioPreference { always: p.always },
             Msg::MenuChoice(m) => ViewerMessage::MenuChoice { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuBarChoice(m) => ViewerMessage::MenuBarChoice { window: m.window, item: m.item },
+            Msg::InvokeAction(a) => {
+                ViewerMessage::InvokeAction { app_id: records::name(a.app_id, "app id")?, action: records::name(a.action, "action")? }
+            }
             Msg::ClipboardPart(p) => ViewerMessage::ClipboardPart { request: p.request, data: records::clipboard_part(p.data)? },
             Msg::FileData(d) => {
                 let data = present(d.data, d.missing).map(records::clipboard_part).transpose()?;
@@ -1048,6 +1062,9 @@ impl ViewerMessage {
                 Msg::MenuChoice(w::MenuChoice { window: *window, menu: *menu, item: *item })
             }
             ViewerMessage::MenuBarChoice { window, item } => Msg::MenuBarChoice(w::MenuBarChoice { window: *window, item: *item }),
+            ViewerMessage::InvokeAction { app_id, action } => {
+                Msg::InvokeAction(w::InvokeAction { app_id: app_id.clone(), action: action.clone() })
+            }
             ViewerMessage::ClipboardPart { request, data } => {
                 Msg::ClipboardPart(w::ClipboardPart { request: *request, data: data.clone() })
             }
@@ -1296,6 +1313,9 @@ impl Message for HostMessage {
                 records::icon(&icon)?;
                 HostMessage::WindowIcon { window: m.window, icon }
             }
+            Msg::AppActions(m) => {
+                HostMessage::AppActions { app_id: records::name(m.app_id, "app id")?, actions: records::actions(m.actions)? }
+            }
             Msg::WindowStateRequested(r) => {
                 HostMessage::WindowStateRequested { window: r.window, state: common::window_state(r.state)?, on: r.on }
             }
@@ -1440,6 +1460,9 @@ impl HostMessage {
             HostMessage::Bell { window } => Msg::Bell(w::Bell { window: *window }),
             HostMessage::PathLoss { lost_packets } => Msg::PathLoss(w::PathLoss { lost_packets: *lost_packets }),
             HostMessage::WindowIcon { window, icon } => Msg::WindowIcon(w::WindowIcon { window: *window, icon: Some(icon.clone()) }),
+            HostMessage::AppActions { app_id, actions } => {
+                Msg::AppActions(w::AppActions { app_id: app_id.clone(), actions: actions.clone() })
+            }
             HostMessage::FileRead { read, transfer, entry, offset, length } => {
                 Msg::FileRead(w::FileRead { read: *read, transfer: *transfer, entry: *entry, offset: *offset, length: *length })
             }
@@ -1893,6 +1916,20 @@ mod tests {
         ] {
             let message = HostMessage::WindowIcon { window: 3, icon: bad };
             assert!(HostMessage::decode(Bytes::from(message.encode())).is_err(), "icons are checked");
+        }
+        let action = |id: &str, label: &str| common::AppAction { id: id.into(), label: label.into() };
+        round_trip(HostMessage::AppActions { app_id: "org.example.Editor".into(), actions: vec![action("new", "New Window")] });
+        round_trip(HostMessage::AppActions { app_id: "org.example.Editor".into(), actions: Vec::new() });
+        round_trip(ViewerMessage::InvokeAction { app_id: "org.example.Editor".into(), action: "new".into() });
+        for bad in [
+            vec![action("a", "A"); crate::records::MAX_ACTIONS + 1],
+            vec![action("", "A")],
+            vec![action("a", "")],
+            vec![action(&"a".repeat(crate::records::MAX_ACTION_ID + 1), "A")],
+            vec![action("a", "A"), action("a", "B")],
+        ] {
+            let message = HostMessage::AppActions { app_id: "x".into(), actions: bad };
+            assert!(HostMessage::decode(Bytes::from(message.encode())).is_err(), "actions are checked");
         }
         let crowd = HostMessage::AppsInControl { apps: vec!["a".into(); MAX_IN_CONTROL + 1] };
         assert!(HostMessage::decode(Bytes::from(crowd.encode())).is_err(), "the apps in control are bounded");

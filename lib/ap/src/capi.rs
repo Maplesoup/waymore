@@ -23,6 +23,9 @@ pub struct PwApConnection {
     /// The latest `PwApEventClipboardContents`' data (its request), for
     /// `pw_ap_clipboard_contents`. Bound: one, replaced by the next.
     contents: Option<(u32, Vec<u8>)>,
+    /// The action the latest event invoked (draft 49), for
+    /// `pw_ap_last_action`: its id and token.
+    action: Option<(String, String)>,
 }
 
 /// A damaged rectangle, in buffer pixels.
@@ -259,7 +262,7 @@ pub unsafe extern "C" fn pw_ap_connect(app_id: *const c_char) -> *mut PwApConnec
         return std::ptr::null_mut();
     };
     match Connection::connect(app_id) {
-        Ok(conn) => Box::into_raw(Box::new(PwApConnection { conn, contents: None })),
+        Ok(conn) => Box::into_raw(Box::new(PwApConnection { conn, contents: None, action: None })),
         Err(e) => {
             fail(e);
             std::ptr::null_mut()
@@ -328,6 +331,18 @@ pub unsafe extern "C" fn pw_ap_activate_with_startup_token(conn: *mut PwApConnec
         Ok(c) => c.activate_with_startup_token(window).map_or_else(fail, c_int::from),
         Err(e) => e,
     }
+}
+
+/// Takes focus for a window with an activation token the host gave the
+/// app (such as `PwApEventActionInvoked`'s; decision 28).
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `token` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_activate(conn: *mut PwApConnection, window: u32, token: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    let (Ok(c), Some(token)) = (unsafe { connection(conn) }, unsafe { text(token) }) else { return fail("no connection or token") };
+    c.activate(window, token).map_or_else(fail, |()| 0)
 }
 
 /// Sets a window's title.
@@ -1016,6 +1031,10 @@ pub unsafe extern "C" fn pw_ap_next_event(conn: *mut PwApConnection, out: *mut P
     let Some(c) = (unsafe { conn.as_mut() }) else { return fail("no connection") };
     let got = c.conn.wait(u64::try_from(timeout_ms).ok().map(Duration::from_millis));
     let came = got.is_some();
+    c.action = match &got {
+        Some(Event::ActionInvoked { action, token }) => Some((action.clone(), token.clone())),
+        _ => None,
+    };
     let event = got.map_or_else(PwApEvent::empty, |event| to_c(event, &mut c.contents));
     // SAFETY: the app's struct has `room` bytes, at least `EVENT_V1_SIZE`.
     unsafe { fill(out, event, room) };
@@ -1127,6 +1146,54 @@ pub unsafe extern "C" fn pw_ap_clipboard_offer(conn: *mut PwApConnection, select
     let (Ok(c), Some(types)) = (unsafe { connection(conn) }, unsafe { text(types) }) else { return fail("no connection or types") };
     let Ok(selection) = selection_from(selection) else { return -1 };
     c.clipboard_offer(selection, types_from(types), sensitive).map_or_else(fail, |()| 0)
+}
+
+/// Sets the app's actions (draft 49), replacing any before: `actions` has
+/// one per line, its id, a tab, then its label (empty: none). At most 16;
+/// ids 1 to 64 bytes, each different; labels 1 to 256. Invoking one comes
+/// as a `PwApEventOther` for which `pw_ap_last_action` says which.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `actions` a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_set_actions(conn: *mut PwApConnection, actions: *const c_char) -> c_int {
+    // SAFETY: as documented.
+    let (Ok(c), Some(actions)) = (unsafe { connection(conn) }, unsafe { text(actions) }) else { return fail("no connection or actions") };
+    let mut parsed = Vec::new();
+    for line in actions.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((id, label)) = line.split_once('\t') else { return fail("an action is its id, a tab, then its label") };
+        parsed.push(crate::AppAction { id: id.to_string(), label: label.to_string() });
+    }
+    c.set_actions(&parsed).map_or_else(fail, |()| 0)
+}
+
+/// If the latest event (a `PwApEventOther`) was the person invoking one of
+/// the app's actions (draft 49): 1, with its id copied into `action` and
+/// the activation token for the window it opens into `token` (empty: none;
+/// for `pw_ap_activate`), each NUL-terminated and cut to fit. Else 0.
+///
+/// # Safety
+/// `conn` is from `pw_ap_connect`; `action` and `token` point to
+/// `action_len` and `token_len` (each at least 1) bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pw_ap_last_action(
+    conn: *mut PwApConnection,
+    action: *mut c_char,
+    action_len: usize,
+    token: *mut c_char,
+    token_len: usize,
+) -> c_int {
+    // SAFETY: as documented.
+    let Some(c) = (unsafe { conn.as_mut() }) else { return fail("no connection") };
+    let Some((id, minted)) = &c.action else { return 0 };
+    if action.is_null() || token.is_null() || action_len == 0 || token_len == 0 {
+        return fail("no room for the action and its token");
+    }
+    // SAFETY: as documented: each points to its length in bytes.
+    let (action, token) = unsafe { (std::slice::from_raw_parts_mut(action, action_len), std::slice::from_raw_parts_mut(token, token_len)) };
+    copy_into(id, action);
+    copy_into(minted, token);
+    1
 }
 
 /// Pastes: asks for type `mime` of `selection` (2: the drop's drag, after

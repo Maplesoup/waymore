@@ -158,6 +158,14 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   paint examples: `scripts/windows-vm.sh icon` reads each window's group
   (`Waymore.org.post-wayland.Menus`, `...Paint`), and the taskbar shows
   two buttons.
+- **Apps' actions are their jump lists' tasks** (draft 49,
+  `docs/design/app-actions.md`): right-clicking a remote app's taskbar
+  button shows its actions ("New Window"); a task runs the viewer again
+  with `--action APP ACTION`, which hands it to the viewer already
+  running over a named pipe (or attaches and invokes it if none is), and
+  the window the action raises comes forward. Seen in the VM with the
+  actions example: both tasks listed under "Tasks", each clicked reaching
+  the app, its window raised above the console in front.
 - **Menus as data are Windows' own** (decision 26, `windows_menu.rs`): a
   window's menu bar (`SetMenuBar`) is its native menu bar, and a menu its
   app shows (`ShowMenu`: a context menu, a dropdown) a native popup menu
@@ -255,8 +263,9 @@ scripts/windows-vm.sh shot screen.png
   there, or read what's there).
 - **Keys by scan code** (`press`, `release`, `tap`, `lock` and `layout`
   steps; `keys [TABLE [WINDOW]]` runs a table, US by default, and checks
-  what the keys example printed). The input script sometimes hangs in the
-  VM before its first key; a stuck one is ended with `Stop-Process`.
+  what the keys example printed). Scripts and their steps are copied in
+  by `scp`: piped into PowerShell over SSH, one upload in five never
+  ended (2026-12-18), which was the input script's old hang.
 - **What a screen reader sees** (`uia WINDOW [MS]`,
   `testkit/vm/windows/uia.ps1`): a UI Automation client on the desktop, as
   Narrator and NVDA are, prints the window's tree (raw view) and the

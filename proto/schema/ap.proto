@@ -85,6 +85,7 @@ message AppMessage {
     RequestWindowState request_window_state = 48;
     RingBell ring_bell = 49;
     SetWindowIcon set_window_icon = 50;
+    SetActions set_actions = 51;
   }
 }
 
@@ -162,6 +163,14 @@ message RingBell {
 message SetWindowIcon {
   uint32 window = 1;
   common.v0.Icon icon = 2;
+}
+
+// The app's actions (draft 49), replacing any it set before: at most 16,
+// their ids different. Viewers offer them where their platform offers a
+// program's (Windows' jump lists); the host keeps them while the app is
+// connected and tells it when one is invoked (ActionInvoked).
+message SetActions {
+  repeated common.v0.AppAction actions = 1;
 }
 
 // While the window has focus, the viewer passes its shortcuts (Alt+Tab, Super)
@@ -660,6 +669,7 @@ message HostMessage {
     DragEnded drag_ended = 40;
     MenuBarChosen menu_bar_chosen = 41;
     ClipboardPart clipboard_part = 42;
+    ActionInvoked action_invoked = 43;
   }
 }
 
@@ -817,6 +827,14 @@ message MenuChosen {
 message MenuClosed {
   uint32 window = 1;
   uint32 menu = 2;
+}
+
+// One of the app's actions (SetActions) was invoked by the person (draft
+// 49), with an activation token (draft 31) for the window it opens or
+// raises, empty if none could be minted.
+message ActionInvoked {
+  string action = 1;
+  string token = 2;
 }
 
 // An item of the window's menu bar was chosen (draft 44), by the driving

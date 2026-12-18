@@ -20,6 +20,7 @@
 //! apps' shared buffers and the audio codec are ports passed in at
 //! construction. The ports adapters implement are in [`ports`].
 
+mod actions;
 mod capture;
 mod drag;
 mod in_control;
@@ -225,6 +226,11 @@ struct App {
     program: String,
     /// When it last rang the bell that viewers were told of (draft 36).
     last_bell_us: Option<u64>,
+    /// Its actions (draft 49).
+    /// Bound: records::MAX_ACTIONS, as decoded; replaced whole.
+    actions: Vec<pw_proto::common::AppAction>,
+    /// When it set them, by the session's count of changes (0: none set).
+    actions_set: u64,
 }
 
 /// Bells from one app closer together than this are dropped (draft 36): a
@@ -567,6 +573,8 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// many were minted, and the live ones (token -> minted for, when).
     token_key: [u8; 32],
     tokens_minted: u64,
+    /// How many times apps have set actions (draft 49): which set them last.
+    actions_changes: u64,
     /// Bytes of frame data written into local viewers' shared-picture slots
     /// so far (with `Windows::copied_bytes`, the host's CPU copies:
     /// docs/design/zero-copy.md).
@@ -656,6 +664,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             serving: None,
             token_key: [0; 32],
             tokens_minted: 0,
+            actions_changes: 0,
             copied_into_slots: 0,
             tokens: BTreeMap::new(),
             recent_input: Default::default(),
@@ -721,6 +730,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             serving: self.serving,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
+            actions_changes: self.actions_changes,
             copied_into_slots: self.copied_into_slots,
             tokens: self.tokens,
             recent_input: Default::default(),
@@ -784,6 +794,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             serving: self.serving,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
+            actions_changes: self.actions_changes,
             copied_into_slots: self.copied_into_slots,
             tokens: self.tokens,
             recent_input: Default::default(),
@@ -2060,9 +2071,8 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     }
 
     fn drop_app(&mut self, app: AppId, out: &mut Vec<Effect>) {
-        if self.apps.remove(&app).is_none() {
-            return;
-        }
+        let Some(gone) = self.apps.remove(&app) else { return };
+        self.actions_app_gone(&gone, out);
         self.microphone_app_gone(app);
         self.shortcuts_app_gone(app);
         self.captures_app_gone(app);

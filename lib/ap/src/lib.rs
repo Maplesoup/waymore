@@ -89,8 +89,8 @@ pub use pw_proto::{
         Rect as LogicalRect, ScrollArea, ScrollMode, Selection, TextCaret, TextField, TextPurpose, Theme, WindowRole, WindowState,
         WindowStates,
     },
+    common::{AppAction, Cursor, CursorImage, CursorKind, CursorShape, IconImage},
     common::{BlockedKind, StatusRecord, WorkState},
-    common::{Cursor, CursorImage, CursorKind, CursorShape, IconImage},
 };
 
 /// The activation token this app was launched with (`XDG_ACTIVATION_TOKEN`), if any.
@@ -243,6 +243,12 @@ pub enum Event {
     /// chosen (draft 44).
     #[non_exhaustive]
     MenuBarChosen { window: Window, item: u32 },
+    /// The person invoked one of the app's actions
+    /// ([`Connection::set_actions`]; draft 49), with an activation token for
+    /// the window it opens or raises (empty: none; pass it to
+    /// [`Connection::activate`]).
+    #[non_exhaustive]
+    ActionInvoked { action: String, token: String },
     #[non_exhaustive]
     PointerConstraintChanged { window: Window, active: bool },
     /// The session's selection changed: these types can be read.
@@ -462,6 +468,18 @@ impl Connection {
         let icon = pw_proto::common::Icon { images: images.to_vec() };
         pw_proto::records::icon(&icon).map_err(|_| Error::Invalid("an icon is up to 4 pictures, each 1 to 256 pixels a side, filled"))?;
         self.send(&AppMessage::SetWindowIcon { window, icon })
+    }
+
+    /// The app's actions (draft 49), replacing any set before (none: it has
+    /// none): what it offers to do beyond its windows, such as "New
+    /// window". Viewers offer them where their platform offers a program's
+    /// (Windows' jump lists); invoking one comes as [`Event::ActionInvoked`].
+    /// At most 16, each with an id of 1 to 64 bytes, different from the
+    /// others', and a label of 1 to 256.
+    pub fn set_actions(&mut self, actions: &[AppAction]) -> Result<(), Error> {
+        let actions = pw_proto::records::actions(actions.to_vec())
+            .map_err(|_| Error::Invalid("at most 16 actions, each with a different id of 1 to 64 bytes and a label of 1 to 256"))?;
+        self.send(&AppMessage::SetActions { actions })
     }
 
     /// Shows `items` natively at `anchor`; the answer comes as
@@ -1188,6 +1206,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::MenuChosen { window, menu, item } => Event::MenuChosen { window, menu, item },
                 ap::HostMessage::MenuClosed { window, menu } => Event::MenuClosed { window, menu },
                 ap::HostMessage::MenuBarChosen { window, item } => Event::MenuBarChosen { window, item },
+                ap::HostMessage::ActionInvoked { action, token } => Event::ActionInvoked { action, token },
                 ap::HostMessage::PointerConstraintChanged { window, active } => Event::PointerConstraintChanged { window, active },
                 ap::HostMessage::ClipboardOffered { selection, types } => Event::ClipboardOffered { selection, types },
                 ap::HostMessage::ClipboardRequest { request, selection, mime } => Event::ClipboardRequest { request, selection, mime },

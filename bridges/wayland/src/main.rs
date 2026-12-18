@@ -7,6 +7,7 @@
 //!     pw-bridge-wayland --wayland-socket waymore-0     # serve any app started with WAYLAND_DISPLAY=waymore-0
 
 mod a11y;
+mod actions;
 mod audio;
 mod bridge;
 mod bus;
