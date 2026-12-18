@@ -480,19 +480,21 @@ A page can't offer the device's clipboard lazily or watch it change
 without a permission prompt, so the clipboard goes both ways as the web
 allows (`adapters/web/src/clipboard.rs`, pure, and the screen):
 
-- The session's clipboard, when it has text, is read at once and written to
-  the device's with `navigator.clipboard.writeText`: now if the page has
-  focus, else when it next has.
+- The session's clipboard, when it has text, HTML or a PNG, is read at
+  once and written to the device's (`navigator.clipboard.writeText` for
+  text alone, else one `ClipboardItem` of all it had): now if the page
+  has focus, else when it next has.
 - The device's comes with pasting: Ctrl+V (Cmd+V, matched by the key's
   position as shortcuts are; Shift+Insert) in a window is held back for the
-  browser's `paste` event, which brings the device's text without asking;
-  the text is offered to the session, then the shortcut goes on, so the app
-  pastes it. Where the person already allowed reading the clipboard, the
+  browser's `paste` event, which brings the device's clipboard without
+  asking; its text, HTML and a PNG picture among its files (a copied
+  picture comes as one) are offered to the session, then the shortcut
+  goes on, so the app pastes them (the picture read from its `File`). Where the person already allowed reading the clipboard, the
   page also reads it on focus (it never asks).
 - The same text isn't offered back and forth: the page remembers the text
   the device and the session last shared.
-- Text (4 MiB at most) and files; browsers have no primary selection.
-  Images and rich text are left for later.
+- Text, HTML and PNG images (4 MiB at most each) and files; browsers have
+  no primary selection. Other image types aren't converted.
 - **Files** (draft 47, `adapters/web/src/files.rs`): a paste's `File`s
   (a browser gives their contents, never their paths) are offered as the
   file list, beside `text/uri-list` for apps to ask for; an app's paste
@@ -513,7 +515,10 @@ desktop's) and the page paste through Ctrl+V and a paste event (the app
 hears the offer before the shortcut and reads the browser's text);
 `files_pasted_or_dropped_into_the_page_are_pulled_into_the_session` has
 the page paste two files (one of 300 KiB) and drop one on the window, and
-the app read them all from the host's transfers folder, byte for byte.
+the app read them all from the host's transfers folder, byte for byte;
+`the_pages_clipboard_carries_html_and_images_both_ways` has the app's
+text, HTML and PNG written to the browser's clipboard as one item, and a
+paste of all three read by the app as they were.
 
 ## Status
 

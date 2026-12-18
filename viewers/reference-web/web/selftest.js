@@ -23,7 +23,22 @@ export function capture() {
   addEventListener("unhandledrejection", (e) => send("error", ["unhandled", e.reason]));
   // What the page writes to the browser's clipboard, recorded (and still written).
   globalThis.waymoreClipboardWrites = [];
+  globalThis.waymoreClipboardItems = [];
   if (navigator.clipboard) {
+    // Rich writes: each item's types and contents (text as text, others
+    // by their bytes), recorded.
+    const writeItems = navigator.clipboard.write.bind(navigator.clipboard);
+    navigator.clipboard.write = async (items) => {
+      for (const item of items) {
+        const got = {};
+        for (const type of item.types) {
+          const blob = await item.getType(type);
+          got[type] = type.startsWith("text/") ? await blob.text() : Array.from(new Uint8Array(await blob.arrayBuffer()));
+        }
+        globalThis.waymoreClipboardItems.push(got);
+      }
+      return writeItems(items);
+    };
     const write = navigator.clipboard.writeText.bind(navigator.clipboard);
     navigator.clipboard.writeText = (text) => {
       globalThis.waymoreClipboardWrites.push(text);
@@ -399,6 +414,32 @@ async function runFiles() {
   await report({ step: "dropped" });
 }
 
+// Rich text and images (the page's clipboard, both ways): a click (so
+// this device drives and is offered the app's copy), the app's text, HTML
+// and PNG written to the browser's clipboard; then a paste of all three.
+const PNG = new Uint8Array([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,2,8,6,0,0,0,114,182,13,36,0,0,0,17,73,68,65,84,120,156,99,248,207,192,0,66,255,25,96,12,0,67,206,7,249,88,237,102,160,0,0,0,0,73,69,78,68,174,66,96,130]);
+async function runRich() {
+  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
+  const canvas = firstCanvas();
+  await waitFor(() => picture(canvas).some((v, i) => i % 4 === 0 && v === 0xd0), () => "no window drawn");
+  const rect = canvas.getBoundingClientRect();
+  for (const type of ["pointerdown", "pointerup"]) {
+    canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + 5, clientY: rect.top + 5, bubbles: true, pointerId: 1, button: 0 }));
+  }
+  canvas.focus();
+  await waitFor(() => globalThis.waymoreClipboardItems.length > 0, () => "nothing written");
+  await report({ step: "written", items: globalThis.waymoreClipboardItems });
+  const ctrl = { code: "KeyV", key: "v", ctrlKey: true, bubbles: true, cancelable: true };
+  canvas.dispatchEvent(new KeyboardEvent("keydown", ctrl));
+  const data = new DataTransfer();
+  data.setData("text/plain", "pasted words");
+  data.setData("text/html", "<i>pasted</i> words");
+  data.items.add(new File([PNG], "picture.png", { type: "image/png" }));
+  canvas.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  canvas.dispatchEvent(new KeyboardEvent("keyup", ctrl));
+  await report({ step: "pasted" });
+}
+
 async function runMenus() {
   const desktop = location.hash.includes("&desktop");
   if (!desktop) await waitFor(() => document.querySelector("#root .window .menubar [role=menuitem]"), () => "no menu bar");
@@ -482,6 +523,7 @@ export async function run(mode) {
   if (mode === "lossy") return runLossy();
   if (mode === "echo") return runEcho();
   if (mode === "files") return runFiles();
+  if (mode === "rich") return runRich();
   // Wait for a window with its picture drawn (its last pixel opaque).
   let canvas;
   for (;;) {

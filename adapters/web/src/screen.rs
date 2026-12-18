@@ -299,6 +299,8 @@ pub struct Screen {
     clipboard: Rc<RefCell<Clipboard>>,
     /// Files pasted into the page, offered to the session (draft 47).
     files: Rc<RefCell<crate::files::DeviceFiles>>,
+    /// The PNG the device last pasted, read for the session's `image/png`.
+    pasted_image: Rc<RefCell<Option<web_sys::File>>>,
     /// Large cursors: the size to show cursors at (None: the browser's).
     cursor_size: Option<f64>,
     /// The page's own listeners (its focus), kept alive with it.
@@ -323,12 +325,13 @@ fn offer_device_text(clipboard: &RefCell<Clipboard>, ui: &mpsc::UnboundedSender<
     }
 }
 
-/// Writes the session's text to the device; kept to write on focus if the
+/// Writes the session's copy to the device; kept to write on focus if the
 /// page isn't focused.
-fn write_device(clipboard: Rc<RefCell<Clipboard>>, text: String) {
+fn write_device(clipboard: Rc<RefCell<Clipboard>>, copy: crate::clipboard::Copy) {
     wasm_bindgen_futures::spawn_local(async move {
-        if wasm_bindgen_futures::JsFuture::from(crate::clipboard::clipboard_write(&text)).await.is_err() {
-            clipboard.borrow_mut().unwritten = Some(text);
+        let write = crate::clipboard::clipboard_write(copy.text.clone(), copy.html.clone(), copy.png.clone());
+        if wasm_bindgen_futures::JsFuture::from(write).await.is_err() {
+            clipboard.borrow_mut().unwritten = Some(copy);
         }
     });
 }
@@ -423,7 +426,7 @@ impl Screen {
                 }
             });
         });
-        let files = Rc::default();
+        let (files, pasted_image) = (Rc::default(), Rc::default());
         Ok(Screen {
             document,
             root,
@@ -434,6 +437,7 @@ impl Screen {
             microphone,
             clipboard,
             files,
+            pasted_image,
             cursor_size: None,
             _page: page,
         })
@@ -582,26 +586,25 @@ impl Screen {
                 }
             });
         }
-        let (clipboard, ui, files) = (self.clipboard.clone(), self.ui.clone(), self.files.clone());
+        let (clipboard, ui, files, image) = (self.clipboard.clone(), self.ui.clone(), self.files.clone(), self.pasted_image.clone());
         listen(target, "paste", listeners, move |e| {
             e.prevent_default();
             let e: web_sys::ClipboardEvent = e.unchecked_into();
             let data = e.clipboard_data();
-            let text = data.as_ref().and_then(|d| d.get_data("text/plain").ok());
+            let get = |t: &str| data.as_ref().and_then(|d| d.get_data(t).ok()).filter(|s| !s.is_empty());
+            let (text, html) = (get("text/plain"), get("text/html"));
             // Files (a browser gives their contents, never paths): listed
-            // for the session, read from here when an app pastes them.
+            // for the session, read from here when an app pastes them. A
+            // PNG among them (a copied picture comes as one) is offered as
+            // an image too.
             let pasted: Vec<web_sys::File> =
                 data.as_ref().and_then(|d| d.files()).map(|l| (0..l.length()).filter_map(|i| l.item(i)).collect()).unwrap_or_default();
-            match (!pasted.is_empty()).then(|| files.borrow_mut().offer(pasted)).flatten() {
-                Some(list) => {
-                    let types = clipboard.borrow_mut().device_files(list, text);
-                    let _ = ui.send(UiEvent::ClipboardOffer { selection: Selection::Clipboard, types });
-                }
-                None => {
-                    if let Some(text) = text {
-                        offer_device_text(&clipboard, &ui, text);
-                    }
-                }
+            let png = pasted.iter().find(|f| f.type_() == crate::clipboard::PNG).cloned();
+            let list = (!pasted.is_empty()).then(|| files.borrow_mut().offer(pasted)).flatten();
+            let types = clipboard.borrow_mut().device_paste(text, html, png.is_some(), list);
+            if let Some(types) = types {
+                *image.borrow_mut() = png;
+                let _ = ui.send(UiEvent::ClipboardOffer { selection: Selection::Clipboard, types });
             }
             release_held(&clipboard, &ui);
         });
@@ -829,13 +832,30 @@ impl Presenter for Screen {
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
-        let read = self.clipboard.borrow_mut().session_offered(selection, types);
-        if let Some((request, mime)) = read {
+        let reads = self.clipboard.borrow_mut().session_offered(selection, types);
+        for (request, mime) in reads {
             let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime });
         }
     }
 
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
+        // The pasted picture, read from its File.
+        let image = (selection == Selection::Clipboard && mime == crate::clipboard::PNG && self.clipboard.borrow().device_png)
+            .then(|| self.pasted_image.borrow().clone())
+            .flatten();
+        if let Some(file) = image {
+            let ui = self.ui.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
+                    .await
+                    .ok()
+                    .and_then(|b| b.dyn_into::<js_sys::ArrayBuffer>().ok())
+                    .map(|b| bytes::Bytes::from(js_sys::Uint8Array::new(&b).to_vec()))
+                    .filter(|d| d.len() <= crate::clipboard::MAX_TEXT);
+                let _ = ui.send(UiEvent::ClipboardData { request, data });
+            });
+            return true;
+        }
         let data = self.clipboard.borrow().answer_data(selection, mime);
         let _ = self.ui.send(UiEvent::ClipboardData { request, data });
         true
@@ -846,9 +866,9 @@ impl Presenter for Screen {
     }
 
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
-        let text = self.clipboard.borrow_mut().session_text(request, data);
-        if let Some(text) = text {
-            write_device(self.clipboard.clone(), text);
+        let copy = self.clipboard.borrow_mut().session_data(request, data);
+        if let Some(copy) = copy {
+            write_device(self.clipboard.clone(), copy);
         }
     }
 

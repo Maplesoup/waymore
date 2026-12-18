@@ -1723,3 +1723,98 @@ fn files_pasted_or_dropped_into_the_page_are_pulled_into_the_session() {
     drop(_browser);
     drop(runtime);
 }
+
+/// The page's clipboard carries rich text and images both ways: the app's
+/// copy of text, HTML and a PNG is written to the browser's clipboard as
+/// one item of the three, and a paste of text, HTML and a PNG picture
+/// reaches the app as those types.
+#[test]
+fn the_pages_clipboard_carries_html_and_images_both_ways() {
+    const PNG: [u8; 74] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 17,
+        73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 66, 255, 25, 96, 12, 0, 67, 206, 7, 249, 88, 237, 102, 160, 0, 0, 0, 0, 73, 69, 78,
+        68, 174, 66, 96, 130,
+    ];
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebrich{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    let (heard, hear) = mpsc::channel::<(String, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebRichTest").unwrap();
+        let window = conn.create_window("Rich", 200, 100).unwrap();
+        conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        let types = ["text/plain;charset=utf-8", "text/html", "image/png"].map(String::from).to_vec();
+        conn.clipboard_offer(Selection::Clipboard, types, false).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::ClipboardRequest { request, mime, .. }) => {
+                    let data: Vec<u8> = match mime.as_str() {
+                        "text/html" => b"<b>copied</b> in the session".to_vec(),
+                        "image/png" => PNG.to_vec(),
+                        _ => b"copied in the session".to_vec(),
+                    };
+                    conn.clipboard_data(request, Some(data)).unwrap();
+                }
+                Some(AppEvent::ClipboardOffered { selection: Selection::Clipboard, types, .. }) => {
+                    for (request, mime) in [(21, "text/html"), (22, "image/png"), (23, "text/plain;charset=utf-8")] {
+                        if types.iter().any(|t| t == mime) {
+                            conn.clipboard_read(request, Selection::Clipboard, mime).unwrap();
+                        }
+                    }
+                }
+                Some(AppEvent::ClipboardContents { request, data, .. }) => {
+                    let mime = match request {
+                        21 => "text/html",
+                        22 => "image/png",
+                        _ => "text/plain",
+                    };
+                    let _ = heard.send((mime.to_string(), data.unwrap_or_default()));
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=rich", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let written = reports.next("written");
+    let item = &written["items"][0];
+    assert_eq!(item["text/plain"], "copied in the session", "{written}");
+    assert_eq!(item["text/html"], "<b>copied</b> in the session", "{written}");
+    assert_eq!(item["image/png"], serde_json::json!(PNG.to_vec()), "{written}");
+    reports.next("pasted");
+    let mut got = std::collections::BTreeMap::new();
+    while got.len() < 3 {
+        let (mime, data) = hear.recv_timeout(WAIT).expect("the app read the paste's types");
+        got.insert(mime, data);
+    }
+    assert_eq!(got["text/plain"], b"pasted words");
+    assert_eq!(got["text/html"], b"<i>pasted</i> words");
+    assert_eq!(got["image/png"], PNG);
+    drop(_browser);
+    drop(runtime);
+}
