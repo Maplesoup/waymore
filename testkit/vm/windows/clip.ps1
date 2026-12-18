@@ -6,6 +6,9 @@
 #   html      sets HTML (a fragment, with its CF_HTML header) and text
 #   bitmap    sets a 4 by 2 image as a bitmap only (as Paint copies)
 #   png       sets the same image as "PNG" only (as browsers add)
+#   files     sets files as Explorer copies them (CF_HDROP): C:\src\clip-files\
+#             "a note.txt" and the folder "photos" holding big.raw, 1 MiB
+#             and 7 bytes, byte i being i mod 249
 #   dump      what's there: formats, text, HTML's fragment, images' pixels
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $ErrorActionPreference = "Stop"
@@ -38,6 +41,19 @@ switch -regex ($step) {
     [System.Windows.Forms.Clipboard]::SetDataObject($d, $true)
   }
   '^bitmap' { [System.Windows.Forms.Clipboard]::SetImage((Image)) }
+  '^files' {
+    $dir = "C:\src\clip-files"
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dir
+    New-Item -ItemType Directory -Force "$dir\photos" | Out-Null
+    [IO.File]::WriteAllText("$dir\a note.txt", "remember the milk")
+    $big = New-Object byte[] (1048576 + 7)
+    for ($i = 0; $i -lt $big.Length; $i++) { $big[$i] = $i % 249 }
+    [IO.File]::WriteAllBytes("$dir\photos\big.raw", $big)
+    $list = New-Object System.Collections.Specialized.StringCollection
+    $list.Add("$dir\a note.txt") | Out-Null
+    $list.Add("$dir\photos") | Out-Null
+    [System.Windows.Forms.Clipboard]::SetFileDropList($list)
+  }
   '^png' {
     $s = New-Object IO.MemoryStream; (Image).Save($s, [System.Drawing.Imaging.ImageFormat]::Png)
     $d = New-Object System.Windows.Forms.DataObject; $d.SetData("PNG", $s)

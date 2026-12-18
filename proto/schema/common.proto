@@ -539,6 +539,24 @@ enum Selection {
   SELECTION_DRAG = 2;
 }
 
+// Files offered (draft 47; docs/design/file-transfer.md): the data of the
+// type `application/vnd.waymore.file-list`, offered beside text/uri-list
+// by whoever has files to give. The receiving side pulls their contents
+// (FileRead) into a folder of its own. `transfer` is the offerer's number
+// for this list; entries name relative paths (`/`-separated, no empty,
+// `.` or `..` components, no NUL), folders before what's in them; at most
+// 4096 entries, paths at most 4096 bytes.
+message FileList {
+  uint32 transfer = 1;
+  repeated FileEntry entries = 2;
+}
+
+message FileEntry {
+  string path = 1;
+  uint64 size = 2;
+  bool folder = 3;
+}
+
 // Drag actions (draft 33), as bits: copy 1, move 2, ask 4 (the target asks
 // the user). A drag offers some; the target picks one; 0 is none.
 

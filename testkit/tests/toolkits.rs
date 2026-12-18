@@ -92,11 +92,16 @@ impl Rig {
             let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
             tokio::spawn(accept_apps);
             tokio::spawn(viewers.accept);
+            // Files pasted from the device go to the rig's own folder (draft 47).
+            let transfers = pw_device_file::TransferDir::at(dir.join("transfers"));
+            let root = transfers.root().to_str().unwrap().to_string();
             let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
                 .with_audio(pw_codec_opus::Opus)
                 .with_permissions(pw_session::Permissions::new(grants))
-                .with_gpu_formats(apps.gpu_formats());
-            tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+                .with_gpu_formats(apps.gpu_formats())
+                .with_transfers(root, pw_files::Limits::default());
+            let store = pw_device_file::StateFiles::new(dir.join("state")).with_transfers(transfers);
+            tokio::spawn(pw_session_shell::run_with_store(session, events, apps, viewers.server, store));
             let host = pw_quic::client::connect(viewers.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)
                 .await
                 .unwrap();
@@ -880,6 +885,92 @@ fn a_paste_bigger_than_a_message_reaches_the_app_in_parts() {
     assert!(rig.serve(&big, Box::new(|_| heard.try_recv().is_ok())), "the app had the whole paste");
     assert!(watcher.join().unwrap());
     drop(child);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn files_copied_on_the_device_are_pulled_into_the_session_for_a_paste() {
+    use pw_proto::{common::Selection, records::FILE_LIST};
+    use pw_viewer_sdk::files::{Entry, Offers};
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/clipboard")).find(|p| p.exists())
+    else {
+        return println!("files: the example isn't built (cargo build -p pw-libap --example clipboard): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwfilep{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // The device's files: a folder with a file of 1 MiB and a bit (five
+    // reads), and a file with a space in its name.
+    let device = dir.join("device");
+    std::fs::create_dir_all(device.join("photos")).unwrap();
+    let big: Vec<u8> = (0..(1 << 20) + 7).map(|i| (i % 249) as u8).collect();
+    std::fs::write(device.join("photos/big.raw"), &big).unwrap();
+    std::fs::write(device.join("a note.txt"), b"remember the milk").unwrap();
+    let local = |p: &str| device.join(p).to_str().unwrap().to_string();
+    let mut offers = Offers::default();
+    let list = offers
+        .offer(vec![
+            vec![Entry { path: "a note.txt".into(), size: 17, folder: false, local: local("a note.txt") }],
+            vec![
+                Entry { path: "photos".into(), size: 0, folder: true, local: local("photos") },
+                Entry { path: "photos/big.raw".into(), size: big.len() as u64, folder: false, local: local("photos/big.raw") },
+            ],
+        ])
+        .unwrap();
+    let mut rig = Rig::start(&dir);
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = Running::spawn(cmd).unwrap();
+    let rx = lines(&mut child);
+    rig.until(None, |_| true).expect("the window's picture");
+    let msg = rig.viewer.clipboard_offer(Selection::Clipboard, vec![FILE_LIST.into(), "text/uri-list".into()]);
+    rig.send(msg);
+    // The device answers the list and the reads, as a presenter would.
+    let Rig { runtime, host, viewer, .. } = &mut rig;
+    let pasted = runtime.block_on(async {
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            if let Ok(line) = rx.try_recv()
+                && line.starts_with("clipboard text/uri-list")
+            {
+                return Some(line);
+            }
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
+            for effect in viewer.handle(msg).unwrap() {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                    Effect::ClipboardRequest { request, mime, .. } => {
+                        let data = (mime == FILE_LIST).then(|| list.clone());
+                        host.outgoing.send(viewer.clipboard_data(request, data)).unwrap();
+                    }
+                    Effect::FileRead { read, transfer, entry, offset, length } => {
+                        let r = offers.read(transfer, entry, offset, length).expect("a read of what was offered");
+                        let bytes = std::fs::read(r.local).unwrap();
+                        let data = bytes::Bytes::copy_from_slice(&bytes[offset as usize..][..length as usize]);
+                        host.outgoing.send(viewer.file_data(read, Some(data))).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    });
+    let line = pasted.expect("the app was answered");
+    // Its copies, in the host's transfers folder, with the device's names.
+    let uris: Vec<&str> = line.split(": ").nth(1).unwrap().split(' ').collect();
+    assert_eq!(uris.len(), 2, "{line}");
+    let path = |uri: &str| PathBuf::from(uri.strip_prefix("file://").unwrap().replace("%20", " "));
+    let (note, photos) = (path(uris[0]), path(uris[1]));
+    assert!(note.starts_with(dir.join("transfers")), "{}", note.display());
+    assert_eq!(note.file_name().unwrap(), "a note.txt");
+    assert_eq!(std::fs::read(&note).unwrap(), b"remember the milk");
+    assert_eq!(std::fs::read(photos.join("big.raw")).unwrap(), big);
+    drop(child);
+    drop(rig);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

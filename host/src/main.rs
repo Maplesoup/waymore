@@ -34,6 +34,11 @@ struct Args {
     /// Where to write the certificate viewers pin [default: $XDG_RUNTIME_DIR/post-wayland/host-cert.der].
     #[arg(long)]
     cert: Option<PathBuf>,
+    /// Where files pasted or dropped from devices are pulled to, a folder
+    /// per host (draft 47) [default: $XDG_CACHE_HOME/post-wayland/transfers];
+    /// `off` for none (apps get the device's own paths, as before).
+    #[arg(long)]
+    transfers: Option<PathBuf>,
     /// zstd level for frame payloads.
     #[arg(long, default_value_t = 1)]
     zstd_level: i32,
@@ -116,6 +121,12 @@ async fn main() -> anyhow::Result<()> {
     };
     let records = pw_device_file::load_records(&state.join("records"));
     let mut store = pw_device_file::StateFiles::new(state.clone());
+    let transfers = match args.transfers.or_else(pw_device_file::default_transfers) {
+        // Made at the first transfer.
+        Some(base) if base.as_os_str() != "off" => Some(pw_device_file::TransferDir::for_this_host(&base)),
+        _ => None,
+    };
+    let transfers_root = transfers.as_ref().and_then(|t| t.root().to_str().map(str::to_string));
     if !args.grants.is_empty() {
         use pw_session::ports::HostStore;
         store.store_grants(&permissions.lasting());
@@ -196,6 +207,10 @@ async fn main() -> anyhow::Result<()> {
     let session = match identity {
         Some(identity) => session.with_identity(identity),
         None => session,
+    };
+    let (session, store) = match (transfers, transfers_root) {
+        (Some(dir), Some(root)) => (session.with_transfers(root, pw_files::Limits::default()), store.with_transfers(dir)),
+        _ => (session, store),
     };
     let viewers = pw_session::ports::Joined(viewers.server, local_viewers.unwrap_or_default());
     pw_session_shell::run_with_store(session, events, apps, viewers, store).await;

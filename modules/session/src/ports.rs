@@ -45,6 +45,12 @@ pub trait HostStore {
     fn store_grants(&mut self, grants: &[pw_permissions::Grant]);
     /// The session's records: its theme and accessibility settings.
     fn store_records(&mut self, theme: &pw_proto::common::Theme, settings: &pw_proto::common::AccessibilitySettings);
+    /// Carries out an operation in the transfers folder (draft 47: files
+    /// pulled from a device for an app's paste). Hosts that keep no
+    /// transfers needn't.
+    fn transfer(&mut self, op: &pw_files::Store) {
+        let _ = op;
+    }
 }
 
 /// For hosts that keep nothing.

@@ -32,7 +32,8 @@
 #   scripts/windows-vm.sh icon WINDOW  the small and big icons (WM_GETICON) of the window
 #                                  whose title has WINDOW: sizes and centre pixels
 #   scripts/windows-vm.sh clip STEP  Windows' clipboard on its desktop (testkit/vm/windows/
-#                                  clip.ps1): "text T", "html", "bitmap" or "png" set it,
+#                                  clip.ps1): "text T", "html", "bitmap", "png" or
+#                                  "files" (as Explorer copies them) set it,
 #                                  "dump" prints its formats, text, HTML and images' pixels
 #   scripts/windows-vm.sh drag [log]  a Windows program's drags on its desktop
 #                                  (testkit/vm/windows/drag.ps1: a window at (900, 100)
@@ -166,7 +167,7 @@ uia)
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\uia.txt; schtasks /create /f /tn waymore-uia /sc once /st 23:59 /it /ru waymore /tr "powershell -MTA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\uia.ps1" | Out-Null; schtasks /run /tn waymore-uia | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-uia /fo csv | ConvertFrom-Csv).Status -eq "Running"); [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 C:\src\uia.txt'
   ;;
 clip)
-  : "${2:?text T, html, bitmap, png or dump}"
+: "${2:?text T, html, bitmap, png, files or dump}"
   shift
   # As uia: the script and its step in files, run on the desktop (whose
   # clipboard it is), waited for; then what it read.

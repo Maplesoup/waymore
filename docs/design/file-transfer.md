@@ -1,7 +1,8 @@
 # Big selections and files (drafts 46 and 47)
 
 Status: part 1 (draft 46, selection data in parts) built; part 2 (draft
-47, files) designed, device to session first, session to device after.
+47, files) built from device to session (2026-12-18); session to device
+is next.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
 an app pastes or drops them, into a folder of the receiving side's.
 
@@ -48,7 +49,7 @@ nobody asked for, or for a request that has been answered, are dropped.
 The host cuts nothing for viewers: VP's host messages already take 256
 MiB.
 
-## Part 2: files (draft 47, designed)
+## Part 2: files (draft 47)
 
 A file list's contents are carried when an app actually pastes or drops
 it, pulled by the receiving side in bounded reads, and written into a
@@ -69,10 +70,9 @@ folder of its own; the app is handed that folder's paths.
 - **Device to session.** When an app reads `text/uri-list` (or GNOME's
   `x-special/gnome-copied-files`) from a selection the device owns that
   has a file list, the host pulls the files into
-  `$XDG_RUNTIME_DIR/waymore/transfers/<n>/` (a storage adapter; the pure
-  transfer core decides what to read and when) and answers with those
-  paths. Transfers are kept until the host ends, the oldest dropped past a
-  byte budget.
+  a transfer folder (a storage adapter; the pure transfer core decides
+  what to read and when) and answers with those paths. Transfers are kept
+  until the host ends, the oldest dropped past a byte budget.
 - **Session to device.** The viewer pulls from the host, which reads the
   owning app's files (the app's `text/uri-list`, read by the host's
   storage adapter, never sent as paths), and hands the device's program
@@ -82,3 +82,52 @@ folder of its own; the app is handed that folder's paths.
 - **Who may.** Only the driving viewer's device, as for the clipboard.
   Pasting or dropping is the consent; a file list never leaves the
   session unless an app offered it to the session's selection.
+
+### As built (device to session)
+
+- **The core** is `modules/files` (pw-files): pure, its jobs, listings
+  and reads in flight bounded by `Limits` (16 transfers, 8 GiB kept, 8
+  reads of 256 KiB in flight per transfer, 16 pastes waiting on one). At
+  a limit the oldest finished transfer is removed; if none has finished,
+  the paste is answered missing. A second paste of the same copy is
+  answered from the folder already filled (or joins the transfer still
+  running). A device that leaves fails its transfers; their pastes are
+  answered missing.
+- **The session** routes an app's `text/uri-list` or
+  `x-special/gnome-copied-files` read to it when the selection's owner is
+  a viewer whose offer has the list; the broker reads the list as a party
+  of its own (`Party::Host`). The answer names the top-level entries, as
+  `file://` URIs (CRLF-ended; GNOME's form `copy` and a URI a line).
+- **Where files go**: `$XDG_CACHE_HOME/post-wayland/transfers/<host's
+  pid>/<transfer>/` (on disk, not the runtime folder's tmpfs: files may be
+  big), folders 0700 and files 0600, made at a host's first transfer (a
+  host whose apps never paste a device's files never touches the disk),
+  when the folders of hosts no longer running are removed. `pw-host --transfers <dir>` puts them
+  elsewhere, `--transfers off` turns pasting files off. The storage
+  adapter is `adapters/device-file`'s `TransferDir`, which takes only
+  relative paths of normal components. Not yet: a write that fails isn't
+  reported back to the core, so the paste is answered with a file that's
+  short.
+- **The transport**: `FileData` goes on a unidirectional stream of its
+  own, opened by the viewer when first needed, at a lower priority than
+  the control stream (`pw_quic::BULK_PRIORITY`), so input and the
+  session's messages never queue behind a file's bytes. Local VP and the
+  web page don't offer files yet.
+- **The device**: the viewer SDK's `files::Offers` keeps the last 4
+  lists offered and answers reads only of what they named (top-level
+  names made unique, `a (2).txt`). The desktop window adapter's
+  `offered.rs` walks what's offered (folders and what's in them, links to
+  folders not followed, to 4096 entries) and reads the files where they
+  are. Offered from Windows' clipboard (`CF_HDROP`, files copied in
+  Explorer), Windows' drags and files dragged in through winit (X11 and
+  macOS). The Wayland backend's clipboard and drags don't offer them yet.
+- **Tests**: the core's (with a proptest of reads always within what was
+  offered and files written whole), the conformance case `clipboard_files`
+  and `testkit/tests/toolkits.rs`'s
+  `files_copied_on_the_device_are_pulled_into_the_session_for_a_paste` (a
+  folder holding a file of 1 MiB and a note, over QUIC, to the libap
+  clipboard example; the copies compared byte for byte). In the Windows
+  VM: files copied as Explorer copies them (`windows-vm.sh clip files`: a
+  note and a folder holding a file of 1 MiB and 7 bytes) pasted by the
+  clipboard example in the session, the copies equal byte for byte; and
+  drag.ps1's file dragged onto the drag example, its copy read there.

@@ -126,6 +126,10 @@ struct Shared {
     /// What a Windows program's drop carried, by type, for the session's
     /// reads. Bound: the three types carried, each at most [`MAX_DATA`].
     dropped: RefCell<Vec<(&'static str, Vec<u8>)>>,
+    /// The files that drop carried, for their list (draft 47). Bound:
+    /// MAX_FILES.
+    paths: RefCell<Vec<std::path::PathBuf>>,
+    offered: crate::offered::OfferedFiles,
 }
 
 /// The drags of the backend's windows.
@@ -137,7 +141,7 @@ pub(crate) struct Drags {
 
 impl Drags {
     /// OLE on this thread (the event loop's), for drop targets and drags.
-    pub(crate) fn start(ui: UnboundedSender<UiEvent>) -> Option<Drags> {
+    pub(crate) fn start(ui: UnboundedSender<UiEvent>, offered: crate::offered::OfferedFiles) -> Option<Drags> {
         // SAFETY: once per thread before OLE's use; S_FALSE if already.
         if let Err(e) = unsafe { OleInitialize(None) } {
             tracing::warn!(error = %e, "no OLE: drags aren't carried");
@@ -145,7 +149,15 @@ impl Drags {
         }
         // SAFETY: a constant name.
         let html = u16::try_from(unsafe { RegisterClipboardFormatW(w!("HTML Format")) }).unwrap_or(0);
-        let shared = Rc::new(Shared { ui, html, running: Cell::new(false), dropped_inside: Cell::new(false), dropped: RefCell::default() });
+        let shared = Rc::new(Shared {
+            ui,
+            html,
+            running: Cell::new(false),
+            dropped_inside: Cell::new(false),
+            dropped: RefCell::default(),
+            paths: RefCell::default(),
+            offered,
+        });
         Some(Drags { shared, pending: RefCell::default(), last_request: Cell::new(FIRST_REQUEST) })
     }
 
@@ -256,6 +268,10 @@ impl Drags {
 
     /// The session reads a Windows program's drop: what it carried.
     pub(crate) fn read(&self, mime: &str) -> Option<Vec<u8>> {
+        if mime == pw_proto::records::FILE_LIST {
+            let paths = self.shared.paths.borrow();
+            return (!paths.is_empty()).then(|| self.shared.offered.offer(&paths)).flatten().map(|b| b.to_vec());
+        }
         let kind = if mime.starts_with("text/plain") {
             TEXT
         } else if mime.starts_with(HTML) {
@@ -313,8 +329,8 @@ fn has(data: &IDataObject, format: u16) -> bool {
     format != 0 && unsafe { data.QueryGetData(&format_etc(format)) }.is_ok()
 }
 
-/// A drop's files as `text/uri-list`.
-fn files(data: &IDataObject) -> Option<Vec<u8>> {
+/// A drop's files' paths.
+fn files(data: &IDataObject) -> Option<Vec<std::path::PathBuf>> {
     // SAFETY: the medium's HDROP is read while held, then released.
     unsafe {
         let mut medium = data.GetData(&format_etc(CF_HDROP.0)).ok()?;
@@ -328,7 +344,7 @@ fn files(data: &IDataObject) -> Option<Vec<u8>> {
             paths.push(std::path::PathBuf::from(String::from_utf16_lossy(&name[..len])));
         }
         ReleaseStgMedium(&mut medium);
-        (!paths.is_empty()).then(|| crate::files::uri_list(&paths))
+        (!paths.is_empty()).then_some(paths)
     }
 }
 
@@ -389,6 +405,8 @@ impl IDropTarget_Impl for Target_Impl {
                         types.push(HTML.to_string());
                     }
                     if has(d, CF_HDROP.0) {
+                        // The files' contents (draft 47), and their paths.
+                        types.push(pw_proto::records::FILE_LIST.to_string());
                         types.push(URIS.to_string());
                     }
                     types
@@ -432,6 +450,7 @@ impl IDropTarget_Impl for Target_Impl {
             // Taken now: the drag's data is gone once Drop returns.
             let mut dropped = self.shared.dropped.borrow_mut();
             dropped.clear();
+            self.shared.paths.borrow_mut().clear();
             for t in &types {
                 let got = match t.as_str() {
                     TEXT => get_data(d, CF_UNICODETEXT.0).map(|b| {
@@ -439,7 +458,11 @@ impl IDropTarget_Impl for Target_Impl {
                         (TEXT, String::from_utf16_lossy(&units).into_bytes())
                     }),
                     HTML => get_data(d, self.shared.html).and_then(|b| crate::cf_html::decode(&b)).map(|h| (HTML, h.into_bytes())),
-                    URIS => files(d).map(|b| (URIS, b)),
+                    URIS => files(d).map(|paths| {
+                        let list = crate::files::uri_list(&paths);
+                        *self.shared.paths.borrow_mut() = paths;
+                        (URIS, list)
+                    }),
                     _ => None,
                 };
                 dropped.extend(got);

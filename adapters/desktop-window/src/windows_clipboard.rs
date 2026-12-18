@@ -40,6 +40,8 @@ use crate::clip_image;
 const TEXT: &str = "text/plain;charset=utf-8";
 const HTML: &str = "text/html";
 const PNG: &str = "image/png";
+const URI_LIST: &str = "text/uri-list";
+use pw_proto::records::FILE_LIST;
 
 /// How long after a change of Windows' clipboard more are taken as its.
 const COALESCE: std::time::Duration = std::time::Duration::from_millis(30);
@@ -57,6 +59,9 @@ enum Kind {
     Text,
     Html,
     Png,
+    /// Files copied in Explorer (`CF_HDROP`): their contents (draft 47) and
+    /// their paths.
+    Files,
 }
 
 /// Windows' registered formats for HTML and PNG.
@@ -76,16 +81,23 @@ impl Formats {
             Kind::Text => raw::is_format_avail(formats::CF_UNICODETEXT),
             Kind::Html => self.html.is_some_and(|f| raw::is_format_avail(f.get())),
             Kind::Png => self.png.is_some_and(|f| raw::is_format_avail(f.get())) || raw::is_format_avail(formats::CF_BITMAP),
+            Kind::Files => raw::is_format_avail(formats::CF_HDROP),
         }
     }
 
     /// The session's types Windows' clipboard has now.
     fn offer(&self) -> Vec<String> {
-        [(Kind::Text, TEXT), (Kind::Html, HTML), (Kind::Png, PNG)]
+        let mut types: Vec<String> = [(Kind::Text, TEXT), (Kind::Html, HTML), (Kind::Png, PNG)]
             .into_iter()
             .filter(|(k, _)| self.has(*k))
             .map(|(_, m)| m.to_string())
-            .collect()
+            .collect();
+        // The list first, so it's taken as copied (the host reads a copy's
+        // first types at once).
+        if self.has(Kind::Files) {
+            types.splice(0..0, [FILE_LIST.to_string(), URI_LIST.to_string()]);
+        }
+        types
     }
 }
 
@@ -105,11 +117,12 @@ pub(crate) struct Clipboard {
     ours: Arc<AtomicU32>,
     reading: RefCell<Reading>,
     last_request: std::cell::Cell<u32>,
+    offered: crate::offered::OfferedFiles,
 }
 
 impl Clipboard {
     /// Starts listening to Windows' clipboard; None if it can't be.
-    pub(crate) fn start(ui: UnboundedSender<UiEvent>) -> Option<Clipboard> {
+    pub(crate) fn start(ui: UnboundedSender<UiEvent>, offered: crate::offered::OfferedFiles) -> Option<Clipboard> {
         let formats = Formats::register();
         let ours = Arc::new(AtomicU32::new(0));
         let (listening, mine) = (ui.clone(), ours.clone());
@@ -149,7 +162,7 @@ impl Clipboard {
             })
             .ok()?;
         ready.recv().ok().filter(|&ok| ok)?;
-        Some(Clipboard { ui, formats, ours, reading: RefCell::default(), last_request: Default::default() })
+        Some(Clipboard { ui, formats, ours, reading: RefCell::default(), last_request: Default::default(), offered })
     }
 
     /// The session's clipboard changed: what Windows can take of it is
@@ -216,6 +229,8 @@ impl Clipboard {
                             raw::set_bitmap_with(bitmap, NoClear)?;
                         }
                     }
+                    // Not read from the session yet (draft 47's other way).
+                    Kind::Files => {}
                 }
             }
             Ok(())
@@ -239,6 +254,16 @@ impl Clipboard {
         let _open = clipboard_win::Clipboard::new_attempts(OPEN_ATTEMPTS).ok()?;
         let mut out = Vec::new();
         match mime {
+            FILE_LIST | URI_LIST => {
+                let mut names: Vec<String> = Vec::new();
+                clipboard_win::Getter::read_clipboard(&formats::FileList, &mut names).ok()?;
+                let paths: Vec<std::path::PathBuf> = names.into_iter().map(Into::into).collect();
+                let paths = &paths[..paths.len().min(crate::files::MAX_FILES)];
+                return match mime {
+                    FILE_LIST => self.offered.offer(paths).map(|b| b.to_vec()),
+                    _ => Some(crate::files::uri_list(paths)),
+                };
+            }
             HTML => {
                 raw::get_html(self.formats.html?.get(), &mut out).ok()?;
             }

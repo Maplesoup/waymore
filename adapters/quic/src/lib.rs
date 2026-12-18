@@ -81,6 +81,9 @@ pub trait VpConnection: Clone + Send + Sync + 'static {
     fn max_datagram_size(&self) -> Option<usize>;
     /// The QUIC connection underneath.
     fn quic(&self) -> &quinn::Connection;
+    /// Sends `stream`'s data only when the others have none waiting (a
+    /// viewer's bulk stream: files' bytes, draft 47).
+    fn set_low_priority(stream: &Self::Send);
     fn close(&self, code: u32, reason: &[u8]) {
         self.quic().close(code.into(), reason);
     }
@@ -121,7 +124,14 @@ impl VpConnection for quinn::Connection {
     fn quic(&self) -> &quinn::Connection {
         self
     }
+
+    fn set_low_priority(stream: &Self::Send) {
+        let _ = stream.set_priority(BULK_PRIORITY);
+    }
 }
+
+/// The priority of a viewer's bulk stream (others' is 0: higher goes first).
+pub const BULK_PRIORITY: i32 = -1;
 
 fn wt(e: impl std::fmt::Display) -> QuicError {
     QuicError::WebTransport(e.to_string())
@@ -161,6 +171,10 @@ impl VpConnection for wtransport::Connection {
 
     fn quic(&self) -> &quinn::Connection {
         self.quic_connection()
+    }
+
+    fn set_low_priority(stream: &Self::Send) {
+        stream.set_priority(BULK_PRIORITY);
     }
 }
 

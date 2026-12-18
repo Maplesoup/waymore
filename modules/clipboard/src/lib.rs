@@ -57,6 +57,9 @@ impl Default for ClipboardLimits {
 pub enum Party<A, V> {
     App(A),
     Viewer(V),
+    /// The session itself, reading (a device's file list, draft 47); it
+    /// never owns a selection or hears of offers.
+    Host,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,6 +249,11 @@ impl<A: Copy + Ord, V: Copy + Ord> Clipboard<A, V> {
                 out.push(Effect::Contents { to, request, data: None });
             }
         }
+    }
+
+    /// Who owns a selection now, if anyone.
+    pub fn owner(&self, selection: Selection) -> Option<Party<A, V>> {
+        self.held.get(&selection).map(|h| h.owner)
     }
 
     /// The types a selection has now.

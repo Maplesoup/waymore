@@ -74,11 +74,13 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         x11.then(|| crate::x11_clipboard::Clipboard::start(ui.clone())).flatten()
     };
     // On Windows, its clipboard is (windows_clipboard).
+    // Files this device offers (draft 47): its clipboard's and drags'.
+    let offered = crate::offered::OfferedFiles::new(ui.clone());
     #[cfg(windows)]
-    let clipboard = crate::windows_clipboard::Clipboard::start(ui.clone());
+    let clipboard = crate::windows_clipboard::Clipboard::start(ui.clone(), offered.clone());
     // And its drags (windows_drag), by OLE on this thread.
     #[cfg(windows)]
-    let drags = crate::windows_drag::Drags::start(ui.clone());
+    let drags = crate::windows_drag::Drags::start(ui.clone(), offered.clone());
     #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
     let has_clipboard = clipboard.is_some();
     #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]
@@ -93,6 +95,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         filter: None,
         menu_bars: HashMap::new(),
         icons: HashMap::new(),
+        files: offered.clone(),
     });
     let mut app = App {
         focus,
@@ -110,6 +113,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         composing: false,
         columns: Vec::new(),
         files: Default::default(),
+        offered,
         cursor_size: None,
         themed: Default::default(),
         #[cfg(any(windows, target_vendor = "apple"))]
@@ -192,6 +196,8 @@ struct App {
     columns: Vec<Option<usize>>,
     /// Files dragged in from the desktop.
     files: crate::files::FileDrag,
+    /// Files this device offers (draft 47), as the presenter has them.
+    offered: crate::offered::OfferedFiles,
     /// Large cursors: the size to show them at (None: the desktop's), and
     /// the theme's shapes drawn for it.
     cursor_size: Option<f64>,
@@ -923,7 +929,10 @@ impl ApplicationHandler<Command> for App {
             }
             // A drag's reads elsewhere: the files dragged in.
             Command::ClipboardRequest(request, pw_proto::common::Selection::Drag, mime) => {
-                let data = self.files.read(&mime).map(bytes::Bytes::from);
+                let data = match self.files.dropped_paths() {
+                    Some(paths) if mime == pw_proto::records::FILE_LIST => self.offered.offer(paths),
+                    _ => self.files.read(&mime).map(bytes::Bytes::from),
+                };
                 self.send(UiEvent::ClipboardData { request, data });
             }
             #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]

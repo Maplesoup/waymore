@@ -28,6 +28,12 @@ pub const MAX_CLIPBOARD_JOINED: usize = 16 << 20;
 /// The most answers whose parts one receiver joins at once; past it the
 /// oldest is dropped, its answer missing.
 pub const MAX_CLIPBOARD_JOINING: usize = 64;
+/// The type whose data is a [`crate::common::FileList`] (draft 47).
+pub const FILE_LIST: &str = "application/vnd.waymore.file-list";
+/// The most entries one file list has.
+pub const MAX_FILE_ENTRIES: usize = 4_096;
+/// The longest path in a file list, in bytes.
+pub const MAX_FILE_PATH: usize = 4_096;
 
 /// The largest cursor picture, in pixels a side.
 pub const MAX_CURSOR_SIDE: u32 = 256;
@@ -243,6 +249,47 @@ pub fn clipboard_types(types: Vec<String>) -> Result<Vec<String>, DecodeError> {
     Ok(types)
 }
 
+/// A file list's bytes, decoded and checked: at most [`MAX_FILE_ENTRIES`]
+/// entries, each a [`file_path`]; a path at most once; an entry in a folder
+/// after the folder's own.
+pub fn file_list(bytes: &[u8]) -> Result<crate::common::FileList, DecodeError> {
+    use prost::Message as _;
+    let list = crate::common::FileList::decode(bytes)?;
+    if list.entries.len() > MAX_FILE_ENTRIES || list.entries.iter().any(|e| !file_path(&e.path)) {
+        return Err(DecodeError::Invalid("file list"));
+    }
+    let mut paths: Vec<&str> = list.entries.iter().map(|e| e.path.as_str()).collect();
+    paths.sort_unstable();
+    if paths.windows(2).any(|p| p[0] == p[1]) {
+        return Err(DecodeError::Invalid("file list repeats a path"));
+    }
+    // Each entry in a folder comes after that folder's own entry.
+    let mut folders: Vec<&str> = Vec::new();
+    for e in &list.entries {
+        if e.path.rsplit_once('/').is_some_and(|(parent, _)| !folders.contains(&parent)) {
+            return Err(DecodeError::Invalid("file list: an entry before its folder"));
+        }
+        if e.folder {
+            folders.push(&e.path);
+        }
+    }
+    Ok(list)
+}
+
+/// A file list as its type's bytes (unchecked: [`file_list`] checks).
+pub fn encode_file_list(list: &crate::common::FileList) -> bytes::Bytes {
+    use prost::Message as _;
+    bytes::Bytes::from(list.encode_to_vec())
+}
+
+/// Whether `path` may name a file in a file list: relative, `/`-separated,
+/// at most [`MAX_FILE_PATH`] bytes, each component a name (not empty, `.`
+/// or `..`, without NUL), so it stays inside whatever folder it's put in.
+/// Names a platform can't hold (`:` on Windows) are its receiver's to map.
+pub fn file_path(path: &str) -> bool {
+    path.len() <= MAX_FILE_PATH && !path.is_empty() && path.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\0'))
+}
+
 /// A `ClipboardPart`'s data: at most [`CLIPBOARD_PART`] bytes.
 pub fn clipboard_part(data: bytes::Bytes) -> Result<bytes::Bytes, DecodeError> {
     if data.len() > CLIPBOARD_PART { Err(DecodeError::Invalid("clipboard part")) } else { Ok(data) }
@@ -384,5 +431,51 @@ pub fn control_reply(r: &crate::vp::ControlReply) -> Result<(), DecodeError> {
     match &r.result {
         Some(crate::vp::control_reply::Result::Theme(t)) => check_theme(t),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use proptest::prelude::*;
+    use prost::Message as _;
+
+    use super::*;
+    use crate::common::{FileEntry, FileList};
+
+    #[test]
+    fn file_paths_stay_inside_their_folder() {
+        for good in ["a.txt", "dir/a b.txt", "dir/sub/x", "C:", "back\\slash", ".hidden", "..dots", "é/日本"] {
+            assert!(file_path(good), "{good:?}");
+        }
+        for bad in ["", "/etc/passwd", "a/", "a//b", ".", "..", "a/../b", "./a", "a/.", "nul\0x", &"x".repeat(MAX_FILE_PATH + 1)] {
+            assert!(!file_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn file_lists_are_checked_as_decoded() {
+        let entry = |path: &str| FileEntry { path: path.into(), size: 1, folder: false };
+        let encode = |entries: Vec<FileEntry>| FileList { transfer: 3, entries }.encode_to_vec();
+        let folder = FileEntry { path: "d".into(), size: 0, folder: true };
+        assert_eq!(file_list(&encode(vec![folder, entry("d/a")])).unwrap().entries.len(), 2);
+        assert!(file_list(&encode(vec![entry("../a")])).is_err(), "out of its folder");
+        assert!(file_list(&encode(vec![entry("a"), entry("a")])).is_err(), "a path twice");
+        assert!(file_list(&encode(vec![entry("d/a")])).is_err(), "its folder missing");
+        assert!(file_list(&encode(vec![entry("d"), entry("d/a")])).is_err(), "its folder a file");
+        assert!(file_list(&encode(vec![entry("a"); MAX_FILE_ENTRIES + 1])).is_err(), "too many");
+        assert!(file_list(b"\xff\xff").is_err(), "not a list");
+    }
+
+    proptest! {
+        /// However it's spelled, a path that passes never leaves its folder:
+        /// no component climbs, and none is absolute.
+        #[test]
+        fn a_passing_path_never_climbs(parts in proptest::collection::vec("[a-z./\\\\:]{0,4}", 1..5)) {
+            let path = parts.join("/");
+            if file_path(&path) {
+                prop_assert!(!path.starts_with('/'));
+                prop_assert!(path.split('/').all(|c| c != ".." && c != "." && !c.is_empty()));
+            }
+        }
     }
 }

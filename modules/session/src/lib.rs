@@ -152,6 +152,9 @@ pub enum Effect {
         pixels: Pixels,
         rows: Vec<vp::RowRun>,
     },
+    /// Do this in the transfers folder (draft 47: files pulled from a
+    /// device for an app's paste; the host's storage port).
+    Store(pw_files::Store),
     /// Pass the app's buffer to the viewer with `msg` (a `PassedBuffer`,
     /// draft 38): its handle, from the app's transport, goes beside it.
     PassBuffer {
@@ -547,6 +550,10 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// Menus shown and not yet answered: (window, the app's menu number) -> the viewer showing it.
     menus: BTreeMap<(WindowId, u32), ViewerId>,
     clipboard: pw_clipboard::Clipboard<AppId, ViewerId>,
+    /// Files pulled from devices for apps' pastes (draft 47), when the host
+    /// has a folder for them ([`Session::with_transfers`]). Bound:
+    /// `pw_files::Limits` (transfers, reads out, pastes waiting).
+    files: Option<pw_files::Files<AppId, ViewerId>>,
     /// Activation tokens (decision 28): the secret key they're derived from
     /// (HMAC-SHA256 of a count: apps mustn't guess other apps' tokens), how
     /// many were minted, and the live ones (token -> minted for, when).
@@ -637,6 +644,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             answered_by: None,
             menus: BTreeMap::new(),
             clipboard: Default::default(),
+            files: None,
             token_key: [0; 32],
             tokens_minted: 0,
             copied_into_slots: 0,
@@ -700,6 +708,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             answered_by: None,
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
+            files: self.files,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
             copied_into_slots: self.copied_into_slots,
@@ -761,6 +770,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             answered_by: None,
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
+            files: self.files,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
             copied_into_slots: self.copied_into_slots,
@@ -815,6 +825,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     pub fn with_records(mut self, theme: pw_proto::common::Theme, settings: pw_proto::common::AccessibilitySettings) -> Self {
         self.theme = theme;
         self.settings = settings;
+        self
+    }
+
+    /// The session pulling files devices offer into folders under `root`
+    /// (absolute: the storage port's; draft 47) when apps paste them.
+    /// Without it, a device's file list is passed on as it offered it.
+    pub fn with_transfers(mut self, root: impl Into<String>, limits: pw_files::Limits) -> Self {
+        self.files = Some(pw_files::Files::new(root, limits));
         self
     }
 
@@ -2035,6 +2053,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let mut clip = Vec::new();
         self.clipboard.gone(pw_clipboard::Party::App(app), &mut clip);
         self.deliver_clipboard(clip, out);
+        if let Some(files) = &mut self.files {
+            files.app_gone(app);
+        }
         self.drag_party_changed(out);
     }
 

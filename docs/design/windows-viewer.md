@@ -49,16 +49,20 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   by the clipboard's sequence number and not offered back. Seen both ways
   in the VM (`windows-vm.sh clip`, at the clipboard example): HTML and its
   text, and a 4 by 2 image as a bitmap and as a PNG, pixel for pixel,
-  alpha too where Windows keeps it (a bitmap has none). Files on the
-  clipboard (`CF_HDROP`) aren't carried (dragged, they are). Windows has no primary
+  alpha too where Windows keeps it (a bitmap has none). Files copied in
+  Explorer (`CF_HDROP`) are offered as their contents (draft 47,
+  `docs/design/file-transfer.md`: pulled into the session when an app
+  pastes them) and their `file:///C:/...` paths (seen in the VM,
+  `windows-vm.sh clip files`: a note and a folder of 1 MiB pasted in the
+  session, equal byte for byte). Windows has no primary
   selection, so the session's stays in the session (decision 27): the
   broker passes it between apps whatever the viewer has, so selecting in
   one session window and middle-clicking in another pastes, and the viewer
   never puts it on Windows' clipboard.
 - **Drag and drop** (draft 33, `windows_drag.rs`), both ways, by OLE on
   the event loop's thread: text as `CF_UNICODETEXT`, HTML as "HTML
-  Format" (`cf_html.rs`) and, in only, files (`CF_HDROP`) as
-  `text/uri-list` of `file:///C:/...` URIs. A session app's drag has its
+  Format" (`cf_html.rs`) and, in only, files (`CF_HDROP`) as their
+  contents (draft 47) and as `text/uri-list` of `file:///C:/...` URIs. A session app's drag has its
   text and HTML read from the host first, as the clipboard's are (Windows
   asks a drag's data on a window's thread, which mustn't wait on the
   network), then runs as Windows' own (`SHDoDragDrop`: the shell's data
@@ -73,7 +77,8 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   taken at the drop, for the host's reads after. Seen in the VM
   (`windows-vm.sh drag`, a WinForms window that drags and takes drops, at
   the drag example): the session's text and HTML dropped on it, its text
-  and a file dropped in the session, a session drag cancelled with Escape
+  and a file dropped in the session (the file's contents pulled into the
+  session, draft 47), a session drag cancelled with Escape
   (0) and one dropped on its own window. The session's drag icon isn't
   shown (Windows' own is), and desktop mode doesn't take drags yet.
 - **The input method** (decision 23): windows allow the IME, its composition
@@ -298,7 +303,7 @@ run's from the centre.
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as
   a GTK app through the bridge.
-- The plan's checks: files on the clipboard (a path on the device means nothing in
-  the session, so it needs the files' contents carried), the UX
+- The plan's checks: files from the session to Windows (draft 47's
+  other direction), the UX
   checklist (Alt-Tab, snapping, multiple monitors and scales), and latency
   on real hardware.

@@ -1,6 +1,7 @@
 //! The session's clipboard, seen from an app (decision 27): a window whose
 //! title is the clipboard's text whenever it changes, and each type it has
-//! printed (text as itself, HTML as itself, a PNG by its size). C copies
+//! printed (text as itself, HTML as itself, a PNG by its size, files by
+//! their URIs: copied on a viewer's device, their copies in the session). C copies
 //! "copied in the session" to it, H that as HTML too, I a 4 by 2 PNG.
 //! Paste into another program on the viewer's device to see it arrive there.
 //!
@@ -13,6 +14,7 @@ use pw_libap::{Connection, Event, InputEvent, Selection};
 const TEXT: &str = "text/plain;charset=utf-8";
 const HTML: &str = "text/html";
 const PNG: &str = "image/png";
+const URIS: &str = "text/uri-list";
 const COPIED: &str = "copied in the session";
 const COPIED_HTML: &str = "<b>copied</b> in the <i>session</i>";
 const W: u32 = 360;
@@ -46,6 +48,10 @@ fn describe(mime: &str, data: &[u8]) -> String {
             Err(e) => format!("not a PNG ({e})"),
         };
     }
+    // A file list, a line: its URIs.
+    if mime == URIS {
+        return String::from_utf8_lossy(data).split_whitespace().collect::<Vec<_>>().join(" ");
+    }
     String::from_utf8_lossy(data).into_owned()
 }
 
@@ -61,7 +67,7 @@ fn main() -> Result<(), pw_libap::Error> {
             Some(Event::ClipboardOffered { selection: Selection::Clipboard, types, .. }) => {
                 println!("offered: {}", types.join(" "));
                 reads.clear();
-                for mime in types.iter().filter(|t| t.starts_with("text/plain") || *t == HTML || *t == PNG) {
+                for mime in types.iter().filter(|t| t.starts_with("text/plain") || *t == HTML || *t == PNG || *t == URIS) {
                     reads.push(mime.clone());
                     conn.clipboard_read(reads.len() as u32, Selection::Clipboard, mime)?;
                 }

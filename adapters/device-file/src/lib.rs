@@ -97,13 +97,23 @@ fn line(d: &Device) -> String {
 }
 
 /// The host store port on a directory of files.
+mod transfers;
+pub use transfers::{TransferDir, default_base as default_transfers};
+
 pub struct StateFiles {
     dir: PathBuf,
+    transfers: Option<TransferDir>,
 }
 
 impl StateFiles {
     pub fn new(dir: PathBuf) -> StateFiles {
-        StateFiles { dir }
+        StateFiles { dir, transfers: None }
+    }
+
+    /// Keeping transfers (draft 47) in `transfers` too.
+    pub fn with_transfers(mut self, transfers: TransferDir) -> StateFiles {
+        self.transfers = Some(transfers);
+        self
     }
 
     fn write(&self, name: &str, lines: impl Iterator<Item = String>) -> std::io::Result<()> {
@@ -153,6 +163,12 @@ impl HostStore for StateFiles {
         }
         if let Err(e) = self.write_bytes("records", &bytes) {
             tracing::warn!(dir = %self.dir.display(), error = %e, "keeping the theme and accessibility settings");
+        }
+    }
+
+    fn transfer(&mut self, op: &pw_files::Store) {
+        if let Some(t) = &mut self.transfers {
+            t.apply(op);
         }
     }
 }

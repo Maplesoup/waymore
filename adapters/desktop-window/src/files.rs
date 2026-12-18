@@ -61,7 +61,9 @@ impl FileDrag {
         let Some(window) = self.window.filter(|_| !self.begun) else { return };
         self.begun = true;
         let (x, y) = self.at();
-        out(UiEvent::DragOver { window, x, y, types: vec![URI_LIST.into()], actions: COPY });
+        // The files' contents (draft 47), and their paths.
+        let types = vec![pw_proto::records::FILE_LIST.into(), URI_LIST.into()];
+        out(UiEvent::DragOver { window, x, y, types, actions: COPY });
     }
 
     /// A file is dragged over `window`.
@@ -111,6 +113,11 @@ impl FileDrag {
     /// The session reads the drag as `mime`: the dropped files' URIs.
     pub fn read(&self, mime: &str) -> Option<Vec<u8>> {
         (self.sent && mime == URI_LIST).then(|| uri_list(&self.paths))
+    }
+
+    /// The dropped files, once the drop has gone (for their list, draft 47).
+    pub fn dropped_paths(&self) -> Option<&[PathBuf]> {
+        self.sent.then_some(self.paths.as_slice())
     }
 
     /// The drop was taken (or not): the drag is over.
@@ -180,7 +187,13 @@ mod tests {
             d.flush(|e| out.push(e));
             d.flush(|e| out.push(e));
         });
-        let over = UiEvent::DragOver { window: 3, x: 10.0, y: 20.0, types: vec![URI_LIST.into()], actions: 1 };
+        let over = UiEvent::DragOver {
+            window: 3,
+            x: 10.0,
+            y: 20.0,
+            types: vec![pw_proto::records::FILE_LIST.into(), URI_LIST.into()],
+            actions: 1,
+        };
         assert_eq!(out, [over, UiEvent::Drop { window: 3, x: 10.0, y: 20.0, action: 1 }]);
         assert_eq!(drag.read(URI_LIST).as_deref(), Some(b"file:///tmp/a%20b.txt\r\nfile:///tmp/c.txt\r\n".as_slice()));
         assert_eq!(drag.read("text/plain"), None);

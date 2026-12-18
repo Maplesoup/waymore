@@ -17,6 +17,7 @@ pub use w::GrantScope;
 pub use w::{BlockedKind, StatusRecord, WorkState};
 // The pointer's look (draft 9): a CSS shape or the app's picture.
 pub use w::{Cursor, CursorImage, CursorShape, Icon, IconImage, cursor::Cursor as CursorKind};
+pub use w::{FileEntry, FileList};
 // A window state an app can ask for (draft 34).
 pub use w::WindowState;
 

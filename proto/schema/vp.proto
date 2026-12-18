@@ -60,6 +60,7 @@ message ViewerMessage {
     DragDone drag_done = 29;
     MenuBarChoice menu_bar_choice = 30;
     ClipboardPart clipboard_part = 31;
+    FileData file_data = 32;
   }
 }
 
@@ -138,6 +139,15 @@ message ClipboardData {
 message ClipboardPart {
   uint32 request = 1;
   bytes data = 2;
+}
+
+// The answer to a FileRead (draft 47): the bytes asked for, fewer only at
+// the file's end, at most 256 KiB; `missing` if the device can't read them
+// (the file went, or the transfer is forgotten).
+message FileData {
+  uint32 read = 1;
+  bytes data = 2;
+  bool missing = 3;
 }
 
 // The device wants to paste the session's selection in this type.
@@ -555,6 +565,17 @@ message WindowIcon {
   common.v0.Icon icon = 2;
 }
 
+// Bytes of a file this viewer's device offered (draft 47): of `transfer`'s
+// entry `entry` (FileList), `length` bytes (at most 256 KiB) from `offset`.
+// Answered by FileData with the same `read`.
+message FileRead {
+  uint32 read = 1;
+  uint32 transfer = 2;
+  uint32 entry = 3;
+  uint64 offset = 4;
+  uint32 length = 5;
+}
+
 // The user asked to close the window (the app decides).
 message CloseWindow {
   uint64 window = 1;
@@ -606,6 +627,7 @@ message HostMessage {
     PassedBufferGone passed_buffer_gone = 41;
     PathLoss path_loss = 42;
     WindowIcon window_icon = 43;
+    FileRead file_read = 44;
   }
 }
 

@@ -156,7 +156,8 @@ impl Harness {
         let host = Session::with_shared_memory(Uncompressed, buffers.clone())
             .with_audio(pw_audio::Raw)
             .with_token_key([7; 32])
-            .with_gpu_formats(gpu_formats());
+            .with_gpu_formats(gpu_formats())
+            .with_transfers("/transfers", pw_files::Limits { read_bytes: 4, ..Default::default() });
         Harness { host, buffers, now: 1_000_000, names, seen: BTreeSet::new() }
     }
 
@@ -406,6 +407,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "records: keyboard layout, theme, accessibility settings", run: records },
         Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
         Case { name: "clipboard: answers too big for one message go in parts (draft 46)", run: clipboard_parts },
+        Case { name: "clipboard: files a device offers are pulled into the session for a paste (draft 47)", run: clipboard_files },
         Case { name: "drag and drop: from a held button, run by the driving viewer, read from the source, both ways", run: drag_and_drop },
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
         Case {
@@ -1539,6 +1541,66 @@ fn clipboard_parts(h: &mut Harness) -> Verdict {
         to_app(&out, old) == [&ap::HostMessage::ClipboardContents { request: 5, data: None }],
         "the old app: {:?}",
         to_app(&out, old).iter().map(|m| std::mem::discriminant(*m)).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+fn clipboard_files(h: &mut Harness) -> Verdict {
+    use pw_proto::{
+        common::{FileEntry, FileList},
+        records::{FILE_LIST, encode_file_list},
+    };
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let types = vec![FILE_LIST.to_string(), "text/uri-list".to_string()];
+    let offered = h.viewer_msg(v, vp::ViewerMessage::ClipboardOffer { selection: Selection::Clipboard, types });
+    // The device's list: a file of 6 bytes, read 4 at a time (the harness's
+    // reads), in a folder.
+    let folder = FileEntry { path: "d".into(), size: 0, folder: true };
+    let file = FileEntry { path: "d/a b".into(), size: 6, folder: false };
+    let list = encode_file_list(&FileList { transfer: 9, entries: vec![folder, file] });
+    let mut out = offered;
+    let mut pasted = false;
+    let mut stored = Vec::new();
+    for _ in 0..16 {
+        let mut next = Vec::new();
+        for m in to_viewer(&out, v) {
+            match m {
+                vp::HostMessage::ClipboardRequest { request, mime, .. } => {
+                    let data = (mime == FILE_LIST).then(|| list.clone());
+                    next.extend(h.viewer_msg(v, vp::ViewerMessage::ClipboardData { request: *request, data }));
+                }
+                vp::HostMessage::FileRead { read, transfer: 9, entry: 1, offset, length } => {
+                    let bytes = &b"abcdef"[*offset as usize..*offset as usize + *length as usize];
+                    next.extend(h.viewer_msg(v, vp::ViewerMessage::FileData { read: *read, data: Some(Bytes::copy_from_slice(bytes)) }));
+                }
+                m @ vp::HostMessage::FileRead { .. } => return Err(format!("a read of what wasn't offered: {m:?}")),
+                _ => {}
+            }
+        }
+        stored.extend(out.iter().filter_map(|e| if let Effect::Store(op) = e { Some(op.clone()) } else { None }));
+        if let Some(m) = to_app(&out, app).iter().find(|m| matches!(m, ap::HostMessage::ClipboardContents { request: 6, .. })) {
+            let want = ap::HostMessage::ClipboardContents { request: 6, data: Some(Bytes::from_static(b"file:///transfers/1/d\r\n")) };
+            check!(**m == want, "the paste's answer: {m:?}");
+            pasted = true;
+            break;
+        }
+        if !pasted && next.is_empty() {
+            next =
+                h.app_msg(app, ap::AppMessage::ClipboardRead { request: 6, selection: Selection::Clipboard, mime: "text/uri-list".into() });
+        }
+        out = next;
+    }
+    check!(pasted, "the paste was never answered");
+    use pw_files::Store;
+    let writes: Vec<(u64, &[u8])> =
+        stored.iter().filter_map(|s| if let Store::Write { offset, data, .. } = s { Some((*offset, &data[..])) } else { None }).collect();
+    check!(writes == [(0, b"abcd".as_slice()), (4, b"ef".as_slice())], "written: {stored:?}");
+    check!(
+        stored.first() == Some(&Store::Folder { job: 1, path: String::new() })
+            && stored.contains(&Store::Folder { job: 1, path: "d".into() })
+            && stored.contains(&Store::File { job: 1, path: "d/a b".into(), size: 6 }),
+        "made: {stored:?}"
     );
     Ok(())
 }

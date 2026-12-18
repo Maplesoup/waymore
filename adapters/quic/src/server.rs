@@ -348,7 +348,7 @@ where
     sink.push(Event::ViewerConnected(viewer));
     sink.push(Event::ViewerDevice { viewer, key: device });
     let writer = tokio::spawn(write_loop(conn.clone(), control, rx, sender, viewer, sink.clone()));
-    let feedback = tokio::spawn(read_feedback(conn.clone(), tx.clone()));
+    let feedback = tokio::spawn(read_uni_streams(conn.clone(), tx.clone(), viewer, sink.clone(), handshaken.clone()));
     // Input datagrams go to the session only after the Hello has (they can
     // overtake it, and the session closes a viewer that speaks first).
     let greeted = Arc::new(tokio::sync::Notify::new());
@@ -420,9 +420,55 @@ async fn read_datagrams<C: crate::VpConnection, S: EventSink + 'static>(
     }
 }
 
+/// The viewer's unidirectional streams: the first its feedback, any after
+/// bulk streams (files' bytes, draft 47: `FileData` only), read once the
+/// handshake has completed (never from early data).
+async fn read_uni_streams<C: crate::VpConnection, S: EventSink + Clone + 'static>(
+    conn: C,
+    tx: mpsc::UnboundedSender<Outgoing>,
+    viewer: ViewerId,
+    sink: S,
+    mut handshaken: tokio::sync::watch::Receiver<bool>,
+) {
+    let Ok(feedback) = conn.accept_uni().await else { return };
+    let feedback = tokio::spawn(read_feedback(feedback, tx));
+    let mut bulk = Vec::new();
+    while let Ok(stream) = conn.accept_uni().await {
+        if handshaken.wait_for(|done| *done).await.is_err() {
+            break;
+        }
+        bulk.push(tokio::spawn(read_bulk(stream, viewer, sink.clone())));
+    }
+    feedback.abort();
+    for b in bulk {
+        b.abort();
+    }
+}
+
+/// A viewer's bulk stream: its `FileData`, passed to the session.
+async fn read_bulk<R: tokio::io::AsyncRead + Unpin + Send + 'static, S: EventSink + Send + 'static>(
+    mut recv: R,
+    viewer: ViewerId,
+    sink: S,
+) {
+    let mut deframer = Deframer::for_message::<vp::ViewerMessage>();
+    loop {
+        match recv.read_buf(deframer.buffer(64 << 10)).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        while let Ok(Some(bytes)) = deframer.next_message() {
+            match vp::ViewerMessage::decode(bytes) {
+                Ok(msg @ vp::ViewerMessage::FileData { .. }) => sink.push(Event::FromViewer(viewer, msg)),
+                Ok(_) => tracing::debug!(viewer = viewer.0, "only files' bytes go on a bulk stream: dropped"),
+                Err(e) => return tracing::debug!(viewer = viewer.0, error = %e, "bad bulk stream"),
+            }
+        }
+    }
+}
+
 /// Reads the viewer's feedback stream (the first stream it opens).
-async fn read_feedback<C: crate::VpConnection>(conn: C, tx: mpsc::UnboundedSender<Outgoing>) {
-    let Ok(mut recv) = conn.accept_uni().await else { return };
+async fn read_feedback<R: tokio::io::AsyncRead + Unpin>(mut recv: R, tx: mpsc::UnboundedSender<Outgoing>) {
     let mut deframer = Deframer::for_message::<vp::TransportFeedback>();
     loop {
         match recv.read_buf(deframer.buffer(4 << 10)).await {

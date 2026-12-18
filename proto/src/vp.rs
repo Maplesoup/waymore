@@ -102,6 +102,12 @@ pub enum ViewerMessage {
         request: u32,
         data: Bytes,
     },
+    /// The answer to a `FileRead` (draft 47): at most
+    /// [`records::CLIPBOARD_PART`] bytes; None: the device couldn't.
+    FileData {
+        read: u32,
+        data: Option<Bytes>,
+    },
     /// `rules`: which it was placed by (draft 41; 0: not said).
     PopupPlaced {
         window: WindowId,
@@ -225,6 +231,15 @@ pub enum HostMessage {
     WindowIcon {
         window: WindowId,
         icon: common::Icon,
+    },
+    /// Bytes of a file the device offered (draft 47): `length` (at most
+    /// [`records::CLIPBOARD_PART`]) from `offset` of `transfer`'s `entry`.
+    FileRead {
+        read: u32,
+        transfer: u32,
+        entry: u32,
+        offset: u64,
+        length: u32,
     },
     ShowMenu {
         window: WindowId,
@@ -866,6 +881,10 @@ impl Message for ViewerMessage {
             Msg::MenuChoice(m) => ViewerMessage::MenuChoice { window: m.window, menu: m.menu, item: m.item },
             Msg::MenuBarChoice(m) => ViewerMessage::MenuBarChoice { window: m.window, item: m.item },
             Msg::ClipboardPart(p) => ViewerMessage::ClipboardPart { request: p.request, data: records::clipboard_part(p.data)? },
+            Msg::FileData(d) => {
+                let data = present(d.data, d.missing).map(records::clipboard_part).transpose()?;
+                ViewerMessage::FileData { read: d.read, data }
+            }
             Msg::PopupPlaced(p) => {
                 ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")?, rules: p.rules }
             }
@@ -1010,6 +1029,9 @@ impl ViewerMessage {
             ViewerMessage::MenuBarChoice { window, item } => Msg::MenuBarChoice(w::MenuBarChoice { window: *window, item: *item }),
             ViewerMessage::ClipboardPart { request, data } => {
                 Msg::ClipboardPart(w::ClipboardPart { request: *request, data: data.clone() })
+            }
+            ViewerMessage::FileData { read, data } => {
+                Msg::FileData(w::FileData { read: *read, data: data.clone().unwrap_or_default(), missing: data.is_none() })
             }
             ViewerMessage::PopupPlaced { window, geometry, rules } => {
                 Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry), rules: *rules })
@@ -1235,6 +1257,12 @@ impl Message for HostMessage {
             },
             Msg::Bell(b) => HostMessage::Bell { window: b.window },
             Msg::PathLoss(p) => HostMessage::PathLoss { lost_packets: p.lost_packets },
+            Msg::FileRead(r) => {
+                if r.length as usize > records::CLIPBOARD_PART {
+                    return Err(DecodeError::Invalid("file read length"));
+                }
+                HostMessage::FileRead { read: r.read, transfer: r.transfer, entry: r.entry, offset: r.offset, length: r.length }
+            }
             Msg::WindowIcon(m) => {
                 let icon = m.icon.unwrap_or_default();
                 records::icon(&icon)?;
@@ -1384,6 +1412,9 @@ impl HostMessage {
             HostMessage::Bell { window } => Msg::Bell(w::Bell { window: *window }),
             HostMessage::PathLoss { lost_packets } => Msg::PathLoss(w::PathLoss { lost_packets: *lost_packets }),
             HostMessage::WindowIcon { window, icon } => Msg::WindowIcon(w::WindowIcon { window: *window, icon: Some(icon.clone()) }),
+            HostMessage::FileRead { read, transfer, entry, offset, length } => {
+                Msg::FileRead(w::FileRead { read: *read, transfer: *transfer, entry: *entry, offset: *offset, length: *length })
+            }
             HostMessage::WindowStateRequested { window, state, on } => {
                 Msg::WindowStateRequested(w::WindowStateRequested { window: *window, state: *state as i32, on: *on })
             }

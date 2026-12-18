@@ -12,7 +12,11 @@ pw-permissions.workspace = true
 pw-proto.workspace = true
 prost.workspace = true
 pw-session.workspace = true
+pw-files.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
 
 [lints]
 workspace = true

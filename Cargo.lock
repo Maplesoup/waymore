@@ -3411,7 +3411,9 @@ dependencies = [
 name = "pw-device-file"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "prost",
+ "pw-files",
  "pw-identity",
  "pw-permissions",
  "pw-proto",
@@ -3438,6 +3440,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-files"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "prost",
+ "pw-proto",
+]
+
+[[package]]
 name = "pw-frame"
 version = "0.0.0"
 dependencies = [
@@ -3459,6 +3471,7 @@ dependencies = [
  "pw-codec-zstd",
  "pw-device-file",
  "pw-fec-rs",
+ "pw-files",
  "pw-permissions",
  "pw-quic",
  "pw-session",
@@ -3639,6 +3652,7 @@ dependencies = [
  "pw-audio",
  "pw-clipboard",
  "pw-encode",
+ "pw-files",
  "pw-frame",
  "pw-identity",
  "pw-input",
@@ -3698,6 +3712,7 @@ dependencies = [
  "pw-device-file",
  "pw-encode",
  "pw-fec-rs",
+ "pw-files",
  "pw-frame",
  "pw-libap",
  "pw-proto",

@@ -336,14 +336,30 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         let mut clip = Vec::new();
         self.clipboard.gone(Party::Viewer(viewer), &mut clip);
         self.deliver_clipboard(clip, out);
+        let mut files = Vec::new();
+        if let Some(f) = &mut self.files {
+            f.device_gone(viewer, &mut files);
+        }
+        self.deliver_files(files, out);
         if self.layout_authority == Some(viewer) {
             self.layout_authority = None;
         }
     }
 
-    pub(crate) fn deliver_clipboard(&self, effects: Vec<Clip<AppId, ViewerId>>, out: &mut Vec<Effect>) {
+    pub(crate) fn deliver_clipboard(&mut self, effects: Vec<Clip<AppId, ViewerId>>, out: &mut Vec<Effect>) {
         for e in effects {
             let effect = match e {
+                // The session's own read: a device's file list (draft 47).
+                Clip::Contents { to: Party::Host, request, data } => {
+                    let mut files = Vec::new();
+                    if let Some(f) = &mut self.files {
+                        f.list(request, data, &mut files);
+                    }
+                    self.deliver_files(files, out);
+                    continue;
+                }
+                // The session never owns a selection or hears of offers.
+                Clip::Fetch { from: Party::Host, .. } | Clip::Offered { to: Party::Host, .. } => continue,
                 Clip::Fetch { from: Party::App(a), request, selection, mime } => {
                     Effect::ToApp(a, ap::HostMessage::ClipboardRequest { request, selection: from_clip(selection), mime })
                 }
@@ -378,6 +394,38 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
             };
             out.push(effect);
+        }
+    }
+
+    /// The device whose files an app reading `mime` from `selection` gets
+    /// pulled (draft 47): the selection's owner, if it's a device offering a
+    /// file list and the session keeps transfers.
+    fn pulls_files(&self, selection: Selection, mime: &str) -> Option<ViewerId> {
+        let selection = to_clip(selection);
+        let offers_list = self.clipboard.types(selection).iter().any(|t| t == pw_proto::records::FILE_LIST);
+        match self.clipboard.owner(selection) {
+            Some(Party::Viewer(v)) if self.files.is_some() && offers_list && pw_files::wants_files(mime) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn deliver_files(&mut self, effects: Vec<pw_files::Effect<AppId, ViewerId>>, out: &mut Vec<Effect>) {
+        use pw_files::Effect as F;
+        for e in effects {
+            match e {
+                F::FetchList { request, selection } => {
+                    let mut clip = Vec::new();
+                    let mime = pw_proto::records::FILE_LIST.to_string();
+                    self.clipboard.read(Party::Host, request, to_clip(selection), mime, &mut clip);
+                    self.deliver_clipboard(clip, out);
+                }
+                F::Read { from, read, transfer, entry, offset, length } => {
+                    out.push(Effect::ToViewer(from, vp::HostMessage::FileRead { read, transfer, entry, offset, length }));
+                }
+                F::Store(op) => out.push(Effect::Store(op)),
+                // As any answer: in parts if it's big.
+                F::Answer { to, request, data } => self.deliver_clipboard(vec![Clip::Contents { to: Party::App(to), request, data }], out),
+            }
         }
     }
 
@@ -518,6 +566,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let mut clip = Vec::new();
                 self.clipboard.data(Party::App(app), request, data, &mut clip);
                 self.deliver_clipboard(clip, out);
+            }
+            // Files a device offered, pasted: their contents pulled into
+            // the session first (draft 47).
+            ap::AppMessage::ClipboardRead { request, selection, mime } if self.pulls_files(selection, &mime).is_some() => {
+                let from = self.pulls_files(selection, &mime).expect("checked");
+                let mut files = Vec::new();
+                if let Some(f) = &mut self.files {
+                    f.paste(app, request, &mime, selection, from, &mut files);
+                }
+                self.deliver_files(files, out);
             }
             ap::AppMessage::ClipboardRead { request, selection, mime } => {
                 let mut clip = Vec::new();
@@ -683,6 +741,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 if let Some(state) = self.viewers.get_mut(&viewer) {
                     state.joining.part(request, &data);
                 }
+            }
+            vp::ViewerMessage::FileData { read, data } => {
+                let mut files = Vec::new();
+                if let Some(f) = &mut self.files {
+                    f.data(viewer, read, data, &mut files);
+                }
+                self.deliver_files(files, out);
             }
             vp::ViewerMessage::ClipboardData { request, data } => {
                 let data = match self.viewers.get_mut(&viewer) {

@@ -2479,7 +2479,8 @@ struct ClientState {
 }
 
 impl ClientData for ClientState {
-    fn disconnected(&self, client: ClientId, _: DisconnectReason) {
+    fn disconnected(&self, client: ClientId, reason: DisconnectReason) {
+        debug!(?client, ?reason, "a client disconnected");
         let _ = self.gone.send(client);
     }
 }

@@ -149,6 +149,7 @@ impl Sim {
                 | Effect::StoreDevices(_)
                 | Effect::StoreGrants(_)
                 | Effect::StoreRecords(..)
+                | Effect::Store(_)
                 | Effect::SharePicture { .. }
                 | Effect::PassBuffer { .. } => {}
                 Effect::CloseViewer(v, reason) => panic!("the session closed viewer {v:?}: {reason}"),

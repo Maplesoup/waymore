@@ -211,6 +211,12 @@ impl Dispatch {
                     }
                 }
                 Effect::ClipboardContents { request, data } => presenter.clipboard_contents(request, data.as_deref()),
+                // Files the device offered (draft 47), read by the presenter.
+                Effect::FileRead { read, transfer, entry, offset, length } => {
+                    if !presenter.file_read(read, transfer, entry, offset, length) {
+                        send(viewer.file_data(read, None))?
+                    }
+                }
                 // A presenter without drag and drop ends the session's drag at once.
                 Effect::DragStarted { window, types, actions, icon } => {
                     let started = viewer.window(window).is_some_and(|w| presenter.drag_started(w, &types, actions, icon.as_ref()));
@@ -365,6 +371,7 @@ impl Dispatch {
             UiEvent::DragLeave { window } => viewer.drag_leave(window),
             UiEvent::Drop { window, x, y, action } => viewer.drop(window, x, y, action),
             UiEvent::DragDone { action } => viewer.drag_done(action),
+            UiEvent::FileData { read, data } => viewer.file_data(read, data),
         })?;
         Ok(())
     }

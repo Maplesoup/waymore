@@ -26,6 +26,7 @@ pub mod aids;
 pub mod canvas;
 pub mod cursor;
 pub mod desktop;
+pub mod files;
 pub mod keys;
 pub mod magnify;
 pub mod menu;
@@ -448,6 +449,15 @@ pub enum Effect {
         request: u32,
         data: Option<bytes::Bytes>,
     },
+    /// The host wants bytes of a file the device offered (draft 47): answer
+    /// with [`UiEvent::FileData`] (a presenter that can't, missing).
+    FileRead {
+        read: u32,
+        transfer: u32,
+        entry: u32,
+        offset: u64,
+        length: u32,
+    },
     /// A session app started a drag in this window (draft 33): run it on
     /// the device ([`Presenter::drag_started`]).
     DragStarted {
@@ -670,6 +680,11 @@ pub enum UiEvent {
     DragDone {
         action: u32,
     },
+    /// The answer to [`Presenter::file_read`] (None: it couldn't).
+    FileData {
+        read: u32,
+        data: Option<bytes::Bytes>,
+    },
 }
 
 /// A non-visual viewer's windows' colour (draft 42), as BGRX: the theme's
@@ -830,6 +845,13 @@ pub trait Presenter {
     }
     /// The answer to the presenter's [`UiEvent::ClipboardRead`].
     fn clipboard_contents(&mut self, _request: u32, _data: Option<&[u8]>) {}
+    /// The host wants `length` bytes from `offset` of entry `entry` of a
+    /// file list the device offered (draft 47; [`files::Offers`]). True:
+    /// the presenter will answer with [`UiEvent::FileData`]; false, the
+    /// shell answers that it can't.
+    fn file_read(&mut self, _read: u32, _transfer: u32, _entry: u32, _offset: u64, _length: u32) -> bool {
+        false
+    }
     /// A session app started a drag in this window (draft 33): run it as
     /// the window's own drag on the device, its types read through
     /// [`UiEvent::ClipboardRead`] (selection drag), ending in
@@ -1597,6 +1619,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             HostMessage::ClipboardOffered { selection, types } => out.push(Effect::ClipboardOffered { selection, types }),
             HostMessage::ClipboardRequest { request, selection, mime } => out.push(Effect::ClipboardRequest { request, selection, mime }),
             HostMessage::ClipboardContents { request, data } => out.push(Effect::ClipboardContents { request, data }),
+            HostMessage::FileRead { read, transfer, entry, offset, length } => {
+                out.push(Effect::FileRead { read, transfer, entry, offset, length })
+            }
             HostMessage::DragStarted { window, types, actions, icon } => {
                 if self.windows.contains_key(&window) {
                     out.push(Effect::DragStarted { window, types, actions, icon });
@@ -1778,6 +1803,12 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             .into_iter()
             .map(move |data| ViewerMessage::ClipboardPart { request, data })
             .chain(std::iter::once(ViewerMessage::ClipboardData { request, data: last }))
+    }
+
+    /// Answers [`Effect::FileRead`] (None: the device couldn't read it).
+    pub fn file_data(&self, read: u32, data: Option<bytes::Bytes>) -> ViewerMessage {
+        let data = data.filter(|d| d.len() <= pw_proto::records::CLIPBOARD_PART);
+        ViewerMessage::FileData { read, data }
     }
 
     /// The device pastes the session's selection.

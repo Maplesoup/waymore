@@ -48,6 +48,7 @@ mod windows;
 mod cf_html;
 #[cfg(any(windows, test))]
 mod clip_image;
+mod offered;
 #[cfg(windows)]
 mod windows_clipboard;
 #[cfg(windows)]
@@ -296,6 +297,8 @@ pub struct DesktopPresenter {
     /// The icons sent to the backend, likewise. Bound: one per window with
     /// an icon, each removed with its window.
     icons: HashMap<WindowId, pw_proto::common::Icon>,
+    /// Files this device offered (draft 47), shared with the backend.
+    files: offered::OfferedFiles,
 }
 
 /// Which of the session's windows has the device's keys (none: another
@@ -502,6 +505,11 @@ impl Presenter for DesktopPresenter {
 
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
         self.sink.send(Command::ClipboardContents(request, data.map(<[u8]>::to_vec)));
+    }
+
+    /// Files this device offered, read where they are (draft 47).
+    fn file_read(&mut self, read: u32, transfer: u32, entry: u32, offset: u64, length: u32) -> bool {
+        self.files.read(read, transfer, entry, offset, length)
     }
 
     /// The Wayland backend runs drags on the desktop, and winit on an X

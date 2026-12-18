@@ -81,8 +81,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// window's menu bar natively, and its choices reach the app); draft 45
 /// windows' icons (pictures at up to 4 sizes, shown as each platform shows
 /// a window's); draft 46 selection data too big for one message sent in
-/// parts (viewers' answers, and the host's to apps on draft 46 or later).
-pub const VERSION: u32 = 46;
+/// parts (viewers' answers, and the host's to apps on draft 46 or later);
+/// draft 47 files' contents (a device offers a list of files, the host
+/// pulls them in parts into the session when an app pastes them).
+pub const VERSION: u32 = 47;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

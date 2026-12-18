@@ -169,6 +169,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         filter: None,
         menu_bars: Default::default(),
         icons: Default::default(),
+        files: crate::offered::OfferedFiles::new(ui.clone()),
     });
     let mut state = State {
         registry: RegistryState::new(&globals),
