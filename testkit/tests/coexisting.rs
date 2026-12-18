@@ -253,6 +253,57 @@ struct Seen {
 
 /// Watches the host at `addr` with a viewer core until `step` says it's
 /// done (or time runs out); `step` may send messages as the viewer.
+/// The session's windows as the control channel lists them, asked again
+/// until `enough` says so (or after a while, the last list). A control
+/// client never drives the session, so asking takes nothing over: a
+/// viewer attaching would, and the driving viewer's sizes would no longer
+/// reach the apps (session-semantics.md).
+async fn listed_windows(
+    addr: SocketAddr,
+    cert: &Path,
+    mut enough: impl FnMut(&[pw_proto::vp::WindowInfo]) -> bool,
+) -> Result<Vec<pw_proto::vp::WindowInfo>, String> {
+    use pw_proto::vp::{self, control_reply::Result as R, control_request::Command as C};
+    let mut host =
+        pw_quic::client::connect(addr, &std::fs::read(cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.map_err(|e| e.to_string())?;
+    let hello = ViewerMessage::Hello {
+        version: pw_proto::VERSION,
+        name: "listing".into(),
+        tiles: None,
+        control: true,
+        proof: Vec::new(),
+        code: String::new(),
+        own_seat: false,
+        shared_pictures: false,
+        passed_buffers: None,
+        lossy_frames: false,
+        non_visual: false,
+    };
+    host.outgoing.send(hello).map_err(|e| e.to_string())?;
+    let (started, mut listed, mut id) = (Instant::now(), Vec::new(), 0);
+    while started.elapsed() < GIVE_UP {
+        id += 1;
+        let ask = vp::ControlRequest { id, command: Some(C::ListWindows(Default::default())) };
+        host.outgoing.send(ViewerMessage::Control(ask)).map_err(|e| e.to_string())?;
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_millis(100) {
+            match tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                Ok(None) => return Err("the host went away".into()),
+                Ok(Some(vp::HostMessage::ControlReply(vp::ControlReply { id: r, result: Some(R::Windows(list)) }))) if r == id => {
+                    listed = list.windows;
+                    if enough(&listed) {
+                        return Ok(listed);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(listed)
+}
+
 async fn watch(
     addr: SocketAddr,
     cert: &Path,
@@ -4467,24 +4518,33 @@ fn desktop_mode_shows_the_session_as_one_tiled_desktop() {
         canvas_grabs = viewer.windows().any(|w| w.app_id == "org.post-wayland.Desktop" && w.inhibit_shortcuts);
         coloured && canvas_grabs
     }));
-    // In the session: the layout tiles both apps, and they were resized to their tiles.
-    let mut tiled = None;
+    // In the session: both apps resized to their tiles, side by side. Asked
+    // on the control channel: a viewer attaching there would drive the
+    // session, and the desktop's sizes for a window shown after it (the
+    // second app, when it starts slowly) would no longer reach its app.
+    let side_by_side =
+        |listed: &[pw_proto::vp::WindowInfo]| listed.len() == 2 && listed.iter().all(|w| w.width == listed[0].width && w.width < 1280);
+    let sized = runtime.block_on(listed_windows(app_addr, &dir.join("app.der"), side_by_side));
+    let widths: Vec<u32> = sized.as_ref().map_or(Vec::new(), |l| l.iter().map(|w| w.width).collect());
+    // Then the layout, read by a viewer (taking over changes neither).
+    let mut tiles = 0;
     let app_seen = runtime.block_on(watch(app_addr, &dir.join("app.der"), |viewer, _, _| {
         let (record, _) = viewer.layout();
-        let tiles = record.workspaces.first().and_then(|w| w.tiles.as_ref()).map_or(0, |t| match &t.node {
+        tiles = record.workspaces.first().and_then(|w| w.tiles.as_ref()).map_or(0, |t| match &t.node {
             Some(pw_proto::vp::layout_node::Node::Split(s)) => s.children.len(),
             Some(_) => 1,
             None => 0,
         });
-        let widths: Vec<u32> = viewer.windows().map(|w| w.width).collect();
-        tiled = Some((tiles, widths.clone()));
-        tiles == 2 && widths.len() == 2 && widths.iter().all(|&w| w == widths[0] && w < 1280)
+        tiles == 2
     }));
-    let outcome = match (desk_seen, app_seen) {
-        (Err(e), _) | (_, Err(e)) => Err(e),
+    let outcome = match (desk_seen, sized, app_seen) {
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
         _ if !coloured => Err(format!("the canvas didn't show the app ({windows} windows on the desktop)")),
         _ if windows != 1 => Err(format!("{windows} windows on the desktop, not one canvas")),
-        _ if !matches!(&tiled, Some((2, w)) if w.len() == 2 && w[0] == w[1]) => Err(format!("not tiled side by side: {tiled:?}")),
+        _ if widths.len() != 2 || widths[0] != widths[1] || widths[0] >= 1280 => {
+            Err(format!("not resized to tiles side by side: widths {widths:?}"))
+        }
+        _ if tiles != 2 => Err(format!("the layout has {tiles} tiles, not 2")),
         // The keyboard grab: asked for by the viewer, granted by the desktop.
         _ if !grabbed(&dir.join("viewer.log")) => Err("the viewer didn't grab the desktop's keyboard shortcuts".into()),
         _ if !canvas_grabs => Err("the bridge didn't pass the canvas's keyboard grab to its host".into()),
