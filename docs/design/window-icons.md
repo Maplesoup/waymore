@@ -57,7 +57,10 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   scale, else the biggest; on X11 the biggest, as `_NET_WM_ICON`. No
   pictures: the program's own again.
 - The Wayland desktop (the adapter's smithay-client-toolkit backend):
-  not shown yet (`xdg-toplevel-icon-v1` on the desktop).
+  `xdg-toplevel-icon-v1` where the desktop has it (KWin, our bridge),
+  every square picture as a shared-memory buffer, set before the window's
+  first commit and again when its icon changes; none: the desktop's own
+  choice again. Desktops without it show what they find by the app id.
 - The web page: the panel's title shows the picture nearest 16 pixels at
   the page's density, hidden from screen readers (the title names the
   window).
@@ -75,6 +78,11 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   is told those pictures exactly, premultiplied; a foot without the
   protocol, the desktop file's.
 - The web page's menus test reads the icon drawn in the panel's title.
+- The reference viewer on a Wayland desktop: our bridge is that desktop
+  (`the_reference_viewer_gives_its_windows_their_apps_icons_on_a_wayland_desktop`).
+  A libap app on one host sets an icon; `pw-viewer`, attached to it, runs
+  as the bridge's client into a second host, whose viewer is told the
+  icon the reference viewer gave its window: the app's pictures.
 - SDL's cursor test app sets a 4x4 icon, read by the viewer exactly
   (`an_sdl_apps_cursors_and_text_input_area_reach_the_viewer`); pw-winit's
   conversion is unit tested.

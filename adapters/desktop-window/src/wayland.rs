@@ -69,6 +69,12 @@ use smithay_client_toolkit::{
             },
             xdg::shell::client::{xdg_positioner, xdg_surface},
             xdg::system_bell::v1::client::xdg_system_bell_v1::XdgSystemBellV1,
+            xdg::{
+                shell::client::xdg_toplevel::XdgToplevel,
+                toplevel_icon::v1::client::{
+                    xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
+                },
+            },
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -151,6 +157,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let fonts = echo::Fonts::default();
     let activation = ActivationState::bind(&globals, &qh).ok();
     let bell = globals.bind::<XdgSystemBellV1, State, ()>(&qh, 1..=1, ()).ok();
+    let toplevel_icons = globals.bind::<XdgToplevelIconManagerV1, State, ()>(&qh, 1..=1, ()).ok();
     let focus = crate::Focus::default();
     start(DesktopPresenter {
         sink: Sink::Wayland(tx.clone()),
@@ -205,6 +212,8 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         reposition_token: 0,
         clipboard,
         bell,
+        toplevel_icons,
+        icons: BTreeMap::new(),
         evdev_keycodes: true,
         cursor_size: None,
         themed: Default::default(),
@@ -429,6 +438,11 @@ pub struct State {
     clipboard: clipboard::Clipboard,
     /// The desktop's system bell, if it has one (draft 36).
     bell: Option<XdgSystemBellV1>,
+    /// xdg-toplevel-icon, if the desktop has it, and each window's icon
+    /// (draft 45) with the buffers the desktop reads it from.
+    /// Bound: one per remote window, removed with it.
+    toplevel_icons: Option<XdgToplevelIconManagerV1>,
+    icons: BTreeMap<WindowId, (pw_proto::common::Icon, Vec<Buffer>)>,
     /// Whether the desktop's keymap numbers keys as evdev does (a real
     /// keyboard's), or its own way (a virtual keyboard's).
     evdev_keycodes: bool,
@@ -504,7 +518,15 @@ impl State {
             // A Wayland desktop has no menu bars or menus of its own to show
             // them in: not drawn here yet. A menu the app shows is answered
             // as dismissed, so it isn't left waiting.
-            Command::MenuBar(..) | Command::Icon(..) => {}
+            Command::MenuBar(..) => {}
+            Command::Icon(id, icon) => {
+                self.icons.insert(id, (icon, Vec::new()));
+                if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {
+                    let (toplevel, surface) = (w.xdg_toplevel().clone(), w.wl_surface().clone());
+                    self.set_icon(id, &toplevel);
+                    surface.commit();
+                }
+            }
             Command::ShowMenu(id, menu, ..) => self.send(UiEvent::MenuChoice { window: id, menu, item: 0 }),
             Command::Title(id, title) => {
                 if let Some(n) = self.natives.get_mut(&id) {
@@ -665,6 +687,7 @@ impl State {
                 if let Some(Shell::Window(parent)) = self.natives.get(&new.parent).map(|n| &n.shell) {
                     window.set_parent(Some(parent));
                 }
+                self.set_icon(new.id, window.xdg_toplevel());
                 window.commit();
                 let handler = A11yHandler { tx: self.tx.clone(), window: new.id };
                 accesskit = Some(accesskit_unix::Adapter::new(handler.clone(), handler.clone(), handler));
@@ -800,6 +823,7 @@ impl State {
         {
             c.handle.destroy();
         }
+        self.icons.remove(&id);
         if self.natives.remove(&id).is_some() {
             if self.keyboard_focus == Some(id) {
                 self.keyboard_focus = None;
@@ -996,6 +1020,32 @@ impl State {
     }
 
     /// Grabs (or lets go of) the desktop's keyboard shortcuts for a window.
+    /// Sets the toplevel's icon (draft 45) to its remote window's, taken
+    /// on its next commit: each square picture as a buffer the desktop reads
+    /// (premultiplied BGRA is ARGB8888's bytes), kept while it's the icon;
+    /// no pictures, none (the desktop's own choice again).
+    fn set_icon(&mut self, id: WindowId, toplevel: &XdgToplevel) {
+        let (Some(manager), Some((icon, buffers))) = (&self.toplevel_icons, self.icons.get_mut(&id)) else { return };
+        if icon.images.is_empty() {
+            buffers.clear();
+            return manager.set_icon(toplevel, None);
+        }
+        let made = manager.create_icon(&self.qh, ());
+        let mut kept = Vec::with_capacity(icon.images.len());
+        // The protocol takes square pictures only.
+        for image in icon.images.iter().filter(|i| i.width == i.height && i.width > 0) {
+            let side = image.width as i32;
+            let Ok((buffer, canvas)) = self.pool.create_buffer(side, side, side * 4, wl_shm::Format::Argb8888) else { continue };
+            let Some(row) = canvas.get_mut(..image.pixels.len()) else { continue };
+            row.copy_from_slice(&image.pixels);
+            made.add_buffer(buffer.wl_buffer(), 1);
+            kept.push(buffer);
+        }
+        manager.set_icon(toplevel, (!kept.is_empty()).then_some(&made));
+        made.destroy();
+        *buffers = kept;
+    }
+
     fn grab(&mut self, id: WindowId, on: bool) {
         if !on {
             self.wanted_grabs.remove(&id);
@@ -1673,6 +1723,23 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
             _ => {}
         }
     }
+}
+
+impl Dispatch<XdgToplevelIconManagerV1, ()> for State {
+    // The sizes the desktop prefers: viewers are sent up to four, all given.
+    fn event(
+        _: &mut Self,
+        _: &XdgToplevelIconManagerV1,
+        _: <XdgToplevelIconManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgToplevelIconV1, ()> for State {
+    fn event(_: &mut Self, _: &XdgToplevelIconV1, _: <XdgToplevelIconV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<XdgSystemBellV1, ()> for State {

@@ -47,6 +47,52 @@ impl Drop for Scratch {
     }
 }
 
+/// A host for apps at `<dir>/<name>.sock` and viewers over QUIC (its
+/// certificate at `<dir>/<name>.der`), on the runtime.
+fn host(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str) -> (PathBuf, PathBuf, std::net::SocketAddr) {
+    let (socket, cert) = (dir.join(format!("{name}.sock")), dir.join(format!("{name}.der")));
+    let addr = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    (socket, cert, addr)
+}
+
+/// Attaches a viewer to the host at `addr` until a window `which` picks has
+/// an icon: its app id and icon (None: none within [`GIVE_UP`]).
+fn shown_icon(
+    runtime: &tokio::runtime::Runtime,
+    addr: std::net::SocketAddr,
+    cert: &Path,
+    which: impl Fn(&pw_viewer_sdk::RemoteWindow) -> bool,
+) -> Option<(String, pw_proto::common::Icon)> {
+    runtime.block_on(async {
+        let mut host = pw_quic::client::connect(addr, &std::fs::read(cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.ok()?;
+        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+        host.outgoing.send(viewer.hello("icons")).ok()?;
+        let started = Instant::now();
+        while started.elapsed() < GIVE_UP {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await else { continue };
+            for effect in viewer.handle(msg).ok()? {
+                if let Effect::Send(m) = effect {
+                    host.outgoing.send(m).ok()?;
+                }
+            }
+            if let Some(w) = viewer.windows().find(|w| which(w) && !w.icon.images.is_empty()) {
+                return Some((w.app_id.clone(), w.icon.clone()));
+            }
+        }
+        None
+    })
+}
+
 #[test]
 fn a_bridged_apps_window_has_the_icon_its_desktop_file_names() {
     let Some(bridge) = bridge() else { return println!("icons: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped") };
@@ -70,19 +116,8 @@ fn a_bridged_apps_window_has_the_icon_its_desktop_file_names() {
     png(&data.join("icons/hicolor/48x48/apps/foot.png"), 48, [0xff, 0xff, 0, 0x80]);
     let foot = String::from_utf8_lossy(&Command::new("sh").args(["-c", "command -v foot"]).output().unwrap().stdout).trim().to_string();
     let own = std::fs::read(&foot).is_ok_and(|b| b.windows(b"xdg_toplevel_icon".len()).any(|w| w == b"xdg_toplevel_icon"));
-    let (socket, cert) = (dir.join("host.sock"), dir.join("cert.der"));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let addr = runtime.block_on(async {
-        let (sink, events) = pw_session_shell::channel();
-        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
-        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
-        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
-        tokio::spawn(accept_apps);
-        tokio::spawn(viewers.accept);
-        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory());
-        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
-        viewers.local_addr
-    });
+    let (socket, cert, addr) = host(&runtime, &dir, "host");
     let bus = pw_testkit::bus::PrivateBus::start(&dir).expect("a private bus");
     let mut cmd = Command::new(&bridge);
     bus.apply(&mut cmd);
@@ -91,24 +126,7 @@ fn a_bridged_apps_window_has_the_icon_its_desktop_file_names() {
     cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--", "foot", "--app-id=foot", "sh", "-c", "sleep 30"]);
     cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let _bridge = Running::spawn(cmd).expect("the bridge");
-    let icon = runtime.block_on(async {
-        let mut host = pw_quic::client::connect(addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default).await.ok()?;
-        let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
-        host.outgoing.send(viewer.hello("icons")).ok()?;
-        let started = Instant::now();
-        while started.elapsed() < GIVE_UP {
-            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await else { continue };
-            for effect in viewer.handle(msg).ok()? {
-                if let Effect::Send(m) = effect {
-                    host.outgoing.send(m).ok()?;
-                }
-            }
-            if let Some(w) = viewer.windows().find(|w| !w.icon.images.is_empty()) {
-                return Some((w.app_id.clone(), w.icon.clone()));
-            }
-        }
-        None
-    });
+    let icon = shown_icon(&runtime, addr, &cert, |_| true);
     let (app_id, icon) = icon.expect("the window's icon reached the viewer");
     assert_eq!(app_id, "foot");
     let sides: Vec<(u32, u32)> = icon.images.iter().map(|i| (i.width, i.height)).collect();
@@ -120,5 +138,53 @@ fn a_bridged_apps_window_has_the_icon_its_desktop_file_names() {
         assert_eq!(&icon.images[0].pixels[..4], [0, 0, 0xff, 0xff], "the desktop file's: red, as BGRA");
         assert_eq!(&icon.images[1].pixels[..4], [0x80, 0, 0, 0x80], "the desktop file's: half-transparent blue, premultiplied");
     }
+    drop(runtime);
+}
+
+/// The reference viewer on a Wayland desktop shows windows' icons through
+/// xdg-toplevel-icon-v1. Its desktop is our own bridge, which takes them
+/// (as it does any client's): a libap app on host A sets an icon of 16 red
+/// and 32 blue pixels; `pw-viewer`, attached to A, runs as the bridge's
+/// client, so its window is an app's of host B's; a viewer on B is told
+/// the icon the reference viewer gave its window, the app's pictures.
+#[test]
+fn the_reference_viewer_gives_its_windows_their_apps_icons_on_a_wayland_desktop() {
+    let Some(bridge) = bridge() else { return println!("icons: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped") };
+    let Some(viewer) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("pw-viewer")).find(|p| p.exists()) else {
+        return println!("icons: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwiconv{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (a_socket, a_cert, a_addr) = host(&runtime, &dir, "a");
+    let (b_socket, b_cert, b_addr) = host(&runtime, &dir, "b");
+    // The app, on A.
+    std::thread::spawn(move || {
+        let mut conn = pw_libap::Connection::connect_to(&a_socket, "org.waymore.Iconic").unwrap();
+        let window = conn.create_window("Iconic", 120, 80).unwrap();
+        let image = |side: u32, bgra: [u8; 4]| pw_libap::IconImage {
+            width: side,
+            height: side,
+            pixels: bgra.repeat((side * side) as usize).into(),
+        };
+        conn.set_window_icon(window, &[image(16, [0, 0, 0xff, 0xff]), image(32, [0xff, 0, 0, 0xff])]).unwrap();
+        let _ = conn.commit(window, 120, 80, 1.0, &[0x80; 120 * 80 * 4], &[], 0);
+        while !matches!(conn.wait_event(Duration::from_millis(100)), Some(pw_libap::Event::Disconnected)) {}
+    });
+    // The reference viewer, attached to A, on the bridge into B.
+    let bus = pw_testkit::bus::PrivateBus::start(&dir).expect("a private bus");
+    let mut cmd = Command::new(&bridge);
+    bus.apply(&mut cmd);
+    cmd.env("XDG_RUNTIME_DIR", &dir).env("XDG_CONFIG_HOME", &dir).env_remove("WAYLAND_DISPLAY").env_remove("PW_VIEWER_BACKEND");
+    cmd.arg("--socket").arg(&b_socket).args(["--x11", "off", "--"]).arg(&viewer);
+    cmd.arg("--connect").arg(a_addr.to_string()).arg("--cert").arg(&a_cert).args(["--audio", "off", "--no-notifications"]);
+    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let _bridge = Running::spawn(cmd).expect("the bridge");
+    let shown = shown_icon(&runtime, b_addr, &b_cert, |w| w.title == "Iconic");
+    let (_, icon) = shown.expect("the reference viewer's window's icon reached B's viewer");
+    let seen: Vec<(u32, u32, Vec<u8>)> = icon.images.iter().map(|i| (i.width, i.height, i.pixels[..4].to_vec())).collect();
+    assert_eq!(seen, [(16, 16, vec![0, 0, 0xff, 0xff]), (32, 32, vec![0xff, 0, 0, 0xff])], "the app's pictures");
     drop(runtime);
 }
