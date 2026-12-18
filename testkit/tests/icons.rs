@@ -188,3 +188,122 @@ fn the_reference_viewer_gives_its_windows_their_apps_icons_on_a_wayland_desktop(
     assert_eq!(seen, [(16, 16, vec![0, 0, 0xff, 0xff]), (32, 32, vec![0xff, 0, 0, 0xff])], "the app's pictures");
     drop(runtime);
 }
+
+/// An X11 app's window through the bridge's Xwayland has the icon it set
+/// (`_NET_WM_ICON`, straight ARGB), premultiplied: a window this test makes
+/// on the bridge's X display (x11rb), its icon 16 pixels red and 32 half-
+/// transparent blue, then changed to 16 green alone.
+#[test]
+fn an_x11_apps_window_has_the_icon_it_set() {
+    use x11rb::{connection::Connection as _, protocol::xproto::*, wrapper::ConnectionExt as _};
+    let Some(bridge) = bridge() else { return println!("icons: the bridge isn't built (cargo build -p pw-bridge-wayland): skipped") };
+    if !installed("Xwayland") {
+        return println!("icons: no Xwayland: skipped");
+    }
+    let dir = std::env::temp_dir().join(format!("pwiconx{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (socket, cert, addr) = host(&runtime, &dir, "host");
+    let bus = pw_testkit::bus::PrivateBus::start(&dir).expect("a private bus");
+    let mut cmd = Command::new(&bridge);
+    bus.apply(&mut cmd);
+    let said = dir.join("display");
+    cmd.env("XDG_RUNTIME_DIR", &dir).env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY");
+    cmd.arg("--socket").arg(&socket).args(["--x11", "on", "--", "sh", "-c"]);
+    cmd.arg(format!("echo \"$DISPLAY\" > {}.part && mv {0}.part {0}; sleep 60", said.display()));
+    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let _bridge = Running::spawn(cmd).expect("the bridge");
+    let started = Instant::now();
+    let display = loop {
+        if let Ok(d) = std::fs::read_to_string(&said) {
+            break d.trim().to_string();
+        }
+        assert!(started.elapsed() < GIVE_UP, "the bridge's child never ran");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!display.is_empty(), "the bridge gave its child no X display");
+    // The bridge's display, as its clients reach it (its socket, or the abstract one).
+    let number = display.trim_start_matches(':').split('.').next().unwrap_or_default().to_string();
+    let path = format!("/tmp/.X11-unix/X{number}");
+    let stream = std::os::unix::net::UnixStream::connect(&path)
+        .or_else(|_| {
+            use std::os::linux::net::SocketAddrExt;
+            let a = std::os::unix::net::SocketAddr::from_abstract_name(path.as_bytes())?;
+            std::os::unix::net::UnixStream::connect_addr(&a)
+        })
+        .expect("the bridge's X display");
+    let (stream, _) = x11rb::rust_connection::DefaultStream::from_unix_stream(stream).unwrap();
+    let conn = x11rb::rust_connection::RustConnection::connect_to_stream(stream, 0).expect("an X connection");
+    let screen = &conn.setup().roots[0];
+    let window = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        window,
+        screen.root,
+        0,
+        0,
+        120,
+        80,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().background_pixel(0x808080),
+    )
+    .unwrap();
+    let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+    let (net_wm_icon, cardinal) = (atom("_NET_WM_ICON"), u32::from(AtomEnum::CARDINAL));
+    conn.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, b"iconic\0Iconic\0").unwrap();
+    conn.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, b"Iconic X").unwrap();
+    let picture = |side: u32, argb: u32| [side, side].into_iter().chain(std::iter::repeat_n(argb, (side * side) as usize));
+    let icon: Vec<u32> = picture(16, 0xffff_0000).chain(picture(32, 0x8000_00ff)).collect();
+    conn.change_property32(PropMode::REPLACE, window, net_wm_icon, cardinal, &icon).unwrap();
+    conn.map_window(window).unwrap();
+    conn.flush().unwrap();
+    // Drawn again and again, as an app redraws when exposed: the server's
+    // painting at the map may come before Xwayland may commit it.
+    let painting = std::sync::atomic::AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while painting.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = conn.clear_area(false, window, 0, 0, 0, 0);
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let checked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_x11_icon(&runtime, addr, &cert, &conn, window, net_wm_icon)));
+        painting.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = checked {
+            std::panic::resume_unwind(e);
+        }
+    });
+    drop(conn);
+    drop(runtime);
+}
+
+/// The X window's icon at the viewer, as the test set it, then changed.
+fn check_x11_icon(
+    runtime: &tokio::runtime::Runtime,
+    addr: std::net::SocketAddr,
+    cert: &Path,
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    net_wm_icon: u32,
+) {
+    use x11rb::{connection::Connection as _, protocol::xproto::*, wrapper::ConnectionExt as _};
+    let cardinal = u32::from(AtomEnum::CARDINAL);
+    let picture = |side: u32, argb: u32| [side, side].into_iter().chain(std::iter::repeat_n(argb, (side * side) as usize));
+    let pictures =
+        |icon: &pw_proto::common::Icon| -> Vec<(u32, Vec<u8>)> { icon.images.iter().map(|i| (i.width, i.pixels[..4].to_vec())).collect() };
+    let (app_id, icon) = shown_icon(runtime, addr, cert, |w| w.title == "Iconic X").expect("the X window's icon reached the viewer");
+    assert_eq!(app_id, "Iconic", "the window's class");
+    assert_eq!(pictures(&icon), [(16, vec![0, 0, 0xff, 0xff]), (32, vec![0x80, 0, 0, 0x80])], "red, and blue premultiplied");
+    // Changed: the viewer is told the new one.
+    let icon: Vec<u32> = picture(16, 0xff00_ff00).collect();
+    conn.change_property32(PropMode::REPLACE, window, net_wm_icon, cardinal, &icon).unwrap();
+    conn.flush().unwrap();
+    let changed = shown_icon(runtime, addr, cert, |w| w.title == "Iconic X" && w.icon.images.len() == 1);
+    assert_eq!(changed.map(|(_, i)| pictures(&i)), Some(vec![(16, vec![0, 0xff, 0, 0xff])]), "the changed icon");
+}

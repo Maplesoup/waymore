@@ -46,7 +46,11 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
   theme icon it names, found as above (never a path). Sent when the
   window shows and at the commit after it changes; taken away, the app's
   again.
-- Not yet: X11's `_NET_WM_ICON`.
+- An X11 window's own icon (`_NET_WM_ICON`, which X11 toolkits set)
+  likewise takes its app's place: read through our Smithay fork's
+  `X11Surface::icon` (at most 512 Ki pixels), its straight ARGB
+  premultiplied, pictures over 256 a side left, and sent again when the
+  window changes it.
 
 ## Viewers
 
@@ -86,6 +90,12 @@ no freedesktop icon theme, and apps never see the viewer's platform (rule
 - SDL's cursor test app sets a 4x4 icon, read by the viewer exactly
   (`an_sdl_apps_cursors_and_text_input_area_reach_the_viewer`); pw-winit's
   conversion is unit tested.
+- An X11 window this test makes on the bridge's Xwayland (x11rb) with a
+  `_NET_WM_ICON` of 16 pixels red and 32 half-transparent blue: the viewer
+  is told both, premultiplied, then the 16-pixel green one it changes to
+  (`an_x11_apps_window_has_the_icon_it_set`). Its window is cleared again
+  and again while the test waits, as an app redraws when exposed: the
+  server's painting at the map may come before Xwayland may commit it.
 - The winit checkers app sets a 16x16 icon at its window's creation:
   natively through pw-winit and, as the twin on real winit 0.31, through
   the bridge's `xdg-toplevel-icon-v1`, the viewer is told the same picture

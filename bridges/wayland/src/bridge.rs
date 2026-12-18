@@ -2095,11 +2095,15 @@ impl Bridge {
         true
     }
 
-    /// The icon a window's client set for it (xdg-toplevel-icon-v1): its
-    /// pictures (shared memory), else the theme's icon it names; None if it
-    /// set none, or none that can be shown, so its app's serves.
+    /// The icon a window's client set for it: an X11 window's
+    /// `_NET_WM_ICON`, a Wayland toplevel's xdg-toplevel-icon-v1 (its
+    /// pictures, else the theme's icon it names); None if it set none, or
+    /// none that can be shown, so its app's serves.
     fn own_icon(&self, surface: &WlSurface) -> Option<Vec<IconImage>> {
         use smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState;
+        if let Some(Shell::X11(x11, _)) = self.window_index(surface).map(|i| &self.windows[i].shell) {
+            return x11_icon(x11);
+        }
         let (name, buffers) = with_states(surface, |states| {
             let mut cached = states.cached_state.get::<ToplevelIconCachedState>();
             let icon = cached.current();
@@ -2117,6 +2121,14 @@ impl Bridge {
         }
         // A theme's name; never a path, which would read the bridge's files.
         self.icons.named(name.as_deref().filter(|n| !n.starts_with('/'))?)
+    }
+
+    /// An X11 window's `_NET_WM_ICON` changed: sent again if it shows.
+    pub(crate) fn x11_icon_changed(&mut self, window: &X11Surface) {
+        let Some(i) = self.windows.iter().position(|w| matches!(&w.shell, Shell::X11(x, _) if x == window)) else { return };
+        let (Some(ap), Shell::X11(_, surface)) = (self.windows[i].ap, &self.windows[i].shell) else { return };
+        let (client, surface, app_id) = (self.windows[i].client.clone(), surface.clone(), window.class());
+        self.send_icon(&client, ap, &app_id, &surface);
     }
 
     /// Makes a window's AP window, `width` x `height` picture pixels: a
@@ -3030,6 +3042,34 @@ impl OutputHandler for Bridge {}
 /// A client rang the system bell: its app rings it at the host for the
 /// window (draft 36). A bell for no surface can't be told apart by client,
 /// so the bridge's own connection rings it for no window.
+/// An X11 window's `_NET_WM_ICON` as the protocol's pictures (premultiplied
+/// BGRA, at most 256 a side; up to four by the sizes viewers show); None if
+/// it has none.
+fn x11_icon(window: &X11Surface) -> Option<Vec<IconImage>> {
+    // Bound: a few sizes' worth (four 256-pixel pictures and some).
+    const MAX_PIXELS: usize = 1 << 19;
+    let side = pw_proto::records::MAX_ICON_SIDE;
+    let premultiply = |c: u32, a: u32| ((c * a + 127) / 255) as u8;
+    let pictures: Vec<IconImage> = window
+        .icon(MAX_PIXELS)
+        .ok()?
+        .into_iter()
+        .filter(|i| i.width <= side && i.height <= side)
+        .map(|i| {
+            let pixels: Vec<u8> = i
+                .argb
+                .iter()
+                .flat_map(|&p| {
+                    let a = p >> 24;
+                    [premultiply(p & 0xff, a), premultiply((p >> 8) & 0xff, a), premultiply((p >> 16) & 0xff, a), a as u8]
+                })
+                .collect();
+            IconImage { width: i.width, height: i.height, pixels: pixels.into() }
+        })
+        .collect();
+    (!pictures.is_empty()).then(|| crate::icons::pick(pictures))
+}
+
 /// A window's own icon (xdg-toplevel-icon-v1), sent once committed.
 impl smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler for Bridge {
     fn set_icon(&mut self, _: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel, surface: WlSurface) {

@@ -403,8 +403,10 @@ impl XwmHandler for Bridge {
     fn configure_notify(&mut self, _: XwmId, _: X11Surface, _: Rectangle<i32, Logical>, _: Option<u32>) {}
 
     fn property_notify(&mut self, _: XwmId, window: X11Surface, property: WmWindowProperty) {
-        if property == WmWindowProperty::Title {
-            self.x11_title_changed(&window);
+        match property {
+            WmWindowProperty::Title => self.x11_title_changed(&window),
+            WmWindowProperty::Icon => self.x11_icon_changed(&window),
+            _ => {}
         }
     }
 

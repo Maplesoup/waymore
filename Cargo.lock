@@ -4601,7 +4601,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/Maplesoup/smithay?rev=bd3281be51a23ee2381d763350e0674f1725e266#bd3281be51a23ee2381d763350e0674f1725e266"
+source = "git+https://github.com/Maplesoup/smithay?rev=38749589e56c4df3daa0abfae22af98620ad7bad#38749589e56c4df3daa0abfae22af98620ad7bad"
 dependencies = [
  "appendlist",
  "bitflags 2.13.2",
