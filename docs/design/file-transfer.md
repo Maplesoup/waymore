@@ -6,7 +6,7 @@ device (draft 48), by the clipboard and by drags, on Linux's Wayland
 desktops and on Windows; the web page takes files pasted or dropped into
 it (device to session). Local VP passes the messages through unchanged
 (one stream, so a transfer's pieces share it with frames, at most 8 in
-flight), not yet tested there.
+flight): `toolkits.rs`'s `files_an_app_copies_reach_a_local_viewer_for_a_paste`.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
 an app pastes or drops them, into a folder of the receiving side's.
 

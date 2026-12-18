@@ -1046,6 +1046,91 @@ fn files_an_app_copies_are_pulled_onto_the_device_for_a_paste() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// As [`files_an_app_copies_are_pulled_onto_the_device_for_a_paste`], for
+/// a local viewer (local VP, which passes file messages through on its one
+/// stream): the clipboard example copies its files as it starts, and the
+/// viewer, driving once it has moved the pointer over the window, pastes
+/// them as paths in its own transfers folder.
+#[test]
+fn files_an_app_copies_reach_a_local_viewer_for_a_paste() {
+    use pw_proto::common::Selection;
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/clipboard")).find(|p| p.exists())
+    else {
+        return println!("served files: the example isn't built (cargo build -p pw-libap --example clipboard): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwservedlocal{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let session_files = dir.join("session");
+    std::fs::create_dir_all(session_files.join("photos")).unwrap();
+    let big: Vec<u8> = (0..(1 << 20) + 7).map(|i| (i % 239) as u8).collect();
+    std::fs::write(session_files.join("photos/big.raw"), &big).unwrap();
+    std::fs::write(session_files.join("a note.txt"), b"remember the tea").unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (socket, local) = (dir.join("host.sock"), dir.join("run/viewer.sock"));
+    let mut host = runtime.block_on(async {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let (viewers, accept_viewers) = pw_vp_local::listen(&local, sink).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(accept_viewers);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_file_serving();
+        let store = pw_device_file::StateFiles::new(dir.join("state"));
+        tokio::spawn(pw_session_shell::run_with_store(session, events, apps, viewers, store));
+        pw_vp_local::connect(&local).await.unwrap()
+    });
+    let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+    let mut device = pw_device_file::TransferDir::at(dir.join("device"));
+    viewer.set_transfers(device.root().to_str().unwrap(), pw_files::Limits::default());
+    host.outgoing.send(viewer.hello("local")).unwrap();
+    let mut cmd = Command::new(&app);
+    cmd.arg(session_files.join("a note.txt"))
+        .arg(session_files.join("photos"))
+        .env("POST_WAYLAND_SOCKET", &socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let child = Running::spawn(cmd).unwrap();
+    let pasted = runtime.block_on(async {
+        let (started, mut asked) = (Instant::now(), false);
+        while started.elapsed() < GIVE_UP {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
+            let mut effects = viewer.handle(msg).unwrap();
+            for e in &effects {
+                if let Effect::WindowAdded(window) = e {
+                    let moved = viewer.input(*window, InputEvent::PointerMotion { x: 5.0, y: 5.0 });
+                    host.outgoing.send(moved).unwrap();
+                }
+            }
+            if !asked
+                && effects.iter().any(|e| matches!(e, Effect::ClipboardOffered { types, .. } if types.iter().any(|t| t == "text/uri-list")))
+            {
+                asked = true;
+                viewer.paste(1, Selection::Clipboard, "text/uri-list".into(), &mut effects);
+            }
+            for effect in effects {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                    Effect::FileStore(op) => device.apply(&op),
+                    Effect::ClipboardContents { request: 1, data } => return data,
+                    _ => {}
+                }
+            }
+        }
+        None
+    });
+    let uris = String::from_utf8(pasted.expect("the paste was answered").to_vec()).unwrap();
+    let paths: Vec<PathBuf> = pw_files::serve::paths_of("text/uri-list", uris.as_bytes()).into_iter().map(PathBuf::from).collect();
+    assert_eq!(paths.len(), 2, "{uris}");
+    assert!(paths.iter().all(|p| p.starts_with(dir.join("device"))), "{uris}");
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"remember the tea");
+    assert_eq!(std::fs::read(paths[1].join("big.raw")).unwrap(), big);
+    drop(child);
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_winit_apps_clipboard_and_drags_cross_the_session() {
     use pw_proto::common::Selection;
