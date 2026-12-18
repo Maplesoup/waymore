@@ -458,6 +458,9 @@ pub enum Effect {
         offset: u64,
         length: u32,
     },
+    /// Do this in the device's transfers folder (draft 48: an app's files
+    /// pulled for the device's paste, [`Viewer::set_transfers`]).
+    FileStore(pw_files::Store),
     /// A session app started a drag in this window (draft 33): run it on
     /// the device ([`Presenter::drag_started`]).
     DragStarted {
@@ -852,6 +855,10 @@ pub trait Presenter {
     fn file_read(&mut self, _read: u32, _transfer: u32, _entry: u32, _offset: u64, _length: u32) -> bool {
         false
     }
+    /// Carries out an operation in the device's transfers folder (draft 48:
+    /// an app's files pulled for a paste on the device). A presenter given
+    /// none ([`Viewer::set_transfers`] not called) never gets one.
+    fn file_store(&mut self, _op: &pw_files::Store) {}
     /// A session app started a drag in this window (draft 33): run it as
     /// the window's own drag on the device, its types read through
     /// [`UiEvent::ClipboardRead`] (selection drag), ending in
@@ -955,6 +962,37 @@ impl<Dec> Default for WindowVideo<Dec> {
     }
 }
 
+/// The viewer's own reads of the session's selection (a file list, draft
+/// 48) have this bit; a presenter's paste requests stay below it.
+pub const FILES_REQUEST: u32 = 1 << 30;
+
+fn selection_index(selection: Selection) -> usize {
+    match selection {
+        Selection::Clipboard => 0,
+        Selection::Primary => 1,
+        Selection::Drag => 2,
+    }
+}
+
+/// The pulling core's effects as the viewer's.
+fn pulled(effects: Vec<pw_files::Effect<(), ()>>, out: &mut Vec<Effect>) {
+    use pw_files::Effect as F;
+    for e in effects {
+        out.push(match e {
+            F::FetchList { request, selection } => Effect::Send(ViewerMessage::ClipboardRead {
+                request: request | FILES_REQUEST,
+                selection,
+                mime: pw_proto::records::FILE_LIST.to_string(),
+            }),
+            F::Read { read, transfer, entry, offset, length, .. } => {
+                Effect::Send(ViewerMessage::FileRead { read, transfer, entry, offset, length })
+            }
+            F::Store(op) => Effect::FileStore(op),
+            F::Answer { request, data, .. } => Effect::ClipboardContents { request, data },
+        });
+    }
+}
+
 pub struct Viewer<D, V: VideoCodec = NoVideo> {
     limits: ViewerLimits,
     video_codec: V,
@@ -1003,6 +1041,14 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     /// A non-visual viewer (draft 42): no pictures from the host; its
     /// windows get plain ones, sent in every Hello.
     non_visual: bool,
+    /// The session's apps' files pulled for the device's pastes (draft 48),
+    /// if [`Viewer::set_transfers`] gave a folder. Its "apps" are the
+    /// device's pastes, its one "device" the host.
+    pulling: Option<pw_files::Files<(), ()>>,
+    /// The types of the session's selections now (clipboard, primary,
+    /// drag), to know a paste of files when one comes.
+    /// Bound: three, each as the protocol limits an offer's types.
+    session_types: [Vec<String>; 3],
     /// The transport's shared pictures, on this connection (draft 32).
     shared: Option<Box<dyn SharedSlots>>,
     /// Bound: the windows shown before a reattach: within `limits.windows`.
@@ -1134,6 +1180,8 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             desktop: false,
             own_seat: false,
             non_visual: false,
+            pulling: None,
+            session_types: Default::default(),
             shared: None,
             stale: Default::default(),
             theme: Theme::default(),
@@ -1189,6 +1237,14 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// that take input as ever. Sent in every Hello.
     pub fn set_non_visual(&mut self, on: bool) {
         self.non_visual = on;
+    }
+
+    /// The device's transfers folder (draft 48): the session's apps' copied
+    /// files are pulled into folders under `root` (absolute, the
+    /// presenter's [`Effect::FileStore`]) when a program on the device
+    /// pastes them, and it's given their paths there.
+    pub fn set_transfers(&mut self, root: impl Into<String>, limits: pw_files::Limits) {
+        self.pulling = Some(pw_files::Files::new(root, limits));
     }
 
     /// Whether this viewer is non-visual ([`Viewer::set_non_visual`]): a
@@ -1616,9 +1672,27 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
                 self.layout = (record, authority);
                 out.push(Effect::LayoutChanged);
             }
-            HostMessage::ClipboardOffered { selection, types } => out.push(Effect::ClipboardOffered { selection, types }),
+            HostMessage::ClipboardOffered { selection, types } => {
+                self.session_types[selection_index(selection)] = types.clone();
+                out.push(Effect::ClipboardOffered { selection, types })
+            }
             HostMessage::ClipboardRequest { request, selection, mime } => out.push(Effect::ClipboardRequest { request, selection, mime }),
+            // The session's file list, for a paste of files (draft 48).
+            HostMessage::ClipboardContents { request, data } if request & FILES_REQUEST != 0 => {
+                let mut fx = Vec::new();
+                if let Some(p) = &mut self.pulling {
+                    p.list(request & !FILES_REQUEST, data, &mut fx);
+                }
+                pulled(fx, out);
+            }
             HostMessage::ClipboardContents { request, data } => out.push(Effect::ClipboardContents { request, data }),
+            HostMessage::FileData { read, data } => {
+                let mut fx = Vec::new();
+                if let Some(p) = &mut self.pulling {
+                    p.data((), read, data, &mut fx);
+                }
+                pulled(fx, out);
+            }
             HostMessage::FileRead { read, transfer, entry, offset, length } => {
                 out.push(Effect::FileRead { read, transfer, entry, offset, length })
             }
@@ -1814,6 +1888,23 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// The device pastes the session's selection.
     pub fn clipboard_read(&self, request: u32, selection: Selection, mime: String) -> ViewerMessage {
         ViewerMessage::ClipboardRead { request, selection, mime }
+    }
+
+    /// The device pastes the session's selection (its request `request`
+    /// below [`FILES_REQUEST`]), files too: an app's copied files pasted as
+    /// paths (`text/uri-list`, GNOME's) are pulled into the transfers
+    /// folder first ([`Viewer::set_transfers`]; draft 48), and the paste
+    /// answered ([`Effect::ClipboardContents`]) with their paths there.
+    pub fn paste(&mut self, request: u32, selection: Selection, mime: String, out: &mut Vec<Effect>) {
+        let files = self.session_types[selection_index(selection)].iter().any(|t| t == pw_proto::records::FILE_LIST);
+        match &mut self.pulling {
+            Some(p) if files && pw_files::wants_files(&mime) => {
+                let mut fx = Vec::new();
+                p.paste((), request, &mime, selection, (), &mut fx);
+                pulled(fx, out);
+            }
+            _ => out.push(Effect::Send(ViewerMessage::ClipboardRead { request, selection, mime })),
+        }
     }
 
     pub fn set_theme(&self, theme: Theme) -> ViewerMessage {

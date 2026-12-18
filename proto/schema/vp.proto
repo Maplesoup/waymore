@@ -61,6 +61,8 @@ message ViewerMessage {
     MenuBarChoice menu_bar_choice = 30;
     ClipboardPart clipboard_part = 31;
     FileData file_data = 32;
+    // Bytes of a file the session offered (draft 48), answered FileData.
+    FileRead file_read = 33;
   }
 }
 
@@ -141,9 +143,10 @@ message ClipboardPart {
   bytes data = 2;
 }
 
-// The answer to a FileRead (draft 47): the bytes asked for, fewer only at
-// the file's end, at most 256 KiB; `missing` if the device can't read them
-// (the file went, or the transfer is forgotten).
+// The answer to a FileRead (draft 47; the host's, draft 48): the bytes
+// asked for, fewer only at the file's end, at most 256 KiB; `missing` if
+// the side offering them can't read them (the file went, or the transfer
+// is forgotten).
 message FileData {
   uint32 read = 1;
   bytes data = 2;
@@ -565,9 +568,10 @@ message WindowIcon {
   common.v0.Icon icon = 2;
 }
 
-// Bytes of a file this viewer's device offered (draft 47): of `transfer`'s
-// entry `entry` (FileList), `length` bytes (at most 256 KiB) from `offset`.
-// Answered by FileData with the same `read`.
+// Bytes of a file this viewer's device offered (draft 47; from a viewer,
+// of a file the session offered, draft 48): of `transfer`'s entry `entry`
+// (FileList), `length` bytes (at most 256 KiB) from `offset`. Answered by
+// FileData with the same `read`.
 message FileRead {
   uint32 read = 1;
   uint32 transfer = 2;
@@ -628,6 +632,8 @@ message HostMessage {
     PathLoss path_loss = 42;
     WindowIcon window_icon = 43;
     FileRead file_read = 44;
+    // The answer to the viewer's FileRead (draft 48).
+    FileData file_data = 45;
   }
 }
 

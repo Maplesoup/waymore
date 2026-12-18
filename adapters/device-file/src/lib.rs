@@ -166,6 +166,10 @@ impl HostStore for StateFiles {
         }
     }
 
+    fn file_server(&self) -> Option<fn(pw_files::serve::Serve) -> pw_files::serve::Served> {
+        Some(transfers::serve)
+    }
+
     fn transfer(&mut self, op: &pw_files::Store) {
         if let Some(t) = &mut self.transfers {
             t.apply(op);

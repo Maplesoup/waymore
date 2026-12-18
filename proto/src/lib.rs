@@ -83,8 +83,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// a window's); draft 46 selection data too big for one message sent in
 /// parts (viewers' answers, and the host's to apps on draft 46 or later);
 /// draft 47 files' contents (a device offers a list of files, the host
-/// pulls them in parts into the session when an app pastes them).
-pub const VERSION: u32 = 47;
+/// pulls them in parts into the session when an app pastes them); draft 48
+/// the other way (an app's copied files offered to viewers as a list, which
+/// a device pulls from the host when one of its programs pastes them).
+pub const VERSION: u32 = 48;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

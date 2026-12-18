@@ -341,6 +341,9 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             f.device_gone(viewer, &mut files);
         }
         self.deliver_files(files, out);
+        if let Some(s) = &mut self.serving {
+            s.device_gone(viewer);
+        }
         if self.layout_authority == Some(viewer) {
             self.layout_authority = None;
         }
@@ -349,6 +352,16 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     pub(crate) fn deliver_clipboard(&mut self, effects: Vec<Clip<AppId, ViewerId>>, out: &mut Vec<Effect>) {
         for e in effects {
             let effect = match e {
+                // The session's own read of an app's paths, for a device
+                // (draft 48).
+                Clip::Contents { to: Party::Host, request, data } if request & pw_files::serve::SERVE_BIT != 0 => {
+                    let mut serve = Vec::new();
+                    if let Some(s) = &mut self.serving {
+                        s.paths(request, data, &mut serve);
+                    }
+                    self.deliver_serving(serve, out);
+                    continue;
+                }
                 // The session's own read: a device's file list (draft 47).
                 Clip::Contents { to: Party::Host, request, data } => {
                     let mut files = Vec::new();
@@ -369,7 +382,17 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 Clip::Offered { to: Party::App(a), selection, types } => {
                     Effect::ToApp(a, ap::HostMessage::ClipboardOffered { selection: from_clip(selection), types })
                 }
-                Clip::Offered { to: Party::Viewer(v), selection, types } => {
+                Clip::Offered { to: Party::Viewer(v), selection, mut types } => {
+                    // An app's copied files, offered as their contents too
+                    // (draft 48), when the session serves them.
+                    let list = pw_proto::records::FILE_LIST;
+                    if self.serving.is_some()
+                        && pw_files::serve::Serving::<ViewerId>::paths_type(&types).is_some()
+                        && !types.iter().any(|t| t == list)
+                        && matches!(self.clipboard.owner(selection), Some(Party::App(_)))
+                    {
+                        types.insert(0, list.to_string());
+                    }
                     Effect::ToViewer(v, vp::HostMessage::ClipboardOffered { selection: from_clip(selection), types })
                 }
                 // Too big for one message: in parts to apps that join them
@@ -406,6 +429,22 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         match self.clipboard.owner(selection) {
             Some(Party::Viewer(v)) if self.files.is_some() && offers_list && pw_files::wants_files(mime) => Some(v),
             _ => None,
+        }
+    }
+
+    pub(crate) fn deliver_serving(&mut self, effects: Vec<pw_files::serve::ServeEffect<ViewerId>>, out: &mut Vec<Effect>) {
+        use pw_files::serve::ServeEffect as S;
+        for e in effects {
+            match e {
+                S::FetchPaths { request, selection, mime } => {
+                    let mut clip = Vec::new();
+                    self.clipboard.read(Party::Host, request, to_clip(selection), mime, &mut clip);
+                    self.deliver_clipboard(clip, out);
+                }
+                S::Storage(op) => out.push(Effect::Serve(op)),
+                S::List { to, request, data } => out.push(Effect::ToViewer(to, vp::HostMessage::ClipboardContents { request, data })),
+                S::Data { to, read, data } => out.push(Effect::ToViewer(to, vp::HostMessage::FileData { read, data })),
+            }
         }
     }
 
@@ -757,6 +796,29 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 let mut clip = Vec::new();
                 self.clipboard.data(Party::Viewer(viewer), request, data, &mut clip);
                 self.deliver_clipboard(clip, out);
+            }
+            // An app's copied files read as a file list (draft 48): made by
+            // the session, which serves them.
+            vp::ViewerMessage::ClipboardRead { request, selection, mime }
+                if driving
+                    && mime == pw_proto::records::FILE_LIST
+                    && self.serving.is_some()
+                    && matches!(self.clipboard.owner(to_clip(selection)), Some(Party::App(_))) =>
+            {
+                let types = self.clipboard.types(to_clip(selection)).to_vec();
+                let mut serve = Vec::new();
+                if let Some(s) = &mut self.serving {
+                    s.ask(viewer, request, selection, &types, &mut serve);
+                }
+                self.deliver_serving(serve, out);
+            }
+            vp::ViewerMessage::FileRead { read, transfer, entry, offset, length } => {
+                let mut serve = Vec::new();
+                match &mut self.serving {
+                    Some(s) if driving => s.read(viewer, pw_files::serve::FileRead { read, transfer, entry, offset, length }, &mut serve),
+                    _ => serve.push(pw_files::serve::ServeEffect::Data { to: viewer, read, data: None }),
+                }
+                self.deliver_serving(serve, out);
             }
             vp::ViewerMessage::ClipboardRead { request, selection, mime } => {
                 let mut clip = Vec::new();

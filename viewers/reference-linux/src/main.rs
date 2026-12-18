@@ -185,9 +185,16 @@ fn main() -> anyhow::Result<()> {
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::unbounded_channel();
     let canvas = pw_desktop_window::desktop_mode::canvas(ui_tx.clone());
     let to_backend = if args.desktop { backend_tx } else { ui_tx };
+    // Apps' copied files pasted on the device are pulled here first (draft
+    // 48): a folder per viewer process, made at the first.
+    let transfers = pw_device_file::default_transfers().map(|base| pw_device_file::TransferDir::for_this_host(&base));
+    let transfers_root = transfers.as_ref().and_then(|t| t.root().to_str().map(str::to_string));
     pw_desktop_window::run(to_backend, move |mut presenter| {
         if notify {
             presenter.set_notifier(notifier);
+        }
+        if let Some(mut dir) = transfers {
+            presenter.set_file_store(Box::new(move |op| dir.apply(op)));
         }
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime");
@@ -229,6 +236,9 @@ fn main() -> anyhow::Result<()> {
                 viewer.set_credentials(proof, args.pair.unwrap_or_default());
                 viewer.set_own_seat(args.own_seat);
                 viewer.set_non_visual(args.non_visual);
+                if let Some(root) = transfers_root.clone() {
+                    viewer.set_transfers(root, pw_files::Limits::default());
+                }
                 if args.desktop {
                     viewer.set_desktop_mode(true);
                     let (shell_tx, translated) = (canvas.lock().unwrap().shell(), canvas.clone());

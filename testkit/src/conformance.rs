@@ -157,7 +157,8 @@ impl Harness {
             .with_audio(pw_audio::Raw)
             .with_token_key([7; 32])
             .with_gpu_formats(gpu_formats())
-            .with_transfers("/transfers", pw_files::Limits { read_bytes: 4, ..Default::default() });
+            .with_transfers("/transfers", pw_files::Limits { read_bytes: 4, ..Default::default() })
+            .with_file_serving();
         Harness { host, buffers, now: 1_000_000, names, seen: BTreeSet::new() }
     }
 
@@ -408,6 +409,7 @@ pub fn cases() -> Vec<Case> {
         Case { name: "clipboard: copied from apps and devices, outliving their owners", run: clipboard },
         Case { name: "clipboard: answers too big for one message go in parts (draft 46)", run: clipboard_parts },
         Case { name: "clipboard: files a device offers are pulled into the session for a paste (draft 47)", run: clipboard_files },
+        Case { name: "clipboard: an app's copied files are served to a device that pastes them (draft 48)", run: clipboard_served_files },
         Case { name: "drag and drop: from a held button, run by the driving viewer, read from the source, both ways", run: drag_and_drop },
         Case { name: "focus: activation tokens, attention, capabilities", run: activation },
         Case {
@@ -1602,6 +1604,63 @@ fn clipboard_files(h: &mut Harness) -> Verdict {
             && stored.contains(&Store::File { job: 1, path: "d/a b".into(), size: 6 }),
         "made: {stored:?}"
     );
+    Ok(())
+}
+
+fn clipboard_served_files(h: &mut Harness) -> Verdict {
+    use pw_files::{
+        offers::Entry,
+        serve::{Serve, Served},
+    };
+    use pw_proto::records::{FILE_LIST, file_list};
+    let app = h.app(1)?;
+    let v = h.viewer(1)?;
+    let types = vec!["text/uri-list".to_string()];
+    let copied = h.app_msg(app, ap::AppMessage::ClipboardOffer { selection: Selection::Clipboard, types, sensitive: false });
+    // Offered to the device as their contents too.
+    let offered = to_viewer(&copied, v)
+        .into_iter()
+        .find_map(|m| if let vp::HostMessage::ClipboardOffered { types, .. } = m { Some(types.clone()) } else { None });
+    check!(offered.as_deref() == Some(&[FILE_LIST.to_string(), "text/uri-list".to_string()][..]), "offered: {offered:?}");
+    // The device reads the list: the app's paths are read, then walked.
+    // (The broker asks a copy's first types at once, or at the read.)
+    let out = h.viewer_msg(v, vp::ViewerMessage::ClipboardRead { request: 3, selection: Selection::Clipboard, mime: FILE_LIST.into() });
+    let asked = |m: &&ap::HostMessage| matches!(m, ap::HostMessage::ClipboardRequest { .. });
+    let first = to_app(&copied, app).into_iter().chain(to_app(&out, app)).find(asked).cloned();
+    let Some(ap::HostMessage::ClipboardRequest { request, mime, .. }) = first else {
+        return Err(format!("the app wasn't asked for its paths: {out:?}"));
+    };
+    check!(mime == "text/uri-list", "asked for {mime}");
+    let data = Some(Bytes::from_static(b"file:///home/me/a%20b.txt\r\n"));
+    let out = h.app_msg(app, ap::AppMessage::ClipboardData { request, data });
+    let Some(Effect::Serve(Serve::Walk { request: walk, paths })) = out.iter().find(|e| matches!(e, Effect::Serve(_))).cloned() else {
+        return Err(format!("not walked: {out:?}"));
+    };
+    check!(paths == ["/home/me/a b.txt"], "walked {paths:?}");
+    let local = "/home/me/a b.txt".to_string();
+    let items = vec![vec![Entry { path: "a b.txt".into(), size: 6, folder: false, local: local.clone() }]];
+    let out = h.event(Event::Served(Served::Walked { request: walk, items }));
+    let Some(vp::HostMessage::ClipboardContents { request: 3, data: Some(list) }) = to_viewer(&out, v).into_iter().next().cloned() else {
+        return Err(format!("no list: {out:?}"));
+    };
+    let list = file_list(&list).map_err(|e| format!("{e:?}"))?;
+    check!(list.entries.len() == 1 && list.entries[0].path == "a b.txt" && list.entries[0].size == 6, "list: {list:?}");
+    // Its bytes, read where they are.
+    let read = vp::ViewerMessage::FileRead { read: 5, transfer: list.transfer, entry: 0, offset: 2, length: 4 };
+    let out = h.viewer_msg(v, read);
+    let Some(Effect::Serve(Serve::Read { request: r, local: at, offset: 2, length: 4 })) =
+        out.iter().find(|e| matches!(e, Effect::Serve(_))).cloned()
+    else {
+        return Err(format!("not read: {out:?}"));
+    };
+    check!(at == local, "read {at}");
+    let out = h.event(Event::Served(Served::Read { request: r, data: Some(Bytes::from_static(b"cdef")) }));
+    let want = vp::HostMessage::FileData { read: 5, data: Some(Bytes::from_static(b"cdef")) };
+    check!(to_viewer(&out, v).first() == Some(&&want), "answered: {out:?}");
+    // Past the file: missing, without reading.
+    let out = h.viewer_msg(v, vp::ViewerMessage::FileRead { read: 6, transfer: list.transfer, entry: 0, offset: 4, length: 4 });
+    let want = vp::HostMessage::FileData { read: 6, data: None };
+    check!(to_viewer(&out, v).first() == Some(&&want), "past its end: {out:?}");
     Ok(())
 }
 

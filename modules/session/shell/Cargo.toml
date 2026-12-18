@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 pw-audio.workspace = true
 pw-session.workspace = true
+pw-files.workspace = true
 pw-frame.workspace = true
 tokio.workspace = true
 tracing.workspace = true

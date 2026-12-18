@@ -99,7 +99,8 @@ impl Rig {
                 .with_audio(pw_codec_opus::Opus)
                 .with_permissions(pw_session::Permissions::new(grants))
                 .with_gpu_formats(apps.gpu_formats())
-                .with_transfers(root, pw_files::Limits::default());
+                .with_transfers(root, pw_files::Limits::default())
+                .with_file_serving();
             let store = pw_device_file::StateFiles::new(dir.join("state")).with_transfers(transfers);
             tokio::spawn(pw_session_shell::run_with_store(session, events, apps, viewers.server, store));
             let host = pw_quic::client::connect(viewers.local_addr, &std::fs::read(&cert).unwrap(), pw_fec_rs::ReedSolomon::default)
@@ -969,6 +970,77 @@ fn files_copied_on_the_device_are_pulled_into_the_session_for_a_paste() {
     assert_eq!(note.file_name().unwrap(), "a note.txt");
     assert_eq!(std::fs::read(&note).unwrap(), b"remember the milk");
     assert_eq!(std::fs::read(photos.join("big.raw")).unwrap(), big);
+    drop(child);
+    drop(rig);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn files_an_app_copies_are_pulled_onto_the_device_for_a_paste() {
+    use pw_proto::common::{InputEvent, Key, Selection};
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/clipboard")).find(|p| p.exists())
+    else {
+        return println!("served files: the example isn't built (cargo build -p pw-libap --example clipboard): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwserved{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // The app's files: a folder with a file of 1 MiB and a bit (five
+    // reads), and a file with a space in its name.
+    let session = dir.join("session");
+    std::fs::create_dir_all(session.join("photos")).unwrap();
+    let big: Vec<u8> = (0..(1 << 20) + 7).map(|i| (i % 247) as u8).collect();
+    std::fs::write(session.join("photos/big.raw"), &big).unwrap();
+    std::fs::write(session.join("a note.txt"), b"remember the eggs").unwrap();
+    let mut rig = Rig::start(&dir);
+    // The device's transfers folder.
+    let mut device = pw_device_file::TransferDir::at(dir.join("device"));
+    rig.viewer.set_transfers(device.root().to_str().unwrap(), pw_files::Limits::default());
+    rig.pump(Duration::from_millis(200));
+    let mut cmd = Command::new(&app);
+    cmd.arg(session.join("a note.txt"))
+        .arg(session.join("photos"))
+        .env("POST_WAYLAND_SOCKET", &rig.socket)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let child = Running::spawn(cmd).unwrap();
+    rig.until(None, |_| true).expect("the window's picture");
+    for pressed in [true, false] {
+        rig.input(InputEvent::Key(Key { code: "KeyF".into(), key: "f".into(), pressed, ..Default::default() }));
+    }
+    // Once the copy is offered, the device pastes it as paths.
+    let Rig { runtime, host, viewer, .. } = &mut rig;
+    let pasted = runtime.block_on(async {
+        let (started, mut asked) = (Instant::now(), false);
+        while started.elapsed() < GIVE_UP {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(50), host.incoming.recv()).await else { continue };
+            let mut effects = viewer.handle(msg).unwrap();
+            if !asked
+                && effects.iter().any(|e| matches!(e, Effect::ClipboardOffered { types, .. } if types.iter().any(|t| t == "text/uri-list")))
+            {
+                asked = true;
+                viewer.paste(1, Selection::Clipboard, "text/uri-list".into(), &mut effects);
+            }
+            for effect in effects {
+                match effect {
+                    Effect::Send(m) => host.outgoing.send(m).unwrap(),
+                    Effect::FileStore(op) => device.apply(&op),
+                    Effect::ClipboardContents { request: 1, data } => return data,
+                    _ => {}
+                }
+            }
+        }
+        None
+    });
+    let uris = String::from_utf8(pasted.expect("the paste was answered").to_vec()).unwrap();
+    let paths: Vec<PathBuf> =
+        uris.split_whitespace().map(|u| PathBuf::from(u.strip_prefix("file://").unwrap().replace("%20", " "))).collect();
+    assert_eq!(paths.len(), 2, "{uris}");
+    assert!(paths.iter().all(|p| p.starts_with(dir.join("device"))), "{uris}");
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"remember the eggs");
+    assert_eq!(paths[1].file_name().unwrap(), "photos");
+    assert_eq!(std::fs::read(paths[1].join("big.raw")).unwrap(), big);
     drop(child);
     drop(rig);
     let _ = std::fs::remove_dir_all(&dir);

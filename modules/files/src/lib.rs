@@ -1,5 +1,7 @@
-//! Files' contents carried into the session (draft 47;
-//! docs/design/file-transfer.md).
+//! Files' contents carried between the session and devices (drafts 47
+//! and 48; docs/design/file-transfer.md): pulled ([`Files`], by the host
+//! from a device and by a device from the host), offered ([`offers`]) and
+//! served from the session's apps' files ([`serve`]).
 //!
 //! When an app pastes or drops files a device offered (`text/uri-list`, or
 //! GNOME's `x-special/gnome-copied-files`, from a selection the device owns
@@ -16,6 +18,9 @@
 
 use bytes::Bytes;
 use pw_proto::common::{FileEntry, FileList};
+
+pub mod offers;
+pub mod serve;
 
 /// The types a paste of files is answered in.
 pub const URI_LIST: &str = "text/uri-list";

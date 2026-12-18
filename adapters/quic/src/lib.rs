@@ -130,8 +130,44 @@ impl VpConnection for quinn::Connection {
     }
 }
 
-/// The priority of a viewer's bulk stream (others' is 0: higher goes first).
+/// The priority of a bulk stream (others' is 0: higher goes first).
 pub const BULK_PRIORITY: i32 = -1;
+
+/// A bulk stream (files' bytes, drafts 47 and 48), opened when first
+/// needed and written by a task of its own: starved by its low priority, a
+/// full stream waits there, never in the writer that sends input or
+/// frames. What it carries is bounded by the reads the other side has
+/// out.
+pub(crate) struct Bulk {
+    tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+impl Bulk {
+    pub(crate) fn new() -> Self {
+        Self { tx: None }
+    }
+
+    /// Sends `bytes` (a whole message) on the bulk stream of `conn`.
+    pub(crate) fn send<C: VpConnection>(&mut self, conn: &C, bytes: Vec<u8>) {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let Ok(mut stream) = conn.open_uni().await else { return };
+                C::set_low_priority(&stream);
+                while let Some(bytes) = rx.recv().await {
+                    if stream.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+            tx
+        });
+        let _ = tx.send(bytes);
+    }
+}
 
 fn wt(e: impl std::fmt::Display) -> QuicError {
     QuicError::WebTransport(e.to_string())

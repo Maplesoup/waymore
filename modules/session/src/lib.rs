@@ -118,6 +118,8 @@ pub enum Event {
     },
     /// A time the session asked for ([`Effect::WakeAt`]) has come.
     Wake,
+    /// The storage port's answer to an [`Effect::Serve`] (draft 48).
+    Served(pw_files::serve::Served),
 }
 
 /// Something the host must do.
@@ -155,6 +157,9 @@ pub enum Effect {
     /// Do this in the transfers folder (draft 47: files pulled from a
     /// device for an app's paste; the host's storage port).
     Store(pw_files::Store),
+    /// Walk or read an app's files for a device (draft 48; the storage
+    /// port, off the session's loop), answered by [`Event::Served`].
+    Serve(pw_files::serve::Serve),
     /// Pass the app's buffer to the viewer with `msg` (a `PassedBuffer`,
     /// draft 38): its handle, from the app's transport, goes beside it.
     PassBuffer {
@@ -554,6 +559,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     /// has a folder for them ([`Session::with_transfers`]). Bound:
     /// `pw_files::Limits` (transfers, reads out, pastes waiting).
     files: Option<pw_files::Files<AppId, ViewerId>>,
+    /// Apps' files served to devices that paste them (draft 48), if the
+    /// storage port reads them.
+    serving: Option<pw_files::serve::Serving<ViewerId>>,
     /// Activation tokens (decision 28): the secret key they're derived from
     /// (HMAC-SHA256 of a count: apps mustn't guess other apps' tokens), how
     /// many were minted, and the live ones (token -> minted for, when).
@@ -645,6 +653,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             menus: BTreeMap::new(),
             clipboard: Default::default(),
             files: None,
+            serving: None,
             token_key: [0; 32],
             tokens_minted: 0,
             copied_into_slots: 0,
@@ -709,6 +718,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
             files: self.files,
+            serving: self.serving,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
             copied_into_slots: self.copied_into_slots,
@@ -771,6 +781,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             menus: BTreeMap::new(),
             clipboard: self.clipboard,
             files: self.files,
+            serving: self.serving,
             token_key: self.token_key,
             tokens_minted: self.tokens_minted,
             copied_into_slots: self.copied_into_slots,
@@ -833,6 +844,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// Without it, a device's file list is passed on as it offered it.
     pub fn with_transfers(mut self, root: impl Into<String>, limits: pw_files::Limits) -> Self {
         self.files = Some(pw_files::Files::new(root, limits));
+        self
+    }
+
+    /// The session serving apps' copied files to devices that paste them
+    /// (draft 48): their paths are offered as a file list, walked and read
+    /// by the storage port ([`Effect::Serve`]).
+    pub fn with_file_serving(mut self) -> Self {
+        self.serving = Some(Default::default());
         self
     }
 
@@ -1011,6 +1030,13 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
             Event::Wake => {
                 self.captures_due(out);
                 self.pump(out);
+            }
+            Event::Served(served) => {
+                let mut serve = Vec::new();
+                if let Some(s) = &mut self.serving {
+                    s.served(served, &mut serve);
+                }
+                self.deliver_serving(serve, out);
             }
         }
     }

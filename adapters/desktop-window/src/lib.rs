@@ -299,7 +299,13 @@ pub struct DesktopPresenter {
     icons: HashMap<WindowId, pw_proto::common::Icon>,
     /// Files this device offered (draft 47), shared with the backend.
     files: offered::OfferedFiles,
+    /// Where apps' files pulled for the device's pastes go (draft 48), if
+    /// the viewer pulls them. Shared by the clones.
+    file_store: Option<std::sync::Arc<std::sync::Mutex<FileStore>>>,
 }
+
+/// Carries out the transfers folder's operations (the viewer's storage).
+pub type FileStore = Box<dyn FnMut(&pw_files::Store) + Send>;
 
 /// Which of the session's windows has the device's keys (none: another
 /// program's), written by the backend's event loop and read by the
@@ -328,6 +334,12 @@ impl DesktopPresenter {
     /// Shows apps' notifications through the desktop's notification service.
     pub fn set_notifier(&mut self, notifier: notify::Notifier) {
         self.notifier = Some(notifier);
+    }
+
+    /// Where apps' files pulled for the device's pastes go (draft 48; with
+    /// the viewer's `set_transfers`). Before the presenter is cloned.
+    pub fn set_file_store(&mut self, store: FileStore) {
+        self.file_store = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
     }
 
     /// Ends the event loop (the connection ended).
@@ -489,7 +501,18 @@ impl Presenter for DesktopPresenter {
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
-        self.sink.send(Command::ClipboardOffered(selection, types.to_vec()));
+        // The session's file list is the viewer's to read (draft 48): the
+        // device's programs see the paths' types, pasted through it.
+        let types = types.iter().filter(|t| *t != pw_proto::records::FILE_LIST).cloned().collect();
+        self.sink.send(Command::ClipboardOffered(selection, types));
+    }
+
+    fn file_store(&mut self, op: &pw_files::Store) {
+        if let Some(store) = &self.file_store
+            && let Ok(mut store) = store.lock()
+        {
+            store(op);
+        }
     }
 
     /// The Wayland backend has the desktop's clipboard, and winit an X

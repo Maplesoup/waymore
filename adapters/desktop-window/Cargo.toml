@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 pw-proto.workspace = true
 pw-viewer-sdk.workspace = true
+pw-files.workspace = true
 pw-a11y.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true

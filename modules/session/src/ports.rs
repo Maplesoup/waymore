@@ -51,6 +51,13 @@ pub trait HostStore {
     fn transfer(&mut self, op: &pw_files::Store) {
         let _ = op;
     }
+    /// What walks and reads apps' files for devices (draft 48), run off
+    /// the session's loop (it may wait on the disk); None: apps' files
+    /// aren't served (the session shouldn't be built
+    /// [`with_file_serving`](crate::Session::with_file_serving)).
+    fn file_server(&self) -> Option<fn(pw_files::serve::Serve) -> pw_files::serve::Served> {
+        None
+    }
 }
 
 /// For hosts that keep nothing.

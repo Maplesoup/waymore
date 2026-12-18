@@ -189,28 +189,15 @@ async fn start<C: VpConnection, E: ErasureCoder + Send + 'static>(
         let mut out = Vec::new();
         let mut datagrams = Arena::new(crate::SMALL_CHUNK, crate::SMALL_BYTES);
         let mut copies = vp::InputCopies::default();
-        // Files' bytes (draft 47) go on a stream of their own, opened when
-        // first needed, sent only when the control stream has nothing
-        // waiting: input never queues behind them.
-        let mut bulk: Option<C::Send> = None;
+        // Files' bytes (draft 47) go on a stream of their own, sent only
+        // when the control stream has nothing waiting: input never queues
+        // behind them.
+        let mut bulk = crate::Bulk::new();
         while let Some(msg) = out_rx.recv().await {
             if let vp::ViewerMessage::FileData { .. } = msg {
-                if bulk.is_none() {
-                    match once.open_uni().await {
-                        Ok(stream) => {
-                            C::set_low_priority(&stream);
-                            bulk = Some(stream);
-                        }
-                        Err(_) => break,
-                    }
-                }
-                out.clear();
-                msg.encode_delimited_into(&mut out);
-                if let Some(stream) = &mut bulk
-                    && stream.write_all(&out).await.is_err()
-                {
-                    break;
-                }
+                let mut bytes = Vec::new();
+                msg.encode_delimited_into(&mut bytes);
+                bulk.send(&once, bytes);
                 continue;
             }
             // The microphone goes as datagrams only: late audio is worse than lost.

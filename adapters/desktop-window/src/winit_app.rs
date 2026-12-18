@@ -96,6 +96,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         menu_bars: HashMap::new(),
         icons: HashMap::new(),
         files: offered.clone(),
+        file_store: None,
     });
     let mut app = App {
         focus,

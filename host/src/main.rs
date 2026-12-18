@@ -36,7 +36,8 @@ struct Args {
     cert: Option<PathBuf>,
     /// Where files pasted or dropped from devices are pulled to, a folder
     /// per host (draft 47) [default: $XDG_CACHE_HOME/post-wayland/transfers];
-    /// `off` for none (apps get the device's own paths, as before).
+    /// `off` for none (apps get the device's own paths, as before, and
+    /// apps' copied files aren't served to devices, draft 48).
     #[arg(long)]
     transfers: Option<PathBuf>,
     /// zstd level for frame payloads.
@@ -209,7 +210,9 @@ async fn main() -> anyhow::Result<()> {
         None => session,
     };
     let (session, store) = match (transfers, transfers_root) {
-        (Some(dir), Some(root)) => (session.with_transfers(root, pw_files::Limits::default()), store.with_transfers(dir)),
+        (Some(dir), Some(root)) => {
+            (session.with_transfers(root, pw_files::Limits::default()).with_file_serving(), store.with_transfers(dir))
+        }
         _ => (session, store),
     };
     let viewers = pw_session::ports::Joined(viewers.server, local_viewers.unwrap_or_default());

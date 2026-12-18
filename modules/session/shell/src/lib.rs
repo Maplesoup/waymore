@@ -62,6 +62,10 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
     let mut wake: Option<u64> = None;
     // One list of effects, drained and reused for every event.
     let mut effects = Vec::new();
+    // Apps' files walked and read for devices (draft 48), off the loop,
+    // their answers back here.
+    let server = store.file_server();
+    let (served_tx, mut served) = mpsc::unbounded_channel();
     loop {
         let wake_at = epoch + std::time::Duration::from_micros(wake.unwrap_or(0));
         let event = tokio::select! {
@@ -69,6 +73,7 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
                 Some(event) => event,
                 None => return,
             },
+            Some(done) = served.recv() => Event::Served(done),
             _ = tokio::time::sleep_until(wake_at), if wake.is_some() => {
                 wake = None;
                 Event::Wake
@@ -94,6 +99,22 @@ pub async fn run_with_store<C, S, Au, Vc, A, V, D>(
                 Effect::StoreGrants(grants) => store.store_grants(&grants),
                 Effect::StoreRecords(theme, settings) => store.store_records(&theme, &settings),
                 Effect::Store(op) => store.transfer(&op),
+                Effect::Serve(op) => match server {
+                    Some(serve) => {
+                        let tx = served_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(serve(op));
+                        });
+                    }
+                    // Nothing to read them with: answered as nothing found.
+                    None => {
+                        use pw_files::serve::{Serve, Served};
+                        let _ = served_tx.send(match op {
+                            Serve::Walk { request, .. } => Served::Walked { request, items: Vec::new() },
+                            Serve::Read { request, .. } => Served::Read { request, data: None },
+                        });
+                    }
+                },
                 Effect::SharePicture { viewer, window, slot, pixels, rows } => viewers.share_picture(viewer, window, slot, &pixels, &rows),
                 Effect::PassBuffer { viewer, app, buffer, msg } => match apps.buffer_handle(app, buffer) {
                     Some(handle) => viewers.pass_buffer(viewer, msg, handle),

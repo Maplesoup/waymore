@@ -108,6 +108,15 @@ pub enum ViewerMessage {
         read: u32,
         data: Option<Bytes>,
     },
+    /// Bytes of a file the session offered (draft 48), as the host's
+    /// [`HostMessage::FileRead`].
+    FileRead {
+        read: u32,
+        transfer: u32,
+        entry: u32,
+        offset: u64,
+        length: u32,
+    },
     /// `rules`: which it was placed by (draft 41; 0: not said).
     PopupPlaced {
         window: WindowId,
@@ -240,6 +249,12 @@ pub enum HostMessage {
         entry: u32,
         offset: u64,
         length: u32,
+    },
+    /// The answer to the viewer's `FileRead` (draft 48), as the viewer's
+    /// [`ViewerMessage::FileData`].
+    FileData {
+        read: u32,
+        data: Option<Bytes>,
     },
     ShowMenu {
         window: WindowId,
@@ -885,6 +900,12 @@ impl Message for ViewerMessage {
                 let data = present(d.data, d.missing).map(records::clipboard_part).transpose()?;
                 ViewerMessage::FileData { read: d.read, data }
             }
+            Msg::FileRead(r) => {
+                if r.length as usize > records::CLIPBOARD_PART {
+                    return Err(DecodeError::Invalid("file read length"));
+                }
+                ViewerMessage::FileRead { read: r.read, transfer: r.transfer, entry: r.entry, offset: r.offset, length: r.length }
+            }
             Msg::PopupPlaced(p) => {
                 ViewerMessage::PopupPlaced { window: p.window, geometry: rect(p.geometry, "popup geometry")?, rules: p.rules }
             }
@@ -1032,6 +1053,9 @@ impl ViewerMessage {
             }
             ViewerMessage::FileData { read, data } => {
                 Msg::FileData(w::FileData { read: *read, data: data.clone().unwrap_or_default(), missing: data.is_none() })
+            }
+            ViewerMessage::FileRead { read, transfer, entry, offset, length } => {
+                Msg::FileRead(w::FileRead { read: *read, transfer: *transfer, entry: *entry, offset: *offset, length: *length })
             }
             ViewerMessage::PopupPlaced { window, geometry, rules } => {
                 Msg::PopupPlaced(w::PopupPlaced { window: *window, geometry: Some(*geometry), rules: *rules })
@@ -1263,6 +1287,10 @@ impl Message for HostMessage {
                 }
                 HostMessage::FileRead { read: r.read, transfer: r.transfer, entry: r.entry, offset: r.offset, length: r.length }
             }
+            Msg::FileData(d) => {
+                let data = present(d.data, d.missing).map(records::clipboard_part).transpose()?;
+                HostMessage::FileData { read: d.read, data }
+            }
             Msg::WindowIcon(m) => {
                 let icon = m.icon.unwrap_or_default();
                 records::icon(&icon)?;
@@ -1414,6 +1442,9 @@ impl HostMessage {
             HostMessage::WindowIcon { window, icon } => Msg::WindowIcon(w::WindowIcon { window: *window, icon: Some(icon.clone()) }),
             HostMessage::FileRead { read, transfer, entry, offset, length } => {
                 Msg::FileRead(w::FileRead { read: *read, transfer: *transfer, entry: *entry, offset: *offset, length: *length })
+            }
+            HostMessage::FileData { read, data } => {
+                Msg::FileData(w::FileData { read: *read, data: data.clone().unwrap_or_default(), missing: data.is_none() })
             }
             HostMessage::WindowStateRequested { window, state, on } => {
                 Msg::WindowStateRequested(w::WindowStateRequested { window: *window, state: *state as i32, on: *on })

@@ -141,6 +141,24 @@ fn host_configured(
     grants: &[(&str, pw_proto::common::Capability)],
     settings: pw_proto::common::AccessibilitySettings,
 ) -> (SocketAddr, bool) {
+    host_full(runtime, dir, name, gpu, grants, settings, false)
+}
+
+/// As [`host`], serving apps' copied files to devices (draft 48), read
+/// through the host's storage adapter.
+fn host_serving_files(runtime: &tokio::runtime::Runtime, dir: &Path, name: &str) -> SocketAddr {
+    host_full(runtime, dir, name, false, &[], Default::default(), true).0
+}
+
+fn host_full(
+    runtime: &tokio::runtime::Runtime,
+    dir: &Path,
+    name: &str,
+    gpu: bool,
+    grants: &[(&str, pw_proto::common::Capability)],
+    settings: pw_proto::common::AccessibilitySettings,
+    files: bool,
+) -> (SocketAddr, bool) {
     let grants: Vec<(String, pw_proto::common::Capability)> = grants.iter().map(|(a, c)| (a.to_string(), *c)).collect();
     let (socket, cert) = (dir.join(format!("{name}.sock")), dir.join(format!("{name}.der")));
     runtime.block_on(async {
@@ -157,7 +175,12 @@ fn host_configured(
             .with_audio(pw_codec_opus::Opus)
             .with_permissions(pw_session::Permissions::new(grants))
             .with_records(Default::default(), settings);
-        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        if files {
+            let store = pw_device_file::StateFiles::new(dir.join(format!("{name}-state")));
+            tokio::spawn(pw_session_shell::run_with_store(session.with_file_serving(), events, apps, viewers.server, store));
+        } else {
+            tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        }
         (viewers.local_addr, reads_gpu)
     })
 }
@@ -654,6 +677,11 @@ trait Desktop {
             cmd.arg("--primary");
         }
         let out = cmd.output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    /// Its clipboard as `mime`, as a program of its own pastes it (wl-paste).
+    fn paste_type(&self, mime: &str) -> Option<String> {
+        let out = self.command("wl-paste").args(["-n", "-t", mime]).output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     }
     /// Copies `text` to its clipboard or primary selection, as a program of
@@ -2167,7 +2195,7 @@ fn on_desktop_as(
     let program = viewer.to_str().expect("a path");
     let mut cmd = if x11 { desk.x11_command(program).expect("an X display") } else { desk.command(program) };
     cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
-    cmd.env("XDG_CONFIG_HOME", dir).env("RUST_LOG", "debug");
+    cmd.env("XDG_CONFIG_HOME", dir).env("XDG_CACHE_HOME", dir.join("cache")).env("RUST_LOG", "debug");
     if x11 {
         cmd.env("PW_VIEWER_BACKEND", "winit");
     } else {
@@ -3090,6 +3118,79 @@ fn clipboard_on_as(compositor: Compositor, x11: bool, copies: Copies) {
     drop(keyboard);
     drop(desk);
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
+}
+
+/// On a real compositor (draft 48): files an app copied (the libap
+/// clipboard example's, a note and a folder holding a file of 1 MiB),
+/// pasted on the desktop as paths by a program of its own (`wl-paste -t
+/// text/uri-list`), are pulled onto the device first: the paths are the
+/// viewer's copies, equal to the app's files.
+#[test]
+fn on_sway_an_apps_copied_files_paste_on_the_desktop() {
+    files_on(Compositor::Sway);
+}
+
+/// As [`on_sway_an_apps_copied_files_paste_on_the_desktop`], on KWin.
+#[test]
+fn on_kwin_an_apps_copied_files_paste_on_the_desktop() {
+    files_on(Compositor::Kwin);
+}
+
+fn files_on(compositor: Compositor) {
+    let Some(viewer) = binary("pw-viewer") else {
+        return println!("coexisting: the viewer isn't built (cargo build -p pw-viewer-linux): skipped");
+    };
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/clipboard")).find(|p| p.exists())
+    else {
+        return println!("coexisting: the clipboard example isn't built (cargo build -p pw-libap --example clipboard): skipped");
+    };
+    if Command::new("wl-paste").arg("--version").output().is_err() {
+        return println!("coexisting: wl-clipboard isn't installed: skipped");
+    }
+    let dir = private_dir("pwsf");
+    let Some(desk) = compositor.start_with(&dir, &Setup::default()) else { return };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let addr = host_serving_files(&runtime, &dir, "app");
+    let files = dir.join("session-files");
+    std::fs::create_dir_all(files.join("photos")).unwrap();
+    let big: Vec<u8> = (0..(1 << 20) + 7).map(|i| (i % 241) as u8).collect();
+    std::fs::write(files.join("photos/big.raw"), &big).unwrap();
+    std::fs::write(files.join("a note.txt"), b"remember the bread").unwrap();
+    let mut cmd = Command::new(&app);
+    cmd.arg(files.join("a note.txt")).arg(files.join("photos"));
+    cmd.env("POST_WAYLAND_SOCKET", dir.join("app.sock")).env("XDG_RUNTIME_DIR", &dir);
+    let mut running = vec![spawn(cmd, &dir.join("app.log"))];
+    let mut cmd = desk.command(viewer.to_str().expect("a path"));
+    cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("app.der")).args(["--audio", "off", "--no-notifications"]);
+    cmd.env("XDG_CONFIG_HOME", &dir).env("XDG_CACHE_HOME", dir.join("cache")).env("RUST_LOG", "debug").env_remove("PW_VIEWER_BACKEND");
+    running.push(spawn(cmd, &dir.join("viewer.log")));
+    desk.wait_windows(&|ws| ws.iter().any(|w| w.app_id == "org.post-wayland.Clipboard"));
+    let keyboard = desk.keyboard(true);
+    let cache = dir.join("cache");
+    let started = Instant::now();
+    let mut pasted = String::new();
+    while started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(200));
+        pasted = desk.paste_type("text/uri-list").unwrap_or_default();
+        if pasted.contains(cache.to_str().unwrap()) {
+            break;
+        }
+    }
+    let path = |uri: &str| PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri).replace("%20", " "));
+    let paths: Vec<PathBuf> = pasted.split_whitespace().map(path).collect();
+    let outcome = match &paths[..] {
+        [note, photos] if note.starts_with(&cache) => {
+            let note_ok = std::fs::read(note).ok().as_deref() == Some(b"remember the bread".as_slice());
+            let big_ok = std::fs::read(photos.join("big.raw")).ok() == Some(big);
+            if note_ok && big_ok { Ok(()) } else { Err(format!("the copies differ: note {note_ok}, big.raw {big_ok}")) }
+        }
+        _ => Err(format!("{} pasted {pasted:?}, not the viewer's copies", desk.name())),
+    };
+    let log = desk.log();
+    drop(keyboard);
+    drop(running);
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "app.log", log]);
 }
 
 /// The clipboard both ways, watched at `addr`: click the window, read what

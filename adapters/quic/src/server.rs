@@ -512,6 +512,8 @@ async fn write_loop<C: crate::VpConnection, E: ErasureCoder, S: EventSink>(
     let epoch = tokio::time::Instant::now();
     let now = || epoch.elapsed().as_micros() as u64;
     let mut frames: BTreeMap<vp::WindowId, C::Send> = BTreeMap::new();
+    // Files' bytes (draft 48) on a low-priority stream of their own.
+    let mut bulk = crate::Bulk::new();
     // One buffer for every control message, and an arena frame objects are
     // encoded into: nothing allocated per message in steady state.
     let mut out = Vec::new();
@@ -549,6 +551,12 @@ async fn write_loop<C: crate::VpConnection, E: ErasureCoder, S: EventSink>(
                                                 window, seq, kind, bytes, in_flight = sender.in_flight(), limit = sender.flow_limit(&path), rate = sender.path_rate(), late = sender.late(),
                         cwnd = path.cwnd, rtt_us = path.rtt_us, fec = sender.using_fec(), "frame sent"
                     );
+                    true
+                }
+                Some(Outgoing::Msg(msg @ vp::HostMessage::FileData { .. })) => {
+                    let mut bytes = Vec::new();
+                    msg.encode_delimited_into(&mut bytes);
+                    bulk.send(&conn, bytes);
                     true
                 }
                 Some(Outgoing::Msg(msg)) => {

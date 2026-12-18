@@ -3390,6 +3390,7 @@ dependencies = [
  "futures-util",
  "png",
  "pw-a11y",
+ "pw-files",
  "pw-keymap",
  "pw-proto",
  "pw-viewer-sdk",
@@ -3668,6 +3669,7 @@ name = "pw-session-shell"
 version = "0.0.0"
 dependencies = [
  "pw-audio",
+ "pw-files",
  "pw-frame",
  "pw-session",
  "tokio",
@@ -3779,7 +3781,9 @@ dependencies = [
  "pw-codec-opus",
  "pw-codec-zstd",
  "pw-desktop-window",
+ "pw-device-file",
  "pw-fec-rs",
+ "pw-files",
  "pw-quic",
  "pw-viewer-sdk",
  "pw-viewer-shell",
@@ -3797,6 +3801,7 @@ dependencies = [
  "proptest",
  "pw-a11y",
  "pw-encode",
+ "pw-files",
  "pw-frame",
  "pw-proto",
  "pw-status",

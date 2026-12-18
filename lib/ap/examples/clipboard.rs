@@ -2,10 +2,13 @@
 //! title is the clipboard's text whenever it changes, and each type it has
 //! printed (text as itself, HTML as itself, a PNG by its size, files by
 //! their URIs: copied on a viewer's device, their copies in the session). C copies
-//! "copied in the session" to it, H that as HTML too, I a 4 by 2 PNG.
+//! "copied in the session" to it, H that as HTML too, I a 4 by 2 PNG, F
+//! the files given as its arguments (as a file manager copies them: their
+//! `text/uri-list`; pasted on a device, their contents go too, draft 48),
+//! which it also copies as it starts.
 //! Paste into another program on the viewer's device to see it arrive there.
 //!
-//!     cargo run -p pw-libap --example clipboard
+//!     cargo run -p pw-libap --example clipboard [FILE...]
 
 use std::time::Duration;
 
@@ -56,11 +59,33 @@ fn describe(mime: &str, data: &[u8]) -> String {
 }
 
 fn main() -> Result<(), pw_libap::Error> {
+    // F's files, as file:// URIs (their paths' bytes outside a URI's
+    // unreserved ones escaped).
+    let files: String = std::env::args()
+        .skip(1)
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .map(|p| {
+            let mut uri = String::from("file://");
+            for &b in p.as_os_str().as_encoded_bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                    uri.push(b as char);
+                } else {
+                    uri.push_str(&format!("%{b:02X}"));
+                }
+            }
+            uri + "\r\n"
+        })
+        .collect();
     let mut conn = Connection::connect("org.post-wayland.Clipboard")?;
     let window = conn.create_window("Clipboard", W, H)?;
     conn.commit(window, W, H, 1.0, &[0xe0; (W * H * 4) as usize], &[], 0)?;
     let mut reads: Vec<String> = Vec::new();
     let mut offered: Vec<&str> = vec![TEXT];
+    if !files.is_empty() {
+        offered = vec![URIS];
+        conn.clipboard_offer(Selection::Clipboard, vec![URIS.to_string()], false)?;
+        println!("copied: {URIS}");
+    }
     loop {
         match conn.wait_event(Duration::from_millis(100)) {
             // Another app or a viewer's device copied: read what it has.
@@ -84,6 +109,7 @@ fn main() -> Result<(), pw_libap::Error> {
                     "KeyC" => vec![TEXT],
                     "KeyH" => vec![HTML, TEXT],
                     "KeyI" => vec![PNG],
+                    "KeyF" if !files.is_empty() => vec![URIS],
                     _ => continue,
                 };
                 conn.clipboard_offer(Selection::Clipboard, offered.iter().map(|t| t.to_string()).collect(), false)?;
@@ -94,6 +120,7 @@ fn main() -> Result<(), pw_libap::Error> {
                     _ if !offered.contains(&mime.as_str()) => None,
                     HTML => Some(COPIED_HTML.as_bytes().to_vec()),
                     PNG => Some(image()),
+                    URIS => Some(files.clone().into_bytes()),
                     _ => Some(COPIED.as_bytes().to_vec()),
                 };
                 conn.clipboard_data(request, data)?;

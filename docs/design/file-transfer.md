@@ -1,8 +1,9 @@
-# Big selections and files (drafts 46 and 47)
+# Big selections and files (drafts 46 to 48)
 
-Status: part 1 (draft 46, selection data in parts) built; part 2 (draft
-47, files) built from device to session (2026-12-18); session to device
-is next.
+Status: part 1 (draft 46, selection data in parts) built; part 2, files,
+built both ways (2026-12-18): device to session (draft 47) and session to
+device (draft 48) on Linux's Wayland desktops; Windows' end of session to
+device is next.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
 an app pastes or drops them, into a folder of the receiving side's.
 
@@ -131,3 +132,48 @@ folder of its own; the app is handed that folder's paths.
   note and a folder holding a file of 1 MiB and 7 bytes) pasted by the
   clipboard example in the session, the copies equal byte for byte; and
   drag.ps1's file dragged onto the drag example, its copy read there.
+
+### As built (session to device, draft 48)
+
+- **Offered.** An app's copy whose types have its paths (`text/uri-list`,
+  else GNOME's) is offered to viewers with the file list first among
+  them, when the session serves files (`Session::with_file_serving`;
+  `pw-host`'s, unless `--transfers off`).
+- **Listed.** A driving viewer's read of the list is the session's: the
+  serving half of `pw-files` (`serve.rs`, pure) reads the app's paths
+  through the broker as the session (its requests' high bit set, so they
+  never meet the puller's), keeps only `file://` URIs on this machine
+  (percent-decoded, absolute, UTF-8, to 4096), has the storage port walk
+  them (`Effect::Serve`: folders and what's in them, plain files only,
+  links to folders not followed), and answers with the list, kept as an
+  offer (`pw_files::offers::Offers`, moved here from the SDK: the last 4).
+- **Read.** The viewer's `FileRead` (now in `ViewerMessage`) is checked
+  against the offer (a file it named, within its size) and read by the
+  storage port, answered by `FileData` (now in `HostMessage`); a read of
+  anything else is answered missing without touching the disk. Walks and
+  reads run off the session's loop (the shell's blocking tasks, their
+  answers back as `Event::Served`); at most 8 lists and 64 reads at once.
+  A view-only device is answered missing.
+- **The transport.** The host's `FileData` goes on a low-priority stream
+  of its own too. On both ends a bulk stream is written by a task of its
+  own (`pw_quic::Bulk`): starved by its priority, a full stream waits
+  there, never in the writer that sends input or frames.
+- **The device.** The viewer SDK pulls with the same `Files` core as the
+  host (its "apps" the device's pastes, its one "device" the host): a
+  program on the device pasting the session's paths (`Viewer::paste`, for
+  every presenter's paste) gets them pulled into the device's transfers
+  folder (`Viewer::set_transfers`; the presenter's `file_store`, the Linux
+  viewer's root giving `adapters/device-file`'s `TransferDir` under
+  `$XDG_CACHE_HOME/post-wayland/transfers/<viewer's pid>/`), then the
+  paths there. The list type itself isn't offered to the desktop's
+  programs. Windows' clipboard, which wants `CF_HDROP` at once or through
+  delayed rendering on its window's thread, doesn't take them yet.
+- **Tests**: `serve.rs`'s (paths of URI lists, the whole exchange,
+  limits), the storage adapter's walk and reads, the conformance case
+  `clipboard_served_files`, `toolkits.rs`'s
+  `files_an_app_copies_are_pulled_onto_the_device_for_a_paste` (a folder
+  holding a file of 1 MiB and a note, over QUIC) and, on headless sway
+  and KWin, `coexisting.rs`'s `on_*_an_apps_copied_files_paste_on_the_desktop`:
+  the libap clipboard example copying files, the reference viewer on the
+  desktop, `wl-paste -t text/uri-list` given the viewer's copies, equal
+  byte for byte.

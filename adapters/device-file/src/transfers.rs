@@ -10,7 +10,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use pw_files::Store;
+use pw_files::{
+    Store,
+    offers::Entry,
+    serve::{Serve, Served},
+};
 
 /// Where hosts keep transfers: `$XDG_CACHE_HOME/post-wayland/transfers`,
 /// else `~/.cache/post-wayland/transfers` (on disk: they may be big).
@@ -111,6 +115,65 @@ impl TransferDir {
     }
 }
 
+/// Walks or reads apps' files for a device (draft 48): the storage port's
+/// [`pw_session::ports::HostStore::file_server`]. Run off the session's loop.
+pub fn serve(op: Serve) -> Served {
+    match op {
+        Serve::Walk { request, paths } => {
+            let mut count = 0;
+            let items = paths
+                .iter()
+                .map(Path::new)
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    let mut item = Vec::new();
+                    walk(p, name, &mut item, &mut count);
+                    (!item.is_empty()).then_some(item)
+                })
+                .collect();
+            let fits = count <= pw_proto::records::MAX_FILE_ENTRIES;
+            Served::Walked { request, items: if fits { items } else { Vec::new() } }
+        }
+        Serve::Read { request, local, offset, length } => {
+            let read = || -> std::io::Result<Vec<u8>> {
+                let mut file = std::fs::File::open(&local)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut data = vec![0; length as usize];
+                std::io::Read::read_exact(&mut file, &mut data)?;
+                Ok(data)
+            };
+            Served::Read { request, data: read().ok().map(bytes::Bytes::from) }
+        }
+    }
+}
+
+/// `path` and, if it's a folder, what's in it, named under `name`: plain
+/// files and folders only, links to folders not followed (they may loop);
+/// past the protocol's entries, `count` says so and the walk stops.
+fn walk(path: &Path, name: String, out: &mut Vec<Entry>, count: &mut usize) {
+    if *count > pw_proto::records::MAX_FILE_ENTRIES || !pw_proto::records::file_path(&name) {
+        return;
+    }
+    let (Some(local), Ok(link), Ok(meta)) = (path.to_str(), std::fs::symlink_metadata(path), std::fs::metadata(path)) else {
+        return;
+    };
+    if meta.is_dir() && !link.file_type().is_symlink() {
+        *count += 1;
+        out.push(Entry { path: name.clone(), size: 0, folder: true, local: local.to_string() });
+        let Ok(dir) = std::fs::read_dir(path) else { return };
+        let mut children: Vec<_> = dir.flatten().collect();
+        children.sort_by_key(|c| c.file_name());
+        for child in children {
+            if let Some(n) = child.file_name().to_str() {
+                walk(&child.path(), format!("{name}/{n}"), out, count);
+            }
+        }
+    } else if meta.is_file() {
+        *count += 1;
+        out.push(Entry { path: name, size: meta.len(), folder: false, local: local.to_string() });
+    }
+}
+
 fn options() -> std::fs::OpenOptions {
     #[cfg_attr(not(unix), expect(unused_mut))]
     let mut options = std::fs::OpenOptions::new();
@@ -169,5 +232,24 @@ mod tests {
         dir.try_apply(&Store::Remove { job: 1 }).unwrap();
         assert!(!dir.root().join("1").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apps_files_are_walked_and_read_for_a_device() {
+        let dir = std::env::temp_dir().join(format!("pwserve{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d/e")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("d/e/f"), b"0123456789").unwrap();
+        let s = |p: &str| dir.join(p).to_str().unwrap().to_string();
+        let paths = vec![s("a.txt"), s("d"), s("missing")];
+        let Served::Walked { request: 3, items } = serve(Serve::Walk { request: 3, paths }) else { panic!() };
+        let got: Vec<Vec<(&str, u64, bool)>> =
+            items.iter().map(|i| i.iter().map(|e| (e.path.as_str(), e.size, e.folder)).collect()).collect();
+        assert_eq!(got, [vec![("a.txt", 5, false)], vec![("d", 0, true), ("d/e", 0, true), ("d/e/f", 10, false)]]);
+        let read = |offset, length| serve(Serve::Read { request: 4, local: s("d/e/f"), offset, length });
+        assert_eq!(read(3, 4), Served::Read { request: 4, data: Some(Bytes::from_static(b"3456")) });
+        assert_eq!(read(8, 4), Served::Read { request: 4, data: None }, "past its end");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

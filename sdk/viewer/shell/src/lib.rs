@@ -211,6 +211,8 @@ impl Dispatch {
                     }
                 }
                 Effect::ClipboardContents { request, data } => presenter.clipboard_contents(request, data.as_deref()),
+                // An app's files pulled for the device's paste (draft 48).
+                Effect::FileStore(op) => presenter.file_store(&op),
                 // Files the device offered (draft 47), read by the presenter.
                 Effect::FileRead { read, transfer, entry, offset, length } => {
                     if !presenter.file_read(read, transfer, entry, offset, length) {
@@ -337,6 +339,20 @@ impl Dispatch {
             }
             return Ok(());
         }
+        // A paste, which may be of files the session pulls first (draft 48).
+        if let UiEvent::ClipboardRead { request, selection, mime } = event {
+            let mut effects = Vec::new();
+            viewer.paste(request, selection, mime, &mut effects);
+            for effect in effects {
+                match effect {
+                    Effect::Send(msg) => send(msg)?,
+                    Effect::ClipboardContents { request, data } => presenter.clipboard_contents(request, data.as_deref()),
+                    Effect::FileStore(op) => presenter.file_store(&op),
+                    other => tracing::warn!(?other, "a paste's effect not expected: dropped"),
+                }
+            }
+            return Ok(());
+        }
         if let UiEvent::Microphone(data) = event {
             if let Some(msg) = viewer.microphone(data) {
                 send(msg)?;
@@ -350,7 +366,11 @@ impl Dispatch {
                 tracing::warn!(window, "a decoded picture passed to Dispatch::ui: dropped");
                 return Ok(());
             }
-            UiEvent::Input { .. } | UiEvent::Shown { .. } | UiEvent::Resize { .. } | UiEvent::ClipboardData { .. } => {
+            UiEvent::Input { .. }
+            | UiEvent::Shown { .. }
+            | UiEvent::Resize { .. }
+            | UiEvent::ClipboardData { .. }
+            | UiEvent::ClipboardRead { .. } => {
                 unreachable!("handled above")
             }
             UiEvent::NotificationAnswered { notification, activated } => viewer.notification_answered(notification, activated),
@@ -366,7 +386,6 @@ impl Dispatch {
             UiEvent::Appearance { dark } => viewer.device_appearance(dark),
             UiEvent::SetLayout(record) => viewer.set_layout(record),
             UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
-            UiEvent::ClipboardRead { request, selection, mime } => viewer.clipboard_read(request, selection, mime),
             UiEvent::DragOver { window, x, y, types, actions } => viewer.drag_over(window, x, y, types, actions),
             UiEvent::DragLeave { window } => viewer.drag_leave(window),
             UiEvent::Drop { window, x, y, action } => viewer.drop(window, x, y, action),
