@@ -1630,3 +1630,96 @@ impl Drop for HostProcess {
         let _ = self.0.wait();
     }
 }
+
+/// Files pasted into the page (draft 47): a browser gives the page the
+/// pasted `File`s, which it offers to the session as their contents; the
+/// app pasting `text/uri-list` gets paths in the host's transfers folder,
+/// their bytes read from the page's `File`s in the pieces the host asks.
+/// Then a file dropped on the window: the device's drag into the session,
+/// its file pulled as the app reads the drop.
+#[test]
+fn files_pasted_or_dropped_into_the_page_are_pulled_into_the_session() {
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebfiles{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (app_socket, transfers) = (socket.clone(), dir.join("transfers"));
+    let root = transfers.to_str().unwrap().to_string();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_identity(identity)
+            .with_transfers(root, pw_files::Limits::default());
+        let store =
+            pw_device_file::StateFiles::new(transfers.with_file_name("state")).with_transfers(pw_device_file::TransferDir::at(transfers));
+        tokio::spawn(pw_session_shell::run_with_store(session, events, apps, viewers.server, store));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    let (pasted, paste) = mpsc::channel::<Vec<(String, Vec<u8>)>>();
+    std::thread::spawn(move || {
+        const URIS: &str = "text/uri-list";
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebFilesTest").unwrap();
+        let window = conn.create_window("Files", 200, 100).unwrap();
+        conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        let read = |data: Option<Vec<u8>>| -> Vec<(String, Vec<u8>)> {
+            let paths = pw_files::serve::paths_of(URIS, &data.unwrap_or_default());
+            paths.iter().map(|p| (p.clone(), std::fs::read(p).unwrap_or_default())).collect()
+        };
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::DragEntered { types, .. }) => {
+                    let wanted = types.iter().any(|t| t == URIS).then_some(URIS);
+                    conn.drag_feedback(window, wanted, 1).unwrap();
+                }
+                Some(AppEvent::Dropped { .. }) => conn.clipboard_read(10, Selection::Drag, URIS).unwrap(),
+                Some(AppEvent::ClipboardContents { request: 10, data, .. }) => {
+                    let files = read(data);
+                    conn.finish_drop(window, if files.is_empty() { 0 } else { 1 }).unwrap();
+                    let _ = pasted.send(files);
+                }
+                Some(AppEvent::ClipboardOffered { selection: Selection::Clipboard, types, .. }) if types.iter().any(|t| t == URIS) => {
+                    conn.clipboard_read(9, Selection::Clipboard, URIS).unwrap();
+                }
+                Some(AppEvent::ClipboardContents { request: 9, data, .. }) => {
+                    let _ = pasted.send(read(data));
+                    conn.set_title(window, "Pasted").unwrap();
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=files", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let said = reports.next("pasted");
+    assert_eq!(said["files"], 2, "the paste carried two files: {said}");
+    let files = paste.recv_timeout(WAIT).expect("the app pasted the page's files");
+    let big: Vec<u8> = (0..300 * 1024 + 7).map(|i| (i % 241) as u8).collect();
+    let names: Vec<String> = files.iter().map(|(p, _)| p.rsplit('/').next().unwrap_or_default().to_string()).collect();
+    assert_eq!(names, ["a note.txt", "big.raw"], "{files:?}");
+    assert!(files.iter().all(|(p, _)| p.starts_with(dir.join("transfers").to_str().unwrap())), "in the transfers folder");
+    assert_eq!(files[0].1, b"remember the bread");
+    assert!(files[1].1 == big, "big.raw arrived whole ({} bytes)", files[1].1.len());
+    reports.next("dropped");
+    let dropped = paste.recv_timeout(WAIT).expect("the app read the page's drop");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].0.ends_with("/dropped.txt") && dropped[0].0.starts_with(dir.join("transfers").to_str().unwrap()), "{dropped:?}");
+    assert_eq!(dropped[0].1, b"dropped on the page");
+    drop(_browser);
+    drop(runtime);
+}

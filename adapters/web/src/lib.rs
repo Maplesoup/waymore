@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod desktop;
 pub mod device;
 pub mod echo;
+pub mod files;
 mod menus;
 pub mod screen;
 pub mod speaker;

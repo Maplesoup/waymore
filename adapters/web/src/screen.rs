@@ -297,6 +297,8 @@ pub struct Screen {
     /// for which apps (decision 8); a status, so screen readers say it too.
     microphone: MicrophoneStatus,
     clipboard: Rc<RefCell<Clipboard>>,
+    /// Files pasted into the page, offered to the session (draft 47).
+    files: Rc<RefCell<crate::files::DeviceFiles>>,
     /// Large cursors: the size to show cursors at (None: the browser's).
     cursor_size: Option<f64>,
     /// The page's own listeners (its focus), kept alive with it.
@@ -421,7 +423,20 @@ impl Screen {
                 }
             });
         });
-        Ok(Screen { document, root, ui, panels: BTreeMap::new(), next: FIRST, live, microphone, clipboard, cursor_size: None, _page: page })
+        let files = Rc::default();
+        Ok(Screen {
+            document,
+            root,
+            ui,
+            panels: BTreeMap::new(),
+            next: FIRST,
+            live,
+            microphone,
+            clipboard,
+            files,
+            cursor_size: None,
+            _page: page,
+        })
     }
 
     /// Where a new window goes: beside its parent if it has one, else the
@@ -438,6 +453,62 @@ impl Screen {
         }
         at
     }
+    /// Listens on `canvas` for drops on window `id` from the device (files
+    /// and text from other programs or pages, draft 47): a drag over it is
+    /// the device's drag into the session, offered with the types it has
+    /// (files as their list), and a drop takes what it carried for the
+    /// session's reads.
+    fn listen_drops(&self, canvas: &HtmlCanvasElement, id: WindowId, listeners: &mut Vec<Listener>) {
+        const COPY: u32 = 1;
+        let target: &web_sys::EventTarget = canvas.as_ref();
+        let entered = Rc::new(std::cell::Cell::new(false));
+        for name in ["dragenter", "dragover"] {
+            let (ui, entered) = (self.ui.clone(), entered.clone());
+            listen(target, name, listeners, move |e| {
+                let e: web_sys::DragEvent = e.unchecked_into();
+                let Some(data) = e.data_transfer() else { return };
+                let has = |t: &str| data.types().iter().any(|v| v.as_string().as_deref() == Some(t));
+                let mut types = Vec::new();
+                if has("Files") {
+                    types.extend([pw_proto::records::FILE_LIST.to_string(), "text/uri-list".to_string()]);
+                }
+                if has("text/plain") {
+                    types.extend(OFFERED.iter().map(|t| t.to_string()));
+                }
+                if types.is_empty() {
+                    return;
+                }
+                e.prevent_default();
+                data.set_drop_effect("copy");
+                // Its types once, as it comes in; then where it is.
+                let types = if entered.replace(true) { Vec::new() } else { types };
+                let (x, y) = (f64::from(e.offset_x()), f64::from(e.offset_y()));
+                let _ = ui.send(UiEvent::DragOver { window: id, x, y, types, actions: COPY });
+            });
+        }
+        let (ui, left) = (self.ui.clone(), entered.clone());
+        listen(target, "dragleave", listeners, move |_| {
+            if left.replace(false) {
+                let _ = ui.send(UiEvent::DragLeave { window: id });
+            }
+        });
+        let (ui, clipboard, files) = (self.ui.clone(), self.clipboard.clone(), self.files.clone());
+        listen(target, "drop", listeners, move |e| {
+            let e: web_sys::DragEvent = e.unchecked_into();
+            if !entered.replace(false) {
+                return;
+            }
+            e.prevent_default();
+            let Some(data) = e.data_transfer() else { return };
+            let dropped: Vec<web_sys::File> = data.files().map(|l| (0..l.length()).filter_map(|i| l.item(i)).collect()).unwrap_or_default();
+            let list = (!dropped.is_empty()).then(|| files.borrow_mut().offer(dropped)).flatten();
+            let text = data.get_data("text/plain").ok().filter(|t| !t.is_empty() && t.len() <= crate::clipboard::MAX_TEXT);
+            clipboard.borrow_mut().dropped = (list, text);
+            let (x, y) = (f64::from(e.offset_x()), f64::from(e.offset_y()));
+            let _ = ui.send(UiEvent::Drop { window: id, x, y, action: COPY });
+        });
+    }
+
     /// Listens on `canvas` for input to window `id` (its pointer, wheel,
     /// keys, paste and focus, and a screen reader's actions on the mirror
     /// inside it), sent to the shell; `page_height`, what a wheel's page is.
@@ -511,12 +582,26 @@ impl Screen {
                 }
             });
         }
-        let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
+        let (clipboard, ui, files) = (self.clipboard.clone(), self.ui.clone(), self.files.clone());
         listen(target, "paste", listeners, move |e| {
             e.prevent_default();
             let e: web_sys::ClipboardEvent = e.unchecked_into();
-            if let Some(text) = e.clipboard_data().and_then(|d| d.get_data("text/plain").ok()) {
-                offer_device_text(&clipboard, &ui, text);
+            let data = e.clipboard_data();
+            let text = data.as_ref().and_then(|d| d.get_data("text/plain").ok());
+            // Files (a browser gives their contents, never paths): listed
+            // for the session, read from here when an app pastes them.
+            let pasted: Vec<web_sys::File> =
+                data.as_ref().and_then(|d| d.files()).map(|l| (0..l.length()).filter_map(|i| l.item(i)).collect()).unwrap_or_default();
+            match (!pasted.is_empty()).then(|| files.borrow_mut().offer(pasted)).flatten() {
+                Some(list) => {
+                    let types = clipboard.borrow_mut().device_files(list, text);
+                    let _ = ui.send(UiEvent::ClipboardOffer { selection: Selection::Clipboard, types });
+                }
+                None => {
+                    if let Some(text) = text {
+                        offer_device_text(&clipboard, &ui, text);
+                    }
+                }
             }
             release_held(&clipboard, &ui);
         });
@@ -603,6 +688,7 @@ impl Presenter for Screen {
             }
         });
         self.listen_input(&canvas, id, window.height, &mut listeners);
+        self.listen_drops(&canvas, id, &mut listeners);
         let ui = self.ui.clone();
         listen(close.as_ref(), "click", &mut listeners, move |_| {
             let _ = ui.send(UiEvent::Close { window: id });
@@ -750,9 +836,13 @@ impl Presenter for Screen {
     }
 
     fn clipboard_request(&mut self, request: u32, selection: Selection, mime: &str) -> bool {
-        let data = self.clipboard.borrow().answer(selection, mime).map(|t| bytes::Bytes::copy_from_slice(t.as_bytes()));
+        let data = self.clipboard.borrow().answer_data(selection, mime);
         let _ = self.ui.send(UiEvent::ClipboardData { request, data });
         true
+    }
+
+    fn file_read(&mut self, read: u32, transfer: u32, entry: u32, offset: u64, length: u32) -> bool {
+        self.files.borrow().read(read, transfer, entry, offset, length, &self.ui)
     }
 
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {

@@ -8,7 +8,8 @@
 //!   before the shortcut goes on, so the app pastes it. Where the person
 //!   already allowed reading the clipboard, it's also read on focus.
 //!
-//! Text only; browsers have no primary selection.
+//! Text, and files pasted into the page as their contents (draft 47,
+//! `files.rs`); browsers have no primary selection.
 
 use pw_proto::common::{InputEvent, Selection};
 use wasm_bindgen::prelude::*;
@@ -57,6 +58,11 @@ pub struct Clipboard {
     /// A paste shortcut's input, held for the paste event: its window and
     /// events.
     pub held: Option<(u64, Vec<InputEvent>)>,
+    /// The list of the files the device last offered (draft 47).
+    pub files: Option<bytes::Bytes>,
+    /// What the device's last drop on a window carried: its files' list
+    /// and its text, for the session's reads of the drag.
+    pub dropped: (Option<bytes::Bytes>, Option<String>),
 }
 
 impl Clipboard {
@@ -65,6 +71,7 @@ impl Clipboard {
         if text.is_empty() || text.len() > MAX_TEXT || self.device.as_deref() == Some(text.as_str()) {
             return false;
         }
+        self.files = None;
         self.device = Some(text);
         true
     }
@@ -97,6 +104,35 @@ impl Clipboard {
         Some(text)
     }
 
+    /// The device's pasted files (their list) and text, if any: the types
+    /// to offer the session. The list first, so it's taken as copied; the
+    /// paths' type beside it for apps to ask for (the host answers them).
+    pub fn device_files(&mut self, list: bytes::Bytes, text: Option<String>) -> Vec<String> {
+        self.files = Some(list);
+        self.device = text.filter(|t| !t.is_empty() && t.len() <= MAX_TEXT);
+        let mut types = vec![pw_proto::records::FILE_LIST.to_string(), "text/uri-list".to_string()];
+        if self.device.is_some() {
+            types.extend(OFFERED.iter().map(|t| t.to_string()));
+        }
+        types
+    }
+
+    /// The device's data for the session's request: its file list, or its text.
+    pub fn answer_data(&self, selection: Selection, mime: &str) -> Option<bytes::Bytes> {
+        if selection == Selection::Drag {
+            let text = OFFERED.iter().any(|t| t.eq_ignore_ascii_case(mime));
+            return match &self.dropped {
+                (Some(list), _) if mime == pw_proto::records::FILE_LIST => Some(list.clone()),
+                (_, Some(t)) if text => Some(bytes::Bytes::copy_from_slice(t.as_bytes())),
+                _ => None,
+            };
+        }
+        if selection == Selection::Clipboard && mime == pw_proto::records::FILE_LIST {
+            return self.files.clone();
+        }
+        self.answer(selection, mime).map(|t| bytes::Bytes::copy_from_slice(t.as_bytes()))
+    }
+
     /// The device's text for the session's request, if it has the type.
     pub fn answer(&self, selection: Selection, mime: &str) -> Option<&str> {
         let text_mime = OFFERED.iter().any(|t| t.eq_ignore_ascii_case(mime));
@@ -107,6 +143,24 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_and_dropped_files_answer_with_their_lists() {
+        let list = pw_proto::records::FILE_LIST;
+        let mut c = Clipboard::default();
+        let types = c.device_files(bytes::Bytes::from_static(b"list"), None);
+        assert_eq!(types, [list, "text/uri-list"]);
+        assert_eq!(c.answer_data(Selection::Clipboard, list).as_deref(), Some(&b"list"[..]));
+        assert_eq!(c.answer_data(Selection::Clipboard, "text/plain"), None);
+        // Text pasted after: the files are no longer the clipboard's.
+        assert!(c.device_text("hi".into()));
+        assert_eq!(c.answer_data(Selection::Clipboard, list), None);
+        // A drop's, read as the drag's only.
+        c.dropped = (Some(bytes::Bytes::from_static(b"dropped")), Some("words".into()));
+        assert_eq!(c.answer_data(Selection::Drag, list).as_deref(), Some(&b"dropped"[..]));
+        assert_eq!(c.answer_data(Selection::Drag, "text/plain").as_deref(), Some(&b"words"[..]));
+        assert_eq!(c.answer_data(Selection::Clipboard, "text/plain").as_deref(), Some(&b"hi"[..]));
+    }
 
     #[test]
     fn the_paste_shortcuts_by_position() {

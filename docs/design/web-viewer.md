@@ -491,8 +491,18 @@ allows (`adapters/web/src/clipboard.rs`, pure, and the screen):
   page also reads it on focus (it never asks).
 - The same text isn't offered back and forth: the page remembers the text
   the device and the session last shared.
-- Text only (4 MiB at most); browsers have no primary selection. Images,
-  rich text and files are left for later.
+- Text (4 MiB at most) and files; browsers have no primary selection.
+  Images and rich text are left for later.
+- **Files** (draft 47, `adapters/web/src/files.rs`): a paste's `File`s
+  (a browser gives their contents, never their paths) are offered as the
+  file list, beside `text/uri-list` for apps to ask for; an app's paste
+  has the host pull them, each read the host asks answered by
+  `Blob.slice`. Files (and text) dropped on a window are the device's
+  drag into the session (`dragover` offering its types, `drop` keeping
+  what it carried for the drag's reads); not yet on desktop mode's
+  canvas, which holds every window. The other way, an app's copied files
+  onto the device, isn't done: a page can't put files on the device's
+  clipboard, so it would be a download.
 - The offer goes on the control stream and keys also as datagrams, so if
   the offer's packet is lost the shortcut can reach the app first and it
   pastes what the session had before; pasting again pastes the new text.
@@ -500,7 +510,10 @@ allows (`adapters/web/src/clipboard.rs`, pure, and the screen):
 The headless-Chromium test has the app copy (the page writes its text to
 the browser's clipboard, Chromium's own in headless mode, never the
 desktop's) and the page paste through Ctrl+V and a paste event (the app
-hears the offer before the shortcut and reads the browser's text).
+hears the offer before the shortcut and reads the browser's text);
+`files_pasted_or_dropped_into_the_page_are_pulled_into_the_session` has
+the page paste two files (one of 300 KiB) and drop one on the window, and
+the app read them all from the host's transfers folder, byte for byte.
 
 ## Status
 

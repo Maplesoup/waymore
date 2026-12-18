@@ -3,7 +3,10 @@
 Status: part 1 (draft 46, selection data in parts) built; part 2, files,
 built both ways (2026-12-18): device to session (draft 47) and session to
 device (draft 48), by the clipboard and by drags, on Linux's Wayland
-desktops and on Windows; the web page and local viewers are next.
+desktops and on Windows; the web page takes files pasted or dropped into
+it (device to session). Local VP passes the messages through unchanged
+(one stream, so a transfer's pieces share it with frames, at most 8 in
+flight), not yet tested there.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
 an app pastes or drops them, into a folder of the receiving side's.
 

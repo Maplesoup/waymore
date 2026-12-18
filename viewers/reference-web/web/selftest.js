@@ -366,6 +366,39 @@ async function runNonVisual() {
 // keyboard and screen reader user would, to Zoom's Large, chosen by Enter;
 // then the app's context menu (a right click) chosen from by a click, left
 // by Escape, and left by the focus going back to the window.
+// Files pasted into the page (draft 47): a click (so this device drives),
+// then Ctrl+V and the browser's paste event carrying two files, a note
+// and 300 KiB and 7 bytes, byte i being i mod 241; then a file dropped on
+// the window, once the app says (in its title) it pasted.
+async function runFiles() {
+  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
+  const canvas = firstCanvas();
+  await waitFor(() => picture(canvas).some((v, i) => i % 4 === 0 && v === 0xd0), () => "no window drawn");
+  const rect = canvas.getBoundingClientRect();
+  for (const type of ["pointerdown", "pointerup"]) {
+    canvas.dispatchEvent(new PointerEvent(type, { clientX: rect.left + 5, clientY: rect.top + 5, bubbles: true, pointerId: 1, button: 0 }));
+  }
+  canvas.focus();
+  await new Promise((r) => setTimeout(r, 300));
+  const ctrl = { code: "KeyV", key: "v", ctrlKey: true, bubbles: true, cancelable: true };
+  canvas.dispatchEvent(new KeyboardEvent("keydown", ctrl));
+  const data = new DataTransfer();
+  data.items.add(new File(["remember the bread"], "a note.txt"));
+  const big = new Uint8Array(300 * 1024 + 7);
+  for (let i = 0; i < big.length; i++) big[i] = i % 241;
+  data.items.add(new File([big], "big.raw"));
+  canvas.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  canvas.dispatchEvent(new KeyboardEvent("keyup", ctrl));
+  await report({ step: "pasted", files: data.files.length });
+  const title = () => canvas.closest(".window").querySelector("header span").textContent;
+  await waitFor(() => title() === "Pasted", () => `titled ${title()}`);
+  const drop = new DataTransfer();
+  drop.items.add(new File(["dropped on the page"], "dropped.txt"));
+  const at = { clientX: rect.left + 20, clientY: rect.top + 20, bubbles: true, cancelable: true, dataTransfer: drop };
+  for (const type of ["dragenter", "dragover", "dragover", "drop"]) canvas.dispatchEvent(new DragEvent(type, at));
+  await report({ step: "dropped" });
+}
+
 async function runMenus() {
   const desktop = location.hash.includes("&desktop");
   if (!desktop) await waitFor(() => document.querySelector("#root .window .menubar [role=menuitem]"), () => "no menu bar");
@@ -448,6 +481,7 @@ export async function run(mode) {
   if (mode === "desktop") return runDesktop();
   if (mode === "lossy") return runLossy();
   if (mode === "echo") return runEcho();
+  if (mode === "files") return runFiles();
   // Wait for a window with its picture drawn (its last pixel opaque).
   let canvas;
   for (;;) {
