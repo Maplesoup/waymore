@@ -16,13 +16,21 @@ use pw_files::{
     serve::{Serve, Served},
 };
 
-/// Where hosts keep transfers: `$XDG_CACHE_HOME/post-wayland/transfers`,
-/// else `~/.cache/post-wayland/transfers` (on disk: they may be big).
+/// Where hosts and viewers keep transfers: `$XDG_CACHE_HOME/post-wayland/transfers`,
+/// else `~/.cache/post-wayland/transfers` (on disk: they may be big); on
+/// Windows, `%LOCALAPPDATA%\post-wayland\transfers` unless XDG's is set.
 pub fn default_base() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
-        .map(|d| d.join("post-wayland").join("transfers"))
+    let home = || std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache"));
+    let local = || if cfg!(windows) { std::env::var_os("LOCALAPPDATA").map(PathBuf::from) } else { None };
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(local).or_else(home).map(|d| d.join("post-wayland").join("transfers"))
+}
+
+fn uri_root_for(root: &str, windows: bool) -> Option<String> {
+    if !windows {
+        return Some(root.to_string());
+    }
+    let b = root.as_bytes();
+    (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| format!("/{}", root.replace('\\', "/")))
 }
 
 pub struct TransferDir {
@@ -68,6 +76,13 @@ impl TransferDir {
     /// The folder apps' paths are under.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// [`TransferDir::root`] as `pw_files` takes it, the path its URIs are
+    /// made from: on Windows, `C:\a\b` is `/C:/a/b` (so `file:///C:/a/b`).
+    /// None if it isn't UTF-8.
+    pub fn uri_root(&self) -> Option<String> {
+        uri_root_for(self.root.to_str()?, cfg!(windows))
     }
 
     /// Carries out `op`; a failure is logged (the paste then has what came).
@@ -232,6 +247,13 @@ mod tests {
         dir.try_apply(&Store::Remove { job: 1 }).unwrap();
         assert!(!dir.root().join("1").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_roots_are_given_as_uri_paths() {
+        assert_eq!(uri_root_for(r"C:\Users\me\transfers\7", true).as_deref(), Some("/C:/Users/me/transfers/7"));
+        assert_eq!(uri_root_for(r"\\server\share", true), None);
+        assert_eq!(uri_root_for("/home/me/t", false).as_deref(), Some("/home/me/t"));
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 Status: part 1 (draft 46, selection data in parts) built; part 2, files,
 built both ways (2026-12-18): device to session (draft 47) and session to
-device (draft 48) on Linux's Wayland desktops; Windows' end of session to
-device is next.
+device (draft 48), on Linux's Wayland desktops and Windows' clipboard;
+Windows' drags of the session's files and the web page are next.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
 an app pastes or drops them, into a folder of the receiving side's.
 
@@ -166,8 +166,19 @@ folder of its own; the app is handed that folder's paths.
   viewer's root giving `adapters/device-file`'s `TransferDir` under
   `$XDG_CACHE_HOME/post-wayland/transfers/<viewer's pid>/`), then the
   paths there. The list type itself isn't offered to the desktop's
-  programs. Windows' clipboard, which wants `CF_HDROP` at once or through
-  delayed rendering on its window's thread, doesn't take them yet.
+  programs.
+- **Windows.** Its clipboard wants `CF_HDROP` at once or by delayed
+  rendering, answered by the clipboard's owner window on that window's
+  thread. So the session's paths go on it to be rendered, the clipboard
+  opened for a message-only window of a thread of its own
+  (`windows_render.rs`): a paste sends Windows' `WM_RENDERFORMAT` there,
+  which reads the session's `text/uri-list` through the SDK (the pull
+  into `%LOCALAPPDATA%\post-wayland\transfers\<pid>\`; the root given
+  to `pw_files` as `/C:/...`, so its URIs are `file:///C:/...`) and
+  renders the paths it's given, waiting up to 5 minutes. Only that thread
+  and the program pasting wait; winit's never does. Desktop mode passes
+  files' reads and stores to the window presenter (it didn't, so draft
+  47's files didn't cross in desktop mode).
 - **Tests**: `serve.rs`'s (paths of URI lists, the whole exchange,
   limits), the storage adapter's walk and reads, the conformance case
   `clipboard_served_files`, `toolkits.rs`'s
@@ -176,4 +187,6 @@ folder of its own; the app is handed that folder's paths.
   and KWin, `coexisting.rs`'s `on_*_an_apps_copied_files_paste_on_the_desktop`:
   the libap clipboard example copying files, the reference viewer on the
   desktop, `wl-paste -t text/uri-list` given the viewer's copies, equal
-  byte for byte.
+  byte for byte; and in the Windows VM (`windows-vm.sh session
+  "examples/clipboard @files"`, then `clip dump`): the paste's paths in the
+  viewer's transfers folder, their SHA-256s the session's.

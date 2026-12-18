@@ -134,6 +134,21 @@ pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
     uri_list_for(paths, cfg!(windows))
 }
 
+/// A `text/uri-list` of this device's files as Windows' paths
+/// (`file:///C:/dir/a%20b.txt` is `C:\dir\a b.txt`); URIs without a drive
+/// left out.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_paths_of(uris: &[u8]) -> Vec<String> {
+    pw_files::serve::paths_of("text/uri-list", uris)
+        .into_iter()
+        .filter_map(|p| {
+            let p = p.strip_prefix('/')?;
+            let b = p.as_bytes();
+            (b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/').then(|| p.replace('/', "\\"))
+        })
+        .collect()
+}
+
 /// As [`uri_list`]; `windows`: paths are Windows' (`C:\dir\a.txt` is
 /// `file:///C:/dir/a.txt`, its separators slashes and its drive kept).
 fn uri_list_for(paths: &[PathBuf], windows: bool) -> Vec<u8> {
@@ -162,6 +177,13 @@ fn uri_list_for(paths: &[PathBuf], windows: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_paths_come_back_from_their_uris() {
+        let uris = uri_list_for(&[PathBuf::from(r"C:\Users\me\a b.txt"), PathBuf::from(r"D:\t\é")], true);
+        assert_eq!(windows_paths_of(&uris), [r"C:\Users\me\a b.txt", r"D:\t\é"]);
+        assert!(windows_paths_of(b"file:///home/me/a.txt\r\nfile:///C:\r\n").is_empty());
+    }
 
     #[test]
     fn windows_paths_are_file_uris_with_their_drive() {

@@ -651,6 +651,14 @@ impl Presenter for DesktopMode {
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
         self.inner.clipboard_contents(request, data);
     }
+
+    fn file_read(&mut self, read: u32, transfer: u32, entry: u32, offset: u64, length: u32) -> bool {
+        self.inner.file_read(read, transfer, entry, offset, length)
+    }
+
+    fn file_store(&mut self, op: &pw_files::Store) {
+        self.inner.file_store(op);
+    }
 }
 
 #[cfg(test)]

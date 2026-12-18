@@ -9,7 +9,9 @@
 #   files     sets files as Explorer copies them (CF_HDROP): C:\src\clip-files\
 #             "a note.txt" and the folder "photos" holding big.raw, 1 MiB
 #             and 7 bytes, byte i being i mod 249
-#   dump      what's there: formats, text, HTML's fragment, images' pixels
+#   dump      what's there: formats, text, HTML's fragment, images' pixels,
+#             files pasted (CF_HDROP; the session's are pulled then, draft
+#             48): each path, and each file under it with size and SHA-256
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $ErrorActionPreference = "Stop"
 $step = (Get-Content -Encoding UTF8 C:\src\clip-args.txt | Select-Object -First 1)
@@ -27,6 +29,7 @@ function Pixels($img) {
   "{0}x{1} {2}" -f $b.Width, $b.Height, ($p -join " ")
 }
 
+try {
 switch -regex ($step) {
   '^text (.*)' { [System.Windows.Forms.Clipboard]::SetText($Matches[1]) }
   '^html' {
@@ -71,6 +74,16 @@ switch -regex ($step) {
     }
     if ($d.GetDataPresent("PNG")) { $out.Add("png: " + (Pixels ([System.Drawing.Image]::FromStream($d.GetData("PNG"))))) }
     if ($d.GetDataPresent("Bitmap")) { $out.Add("bitmap: " + (Pixels $d.GetData("Bitmap"))) }
+    if ($d.GetDataPresent("FileDrop")) {
+      foreach ($p in $d.GetData("FileDrop")) {
+        $out.Add("file: $p")
+        Get-ChildItem -Recurse -File -LiteralPath $p | ForEach-Object {
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
+          $out.Add("  $($_.Name) $($_.Length) $hash")
+        }
+      }
+    }
   }
 }
+} catch { $out.Add("error: $_ at " + $_.InvocationInfo.PositionMessage) }
 [IO.File]::WriteAllLines("C:\src\clip.txt", [string[]]$out)

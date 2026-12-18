@@ -20,6 +20,9 @@
 //!   network). An image goes as PNG and as a bitmap, for programs that take
 //!   only bitmaps (Paint, Office). The change this makes is known by the
 //!   clipboard's sequence number and not offered back.
+//! - **The session's files** (draft 48) are the exception: pulled only when
+//!   pasted, so `CF_HDROP` goes by delayed rendering, answered by an owner
+//!   window on a thread of its own (`windows_render.rs`).
 
 use std::{
     cell::RefCell,
@@ -108,6 +111,8 @@ struct Reading {
     waiting: Vec<(u32, Kind)>,
     /// Bound: one per kind.
     got: Vec<(Kind, Vec<u8>)>,
+    /// The session offers files (rendered when pasted).
+    files: bool,
 }
 
 pub(crate) struct Clipboard {
@@ -118,6 +123,9 @@ pub(crate) struct Clipboard {
     reading: RefCell<Reading>,
     last_request: std::cell::Cell<u32>,
     offered: crate::offered::OfferedFiles,
+    /// The owner of the session's files on Windows' clipboard; None if its
+    /// window couldn't be made.
+    owner: Option<crate::windows_render::Owner>,
 }
 
 impl Clipboard {
@@ -162,7 +170,8 @@ impl Clipboard {
             })
             .ok()?;
         ready.recv().ok().filter(|&ok| ok)?;
-        Some(Clipboard { ui, formats, ours, reading: RefCell::default(), last_request: Default::default(), offered })
+        let owner = crate::windows_render::Owner::start(ui.clone(), ours.clone());
+        Some(Clipboard { ui, formats, ours, reading: RefCell::default(), last_request: Default::default(), offered, owner })
     }
 
     /// The session's clipboard changed: what Windows can take of it is
@@ -175,7 +184,9 @@ impl Clipboard {
         let html = types.iter().find(|t| *t == HTML || t.starts_with("text/html;"));
         let png = types.iter().find(|t| *t == PNG);
         let mut reading = self.reading.borrow_mut();
-        *reading = Reading::default();
+        // The session's file list itself is the SDK's (the presenter
+        // doesn't pass it on): its paths, read through the SDK, pull them.
+        *reading = Reading { files: self.owner.is_some() && types.iter().any(|t| t == URI_LIST), ..Reading::default() };
         for (kind, mime) in [(Kind::Text, text), (Kind::Html, html), (Kind::Png, png)] {
             let Some(mime) = mime else { continue };
             let request = self.last_request.get().wrapping_add(1);
@@ -183,11 +194,22 @@ impl Clipboard {
             reading.waiting.push((request, kind));
             let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime: mime.clone() });
         }
+        if reading.waiting.is_empty() && reading.files {
+            drop(reading);
+            self.put(Vec::new(), true);
+        }
     }
 
     /// The host's answer to a read; when the last of an offer's has come,
     /// they go on Windows' clipboard together.
     pub(crate) fn contents(&self, request: u32, data: Option<Vec<u8>>) {
+        let data = match &self.owner {
+            Some(o) => match o.answered(request, data) {
+                Some(data) => data,
+                None => return,
+            },
+            None => data,
+        };
         let mut reading = self.reading.borrow_mut();
         let Some(i) = reading.waiting.iter().position(|w| w.0 == request) else { return };
         let (_, kind) = reading.waiting.remove(i);
@@ -198,17 +220,30 @@ impl Clipboard {
             return;
         }
         let got = std::mem::take(&mut reading.got);
+        let files = reading.files;
         drop(reading);
-        if !got.is_empty() {
-            self.put(got);
+        if !got.is_empty() || files {
+            self.put(got, files);
         }
     }
 
-    fn put(&self, got: Vec<(Kind, Vec<u8>)>) {
+    /// Puts `got` on Windows' clipboard, with the session's files to be
+    /// rendered when pasted if `files`.
+    fn put(&self, got: Vec<(Kind, Vec<u8>)>, files: bool) {
         // Converted before the clipboard is opened, so it's held briefly.
         let bitmap = got.iter().find(|g| g.0 == Kind::Png).and_then(|g| clip_image::png_to_bmp(&g.1));
-        let set = clipboard_win::Clipboard::new_attempts(OPEN_ATTEMPTS).and_then(|_open| {
+        // Opened for the owner window when there are files: emptying it
+        // then makes that window the owner Windows asks to render them.
+        let owner = self.owner.as_ref().filter(|_| files);
+        let open = match owner {
+            Some(o) => clipboard_win::Clipboard::new_attempts_for(o.hwnd(), OPEN_ATTEMPTS),
+            None => clipboard_win::Clipboard::new_attempts(OPEN_ATTEMPTS),
+        };
+        let set = open.and_then(|_open| {
             raw::empty()?;
+            if let Some(o) = owner {
+                o.offer_files();
+            }
             for (kind, data) in &got {
                 match kind {
                     Kind::Text => {
@@ -229,7 +264,7 @@ impl Clipboard {
                             raw::set_bitmap_with(bitmap, NoClear)?;
                         }
                     }
-                    // Not read from the session yet (draft 47's other way).
+                    // Never read at once: rendered when pasted (above).
                     Kind::Files => {}
                 }
             }

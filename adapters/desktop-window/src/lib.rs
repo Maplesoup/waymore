@@ -60,6 +60,8 @@ mod windows_menu;
 #[cfg(windows)]
 mod windows_notify;
 #[cfg(windows)]
+mod windows_render;
+#[cfg(windows)]
 mod windows_taskbar;
 mod winit_app;
 #[cfg(all(unix, not(target_vendor = "apple")))]

@@ -54,7 +54,12 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   `docs/design/file-transfer.md`: pulled into the session when an app
   pastes them) and their `file:///C:/...` paths (seen in the VM,
   `windows-vm.sh clip files`: a note and a folder of 1 MiB pasted in the
-  session, equal byte for byte). Windows has no primary
+  session, equal byte for byte). The other way (draft 48), an app's copied
+  files go on Windows' clipboard as `CF_HDROP` by delayed rendering,
+  pulled into the viewer's transfers folder only when pasted
+  (`windows_render.rs`; seen in the VM: `session "examples/clipboard
+  @files"`, then `clip dump`, the pasted files' SHA-256s the session's).
+  Windows has no primary
   selection, so the session's stays in the session (decision 27): the
   broker passes it between apps whatever the viewer has, so selecting in
   one session window and middle-clicking in another pastes, and the viewer
@@ -303,7 +308,7 @@ run's from the centre.
   Automation client reads them; nobody has listened), and actions from
   them (Invoke, focus, values) on a richer app than the examples, such as
   a GTK app through the bridge.
-- The plan's checks: files from the session to Windows (draft 47's
-  other direction), the UX
+- The plan's checks: the session's files dragged out to Windows (the
+  clipboard carries them, draft 48), the UX
   checklist (Alt-Tab, snapping, multiple monitors and scales), and latency
   on real hardware.

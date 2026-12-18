@@ -188,7 +188,7 @@ fn main() -> anyhow::Result<()> {
     // Apps' copied files pasted on the device are pulled here first (draft
     // 48): a folder per viewer process, made at the first.
     let transfers = pw_device_file::default_transfers().map(|base| pw_device_file::TransferDir::for_this_host(&base));
-    let transfers_root = transfers.as_ref().and_then(|t| t.root().to_str().map(str::to_string));
+    let transfers_root = transfers.as_ref().and_then(|t| t.uri_root());
     pw_desktop_window::run(to_backend, move |mut presenter| {
         if notify {
             presenter.set_notifier(notifier);

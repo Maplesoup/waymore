@@ -34,7 +34,8 @@
 #   scripts/windows-vm.sh clip STEP  Windows' clipboard on its desktop (testkit/vm/windows/
 #                                  clip.ps1): "text T", "html", "bitmap", "png" or
 #                                  "files" (as Explorer copies them) set it,
-#                                  "dump" prints its formats, text, HTML and images' pixels
+#                                  "dump" prints its formats, text, HTML and images' pixels,
+#                                  and pastes files (with sizes and SHA-256s)
 #   scripts/windows-vm.sh drag [log]  a Windows program's drags on its desktop
 #                                  (testkit/vm/windows/drag.ps1: a window at (900, 100)
 #                                  dragging text and HTML, or a file, and taking drops),
@@ -42,7 +43,8 @@
 #   scripts/windows-vm.sh shot FILE.png  the VM's screen, as QEMU shows it
 #   scripts/windows-vm.sh session [--codec auto|zstd|h264] [APP...]  a session for its
 #                                  viewer: a host and the apps (paths under target/debug,
-#                                  e.g. examples/paint) in a container on the VM's network,
+#                                  e.g. examples/paint; "examples/clipboard @files" copies
+#                                  two files made there) in a container on the VM's network,
 #                                  at 172.30.0.1:4434, which only the VM reaches; the GPU's
 #                                  render node for lossy windows; logs: session-log NAME
 #                                  (host, paint...)
