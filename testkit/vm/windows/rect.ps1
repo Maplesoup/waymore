@@ -19,6 +19,7 @@ public static class RectProbe {
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref Point p);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
   public static IntPtr Find(string title) {
     IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => {
@@ -31,6 +32,9 @@ public static class RectProbe {
   }
 }
 "@
+# Per-monitor aware (V2), so places and sizes are the screen's pixels at
+# any scale (a DPI-unaware script is told them scaled).
+[RectProbe]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $title = (Get-Content -Encoding UTF8 C:\src\rect-args.txt | Select-Object -First 1).Trim()
 $hwnd = [RectProbe]::Find($title)
 if ($hwnd -eq [IntPtr]::Zero) {

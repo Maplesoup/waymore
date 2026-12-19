@@ -1,5 +1,5 @@
 # Mouse and keys on the VM's desktop, by SendInput, as a user's would come:
-# each line of C:\src\input-steps.txt a step, "move X Y" (screen pixels), "down", "up", "key VK"
+# each line of C:\src\input-steps.txt a step, "move X Y" (screen pixels, at any scale), "down", "up", "key VK"
 # (a virtual-key code, pressed and released), "text STRING", "sleep MS",
 # "copy STRING" (onto the clipboard), "paste FILE" (the clipboard's text, to FILE);
 # by scan code (set 1, hex, "e0" first for extended keys, as a keyboard sends
@@ -52,8 +52,12 @@ public static class In {
     PostMessage(GetForegroundWindow(), 0x50, IntPtr.Zero, hkl);
   }
   public static void Char(char c, bool up) { var i = new INPUT { type = 1 }; i.u.k.scan = c; i.u.k.flags = 4u | (up ? 2u : 0u); Send(i); }
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 }
 "@
+# Per-monitor aware (V2), so "move X Y" is the screen's pixels at any scale
+# (a DPI-unaware script's are scaled).
+[In]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
 foreach ($step in Get-Content -Encoding UTF8 C:\src\input-steps.txt) {
   $p = "$step".Split(" ", 2)
   switch ($p[0]) {

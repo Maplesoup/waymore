@@ -40,6 +40,9 @@
 #                                  (testkit/vm/windows/drag.ps1: a window at (900, 100)
 #                                  dragging text and HTML, or a file, and taking drops),
 #                                  started; "log": what it has seen
+#   scripts/windows-vm.sh scale PERCENT  the display's scale (100, 125, 150...), set live as
+#                                  Settings sets it (testkit/vm/windows/scale.ps1); prints the
+#                                  monitor's DPI then
 #   scripts/windows-vm.sh golden WINDOW  a golden-image check: the session window titled
 #                                  WINDOW (e.g. examples/pattern's "Pattern") as the viewer
 #                                  shows it (QEMU's picture of the screen, at the window's
@@ -207,6 +210,12 @@ drag)
   put "$root/testkit/vm/windows/drag.ps1" C:/src/drag.ps1
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\drag.txt; schtasks /create /f /tn waymore-drag /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\drag.ps1" | Out-Null; schtasks /run /tn waymore-drag | Out-Null; while (-not (Test-Path C:\src\drag.txt)) { Start-Sleep -Milliseconds 300 }'
   ;;
+scale)
+  percent=${2:?the scale, in percent}
+  put "$root/testkit/vm/windows/scale.ps1" C:/src/scale.ps1
+  printf '%s\r\n' "$percent" | put - C:/src/scale-args.txt
+  ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\scale.txt; schtasks /create /f /tn waymore-scale /sc once /st 23:59 /it /ru waymore /tr "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\scale.ps1" | Out-Null; schtasks /run /tn waymore-scale | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-scale /fo csv | ConvertFrom-Csv).Status -eq "Running"); Get-Content C:\src\scale.txt'
+  ;;
 golden)
   win=${2:?the window, by its title}
   # Its pictures, kept (replaced each run) beside the VM's disk.
@@ -259,6 +268,8 @@ def png_rgba(path):
         prev = line
     return width, height, rows
 hw, hh, rows = png_rgba(host)
+if x < 0 or y < 0 or x + w > sw or y + h > sh:
+    sys.exit(f"golden: the window ({w}x{h} at {x},{y}) runs off the {sw}x{sh} screen")
 if (hw, hh) != (w, h):
     sys.exit(f"golden: the viewer shows {w}x{h}, the host has {hw}x{hh} (dpi {dpi})")
 diff, worst, first = 0, 0, None
