@@ -18,6 +18,9 @@
 //!   screen and locks the keyboard where the browser can (Keyboard Lock),
 //!   so keys it keeps otherwise (Super, Ctrl+W) reach the session; holding
 //!   Esc leaves (`js/fullscreen.js`).
+//! - Beside it, an Actions button while the focused window's app has
+//!   actions (draft 49), which opens them as a menu, as a panel's title's
+//!   button does.
 //! - For screen readers, each placed window's tree is mirrored inside the
 //!   canvas (its fallback content) in a group named by its title, and the
 //!   keyboard's buttons likewise; the canvas's active descendant is the
@@ -32,7 +35,7 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use pw_proto::{
-    common::{A11yUpdate, Selection, WindowRole, WindowState, WindowStates},
+    common::{A11yUpdate, AppAction, Selection, WindowRole, WindowState, WindowStates},
     vp::{LayoutRecord, WindowId},
 };
 use pw_viewer_sdk::{
@@ -47,7 +50,7 @@ use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlElement
 
 use crate::{
     menus::{self, MenuView},
-    screen::{Listener, Mirror, Painted, Screen, active_descendant, mirror_tree},
+    screen::{Listener, Mirror, Painted, Screen, active_descendant, listen, mirror_tree},
 };
 
 #[wasm_bindgen(module = "/js/fullscreen.js")]
@@ -69,6 +72,8 @@ struct Window {
     group: HtmlElement,
     mirror: Mirror,
     focus: u64,
+    /// Its app, whose actions the Actions button offers while it's focused.
+    app_id: String,
 }
 
 /// The desktop's state, shared by the presenter and the translator.
@@ -93,6 +98,15 @@ struct Desk {
     /// The menu an app last showed, while it's open (one at a time, as
     /// desktops have them).
     popup: Option<MenuView>,
+    /// The page's element, which menus go in.
+    root: HtmlElement,
+    /// The Actions button, shown while the focused window's app has actions.
+    actions: HtmlElement,
+    /// Bound: one list per app, at most the protocol's actions each (the
+    /// panels' screen keeps it, from the session).
+    known: Rc<RefCell<BTreeMap<String, Vec<AppAction>>>>,
+    /// The focused app's actions as a menu, while it's open.
+    actions_menu: Option<MenuView>,
 }
 
 impl Desk {
@@ -105,6 +119,27 @@ impl Desk {
         self.draw();
         // A window come, gone or moved under the pointer.
         self.show_cursor(None);
+        self.show_actions();
+    }
+
+    /// The focused window's app's actions, if it has any.
+    fn focused_actions(&self) -> Option<(WindowId, String, Vec<AppAction>)> {
+        let id = self.core.focus()?;
+        let app_id = &self.windows.get(&id)?.app_id;
+        let list = self.known.borrow().get(app_id).filter(|l| !l.is_empty()).cloned()?;
+        Some((id, app_id.clone(), list))
+    }
+
+    /// The Actions button shown while the focused window's app has actions.
+    fn show_actions(&self) {
+        let some = self
+            .core
+            .focus()
+            .and_then(|id| self.windows.get(&id))
+            .is_some_and(|w| self.known.borrow().get(&w.app_id).is_some_and(|l| !l.is_empty()));
+        if self.actions.hidden() == some {
+            self.actions.set_hidden(!some);
+        }
     }
 
     /// Shows the cursor of the window under the pointer (the default over
@@ -288,7 +323,18 @@ impl WebDesktop {
         let _ = said.set_attribute("role", "status");
         // Before the canvas, which takes every key (Tab included): the
         // first stop tabbing into the page.
-        let _ = inner.root().insert_before(&button, Some(&canvas));
+        // The focused window's app's actions (draft 49), beside it.
+        let actions: HtmlElement = document.create_element("button").map_err(|_| "no button")?.unchecked_into();
+        actions.set_class_name("actions");
+        actions.set_text_content(Some("Actions"));
+        let _ = actions.set_attribute("aria-label", "Actions");
+        let _ = actions.set_attribute("aria-haspopup", "menu");
+        actions.set_hidden(true);
+        let buttons: HtmlElement = document.create_element("div").map_err(|_| "no div")?.unchecked_into();
+        buttons.set_class_name("desktop-buttons");
+        let _ = buttons.append_child(&button);
+        let _ = buttons.append_child(&actions);
+        let _ = inner.root().insert_before(&buttons, Some(&canvas));
         let _ = inner.root().append_child(&said);
         offer_fullscreen(&button, &canvas, &said);
         let context: CanvasRenderingContext2d = canvas.get_context("2d").ok().flatten().ok_or("no 2D context")?.unchecked_into();
@@ -304,6 +350,10 @@ impl WebDesktop {
             cursor_size: None,
             cursor_of: None,
             popup: None,
+            root: inner.root().clone(),
+            actions: actions.clone(),
+            known: inner.known_actions(),
+            actions_menu: None,
         }));
         let translator = desk.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -315,9 +365,28 @@ impl WebDesktop {
                 }
                 d.draw();
                 d.show_cursor(None);
+                d.show_actions();
             }
         });
         let mut listeners = Vec::new();
+        {
+            let (desk, button) = (desk.clone(), actions.clone());
+            listen(actions.as_ref(), "click", &mut listeners, move |_| {
+                // One open at a time: the last goes (with the desk let go).
+                let open = desk.borrow_mut().actions_menu.take();
+                drop(open);
+                let (document, ui, canvas, root, focused) = {
+                    let d = desk.borrow();
+                    (d.document.clone(), d.ui.clone(), d.canvas.clone(), d.root.clone(), d.focused_actions())
+                };
+                let Some((window, app_id, list)) = focused else { return };
+                let r = button.get_bounding_client_rect();
+                // Built with the desk let go: its focus moving runs the page's listeners.
+                let panel = menus::Panel { document: &document, ui: &ui, window, frame: &root, canvas: canvas.as_ref() };
+                let view = MenuView::actions(&panel, &app_id, &list, (r.left(), r.bottom()));
+                desk.borrow_mut().actions_menu = Some(view);
+            });
+        }
         let page_height = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0);
         inner.listen_input(&canvas, CANVAS, page_height as u32, &mut listeners);
         // Drops too: the SDK's canvas gives them to the window under them.
@@ -360,7 +429,7 @@ impl Presenter for WebDesktop {
             let group: HtmlElement = d.document.create_element("div").expect("a div").unchecked_into();
             let _ = group.set_attribute("role", "group");
             let _ = group.set_attribute("aria-label", &w.title);
-            let window = Window { picture, group, mirror: Mirror::new(), focus: 0 };
+            let window = Window { picture, group, mirror: Mirror::new(), focus: 0, app_id: w.app_id.clone() };
             d.windows.insert(w.id, window);
         }
         let info = desktop::Shown {
@@ -494,6 +563,17 @@ impl Presenter for WebDesktop {
 
     fn focus(&mut self, _w: &RemoteWindow) {
         let _ = self.desk.borrow().canvas.focus();
+    }
+
+    fn app_actions(&mut self, app_id: &str, actions: &[AppAction]) {
+        // Kept by the panels' screen, whose map the desk shares.
+        self.inner.app_actions(app_id, actions);
+        // An open menu of what's changed goes (its items were the old
+        // ones), dropped with the desk let go, as its focus moving runs the
+        // page's listeners.
+        let open = self.desk.borrow_mut().actions_menu.take();
+        drop(open);
+        self.desk.borrow().show_actions();
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {

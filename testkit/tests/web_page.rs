@@ -1490,10 +1490,21 @@ fn downloads(desktop: bool) {
 /// invoked with a token; the button hidden once the app has none.
 #[test]
 fn an_apps_actions_are_a_menu_behind_its_windows_actions_button() {
+    actions(false);
+}
+
+/// The same in desktop mode (`&desktop`): the desktop's Actions button,
+/// for the focused window's app.
+#[test]
+fn an_apps_actions_are_a_menu_behind_the_desktops_actions_button() {
+    actions(true);
+}
+
+fn actions(desktop: bool) {
     use serde_json::json;
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
-    let dir = std::env::temp_dir().join(format!("pwwebactions{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pwwebactions{}{}", if desktop { "desk" } else { "" }, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
@@ -1537,7 +1548,11 @@ fn an_apps_actions_are_a_menu_behind_its_windows_actions_button() {
     });
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
-    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=actions", hash.trim());
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=actions{}",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     let button = reports.next("button");

@@ -71,8 +71,11 @@ jump list, a dock menu and a web page's menu look the same to them.
   ignored.
 - **The web page** (`adapters/web/src/menus.rs`, `screen.rs`): an
   Actions button in the title of each window whose app has actions,
-  opening them as an ARIA menu; a choice invokes it. Not on desktop
-  mode's canvas yet.
+  opening them as an ARIA menu; a choice invokes it. In desktop mode
+  (`desktop.rs`) one Actions button beside Full screen offers the
+  focused window's app's.
+- Windows' desktop mode is one window, so the apps' taskbar buttons, and
+  with them their jump lists, aren't there; it offers no actions yet.
 - Others don't offer them yet: macOS's dock menus would. On a Linux
   desktop the reference viewer has nowhere standard to put them (a
   launcher shows a `.desktop` file's actions, and the remote app has
@@ -96,7 +99,8 @@ jump list, a dock menu and a web page's menu look the same to them.
   its command runs with a 32-character token.
 - In headless Chromium (`testkit/tests/web_page.rs`): the Actions button
   and its menu's roles and labels, a choice reaching the app with a
-  token, and the button hidden when the app takes its actions away.
+  token, and the button hidden when the app takes its actions away; the
+  same through the desktop's button in desktop mode.
 - In the Windows VM, with the actions example: the jump list written
   (Windows' `CustomDestinations` file holds both titles and the
   `--action` command lines); a task's command run from another session

@@ -236,7 +236,9 @@ async function runDesktop() {
   };
   navigator.keyboard.lock = async () => calls.push(full ? "lock" : "lock before full screen");
   navigator.keyboard.unlock = () => calls.push("unlock");
-  const before = { hidden: button?.hidden ?? null, name: button?.textContent ?? null, tabFirst: button?.nextElementSibling === canvas };
+  // First in the desktop's buttons, which come just before the canvas.
+  const tabFirst = button?.parentElement?.firstElementChild === button && button?.parentElement?.nextElementSibling === canvas;
+  const before = { hidden: button?.hidden ?? null, name: button?.textContent ?? null, tabFirst };
   canvas.blur();
   button.click();
   await waitFor(() => calls.includes("lock") && document.activeElement === canvas, () => `calls ${calls}`);
@@ -518,12 +520,15 @@ async function runDownloads() {
 }
 
 // With #selftest=actions: the app's actions (draft 49) behind its window's
-// Actions button. The button reported, clicked, the menu of its actions
+// Actions button (in desktop mode, &desktop, the desktop's, for the focused
+// window). The button reported, clicked, the menu of its actions
 // reported, and the second chosen by a click; then, the app having taken
 // its actions away, the button reported hidden.
 async function runActions() {
-  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
-  const button = () => document.querySelector("#root .window header button.actions");
+  const desktop = location.hash.includes("&desktop");
+  const canvas = () => (desktop ? document.querySelector("canvas.desktop") : firstCanvas());
+  await waitFor(() => canvas()?.width > 1, () => "no canvas");
+  const button = () => document.querySelector(desktop ? ".desktop-buttons button.actions" : "#root .window header button.actions");
   await waitFor(() => button() && !button().hidden, () => "no Actions button");
   const b = button();
   await report({ step: "button", label: b.getAttribute("aria-label"), haspopup: b.getAttribute("aria-haspopup") });

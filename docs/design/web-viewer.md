@@ -412,7 +412,10 @@ menubar patterns have them; any viewer that draws menus itself can use it):
   as a `menu` below it, labelled "Actions"; a choice invokes the action
   (`InvokeAction`), as Windows' tasks do, and the focus goes back to the
   window. Clicks on a title's buttons no longer start moving the window
-  (the pointer's capture took them). Not on desktop mode's canvas yet.
+  (the pointer's capture took them). In desktop mode the Actions button
+  is the desktop's, beside Full screen, for the focused window's app (the
+  SDK canvas's focus: the last clicked, or the topmost), shown while that
+  app has actions.
 
 The headless-Chromium test
 (`the_pages_menus_are_aria_menus_whose_choices_reach_the_app`) reads the

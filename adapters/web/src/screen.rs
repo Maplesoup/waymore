@@ -405,6 +405,11 @@ impl Screen {
         &self.root
     }
 
+    /// Apps' actions (draft 49) as the session last gave them, by app id.
+    pub(crate) fn known_actions(&self) -> Rc<RefCell<BTreeMap<String, Vec<AppAction>>>> {
+        self.actions.clone()
+    }
+
     /// The page's word on the microphone, for the speaker to say it's refused.
     pub fn microphone_status(&self) -> MicrophoneStatus {
         self.microphone.clone()

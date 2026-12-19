@@ -226,15 +226,15 @@ impl Canvas {
         self.pointer
     }
 
-    /// The window keys go to (the last clicked, or the topmost).
     /// The window a device's drag over the canvas is over: its app's
     /// answers (`DragStatus`) are the canvas's to give the display.
     pub fn dragging(&self) -> Option<WindowId> {
         self.dragging
     }
 
+    /// The window keys go to (the last clicked, or the topmost).
     pub fn focus(&self) -> Option<WindowId> {
-        self.focus
+        self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id))
     }
 
     /// The layout record as this viewer has it.
@@ -465,7 +465,7 @@ impl Canvas {
 
     /// The events a key of the keyboard gave, for the window keys go to.
     fn keyed(&self, events: Vec<InputEvent>) -> Vec<UiEvent> {
-        let target = self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id));
+        let target = self.focus();
         target.map_or_else(Vec::new, |window| events.into_iter().map(|event| UiEvent::Input { window, event }).collect())
     }
 
@@ -829,7 +829,7 @@ impl Canvas {
 
     /// The window keys go to, if the canvas has the keyboard.
     fn keyboard_window(&self) -> Option<WindowId> {
-        let target = self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id));
+        let target = self.focus();
         target.filter(|_| self.canvas_focused)
     }
 
@@ -894,7 +894,7 @@ impl Canvas {
                     Vec::new()
                 }
                 event => {
-                    let target = self.focus.filter(|f| self.windows.contains_key(f)).or_else(|| self.scene.last().map(|p| p.id));
+                    let target = self.focus();
                     target.map(|window| UiEvent::Input { window, event }).into_iter().collect()
                 }
             },
