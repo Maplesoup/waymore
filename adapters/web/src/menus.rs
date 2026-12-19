@@ -13,11 +13,14 @@
 //!   the focus leaving answers item 0, dismissed.
 //! - Menus' lists are fixed to the page, so the panel's frame (which clips
 //!   its picture) doesn't clip them.
+//! - An app's actions (draft 49), opened by its window's Actions button,
+//!   are a popup of the page's own: a choice is the app's action invoked
+//!   (`InvokeAction`), as a jump list's task is on Windows.
 
 use std::{cell::RefCell, rc::Rc};
 
 use pw_proto::{
-    common::{Menu, MenuItem, MenuItemKind, Rect},
+    common::{AppAction, Menu, MenuItem, MenuItemKind, Rect},
     vp::WindowId,
 };
 use pw_viewer_sdk::{
@@ -30,11 +33,13 @@ use web_sys::{Document, Element, HtmlElement};
 
 use crate::screen::Listener;
 
-/// What a menu is: a window's bar, or a menu the app showed (its id).
+/// What a menu is: a window's bar, a menu the app showed (its id), or
+/// its app's actions (item `n` the `n`th of [`Inner::actions`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Bar,
     Popup(u32),
+    Actions,
 }
 
 /// A level drawn: its items as drawn, its list and the items' elements.
@@ -59,6 +64,9 @@ pub(crate) struct Inner {
     canvas: HtmlElement,
     /// A popup's place, in the page's pixels.
     at: (f64, f64),
+    /// For [`Kind::Actions`]: the app's id and its actions' ids, in the
+    /// menu's order. Bound: the protocol's `MAX_ACTIONS`.
+    actions: (String, Vec<String>),
 }
 
 /// A window's menu bar or popup menu on the page: dropped, it leaves it.
@@ -89,6 +97,7 @@ impl Panel<'_> {
             ui: self.ui.clone(),
             canvas: self.canvas.clone(),
             at,
+            actions: Default::default(),
         }
     }
 }
@@ -237,6 +246,7 @@ impl Inner {
             let label = match depth.checked_sub(1).and_then(|d| Some(&wanted[d].0[wanted[d].1?])) {
                 Some(parent) => parent.label.clone(),
                 None if self.kind == Kind::Bar => "Menu bar".into(),
+                None if self.kind == Kind::Actions => "Actions".into(),
                 None => "Menu".into(),
             };
             self.build(depth, items.clone(), &label);
@@ -292,8 +302,13 @@ impl Inner {
             (Kind::Bar, Some(item)) => self.ui.send(UiEvent::MenuBarChoice { window, item }),
             (Kind::Bar, None) => Ok(()),
             (Kind::Popup(menu), item) => self.ui.send(UiEvent::MenuChoice { window, menu, item: item.unwrap_or(0) }),
+            (Kind::Actions, Some(item)) => match self.actions.1.get((item as usize).wrapping_sub(1)) {
+                Some(action) => self.ui.send(UiEvent::InvokeAction { app_id: self.actions.0.clone(), action: action.clone() }),
+                None => Ok(()),
+            },
+            (Kind::Actions, None) => Ok(()),
         };
-        if let Kind::Popup(_) = self.kind {
+        if matches!(self.kind, Kind::Popup(_) | Kind::Actions) {
             // Shown once: gone with its answer.
             for level in self.levels.drain(..) {
                 level.list.remove();
@@ -381,6 +396,20 @@ impl MenuView {
         container.set_class_name("menus");
         let _ = panel.frame.append_child(&container);
         let view = MenuView::new(panel.inner(container, Kind::Popup(menu), Menus::popup(items), at));
+        view.inner.borrow_mut().render();
+        view
+    }
+
+    /// The actions of the window's app, `app_id`, at `at` (the page's
+    /// pixels), opened by its Actions button.
+    pub(crate) fn actions(panel: &Panel, app_id: &str, actions: &[AppAction], at: (f64, f64)) -> MenuView {
+        let container = element(panel.document, "div");
+        container.set_class_name("menus");
+        let _ = panel.frame.append_child(&container);
+        let items = actions.iter().zip(1..).map(|(a, id)| MenuItem { id, label: a.label.clone(), ..Default::default() }).collect();
+        let mut inner = panel.inner(container, Kind::Actions, Menus::popup(Menu { items }), at);
+        inner.actions = (app_id.to_string(), actions.iter().map(|a| a.id.clone()).collect());
+        let view = MenuView::new(inner);
         view.inner.borrow_mut().render();
         view
     }

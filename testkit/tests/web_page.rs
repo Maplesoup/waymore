@@ -1391,6 +1391,78 @@ fn menus(desktop: bool) {
     drop(runtime);
 }
 
+/// An app's actions (draft 49) behind its window's Actions button: an
+/// ARIA menu of its labels, whose choice reaches the app as the action
+/// invoked with a token; the button hidden once the app has none.
+#[test]
+fn an_apps_actions_are_a_menu_behind_its_windows_actions_button() {
+    use serde_json::json;
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebactions{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    // What the app heard: the action invoked and its token's length.
+    let (heard, hear) = mpsc::channel::<(String, usize)>();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebActionsTest").unwrap();
+        let window = conn.create_window("Actions", 200, 100).unwrap();
+        let action = |id: &str, label: &str| pw_libap::AppAction { id: id.into(), label: label.into() };
+        conn.set_actions(&[action("note", "Take a Note"), action("new-window", "New Window")]).unwrap();
+        conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::ActionInvoked { action, token, .. }) => {
+                    // Taken away after: the page hides the button.
+                    conn.set_actions(&[]).unwrap();
+                    let _ = heard.send((action, token.len()));
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=actions", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let button = reports.next("button");
+    assert_eq!((&button["label"], &button["haspopup"]), (&json!("Actions"), &json!("menu")), "the button: {button}");
+    let menu = reports.next("menu");
+    println!("web_page: actions {menu}");
+    assert_eq!(menu["label"], "Actions");
+    let items: Vec<_> =
+        menu["items"].as_array().unwrap().iter().map(|i| (i["role"].as_str().unwrap(), i["label"].as_str().unwrap())).collect();
+    assert_eq!(items, [("menuitem", "Take a Note"), ("menuitem", "New Window")]);
+    assert_eq!(menu["focused"], true, "the menu has the keys");
+    assert!((0.0..4.0).contains(&menu["below"].as_f64().unwrap()), "below the button: {menu}");
+    let (action, token) = hear.recv_timeout(WAIT).expect("the app heard its action invoked");
+    assert_eq!((action.as_str(), token > 0), ("new-window", true), "New Window, with a token");
+    assert_eq!(reports.next("gone")["hidden"], true);
+    drop(_browser);
+    drop(runtime);
+}
+
 /// The windowed page's menu bar: its ARIA, and its walk to Large.
 fn walked_bar(reports: &mut Reports) {
     use serde_json::json;

@@ -69,8 +69,14 @@ jump list, a dock menu and a web page's menu look the same to them.
   actions. The window the action raises comes forward: the presenter now
   acts on the session's `FocusWindow` (a spent token), which it had
   ignored.
-- Others don't offer them yet: macOS's dock menus would, and the web page
-  could show them in its panels' menus.
+- **The web page** (`adapters/web/src/menus.rs`, `screen.rs`): an
+  Actions button in the title of each window whose app has actions,
+  opening them as an ARIA menu; a choice invokes it. Not on desktop
+  mode's canvas yet.
+- Others don't offer them yet: macOS's dock menus would. On a Linux
+  desktop the reference viewer has nowhere standard to put them (a
+  launcher shows a `.desktop` file's actions, and the remote app has
+  none on the device).
 
 ## Testing
 
@@ -88,6 +94,9 @@ jump list, a dock menu and a web page's menu look the same to them.
 - `testkit/tests/actions.rs`: foot through the bridge, with a `.desktop`
   file of the test's own; a viewer is told its action, invokes it, and
   its command runs with a 32-character token.
+- In headless Chromium (`testkit/tests/web_page.rs`): the Actions button
+  and its menu's roles and labels, a choice reaching the app with a
+  token, and the button hidden when the app takes its actions away.
 - In the Windows VM, with the actions example: the jump list written
   (Windows' `CustomDestinations` file holds both titles and the
   `--action` command lines); a task's command run from another session

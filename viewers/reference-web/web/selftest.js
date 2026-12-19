@@ -490,6 +490,29 @@ async function runMenus() {
   await report({ step: "left", chosen, escaped, left: !popup(), focused: focused() });
 }
 
+// With #selftest=actions: the app's actions (draft 49) behind its window's
+// Actions button. The button reported, clicked, the menu of its actions
+// reported, and the second chosen by a click; then, the app having taken
+// its actions away, the button reported hidden.
+async function runActions() {
+  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
+  const button = () => document.querySelector("#root .window header button.actions");
+  await waitFor(() => button() && !button().hidden, () => "no Actions button");
+  const b = button();
+  await report({ step: "button", label: b.getAttribute("aria-label"), haspopup: b.getAttribute("aria-haspopup") });
+  b.click();
+  const menu = () => document.querySelector(".menus [role=menu]");
+  await waitFor(menu, () => "no actions menu");
+  const items = Array.from(menu().children).map((e) => ({ role: e.getAttribute("role"), label: e.textContent }));
+  const at = menu().getBoundingClientRect();
+  const r = b.getBoundingClientRect();
+  await report({ step: "menu", label: menu().getAttribute("aria-label"), items, focused: menu().contains(document.activeElement), below: at.top - r.bottom });
+  Array.from(menu().children).find((e) => e.textContent.includes("New Window")).click();
+  await waitFor(() => !menu(), () => "the actions menu stayed");
+  await waitFor(() => button().hidden, () => "the button stayed after the app took its actions away");
+  await report({ step: "gone", hidden: button().hidden });
+}
+
 // The window's menu bar, reported, then walked by keys to Zoom's Large.
 async function walkBar(canvas, lists, focused, key) {
   // The window's icon in its title, too.
@@ -515,6 +538,7 @@ async function walkBar(canvas, lists, focused, key) {
 
 export async function run(mode) {
   if (mode === "menus") return runMenus();
+  if (mode === "actions") return runActions();
   if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();
   if (mode === "reconnect") return runReconnect();

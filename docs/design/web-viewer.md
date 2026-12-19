@@ -406,6 +406,13 @@ menubar patterns have them; any viewer that draws menus itself can use it):
 - Desktop mode draws apps' menus too, at their anchors in their windows'
   places through the magnifier (the SDK canvas's `window_on_canvas`), one
   at a time; it doesn't draw menu bars yet.
+- **Apps' actions** (draft 49, `docs/design/app-actions.md`), the page's
+  jump list: a window whose app has actions has an Actions button in its
+  title (`aria-haspopup="menu"`, hidden while it has none), opening them
+  as a `menu` below it, labelled "Actions"; a choice invokes the action
+  (`InvokeAction`), as Windows' tasks do, and the focus goes back to the
+  window. Clicks on a title's buttons no longer start moving the window
+  (the pointer's capture took them). Not on desktop mode's canvas yet.
 
 The headless-Chromium test
 (`the_pages_menus_are_aria_menus_whose_choices_reach_the_app`) reads the
@@ -415,6 +422,10 @@ from a context menu by a click and dismisses two by Escape and by the
 focus leaving, each answer the app's; and in desktop mode
 (`the_desktops_context_menus_are_aria_menus_whose_choices_reach_the_app`)
 the context menu likewise, at the click on the desktop's canvas.
+`an_apps_actions_are_a_menu_behind_its_windows_actions_button` reads the
+button's and menu's roles and labels, chooses New Window by a click, which
+reaches the app with a token, and sees the button hidden when the app
+takes its actions away.
 
 ## Audio
 
@@ -526,6 +537,7 @@ Built: the transport, the device proof, the page's windows (pictures,
 chrome, moving and resizing), pointer, wheel and keys, and the
 accessibility mirror, audio, the microphone, the clipboard's text and
 lossy windows through WebCodecs, predictive echo, desktop mode, cursors,
-menus as ARIA menus, windows' icons in their titles (draft 45), and the
+menus as ARIA menus, windows' icons in their titles (draft 45), apps'
+actions behind an Actions button (draft 49), and the
 page served by the host with pairing links, and full screen with the
 keyboard locked in desktop mode (above).

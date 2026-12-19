@@ -7,13 +7,13 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use pw_proto::{
-    common::{A11yAction, A11yNode, A11yUpdate, InputEvent, Selection, WindowStates},
+    common::{A11yAction, A11yNode, A11yUpdate, AppAction, InputEvent, Selection, WindowStates},
     vp::WindowId,
 };
 use pw_viewer_sdk::{Presenter, RemoteWindow, UiEvent};
 use tokio::sync::mpsc;
 use wasm_bindgen::{Clamped, JsCast, prelude::*};
-use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, HtmlElement, ImageData};
+use web_sys::{CanvasRenderingContext2d, Document, Element, HtmlCanvasElement, HtmlElement, ImageData};
 
 /// A wheel's line, in logical pixels (as the desktop viewer's).
 const LINE_PIXELS: f64 = 40.0;
@@ -234,6 +234,10 @@ struct Panel {
     /// The window's icon in its title (hidden without one), and the icon
     /// drawn there.
     icon: (HtmlCanvasElement, pw_proto::common::Icon),
+    /// Its app's id, and the title's Actions button (hidden while the app
+    /// has none, draft 49).
+    app_id: String,
+    actions: HtmlElement,
 }
 
 impl<'a> menus::Panel<'a> {
@@ -303,6 +307,12 @@ pub struct Screen {
     pasted_image: Rc<RefCell<Option<web_sys::File>>>,
     /// Large cursors: the size to show cursors at (None: the browser's).
     cursor_size: Option<f64>,
+    /// Apps' actions by app id (draft 49), as the host last said, read by
+    /// windows' Actions buttons. Bound: the SDK's `MAX_ACTION_APPS` (it
+    /// passes on no more).
+    actions: Rc<RefCell<BTreeMap<String, Vec<AppAction>>>>,
+    /// The actions menu open, if one (opening another closes it).
+    actions_menu: Rc<RefCell<Option<MenuView>>>,
     /// The page's own listeners (its focus), kept alive with it.
     _page: Vec<Listener>,
 }
@@ -439,8 +449,17 @@ impl Screen {
             files,
             pasted_image,
             cursor_size: None,
+            actions: Rc::default(),
+            actions_menu: Rc::default(),
             _page: page,
         })
+    }
+
+    /// A window's Actions button shown while its app has actions.
+    fn show_actions(&self, id: WindowId) {
+        let Some(panel) = self.panels.get(&id) else { return };
+        let some = self.actions.borrow().get(&panel.app_id).is_some_and(|l| !l.is_empty());
+        panel.actions.set_hidden(!some);
     }
 
     /// Where a new window goes: beside its parent if it has one, else the
@@ -643,6 +662,22 @@ pub(crate) fn listen(target: &web_sys::EventTarget, name: &str, listeners: &mut 
 }
 
 impl Presenter for Screen {
+    fn app_actions(&mut self, app_id: &str, actions: &[AppAction]) {
+        let mut known = self.actions.borrow_mut();
+        if actions.is_empty() {
+            known.remove(app_id);
+        } else {
+            known.insert(app_id.to_string(), actions.to_vec());
+        }
+        drop(known);
+        // An open menu of what's changed goes (its items were the old ones).
+        *self.actions_menu.borrow_mut() = None;
+        let ids: Vec<WindowId> = self.panels.iter().filter(|(_, p)| p.app_id == app_id).map(|(&id, _)| id).collect();
+        for id in ids {
+            self.show_actions(id);
+        }
+    }
+
     fn window_added(&mut self, window: &RemoteWindow) {
         let id = window.id;
         let (left, top) = self.place(window);
@@ -662,7 +697,15 @@ impl Presenter for Screen {
         let close: HtmlElement = element(&self.document, "button");
         close.set_text_content(Some("×"));
         let _ = close.set_attribute("aria-label", "Close");
+        // The app's actions (draft 49), as a jump list on Windows.
+        let actions: HtmlElement = element(&self.document, "button");
+        actions.set_class_name("actions");
+        actions.set_text_content(Some("⋯"));
+        let _ = actions.set_attribute("aria-label", "Actions");
+        let _ = actions.set_attribute("aria-haspopup", "menu");
+        actions.set_hidden(true);
         let _ = title.append_child(&name);
+        let _ = title.append_child(&actions);
         let _ = title.append_child(&close);
         let canvas: HtmlCanvasElement = element(&self.document, "canvas");
         let _ = canvas.set_attribute("tabindex", "0");
@@ -696,10 +739,28 @@ impl Presenter for Screen {
         listen(close.as_ref(), "click", &mut listeners, move |_| {
             let _ = ui.send(UiEvent::Close { window: id });
         });
+        {
+            let (document, ui, app_id, known) = (self.document.clone(), self.ui.clone(), window.app_id.clone(), self.actions.clone());
+            let (frame, canvas, button, open) = (frame.clone(), canvas.clone(), actions.clone(), self.actions_menu.clone());
+            listen(actions.as_ref(), "click", &mut listeners, move |_| {
+                let known = known.borrow();
+                let Some(list) = known.get(&app_id).filter(|l| !l.is_empty()) else { return };
+                let r = button.get_bounding_client_rect();
+                let panel = menus::Panel { document: &document, ui: &ui, window: id, frame: &frame, canvas: canvas.as_ref() };
+                // One open at a time: another's goes.
+                *open.borrow_mut() = Some(MenuView::actions(&panel, &app_id, list, (r.left(), r.bottom())));
+            });
+        }
         // Moved by its title: the viewer's own, nothing to tell the session.
+        // Not from its buttons, whose clicks the pointer's capture would take.
         let dragging = std::rc::Rc::new(std::cell::Cell::new(None::<(i32, i32)>));
         let (from, header) = (dragging.clone(), title.clone());
         listen(title.as_ref(), "pointerdown", &mut listeners, move |e| {
+            let on_button =
+                e.target().and_then(|t| t.dyn_into::<Element>().ok()).is_some_and(|t| t.closest("button").ok().flatten().is_some());
+            if on_button {
+                return;
+            }
             let e: web_sys::PointerEvent = e.unchecked_into();
             from.set(Some((e.client_x(), e.client_y())));
             let _ = header.set_pointer_capture(e.pointer_id());
@@ -756,8 +817,11 @@ impl Presenter for Screen {
                 bar_slot,
                 popup: None,
                 icon: (icon, Default::default()),
+                app_id: window.app_id.clone(),
+                actions,
             },
         );
+        self.show_actions(id);
         self.window_changed(window);
     }
 
