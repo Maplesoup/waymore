@@ -40,6 +40,12 @@
 #                                  (testkit/vm/windows/drag.ps1: a window at (900, 100)
 #                                  dragging text and HTML, or a file, and taking drops),
 #                                  started; "log": what it has seen
+#   scripts/windows-vm.sh golden WINDOW  a golden-image check: the session window titled
+#                                  WINDOW (e.g. examples/pattern's "Pattern") as the viewer
+#                                  shows it (QEMU's picture of the screen, at the window's
+#                                  client area: testkit/vm/windows/rect.ps1) against the
+#                                  host's own picture of it (hostctl screenshot), pixel for
+#                                  pixel; fails unless they're equal
 #   scripts/windows-vm.sh shot FILE.png  the VM's screen, as QEMU shows it
 #   scripts/windows-vm.sh session [--codec auto|zstd|h264] [APP...]  a session for its
 #                                  viewer: a host and the apps (paths under target/debug,
@@ -200,6 +206,75 @@ drag)
   # On the desktop (an STA thread, as OLE's drags want), left running.
   put "$root/testkit/vm/windows/drag.ps1" C:/src/drag.ps1
   ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\drag.txt; schtasks /create /f /tn waymore-drag /sc once /st 23:59 /it /ru waymore /tr "powershell -STA -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\drag.ps1" | Out-Null; schtasks /run /tn waymore-drag | Out-Null; while (-not (Test-Path C:\src\drag.txt)) { Start-Sleep -Milliseconds 300 }'
+  ;;
+golden)
+  win=${2:?the window, by its title}
+  # Its pictures, kept (replaced each run) beside the VM's disk.
+  # Where the viewer shows it (and brought to the front), on the desktop.
+  put "$root/testkit/vm/windows/rect.ps1" C:/src/rect.ps1
+  printf '%s\r\n' "$win" | put - C:/src/rect-args.txt
+  rect=$(ssh_to 'Remove-Item -ErrorAction SilentlyContinue C:\src\rect.txt; schtasks /create /f /tn waymore-rect /sc once /st 23:59 /it /ru waymore /tr "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\src\rect.ps1" | Out-Null; schtasks /run /tn waymore-rect | Out-Null; do { Start-Sleep -Milliseconds 300 } while ((schtasks /query /tn waymore-rect /fo csv | ConvertFrom-Csv).Status -eq "Running"); Get-Content C:\src\rect.txt' | tr -d '\r\357\273\277')
+  echo "windows-vm: the viewer's window at $rect (x y width height dpi)"
+  # The screen, as QEMU has it.
+  "$engine" exec "$name" sh -c 'printf "screendump /dev/shm/shot.ppm\n" | nc -q 1 -U /dev/shm/monitor.sock >/dev/null; cat /dev/shm/shot.ppm' >"$dir/golden-screen.ppm"
+  # The host's picture of it.
+  env='XDG_RUNTIME_DIR=/home/session/run XDG_CONFIG_HOME=/home/session/.config XDG_STATE_HOME=/home/session/.local/state'
+  id=$("$engine" exec -u session "$name-session" sh -c "$env /pw/hostctl --connect 172.30.0.1:4434 list" | awk -v t="$win" '$0 ~ t { print $1; exit }')
+  [ -n "$id" ] || { echo "windows-vm: the host has no window $win" >&2; exit 1; }
+  "$engine" exec -u session "$name-session" sh -c "$env /pw/hostctl --connect 172.30.0.1:4434 screenshot $id /home/session/golden.png" >/dev/null
+  "$engine" exec "$name-session" cat /home/session/golden.png >"$dir/golden-host.png"
+  status=0
+  python3 -I - "$dir/golden-screen.ppm" "$dir/golden-host.png" "$rect" <<'PY' || status=$?
+import struct, sys, zlib
+screen, host, rect = sys.argv[1], sys.argv[2], sys.argv[3].split()
+if rect[0] == "no":
+    sys.exit("golden: " + " ".join(rect))
+x, y, w, h, dpi = map(int, rect)
+d = open(screen, "rb").read()
+_, size, _, px = d.split(b"\n", 3)
+sw, sh = map(int, size.split())
+def png_rgba(path):
+    b = open(path, "rb").read()
+    at, idat, width = 8, b"", 0
+    while at < len(b):
+        n, t = struct.unpack(">I4s", b[at:at + 8])
+        body = b[at + 8:at + 8 + n]
+        if t == b"IHDR":
+            width, height, depth, colour = struct.unpack(">IIBB", body[:10])
+            assert (depth, colour) == (8, 6), "an RGBA PNG"
+        elif t == b"IDAT":
+            idat += body
+        at += 12 + n
+    raw, stride, rows, prev = zlib.decompress(idat), width * 4, [], bytearray(width * 4)
+    for r in range(height):
+        f, line = raw[r * (stride + 1)], bytearray(raw[r * (stride + 1) + 1:(r + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - 4] if i >= 4 else 0
+            c = prev[i - 4] if i >= 4 else 0
+            p = a + prev[i] - c
+            pa, pb, pc = abs(p - a), abs(p - prev[i]), abs(p - c)
+            pred = (0, a, prev[i], (a + prev[i]) // 2, a if pa <= pb and pa <= pc else (prev[i] if pb <= pc else c))[f]
+            line[i] = (line[i] + pred) & 0xff
+        rows.append(line)
+        prev = line
+    return width, height, rows
+hw, hh, rows = png_rgba(host)
+if (hw, hh) != (w, h):
+    sys.exit(f"golden: the viewer shows {w}x{h}, the host has {hw}x{hh} (dpi {dpi})")
+diff, worst, first = 0, 0, None
+for r in range(h):
+    for c in range(w):
+        o = ((y + r) * sw + x + c) * 3
+        a, b = px[o:o + 3], rows[r][c * 4:c * 4 + 3]
+        m = max(abs(a[i] - b[i]) for i in range(3))
+        if m:
+            diff += 1
+            worst = max(worst, m)
+            first = first or (c, r, tuple(a), tuple(b))
+print(f"golden: {w}x{h}, {diff} pixels differ (most by {worst}); first: {first}")
+sys.exit(1 if diff else 0)
+PY
+  exit $status
   ;;
 shot)
   out=${2:?a PNG file to write}

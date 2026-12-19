@@ -250,6 +250,7 @@ scripts/windows-vm.sh cargo build --release -p pw-viewer-windows
 scripts/windows-vm.sh desktop 'C:\src\waymore\target\release\pw-viewer-windows.exe --connect 172.30.0.1:4434 --fingerprint …'
 scripts/windows-vm.sh input "move 300 300" "down" "move 500 400" "up" "text Hello" "copy some text"
 scripts/windows-vm.sh shot screen.png
+scripts/windows-vm.sh golden Pattern                               # the window against the host's picture
 ```
 
 - **The session** runs in a container on the VM's own network (Docker's
@@ -266,6 +267,15 @@ scripts/windows-vm.sh shot screen.png
   `mouse_move` is relative, went to the PS/2 mouse, and parked the pointer
   in the corner, where clicks show the desktop.
 - **Screenshots** are QEMU's picture of the display, through its monitor.
+- **Golden images** (`golden WINDOW`): the session window titled WINDOW
+  as the viewer shows it, cut from QEMU's picture at its client area
+  (`testkit/vm/windows/rect.ps1` finds it and brings it to the front),
+  against the host's own picture of it (`hostctl screenshot`), pixel for
+  pixel; it fails on any difference or a size the host doesn't have.
+  `examples/pattern` (libap) is made for it: every pixel a function of
+  where it is (1-pixel checkers, a 1-pixel grid every 16, gradients and a
+  blue stepping every 4), drawn again at whatever size it's given, so an
+  offset, a scaling, filtering or a colour change shows.
 - **Windows' clipboard** (`clip`: set text, HTML, a bitmap or a PNG
   there, or read what's there).
 - **Keys by scan code** (`press`, `release`, `tap`, `lock` and `layout`
@@ -285,6 +295,9 @@ What was seen this way, at a 6.4 ms round trip: windows shown with
 Windows' frames, drawing with the mouse, keys and typed text (accented and
 symbols), the clipboard both ways (text with accents and ✓), the viewer
 restarted and the session as it was, and desktop mode tiling two windows.
+The pattern, lossless, pixel for pixel the host's at 320 by 200 and
+maximised at 1280 by 729 (96 dpi); against a `--codec h264` session the
+same check fails, 62,009 of its 64,000 pixels off by up to 175.
 With `--codec h264`: drawing on lossy pictures, 99.3% of pixels within 3
 levels of the host's own picture (`hostctl screenshot`) and a uniform
 −0.85 from limited range's rounding, and the window maximised to 1280 by
