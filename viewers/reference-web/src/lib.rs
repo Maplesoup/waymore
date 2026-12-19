@@ -49,6 +49,9 @@ pub async fn start(
     // while it's driven).
     viewer.set_desktop_mode(desktop);
     viewer.set_non_visual(non_visual);
+    // An app's copied files (draft 48), pulled into the page's memory when
+    // the person downloads them.
+    viewer.set_transfers(pw_web::downloads::ROOT, pw_web::downloads::limits());
     // The session's audio, decoded by Opus in Rust (libopus won't build
     // here), and the microphone while the session asks, which the browser
     // asks the person for.

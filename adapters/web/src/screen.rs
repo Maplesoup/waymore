@@ -288,6 +288,10 @@ fn to_rgba(out: &mut [u8], bgrx: &[u8], alpha: bool) {
     }
 }
 
+/// Requests of the page's own for the session's copied files, as paths to
+/// download (below the SDK's `FILES_REQUEST`, above the clipboard's reads).
+const DOWNLOAD_REQUEST: u32 = 1 << 29;
+
 /// The page's [`Presenter`]: panels in `root`, input sent to `ui`.
 pub struct Screen {
     document: Document,
@@ -313,6 +317,12 @@ pub struct Screen {
     actions: Rc<RefCell<BTreeMap<String, Vec<AppAction>>>>,
     /// The actions menu open, if one (opening another closes it).
     actions_menu: Rc<RefCell<Option<MenuView>>>,
+    /// An app's copied files, pulled for downloading (draft 48), and the
+    /// page's notice offering them while the session's clipboard has some.
+    downloads: crate::downloads::Downloads,
+    copied: HtmlElement,
+    /// The last download's object URL, let go when another replaces it.
+    download_url: Option<String>,
     /// The page's own listeners (its focus), kept alive with it.
     _page: Vec<Listener>,
 }
@@ -437,6 +447,27 @@ impl Screen {
             });
         });
         let (files, pasted_image) = (Rc::default(), Rc::default());
+        // The session's copied files: a page can't put them on the device's
+        // clipboard, so it offers them as a download.
+        let copied: HtmlElement = element(&document, "div");
+        copied.set_class_name("copied-files");
+        let _ = copied.set_attribute("role", "group");
+        let _ = copied.set_attribute("aria-label", "Copied files");
+        let said: HtmlElement = element(&document, "span");
+        said.set_text_content(Some("The session copied files. "));
+        let download: HtmlElement = element(&document, "button");
+        download.set_text_content(Some("Download"));
+        let _ = copied.append_child(&said);
+        let _ = copied.append_child(&download);
+        copied.set_hidden(true);
+        let _ = root.after_with_node_1(&copied);
+        let (sender, asked) = (ui.clone(), std::cell::Cell::new(0u32));
+        listen(download.as_ref(), "click", &mut page, move |_| {
+            asked.set(asked.get().wrapping_add(1) & (DOWNLOAD_REQUEST - 1));
+            let request = DOWNLOAD_REQUEST | asked.get();
+            let mime = "text/uri-list".to_string();
+            let _ = sender.send(UiEvent::ClipboardRead { request, selection: Selection::Clipboard, mime });
+        });
         Ok(Screen {
             document,
             root,
@@ -451,8 +482,25 @@ impl Screen {
             cursor_size: None,
             actions: Rc::default(),
             actions_menu: Rc::default(),
+            downloads: Default::default(),
+            copied,
+            download_url: None,
             _page: page,
         })
+    }
+
+    /// Hands `download` to the browser, which saves it as it saves any.
+    fn save(&mut self, download: &crate::downloads::Download) {
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(download.bytes.as_slice()));
+        let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence(&parts) else { return };
+        let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else { return };
+        let link: web_sys::HtmlAnchorElement = element(&self.document, "a");
+        link.set_href(&url);
+        link.set_download(&download.name);
+        link.click();
+        if let Some(old) = self.download_url.replace(url) {
+            let _ = web_sys::Url::revoke_object_url(&old);
+        }
     }
 
     /// A window's Actions button shown while its app has actions.
@@ -896,6 +944,9 @@ impl Presenter for Screen {
     }
 
     fn clipboard_offered(&mut self, selection: Selection, types: &[String]) {
+        if selection == Selection::Clipboard {
+            self.copied.set_hidden(!types.iter().any(|t| t == pw_proto::records::FILE_LIST));
+        }
         let reads = self.clipboard.borrow_mut().session_offered(selection, types);
         for (request, mime) in reads {
             let _ = self.ui.send(UiEvent::ClipboardRead { request, selection, mime });
@@ -929,7 +980,19 @@ impl Presenter for Screen {
         self.files.borrow().read(read, transfer, entry, offset, length, &self.ui)
     }
 
+    fn file_store(&mut self, op: &pw_files::Store) {
+        self.downloads.apply(op);
+    }
+
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
+        if request & DOWNLOAD_REQUEST != 0 {
+            let download = data.and_then(|d| self.downloads.download(&bytes::Bytes::copy_from_slice(d)));
+            match download {
+                Some(d) => self.save(&d),
+                None => tracing::warn!("the session's copied files couldn't be pulled"),
+            }
+            return;
+        }
         let copy = self.clipboard.borrow_mut().session_data(request, data);
         if let Some(copy) = copy {
             write_device(self.clipboard.clone(), copy);

@@ -513,9 +513,13 @@ allows (`adapters/web/src/clipboard.rs`, pure, and the screen):
   `Blob.slice`. Files (and text) dropped on a window are the device's
   drag into the session (`dragover` offering its types, `drop` keeping
   what it carried for the drag's reads); not yet on desktop mode's
-  canvas, which holds every window. The other way, an app's copied files
-  onto the device, isn't done: a page can't put files on the device's
-  clipboard, so it would be a download.
+  canvas, which holds every window. The other way (draft 48), a page
+  can't put files on the device's clipboard, so while the session's
+  clipboard holds files the page shows a "Copied files" notice with a
+  Download button, which pulls them through the SDK into the page's
+  memory and saves them as one download: a file alone as itself, more as
+  one ZIP (`adapters/web/src/downloads.rs`; `file-transfer.md`). Not in
+  desktop mode yet.
 - The offer goes on the control stream and keys also as datagrams, so if
   the offer's packet is lost the shortcut can reach the app first and it
   pastes what the session had before; pasting again pastes the new text.
@@ -529,7 +533,10 @@ the page paste two files (one of 300 KiB) and drop one on the window, and
 the app read them all from the host's transfers folder, byte for byte;
 `the_pages_clipboard_carries_html_and_images_both_ways` has the app's
 text, HTML and PNG written to the browser's clipboard as one item, and a
-paste of all three read by the app as they were.
+paste of all three read by the app as they were;
+`an_apps_copied_files_are_downloaded_from_the_page` has the app copy a
+note and a folder of 300 KiB, and the page's download, a ZIP, unzipped
+by Python into the app's files, byte for byte.
 
 ## Status
 

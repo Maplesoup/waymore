@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod cursor;
 pub mod desktop;
 pub mod device;
+pub mod downloads;
 pub mod echo;
 pub mod files;
 mod menus;

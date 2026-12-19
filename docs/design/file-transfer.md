@@ -4,7 +4,8 @@ Status: part 1 (draft 46, selection data in parts) built; part 2, files,
 built both ways (2026-12-18): device to session (draft 47) and session to
 device (draft 48), by the clipboard and by drags, on Linux's Wayland
 desktops and on Windows; the web page takes files pasted or dropped into
-it (device to session). Local VP passes the messages through unchanged
+it (device to session) and offers an app's copied files as a download
+(session to device). Local VP passes the messages through unchanged
 (one stream, so a transfer's pieces share it with frames, at most 8 in
 flight): `toolkits.rs`'s `files_an_app_copies_reach_a_local_viewer_for_a_paste`.
 Decided 2026-12-18: files' contents are carried, in bounded pieces, when
@@ -115,8 +116,8 @@ folder of its own; the app is handed that folder's paths.
 - **The transport**: `FileData` goes on a unidirectional stream of its
   own, opened by the viewer when first needed, at a lower priority than
   the control stream (`pw_quic::BULK_PRIORITY`), so input and the
-  session's messages never queue behind a file's bytes. Local VP and the
-  web page don't offer files yet.
+  session's messages never queue behind a file's bytes. Local VP doesn't
+  offer files yet.
 - **The device**: the viewer SDK's `files::Offers` keeps the last 4
   lists offered and answers reads only of what they named (top-level
   names made unique, `a (2).txt`). The desktop window adapter's
@@ -207,3 +208,19 @@ folder of its own; the app is handed that folder's paths.
   given the viewer's copies, equal byte for byte) and in the Windows VM
   (`session "examples/drag @files"`, dropped on `drag.ps1`'s window: the
   copies' SHA-256s the session's).
+- **The web page.** A page can't put files on the device's clipboard, so
+  while the session's clipboard holds files the page shows a notice
+  ("Copied files", a group with a Download button). Pressing it pastes
+  `text/uri-list` through the SDK, which pulls the files as for any
+  device, into the page's memory (`adapters/web/src/downloads.rs`, pure:
+  the store's operations kept per transfer under a root, `/transfers`,
+  that's only a name; at most 2 transfers and 256 MiB, the files core's
+  own limits). The answer's paths become one download: a file alone as
+  itself, else one ZIP of what was named (stored, UTF-8 names, folders
+  as entries of their own), handed to the browser through an
+  `<a download>` of a Blob. Seen in headless Chromium
+  (`web_page.rs`'s `an_apps_copied_files_are_downloaded_from_the_page`:
+  the clipboard example copying a note and a folder of 300 KiB; the ZIP
+  unzipped by Python, its checksums good and its files the app's byte
+  for byte). Desktop mode doesn't offer it yet, and an app's dragged
+  files aren't downloaded (a page's drags out carry no files).

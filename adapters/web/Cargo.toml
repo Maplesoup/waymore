@@ -12,6 +12,8 @@ pw-proto.workspace = true
 pw-transport.workspace = true
 pw-viewer-sdk.workspace = true
 pw-frame.workspace = true
+pw-files.workspace = true
+crc32fast = "1.5"
 bytes.workspace = true
 tracing.workspace = true
 tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
@@ -25,7 +27,7 @@ web-sys = { workspace = true, features = [
     "ImageData", "CssStyleDeclaration", "DomTokenList", "Event", "EventTarget", "KeyboardEvent", "MouseEvent",
     "PointerEvent", "WheelEvent", "FocusEvent", "ReadableStream", "ReadableStreamDefaultReader", "WritableStream",
     "WritableStreamDefaultWriter", "Location", "ResizeObserver", "ResizeObserverEntry", "DomRectReadOnly", "DomRect",
-    "Node", "Text", "TextMetrics", "Request", "RequestInit", "RequestCache", "Response", "css",
+    "Node", "Text", "TextMetrics", "Request", "RequestInit", "RequestCache", "Response", "css", "Url", "HtmlAnchorElement",
 ] }
 
 [lints]

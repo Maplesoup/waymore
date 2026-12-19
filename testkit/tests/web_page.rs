@@ -1391,6 +1391,86 @@ fn menus(desktop: bool) {
     drop(runtime);
 }
 
+/// An app's copied files (draft 48) onto the device as a download: the
+/// page offers them while the session's clipboard has them, pulls them
+/// through the files core into its memory when Download is pressed, and
+/// hands the browser one ZIP of a note and a folder of 300 KiB, which an
+/// unzipper of its own (Python's) finds whole and byte for byte the app's.
+#[test]
+fn an_apps_copied_files_are_downloaded_from_the_page() {
+    use serde_json::json;
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let Some(app) = ["debug", "release"].iter().map(|p| root().join("target").join(p).join("examples/clipboard")).find(|p| p.exists())
+    else {
+        return println!("web_page: the clipboard example isn't built (cargo build -p pw-libap --example clipboard): skipped");
+    };
+    let dir = std::env::temp_dir().join(format!("pwwebdownload{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let session_files = dir.join("session");
+    std::fs::create_dir_all(session_files.join("photos")).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let big: Vec<u8> = (0..300 * 1024 + 7).map(|i| (i % 239) as u8).collect();
+    std::fs::write(session_files.join("photos/big.raw"), &big).unwrap();
+    std::fs::write(session_files.join("a note.txt"), b"remember the tea").unwrap();
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let state = dir.join("state");
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_identity(identity)
+            .with_file_serving();
+        let store = pw_device_file::StateFiles::new(state);
+        tokio::spawn(pw_session_shell::run_with_store(session, events, apps, viewers.server, store));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=downloads", hash.trim());
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    // The app copies once the page is there, so the page is the viewer offered it.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut cmd = std::process::Command::new(&app);
+    cmd.arg(session_files.join("a note.txt"))
+        .arg(session_files.join("photos"))
+        .env("POST_WAYLAND_SOCKET", dir.join("host.sock"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    let _app = pw_testkit::process::Running::spawn(cmd).unwrap();
+    let notice = reports.next("notice");
+    assert_eq!(notice, json!({"step": "notice", "label": "Copied files", "role": "group", "button": "Download"}));
+    let got = reports.next("downloaded");
+    assert_eq!(got["name"], "Copied files.zip");
+    let hex = got["hex"].as_str().unwrap();
+    let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let (zip, out) = (dir.join("got.zip"), dir.join("unzipped"));
+    std::fs::write(&zip, &bytes).unwrap();
+    let unzip = std::process::Command::new("python3")
+        .args(["-I", "-c", "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; z.extractall(sys.argv[2]); print(sorted(z.namelist()))"])
+        .arg(&zip)
+        .arg(&out)
+        .output()
+        .unwrap();
+    let names = String::from_utf8_lossy(&unzip.stdout);
+    assert!(unzip.status.success(), "the ZIP didn't unzip: {}", String::from_utf8_lossy(&unzip.stderr));
+    assert_eq!(names.trim(), "['a note.txt', 'photos/', 'photos/big.raw']");
+    assert_eq!(std::fs::read(out.join("a note.txt")).unwrap(), b"remember the tea");
+    assert!(std::fs::read(out.join("photos/big.raw")).unwrap() == big, "the folder's file, byte for byte");
+    drop(_browser);
+    drop(runtime);
+}
+
 /// An app's actions (draft 49) behind its window's Actions button: an
 /// ARIA menu of its labels, whose choice reaches the app as the action
 /// invoked with a token; the button hidden once the app has none.

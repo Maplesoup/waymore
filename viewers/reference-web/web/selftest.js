@@ -490,6 +490,26 @@ async function runMenus() {
   await report({ step: "left", chosen, escaped, left: !popup(), focused: focused() });
 }
 
+// With #selftest=downloads: an app's copied files (draft 48) as a
+// download. The page's notice waited for and reported, its Download
+// clicked; the download the page hands the browser (an <a download>'s
+// click, caught here) read back from its Blob and reported, in hex.
+async function runDownloads() {
+  const notice = () => document.querySelector(".copied-files");
+  await waitFor(() => notice() && !notice().hidden, () => "no notice of copied files");
+  const n = notice();
+  await report({ step: "notice", label: n.getAttribute("aria-label"), role: n.getAttribute("role"), button: n.querySelector("button").textContent });
+  const saved = [];
+  HTMLAnchorElement.prototype.click = function () {
+    saved.push({ name: this.download, href: this.href });
+  };
+  n.querySelector("button").click();
+  await waitFor(() => saved.length > 0, () => "nothing downloaded");
+  const bytes = new Uint8Array(await (await fetch(saved[0].href)).arrayBuffer());
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  await report({ step: "downloaded", name: saved[0].name, size: bytes.length, hex });
+}
+
 // With #selftest=actions: the app's actions (draft 49) behind its window's
 // Actions button. The button reported, clicked, the menu of its actions
 // reported, and the second chosen by a click; then, the app having taken
@@ -539,6 +559,7 @@ async function walkBar(canvas, lists, focused, key) {
 export async function run(mode) {
   if (mode === "menus") return runMenus();
   if (mode === "actions") return runActions();
+  if (mode === "downloads") return runDownloads();
   if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();
   if (mode === "reconnect") return runReconnect();

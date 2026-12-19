@@ -3879,8 +3879,10 @@ name = "pw-web"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "crc32fast",
  "js-sys",
  "pw-audio",
+ "pw-files",
  "pw-frame",
  "pw-proto",
  "pw-transport",
