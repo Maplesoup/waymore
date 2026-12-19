@@ -34,14 +34,14 @@ fn draw(width: u32, height: u32) -> Vec<u8> {
 
 fn main() -> Result<(), pw_libap::Error> {
     let mut conn = Connection::connect("org.post-wayland.Pattern")?;
-    let (mut width, mut height) = (320, 200);
+    let (mut width, mut height, mut drawn_at) = (320, 200, 1.0);
     let window = conn.create_window("Pattern", width, height)?;
     conn.commit(window, width, height, 1.0, &draw(width, height), &[], 0)?;
     loop {
         match conn.wait_event(Duration::from_secs(1)) {
             Some(Event::Disconnected | Event::CloseRequested { .. }) => return Ok(()),
-            Some(Event::Configure { width: w, height: h, scale, .. }) if (w, h) != (width, height) || scale != 1.0 => {
-                (width, height) = (w, h);
+            Some(Event::Configure { width: w, height: h, scale, .. }) if (w, h) != (width, height) || scale != drawn_at => {
+                (width, height, drawn_at) = (w, h, scale);
                 // In the window's pixels: its logical size at its scale.
                 let (pw, ph) = ((f64::from(w) * scale).round() as u32, (f64::from(h) * scale).round() as u32);
                 conn.commit(window, pw, ph, scale, &draw(pw, ph), &[], 0)?;

@@ -35,6 +35,7 @@ mod cursor;
 pub mod desktop_mode;
 pub mod echo;
 mod files;
+mod fit;
 mod icon;
 pub mod jump_list;
 mod keys;

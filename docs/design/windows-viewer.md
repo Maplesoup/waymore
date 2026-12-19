@@ -310,7 +310,15 @@ same check fails, 62,009 of its 64,000 pixels off by up to 175. Scaled
 (draft 35): switched live to 125% with the viewer running, the window
 grew to 400 by 250 and the app drew at 1.25, the viewer showing its
 picture pixel for pixel (and maximised, 1280 by 711), and back at 100%
-likewise; a viewer started at 125% too.
+likewise; a viewer started at 125% too. A viewer started at 125% after
+the window was maximised at 100% first showed it at the session's size,
+1024 by 569 logical, partly off the screen and under the taskbar; now a
+new window not wholly inside its monitor's work area is shrunk to fit,
+frame and all, and centred, as Windows does with a remembered placement
+(`adapters/desktop-window/src/fit.rs`; the work area `GetMonitorInfoW`'s,
+elsewhere 90% of the monitor), and the app is told its new size: 1261
+by 693 at (9, 38), pixel for pixel the host's, then back at 100%
+1009 by 554, likewise.
 With `--codec h264`: drawing on lossy pictures, 99.3% of pixels within 3
 levels of the host's own picture (`hostctl screenshot`) and a uniform
 −0.85 from limited range's rounding, and the window maximised to 1280 by
@@ -344,10 +352,6 @@ run's from the centre.
   (DXVA, through a Direct3D 11 device manager) and hand the presenter a
   texture; neither is measured yet.
 - The session's drag icons.
-- A window is shown at the size the session has for it, wherever Windows
-  places it: a viewer started at 125% after the window was maximised put
-  its 1024 by 569 logical (1280 by 711) partly off the 1280 by 800
-  screen. Windows' own programs keep a new window inside the work area.
 - A notification cleared from inside the notification centre: Windows
   isn't known to tell a running program, so it may stay up at the host
   until its app closes it (not seen either way).

@@ -227,6 +227,48 @@ struct App {
     drags: Option<crate::windows_drag::Drags>,
 }
 
+/// Shrinks and centres a new window not wholly inside its monitor's work
+/// area (`fit`), before it's shown.
+fn keep_on_screen(window: &Window) {
+    let Some(monitor) = window.current_monitor() else { return };
+    let scale = window.scale_factor();
+    let logical = |x: f64| x / scale;
+    #[cfg(windows)]
+    let area = crate::windows::work_area(window);
+    #[cfg(not(windows))]
+    let area = None::<(i32, i32, i32, i32)>;
+    let area = match area {
+        Some((x, y, w, h)) => crate::fit::Area {
+            x: logical(f64::from(x)),
+            y: logical(f64::from(y)),
+            width: logical(f64::from(w)),
+            height: logical(f64::from(h)),
+        },
+        None => {
+            let (at, size) = (monitor.position(), monitor.size());
+            crate::fit::Area::share_of(crate::fit::Area {
+                x: logical(f64::from(at.x)),
+                y: logical(f64::from(at.y)),
+                width: logical(f64::from(size.width)),
+                height: logical(f64::from(size.height)),
+            })
+        }
+    };
+    let Ok(at) = window.outer_position() else { return };
+    let (outer, inner) = (window.outer_size(), window.inner_size());
+    let outer = crate::fit::Area {
+        x: logical(f64::from(at.x)),
+        y: logical(f64::from(at.y)),
+        width: logical(f64::from(outer.width)),
+        height: logical(f64::from(outer.height)),
+    };
+    if let Some(((w, h), (x, y))) = crate::fit::fit(outer, (logical(f64::from(inner.width)), logical(f64::from(inner.height))), area) {
+        tracing::debug!(width = w, height = h, x, y, "a new window kept on its monitor");
+        let _ = window.request_inner_size(LogicalSize::new(w, h));
+        window.set_outer_position(LogicalPosition::new(x, y));
+    }
+}
+
 impl App {
     fn send(&self, event: UiEvent) {
         let _ = self.ui.send(event);
@@ -347,6 +389,11 @@ impl App {
             Ok(w) => Rc::new(w),
             Err(e) => return tracing::error!(error = %e, "creating a window"),
         };
+        // Kept on its monitor: a size the session kept from a bigger or
+        // less scaled screen, or where the desktop put it, may run off.
+        if placed.is_none() {
+            keep_on_screen(&window);
+        }
         let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
         // On the taskbar with its app's other windows, before it shows; a
         // drop target for the session's window.
