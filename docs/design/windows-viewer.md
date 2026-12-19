@@ -87,7 +87,14 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   and a file dropped in the session (the file's contents pulled into the
   session, draft 47), a session drag cancelled with Escape
   (0) and one dropped on its own window. The session's drag icon isn't
-  shown (Windows' own is), and desktop mode doesn't take drags yet.
+  shown (Windows' own is). In desktop mode the canvas's window is the drop
+  target: the SDK's canvas gives the drag to the window under it, and
+  Windows is answered with that window's app's status (desktop mode's
+  presenter passes it on as the canvas's while the drag is over it). Seen
+  in the VM (`--desktop`, the drag example filling the canvas): a file
+  and text dragged from `drag.ps1`'s window dropped on it, the file's
+  contents pulled into the session and the text read, Windows told each
+  was copied.
 - **The input method** (decision 23): windows allow the IME, its composition
   goes to the app as preedit and its result as a commit, and keys it uses
   are marked composing, typing nothing. This is the winit backend's, so X11
@@ -310,11 +317,7 @@ run's from the centre.
 - Lossy pictures decode in software: the decoder could use the GPU
   (DXVA, through a Direct3D 11 device manager) and hand the presenter a
   texture; neither is measured yet.
-- Drags in desktop mode: the SDK's canvas now gives a drag over the
-  canvas to the window under it (as the web page's desktop mode uses), so
-  what's left is the drop target's: registering the canvas's window, and
-  answering Windows with the status of the window under the drag rather
-  than the canvas's. And the session's drag icons.
+- The session's drag icons.
 - A notification cleared from inside the notification centre: Windows
   isn't known to tell a running program, so it may stay up at the host
   until its app closes it (not seen either way).

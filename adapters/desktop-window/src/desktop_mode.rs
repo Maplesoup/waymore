@@ -663,6 +663,16 @@ impl Presenter for DesktopMode {
     fn file_store(&mut self, op: &pw_files::Store) {
         self.inner.file_store(op);
     }
+
+    /// The app's answer to a device's drag over its window, which the
+    /// display sees over the canvas: the canvas's (Windows' drop target
+    /// answers with it), while the drag is over that window, and its end.
+    fn drag_status(&mut self, window: WindowId, accepted: bool, action: u32, finished: bool) {
+        let over = self.canvas.lock().unwrap().core.dragging() == Some(window);
+        if over || finished {
+            self.inner.drag_status(CANVAS, accepted, action, finished);
+        }
+    }
 }
 
 #[cfg(test)]

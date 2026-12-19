@@ -227,6 +227,12 @@ impl Canvas {
     }
 
     /// The window keys go to (the last clicked, or the topmost).
+    /// The window a device's drag over the canvas is over: its app's
+    /// answers (`DragStatus`) are the canvas's to give the display.
+    pub fn dragging(&self) -> Option<WindowId> {
+        self.dragging
+    }
+
     pub fn focus(&self) -> Option<WindowId> {
         self.focus
     }
