@@ -23,8 +23,11 @@
 //!   keyboard's buttons likewise; the canvas's active descendant is the
 //!   focused window's focus.
 //!
-//! The rest (the clipboard, announcements, the microphone's word) is the
-//! panels' screen's.
+//! - Drops on the canvas (text, files) are the canvas window's, given by
+//!   the SDK's canvas to the window under them.
+//!
+//! The rest (the clipboard, an app's copied files as a download,
+//! announcements, the microphone's word) is the panels' screen's.
 
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -317,6 +320,8 @@ impl WebDesktop {
         let mut listeners = Vec::new();
         let page_height = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0);
         inner.listen_input(&canvas, CANVAS, page_height as u32, &mut listeners);
+        // Drops too: the SDK's canvas gives them to the window under them.
+        inner.listen_drops(&canvas, CANVAS, &mut listeners);
         // The canvas's size (logical) and the device's pixel density are the
         // desktop's: tiles take their share of it.
         let resized = to_canvas.clone();
@@ -505,6 +510,11 @@ impl Presenter for WebDesktop {
 
     fn clipboard_contents(&mut self, request: u32, data: Option<&[u8]>) {
         self.inner.clipboard_contents(request, data);
+    }
+
+    /// An app's copied files, pulled for the panels' screen's download.
+    fn file_store(&mut self, op: &pw_files::Store) {
+        self.inner.file_store(op);
     }
 
     fn announce(&mut self, w: &RemoteWindow, text: &str, assertive: bool) {

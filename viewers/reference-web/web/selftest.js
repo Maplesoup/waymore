@@ -386,8 +386,12 @@ async function runNonVisual() {
 // and 300 KiB and 7 bytes, byte i being i mod 241; then a file dropped on
 // the window, once the app says (in its title) it pasted.
 async function runFiles() {
-  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
-  const canvas = firstCanvas();
+  // In desktop mode (&desktop), on the desktop's canvas, its window the
+  // one under the drop.
+  const desktop = location.hash.includes("&desktop");
+  const find = () => (desktop ? document.querySelector("canvas.desktop") : firstCanvas());
+  await waitFor(() => find()?.width > 1, () => "no canvas");
+  const canvas = find();
   await waitFor(() => picture(canvas).some((v, i) => i % 4 === 0 && v === 0xd0), () => "no window drawn");
   const rect = canvas.getBoundingClientRect();
   for (const type of ["pointerdown", "pointerup"]) {
@@ -405,7 +409,10 @@ async function runFiles() {
   canvas.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
   canvas.dispatchEvent(new KeyboardEvent("keyup", ctrl));
   await report({ step: "pasted", files: data.files.length });
-  const title = () => canvas.closest(".window").querySelector("header span").textContent;
+  const title = () =>
+    desktop
+      ? canvas.querySelector(":scope > [aria-label]")?.getAttribute("aria-label")
+      : canvas.closest(".window").querySelector("header span").textContent;
   await waitFor(() => title() === "Pasted", () => `titled ${title()}`);
   const drop = new DataTransfer();
   drop.items.add(new File(["dropped on the page"], "dropped.txt"));

@@ -130,6 +130,13 @@ pub struct Canvas {
     /// The window under the pointer, and the one keys go to.
     pointer: Option<WindowId>,
     focus: Option<WindowId>,
+    /// The window a device's drag over the canvas is over (draft 33).
+    dragging: Option<WindowId>,
+    /// The drag's types, which each window it enters is given (displays
+    /// give them as the drag comes onto the canvas).
+    /// Bound: the protocol's `MAX_CLIPBOARD_TYPES`, the rest dropped (as
+    /// the SDK sends no more).
+    drag_types: Vec<String>,
     /// Whether the display gave the canvas the keyboard, and the window
     /// last told it has it (draft 37).
     canvas_focused: bool,
@@ -165,6 +172,8 @@ impl Default for Canvas {
             over_osk: false,
             scene: Vec::new(),
             pointer: None,
+            dragging: None,
+            drag_types: Vec::new(),
             focus: None,
             canvas_focused: false,
             told_focus: None,
@@ -516,6 +525,13 @@ impl Canvas {
 
     /// The pointer at layout point `(x, y)`: leaving the window it was over
     /// for the one there, in that window's coordinates.
+    /// The window a drag was over, left if it isn't `now` (and still shown).
+    fn drag_left(&mut self, now: Option<WindowId>) -> Option<UiEvent> {
+        let last = self.dragging.filter(|&l| Some(l) != now)?;
+        self.dragging = now;
+        self.windows.contains_key(&last).then_some(UiEvent::DragLeave { window: last })
+    }
+
     fn pointer_at(&mut self, x: f64, y: f64) -> Vec<UiEvent> {
         let mut out = Vec::new();
         let under = desktop::hit(&self.scene, x, y);
@@ -886,6 +902,37 @@ impl Canvas {
             }
             UiEvent::WindowShown { window: CANVAS, shown } => vec![UiEvent::WindowShown { window: 0, shown }],
             UiEvent::Close { window: CANVAS } | UiEvent::PopupPlaced { window: CANVAS, .. } => Vec::new(),
+            // A device's drag over the canvas is over the window under it.
+            UiEvent::DragOver { window: CANVAS, x, y, types, actions } => {
+                let (x, y) = self.to_layout(x, y);
+                let under = desktop::hit(&self.scene, x, y);
+                if !types.is_empty() {
+                    self.drag_types.clear();
+                    self.drag_types.extend(types.into_iter().take(pw_proto::records::MAX_CLIPBOARD_TYPES));
+                }
+                let entered = under.is_some_and(|u| self.dragging != Some(u.0));
+                let mut out: Vec<UiEvent> = self.drag_left(under.map(|u| u.0)).into_iter().collect();
+                self.dragging = under.map(|u| u.0);
+                if let Some((window, x, y)) = under {
+                    // Its types as it enters a window; then where it is.
+                    let types = if entered { self.drag_types.clone() } else { Vec::new() };
+                    out.push(UiEvent::DragOver { window, x, y, types, actions });
+                }
+                out
+            }
+            UiEvent::DragLeave { window: CANVAS } => self.drag_left(None).into_iter().collect(),
+            // Dropped on the window it's over; off every window, it left.
+            UiEvent::Drop { window: CANVAS, x, y, action } => {
+                let (x, y) = self.to_layout(x, y);
+                let under = desktop::hit(&self.scene, x, y).filter(|u| Some(u.0) == self.dragging);
+                match under {
+                    Some((window, x, y)) => {
+                        self.dragging = None;
+                        vec![UiEvent::Drop { window, x, y, action }]
+                    }
+                    None => self.drag_left(None).into_iter().collect(),
+                }
+            }
             other => vec![other],
         }
     }
@@ -980,6 +1027,45 @@ mod tests {
 
     fn layouts(events: Vec<UiEvent>) -> Vec<LayoutRecord> {
         events.into_iter().filter_map(|e| if let UiEvent::SetLayout(r) = e { Some(r) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_drag_over_the_canvas_is_over_the_window_under_it_and_drops_there() {
+        let mut c = authority((200, 100), &[(1, 10, 10), (2, 10, 10)]);
+        c.take_sent();
+        let middle =
+            |c: &Canvas, id| c.scene.iter().find(|p| p.id == id).map(|p| (p.rect.x, p.rect.y, p.rect.width, p.rect.height)).unwrap();
+        let ((x1, y1, w1, _), (x2, y2, ..)) = (middle(&c, 1), middle(&c, 2));
+        let types = vec!["text/plain;charset=utf-8".to_string()];
+        let over = |c: &mut Canvas, x, y| c.translate(UiEvent::DragOver { window: CANVAS, x, y, types: types.clone(), actions: 1 });
+        // Into the first, its own coordinates.
+        assert_eq!(over(&mut c, x1 + 5.0, y1 + 6.0), [UiEvent::DragOver { window: 1, x: 5.0, y: 6.0, types: types.clone(), actions: 1 }]);
+        // Moved within it: no types again (the display gave them once).
+        let moved = c.translate(UiEvent::DragOver { window: CANVAS, x: x1 + 6.0, y: y1 + 6.0, types: Vec::new(), actions: 1 });
+        assert_eq!(moved, [UiEvent::DragOver { window: 1, x: 6.0, y: 6.0, types: Vec::new(), actions: 1 }]);
+        // Across to the second: the first left first, the second given the
+        // drag's types though the display gave none this time.
+        assert_eq!(
+            c.translate(UiEvent::DragOver { window: CANVAS, x: x2 + 3.0, y: y2 + 4.0, types: Vec::new(), actions: 1 }),
+            [UiEvent::DragLeave { window: 1 }, UiEvent::DragOver { window: 2, x: 3.0, y: 4.0, types: types.clone(), actions: 1 }]
+        );
+        // Dropped there.
+        assert_eq!(
+            c.translate(UiEvent::Drop { window: CANVAS, x: x2 + 3.0, y: y2 + 4.0, action: 1 }),
+            [UiEvent::Drop { window: 2, x: 3.0, y: 4.0, action: 1 }]
+        );
+        // A drag that leaves the canvas leaves its window, and a drop after
+        // drops nothing; one dropped on another window than it was over
+        // only leaves that one.
+        over(&mut c, x1 + 5.0, y1 + 6.0);
+        assert_eq!(c.translate(UiEvent::DragLeave { window: CANVAS }), [UiEvent::DragLeave { window: 1 }]);
+        assert_eq!(c.translate(UiEvent::Drop { window: CANVAS, x: x1 + w1 / 2.0, y: y1 + 1.0, action: 1 }), []);
+        over(&mut c, x2 + 3.0, y2 + 4.0);
+        assert_eq!(c.translate(UiEvent::Drop { window: CANVAS, x: x1 + 5.0, y: y1 + 6.0, action: 1 }), [UiEvent::DragLeave { window: 2 }]);
+        // A window gone meanwhile isn't told it was left.
+        over(&mut c, x1 + 5.0, y1 + 6.0);
+        c.windows.remove(&1);
+        assert_eq!(c.translate(UiEvent::DragLeave { window: CANVAS }), []);
     }
 
     #[test]

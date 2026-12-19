@@ -222,5 +222,5 @@ folder of its own; the app is handed that folder's paths.
   (`web_page.rs`'s `an_apps_copied_files_are_downloaded_from_the_page`:
   the clipboard example copying a note and a folder of 300 KiB; the ZIP
   unzipped by Python, its checksums good and its files the app's byte
-  for byte). Desktop mode doesn't offer it yet, and an app's dragged
-  files aren't downloaded (a page's drags out carry no files).
+  for byte), in desktop mode too. An app's dragged files aren't
+  downloaded (a page's drags out carry no files).

@@ -1398,6 +1398,16 @@ fn menus(desktop: bool) {
 /// unzipper of its own (Python's) finds whole and byte for byte the app's.
 #[test]
 fn an_apps_copied_files_are_downloaded_from_the_page() {
+    downloads(false);
+}
+
+/// The same in desktop mode (`&desktop`), the notice over the desktop.
+#[test]
+fn an_apps_copied_files_are_downloaded_from_the_desktop() {
+    downloads(true);
+}
+
+fn downloads(desktop: bool) {
     use serde_json::json;
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
@@ -1405,7 +1415,7 @@ fn an_apps_copied_files_are_downloaded_from_the_page() {
     else {
         return println!("web_page: the clipboard example isn't built (cargo build -p pw-libap --example clipboard): skipped");
     };
-    let dir = std::env::temp_dir().join(format!("pwwebdownload{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pwwebdownload{}{}", if desktop { "desk" } else { "" }, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let session_files = dir.join("session");
     std::fs::create_dir_all(session_files.join("photos")).unwrap();
@@ -1435,7 +1445,11 @@ fn an_apps_copied_files_are_downloaded_from_the_page() {
     let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
-    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=downloads", hash.trim());
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=downloads{}",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     // The app copies once the page is there, so the page is the viewer offered it.
@@ -1791,9 +1805,21 @@ impl Drop for HostProcess {
 /// its file pulled as the app reads the drop.
 #[test]
 fn files_pasted_or_dropped_into_the_page_are_pulled_into_the_session() {
+    files(false);
+}
+
+/// The same on the desktop's canvas (`&desktop`): the paste goes to the
+/// window with the keys, and the drop to the window under it (the SDK's
+/// canvas gives the canvas's drags to the windows under them).
+#[test]
+fn files_pasted_or_dropped_on_the_desktop_are_pulled_into_the_session() {
+    files(true);
+}
+
+fn files(desktop: bool) {
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
-    let dir = std::env::temp_dir().join(format!("pwwebfiles{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pwwebfiles{}{}", if desktop { "desk" } else { "" }, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
@@ -1855,7 +1881,11 @@ fn files_pasted_or_dropped_into_the_page_are_pulled_into_the_session() {
     });
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
-    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=files", hash.trim());
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=files{}",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     let said = reports.next("pasted");

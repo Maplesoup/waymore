@@ -529,7 +529,7 @@ impl Screen {
     /// the device's drag into the session, offered with the types it has
     /// (files as their list), and a drop takes what it carried for the
     /// session's reads.
-    fn listen_drops(&self, canvas: &HtmlCanvasElement, id: WindowId, listeners: &mut Vec<Listener>) {
+    pub(crate) fn listen_drops(&self, canvas: &HtmlCanvasElement, id: WindowId, listeners: &mut Vec<Listener>) {
         const COPY: u32 = 1;
         let target: &web_sys::EventTarget = canvas.as_ref();
         let entered = Rc::new(std::cell::Cell::new(false));

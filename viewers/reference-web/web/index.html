@@ -21,6 +21,9 @@
   .microphone { position: fixed; top: 8px; right: 8px; margin: 0; padding: 4px 10px; border-radius: 12px;
                 background: #b3261e; color: white; font-weight: 600; z-index: 10; }
   .microphone[hidden] { display: none; }
+  .copied-files { position: fixed; bottom: 28px; right: 8px; z-index: 10; padding: 6px 10px; border-radius: 8px;
+                  border: 1px solid GrayText; background: Canvas; color: CanvasText; box-shadow: 0 4px 16px rgb(0 0 0 / 0.25); }
+  .copied-files[hidden] { display: none; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .window > canvas:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   .desktop { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; }

@@ -310,8 +310,11 @@ run's from the centre.
 - Lossy pictures decode in software: the decoder could use the GPU
   (DXVA, through a Direct3D 11 device manager) and hand the presenter a
   texture; neither is measured yet.
-- Drags in desktop mode (one window for the session: a drop needs the
-  canvas's window under the pointer), and the session's drag icons.
+- Drags in desktop mode: the SDK's canvas now gives a drag over the
+  canvas to the window under it (as the web page's desktop mode uses), so
+  what's left is the drop target's: registering the canvas's window, and
+  answering Windows with the status of the window under the drag rather
+  than the canvas's. And the session's drag icons.
 - A notification cleared from inside the notification centre: Windows
   isn't known to tell a running program, so it may stay up at the host
   until its app closes it (not seen either way).
