@@ -86,8 +86,23 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   the drag example): the session's text and HTML dropped on it, its text
   and a file dropped in the session (the file's contents pulled into the
   session, draft 47), a session drag cancelled with Escape
-  (0) and one dropped on its own window. The session's drag icon isn't
-  shown (Windows' own is). In desktop mode the canvas's window is the drop
+  (0) and one dropped on its own window. The session's drag icon is the
+  drag's picture: the app's icon at the window's density
+  (`pw_viewer_sdk::cursor::picture_at`), given the shell's drag helper
+  (`IDragSourceHelper::InitializeFromBitmap`) as straight BGRA, since
+  the shell premultiplies it (given premultiplied pixels, translucent
+  ones came out multiplied twice). The shell draws a drag's picture only
+  over windows whose drop targets use its drop helper
+  (`IDropTargetHelper`), as Explorer's do; the viewer's do now, so the
+  session's icon and Windows programs' pictures (Explorer's of a file)
+  show over the session's windows, where before neither did. Seen in the
+  VM (the drag example's icon, an orange disc translucent inside a solid
+  ring): over the desktop and over its own window, each pixel the icon
+  over what's under it at the shell's 75% (the ring 213, 140, 65 over the
+  desktop's 131, 172, 200; inside, at alpha 160, 182, 152, 115); and
+  Explorer's picture of a folder over a session window. Over Windows
+  Terminal, which doesn't use the helper, no program's picture shows.
+  In desktop mode the canvas's window is the drop
   target: the SDK's canvas gives the drag to the window under it, and
   Windows is answered with that window's app's status (desktop mode's
   presenter passes it on as the canvas's while the drag is over it). Seen
@@ -351,7 +366,6 @@ run's from the centre.
 - Lossy pictures decode in software: the decoder could use the GPU
   (DXVA, through a Direct3D 11 device manager) and hand the presenter a
   texture; neither is measured yet.
-- The session's drag icons.
 - A notification cleared from inside the notification centre: Windows
   isn't known to tell a running program, so it may stay up at the host
   until its app closes it (not seen either way).

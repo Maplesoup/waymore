@@ -12,8 +12,10 @@
 //! - **The session's drag.** Its text and HTML are read from the host
 //!   first (Windows asks a drag's data on the thread of a window of ours,
 //!   which mustn't block on the network), then Windows runs the drag
-//!   (`SHDoDragDrop`: the shell's data object and drop source, its cursors
-//!   and its drag image), and its outcome is the session's `DragDone`,
+//!   (`SHDoDragDrop`: the shell's data object and drop source, and its
+//!   cursors), its picture the app's drag icon at the window's density,
+//!   given the shell's drag helper (`IDragSourceHelper`), else the shell's
+//!   own; and its outcome is the session's `DragDone`,
 //!   unless it was dropped on a session window, whose app finishes it.
 //!   Its files (draft 48) are read the same way: their paths read through
 //!   the SDK, which pulls them into this device's transfers folder first,
@@ -24,7 +26,10 @@
 //!   Windows with what the app said (`DragStatus`, kept by the presenter
 //!   in [`STATUS`], since the session's own drag runs in Windows' modal
 //!   loop, where this backend's commands wait). The drop's data is taken
-//!   from the drag at the drop, for the session's reads after.
+//!   from the drag at the drop, for the session's reads after. The shell's
+//!   drop helper (`IDropTargetHelper`) draws drags' pictures over the
+//!   windows, the session's own drag's icon and Windows programs' (without
+//!   it, a drag's picture went as it came over them).
 #![allow(unsafe_code)]
 
 use std::{
@@ -34,15 +39,20 @@ use std::{
     sync::Mutex,
 };
 
-use pw_proto::{common::Selection, vp::WindowId};
+use pw_proto::{
+    common::{CursorImage, Selection},
+    vp::WindowId,
+};
 use pw_viewer_sdk::UiEvent;
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
-        Foundation::{HGLOBAL, HWND, POINT, POINTL},
-        Graphics::Gdi::ScreenToClient,
+        Foundation::{COLORREF, HGLOBAL, HWND, POINT, POINTL, SIZE},
+        Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, ScreenToClient},
         System::{
-            Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
+            Com::{
+                CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+            },
             DataExchange::RegisterClipboardFormatW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{
@@ -53,7 +63,10 @@ use windows::{
         },
         UI::{
             HiDpi::GetDpiForWindow,
-            Shell::{DragQueryFileW, HDROP, SHCreateDataObject, SHDoDragDrop},
+            Shell::{
+                CLSID_DragDropHelper, DragQueryFileW, HDROP, IDragSourceHelper, IDropTargetHelper, SHCreateDataObject, SHDRAGIMAGE,
+                SHDoDragDrop,
+            },
         },
     },
     core::{Ref, implement, w},
@@ -111,6 +124,7 @@ fn effect_of(actions: u32) -> DROPEFFECT {
 struct Pending {
     window: WindowId,
     actions: u32,
+    icon: Option<CursorImage>,
     /// Bound: the three types carried.
     waiting: Vec<(u32, &'static str)>,
     /// Bound: the three types carried.
@@ -133,6 +147,10 @@ struct Shared {
     /// MAX_FILES.
     paths: RefCell<Vec<std::path::PathBuf>>,
     offered: crate::offered::OfferedFiles,
+    /// The shell's drop helper, which draws drags' pictures over the
+    /// windows (the session's icon, a Windows program's own); None: not
+    /// drawn over them.
+    helper: Option<IDropTargetHelper>,
 }
 
 /// The drags of the backend's windows.
@@ -152,6 +170,10 @@ impl Drags {
         }
         // SAFETY: a constant name.
         let html = u16::try_from(unsafe { RegisterClipboardFormatW(w!("HTML Format")) }).unwrap_or(0);
+        // SAFETY: COM is this thread's, by OLE above.
+        let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
+            .inspect_err(|e| tracing::debug!(error = %e, "no drop helper: drags' pictures aren't drawn over the windows"))
+            .ok();
         let shared = Rc::new(Shared {
             ui,
             html,
@@ -160,6 +182,7 @@ impl Drags {
             dropped: RefCell::default(),
             paths: RefCell::default(),
             offered,
+            helper,
         });
         Some(Drags { shared, pending: RefCell::default(), last_request: Cell::new(FIRST_REQUEST) })
     }
@@ -179,13 +202,14 @@ impl Drags {
         let _ = unsafe { RevokeDragDrop(HWND(hwnd as *mut _)) };
     }
 
-    /// A session app started a drag in `window`: its text and HTML are read
-    /// from the host; once they've come, Windows runs it ([`Drags::contents`]).
-    pub(crate) fn start_drag(&self, window: WindowId, types: &[String], actions: u32) {
+    /// A session app started a drag in `window` (with its icon): its text
+    /// and HTML are read from the host; once they've come, Windows runs it
+    /// ([`Drags::contents`]).
+    pub(crate) fn start_drag(&self, window: WindowId, types: &[String], actions: u32, icon: Option<CursorImage>) {
         let text = types.iter().find(|t| *t == TEXT).or_else(|| types.iter().find(|t| t.starts_with("text/plain")));
         let html = types.iter().find(|t| *t == HTML || t.starts_with("text/html;"));
         let uris = types.iter().find(|t| *t == URIS);
-        let mut pending = Pending { window, actions, waiting: Vec::new(), got: Vec::new() };
+        let mut pending = Pending { window, actions, icon, waiting: Vec::new(), got: Vec::new() };
         for (kind, mime) in [(TEXT, text), (HTML, html), (URIS, uris)] {
             let Some(mime) = mime else { continue };
             let request = self.last_request.get().wrapping_add(1).max(FIRST_REQUEST);
@@ -263,6 +287,13 @@ impl Drags {
                 tracing::warn!(error = %e, kind, "a drag's data");
             }
         }
+        if let Some(icon) = &pending.icon {
+            // SAFETY: a live window of this thread.
+            let density = f64::from(unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) }.max(1)) / 96.0;
+            if let Err(e) = set_image(&data, icon, density) {
+                tracing::debug!(error = %e, "a drag's icon isn't shown (the shell's own is)");
+            }
+        }
         self.shared.running.set(true);
         self.shared.dropped_inside.set(false);
         // SAFETY: a live window of this thread, the data object above, and
@@ -292,6 +323,59 @@ impl Drags {
         };
         self.shared.dropped.borrow().iter().find(|d| d.0 == kind).map(|d| d.1.clone())
     }
+}
+
+/// The session drag's icon as the drag's picture: at `density` pixels a
+/// logical pixel (`pw_viewer_sdk::cursor::picture_at`), in a top-down
+/// 32-bit bitmap of straight BGRA (the shell premultiplies it: given
+/// premultiplied pixels, translucent ones were multiplied twice), the
+/// pointer at its hotspot, given the shell's drag helper, which then owns
+/// the bitmap.
+fn set_image(data: &IDataObject, icon: &CursorImage, density: f64) -> windows::core::Result<()> {
+    let picture = pw_viewer_sdk::cursor::picture_at(icon, density, pw_proto::records::MAX_CURSOR_SIDE);
+    let (width, height) = (i32::from(picture.width), i32::from(picture.height));
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: a bitmap of `info`'s size, its pixels at `bits`.
+    let bitmap = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }?;
+    if bits.is_null() {
+        // SAFETY: the bitmap just made, not given to anything.
+        let _ = unsafe { DeleteObject(bitmap.into()) };
+        return Err(windows::core::Error::empty());
+    }
+    // SAFETY: the bitmap's pixels, `width` × `height` × 4 bytes, ours until
+    // it's handed on below.
+    let out = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), picture.rgba.len()) };
+    for (o, &[r, g, b, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(picture.rgba.as_chunks::<4>().0) {
+        *o = [b, g, r, a];
+    }
+    let image = SHDRAGIMAGE {
+        sizeDragImage: SIZE { cx: width, cy: height },
+        ptOffset: POINT { x: i32::from(picture.hotspot.0), y: i32::from(picture.hotspot.1) },
+        hbmpDragImage: bitmap,
+        // None: the picture's alpha says what shows.
+        crColorKey: COLORREF(0xFFFF_FFFF),
+    };
+    // SAFETY: the shell's drag helper (COM is this thread's, by OLE), the
+    // picture above and the drag's data object.
+    let set = unsafe { CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
+        .and_then(|helper| unsafe { helper.InitializeFromBitmap(&image, data) });
+    if set.is_err() {
+        // SAFETY: the helper didn't take the bitmap.
+        let _ = unsafe { DeleteObject(bitmap.into()) };
+    }
+    set
 }
 
 /// `paths` as `CF_HDROP` has them: a `DROPFILES` header, then each path in
@@ -416,6 +500,17 @@ impl Target {
     }
 }
 
+/// OLE's screen point as the drop helper takes it.
+fn point(pt: &POINTL) -> POINT {
+    POINT { x: pt.x, y: pt.y }
+}
+
+/// The effect answered through OLE's out parameter (none if there's none).
+fn answered(effect: *const DROPEFFECT) -> DROPEFFECT {
+    // SAFETY: OLE's out parameter, just written by `Target::over`.
+    if effect.is_null() { DROPEFFECT_NONE } else { unsafe { *effect } }
+}
+
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
         let types = if self.shared.running.get() {
@@ -444,6 +539,11 @@ impl IDropTarget_Impl for Target_Impl {
         // SAFETY: OLE's in-out parameter: the effects the source allows.
         let allowed = if effect.is_null() { DROPEFFECT_COPY } else { unsafe { *effect } };
         self.over(pt, allowed, effect);
+        if let (Some(helper), Some(d)) = (&self.shared.helper, data.as_ref()) {
+            // SAFETY: a live window of this thread, the drag's data and a
+            // point on the stack.
+            let _ = unsafe { helper.DragEnter(HWND(self.hwnd as *mut _), d, &point(pt), answered(effect)) };
+        }
         Ok(())
     }
 
@@ -451,10 +551,18 @@ impl IDropTarget_Impl for Target_Impl {
         // SAFETY: as in DragEnter.
         let allowed = if effect.is_null() { DROPEFFECT_COPY } else { unsafe { *effect } };
         self.over(pt, allowed, effect);
+        if let Some(helper) = &self.shared.helper {
+            // SAFETY: a point on the stack.
+            let _ = unsafe { helper.DragOver(&point(pt), answered(effect)) };
+        }
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        if let Some(helper) = &self.shared.helper {
+            // SAFETY: no arguments.
+            let _ = unsafe { helper.DragLeave() };
+        }
         if self.types.borrow_mut().take().is_some() {
             let _ = self.shared.ui.send(UiEvent::DragLeave { window: self.remote });
         }
@@ -464,11 +572,19 @@ impl IDropTarget_Impl for Target_Impl {
     fn Drop(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
         // SAFETY: as in DragEnter.
         let allowed = if effect.is_null() { DROPEFFECT_COPY } else { unsafe { *effect } };
+        // The drag's picture goes, with the effect answered.
+        let helper_drop = |effect: DROPEFFECT| {
+            if let (Some(helper), Some(d)) = (&self.shared.helper, data.as_ref()) {
+                // SAFETY: the drag's data and a point on the stack.
+                let _ = unsafe { helper.Drop(d, &point(pt), effect) };
+            }
+        };
         let Some(types) = self.types.borrow_mut().take() else {
             if !effect.is_null() {
                 // SAFETY: OLE's out parameter.
                 unsafe { *effect = DROPEFFECT_NONE };
             }
+            helper_drop(DROPEFFECT_NONE);
             return Ok(());
         };
         if self.shared.running.get() {
@@ -502,10 +618,12 @@ impl IDropTarget_Impl for Target_Impl {
             a => a,
         };
         let _ = self.shared.ui.send(UiEvent::Drop { window: self.remote, x, y, action });
+        let answer = if answer == DROPEFFECT_NONE { effect_of(action) } else { answer };
         if !effect.is_null() {
             // SAFETY: OLE's out parameter.
-            unsafe { *effect = if answer == DROPEFFECT_NONE { effect_of(action) } else { answer } };
+            unsafe { *effect = answer };
         }
+        helper_drop(answer);
         Ok(())
     }
 }

@@ -1011,8 +1011,8 @@ impl ApplicationHandler<Command> for App {
                 None => self.send(UiEvent::DragDone { action: 0 }),
             },
             #[cfg(windows)]
-            Command::DragStarted(window, types, actions, _icon) => match &self.drags {
-                Some(d) => d.start_drag(window, &types, actions),
+            Command::DragStarted(window, types, actions, icon) => match &self.drags {
+                Some(d) => d.start_drag(window, &types, actions, icon),
                 None => self.send(UiEvent::DragDone { action: 0 }),
             },
             #[cfg(not(any(all(unix, not(target_vendor = "apple")), windows)))]

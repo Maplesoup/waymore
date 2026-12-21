@@ -315,7 +315,7 @@ session)
   "$engine" run -d --name "$name-session" --network "container:$name" $gpu \
     -v "$root/target/debug:/pw:ro" -v "$root/testkit/vm/windows/session.sh:/session.sh:ro" \
     docker.io/library/archlinux:latest sleep infinity >/dev/null
-  "$engine" exec "$name-session" sh -c 'pacman -Sy --noconfirm --needed ffmpeg opus libdrm libva mesa systemd-libs >/dev/null 2>&1 && useradd -m session'
+  "$engine" exec "$name-session" sh -c 'pacman -Syu --noconfirm --needed ffmpeg opus libdrm libva mesa systemd-libs >/dev/null 2>&1 && useradd -m session'
   "$engine" exec -d -u session -e "PW_CODEC=$codec" "$name-session" sh /session.sh "$@"
   fp=""
   while [ -z "$fp" ]; do

@@ -1,7 +1,9 @@
 //! Drag and drop from an app (draft 33): press in the left half (blue) and
 //! move to drag "dragged from the session" out, as text and HTML; drop
 //! text, HTML or files anywhere on the window to see what came. Each step
-//! is printed, and what was dropped goes in the title. Given files as its
+//! is printed, and what was dropped goes in the title. The drag's icon is
+//! an orange disc, translucent inside a solid ring, the pointer at its top
+//! left (`ICON` logical pixels a side). Given files as its
 //! arguments, it drags those instead (their `text/uri-list`, as a file
 //! manager drags them; dropped on a device, their contents go too, draft
 //! 48).
@@ -10,7 +12,7 @@
 
 use std::time::Duration;
 
-use pw_libap::{Connection, Event, InputEvent, Selection};
+use pw_libap::{Connection, CursorImage, Event, InputEvent, Selection};
 
 const TEXT: &str = "text/plain;charset=utf-8";
 const HTML: &str = "text/html";
@@ -19,6 +21,32 @@ const DRAGGED: &str = "dragged from the session";
 const DRAGGED_HTML: &str = "<b>dragged</b> from the <i>session</i>";
 const W: u32 = 360;
 const H: u32 = 160;
+
+/// The drag icon's side, and where the pointer is in it.
+const ICON: u32 = 40;
+const HOTSPOT: u32 = 4;
+
+/// The drag's icon: premultiplied BGRA, a disc whose ring is opaque and
+/// whose inside is at alpha 160.
+fn icon() -> CursorImage {
+    let mut pixels = Vec::with_capacity((ICON * ICON * 4) as usize);
+    let centre = f64::from(ICON) / 2.0;
+    for y in 0..ICON {
+        for x in 0..ICON {
+            let d = (f64::from(x) + 0.5 - centre).hypot(f64::from(y) + 0.5 - centre);
+            let alpha: u32 = if d > centre {
+                0
+            } else if d > centre - 3.0 {
+                255
+            } else {
+                160
+            };
+            let pre = |c: u32| (c * alpha / 255) as u8;
+            pixels.extend_from_slice(&[pre(20), pre(130), pre(240), alpha as u8]);
+        }
+    }
+    CursorImage { width: ICON, height: ICON, scale: 1.0, hotspot_x: HOTSPOT, hotspot_y: HOTSPOT, pixels: pixels.into() }
+}
 
 /// How far the pointer moves with the button held before it's a drag.
 const SLOP: f64 = 4.0;
@@ -76,7 +104,7 @@ fn main() {
                     && ((x - px).abs() > SLOP || (y - py).abs() > SLOP)
                 {
                     dragging = true;
-                    conn.start_drag(window, dragged.clone(), 1 | 2, None).expect("start_drag");
+                    conn.start_drag(window, dragged.clone(), 1 | 2, Some(icon())).expect("start_drag");
                     println!("dragging");
                 }
             }
