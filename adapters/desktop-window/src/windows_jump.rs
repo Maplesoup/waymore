@@ -7,7 +7,6 @@
 
 use std::{io::Write, sync::mpsc, time::Duration};
 
-use pw_proto::common::AppAction;
 use pw_viewer_sdk::UiEvent;
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
@@ -40,10 +39,11 @@ use windows::{
 /// The most bytes of a message on the pipe: an app id and an action.
 const MAX_MESSAGE: usize = 1024;
 
-/// A change to one app's jump list.
+/// A jump list written anew: the taskbar button of the windows of
+/// `app_id`, and its tasks.
 struct Job {
     app_id: String,
-    actions: Vec<AppAction>,
+    tasks: Vec<crate::jump_list::Task>,
 }
 
 /// The thread writing jump lists.
@@ -78,13 +78,14 @@ impl Lists {
         Lists { jobs }
     }
 
-    pub(crate) fn set(&self, app_id: &str, actions: &[AppAction]) {
-        let _ = self.jobs.send(Job { app_id: app_id.to_string(), actions: actions.to_vec() });
+    /// The jump list of `app_id`'s windows' button: `tasks` (none: none).
+    pub(crate) fn set(&self, app_id: &str, tasks: Vec<crate::jump_list::Task>) {
+        let _ = self.jobs.send(Job { app_id: app_id.to_string(), tasks });
     }
 }
 
-/// Writes (or, with no actions, deletes) an app's jump list: a task per
-/// action, starting `exe` in `cwd` with `args` and `--action APP ACTION`.
+/// Writes (or, with no tasks, deletes) a jump list: each task starting
+/// `exe` in `cwd` with `args` and `--action APP ACTION`.
 ///
 /// # Safety
 /// COM is initialized on this thread.
@@ -93,7 +94,7 @@ unsafe fn write(exe: &std::path::Path, cwd: &std::path::Path, args: &[String], j
     let id = HSTRING::from(id);
     // SAFETY: a plain shell object, made in this apartment.
     let list: ICustomDestinationList = unsafe { CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)? };
-    if job.actions.is_empty() {
+    if job.tasks.is_empty() {
         // SAFETY: the list and id are valid; deleting none is fine.
         let _ = unsafe { list.DeleteList(&id) };
         return Ok(());
@@ -104,21 +105,21 @@ unsafe fn write(exe: &std::path::Path, cwd: &std::path::Path, args: &[String], j
         let mut slots = 0u32;
         let _removed: IObjectArray = list.BeginList(&mut slots)?;
         let tasks: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
-        for action in &job.actions {
+        for task in &job.tasks {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&HSTRING::from(exe.as_os_str()))?;
             link.SetWorkingDirectory(&HSTRING::from(cwd.as_os_str()))?;
             let mut line = args.to_vec();
-            line.extend(["--action".into(), job.app_id.clone(), action.id.clone()]);
+            line.extend(["--action".into(), task.app_id.clone(), task.action.clone()]);
             link.SetArguments(&HSTRING::from(crate::jump_list::command_line(&line)))?;
-            link.SetDescription(&HSTRING::from(action.label.as_str()))?;
+            link.SetDescription(&HSTRING::from(task.title.as_str()))?;
             link.SetIconLocation(&HSTRING::from(exe.as_os_str()), 0)?;
             // Its console (if any) out of the way: the process hands the
             // action over and ends.
             link.SetShowCmd(SW_SHOWMINNOACTIVE)?;
             // A task is shown by its title.
             let store: IPropertyStore = link.cast()?;
-            let mut title = crate::windows_taskbar::string_variant(&action.label)?;
+            let mut title = crate::windows_taskbar::string_variant(&task.title)?;
             let set = store.SetValue(&PKEY_Title, &title).and_then(|()| store.Commit());
             let _ = PropVariantClear(&mut title);
             set?;
@@ -128,7 +129,7 @@ unsafe fn write(exe: &std::path::Path, cwd: &std::path::Path, args: &[String], j
         list.AddUserTasks(&tasks)?;
         list.CommitList()?;
     }
-    tracing::info!(app_id = %job.app_id, tasks = job.actions.len(), "jump list written");
+    tracing::info!(app_id = %job.app_id, tasks = job.tasks.len(), "jump list written");
     Ok(())
 }
 

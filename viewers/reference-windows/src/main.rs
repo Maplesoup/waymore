@@ -152,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     // translator on their way to the shell.
     let (notifier, notifications) = pw_desktop_window::notify::Notifier::new(ui_tx.clone());
     // Apps' actions in their jump lists, and the pipe their tasks reach this viewer on.
-    let jump_lists = pw_desktop_window::jump_list::JumpLists::new(ui_tx.clone(), relaunch, pending);
+    let jump_lists = pw_desktop_window::jump_list::JumpLists::new(ui_tx.clone(), relaunch, pending, args.desktop);
     let notify = !args.no_notifications;
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::unbounded_channel();
     let canvas = pw_desktop_window::desktop_mode::canvas(ui_tx.clone());

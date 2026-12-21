@@ -187,7 +187,10 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   running over a named pipe (or attaches and invokes it if none is), and
   the window the action raises comes forward. Seen in the VM with the
   actions example: both tasks listed under "Tasks", each clicked reaching
-  the app, its window raised above the console in front.
+  the app, its window raised above the console in front. In desktop mode
+  the one window's jump list has every app's actions, titled with their
+  apps' names ("Actions: Take a Note"), and the action's window comes
+  forward on the canvas, its workspace shown; seen in the VM.
 - **Menus as data are Windows' own** (decision 26, `windows_menu.rs`): a
   window's menu bar (`SetMenuBar`) is its native menu bar, and a menu its
   app shows (`ShowMenu`: a context menu, a dropdown) a native popup menu

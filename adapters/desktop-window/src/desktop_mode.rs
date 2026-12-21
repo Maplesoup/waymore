@@ -445,7 +445,7 @@ impl DesktopMode {
         inner.sink.send(Command::Add(NewNative {
             id: CANVAS,
             title: "Session".into(),
-            app_id: "org.post-wayland.Desktop".into(),
+            app_id: crate::jump_list::DESKTOP_APP_ID.into(),
             width: START_SIZE.0,
             height: START_SIZE.1,
             role: WindowRole::Toplevel,
@@ -492,6 +492,14 @@ impl Presenter for DesktopMode {
     fn flash(&mut self, _w: &RemoteWindow) {
         self.inner.sink.send(Command::Flash(CANVAS));
         self.canvas.lock().unwrap().redraw();
+    }
+
+    /// The session focuses a window (a spent activation token: an app's
+    /// action invoked, a launch): the canvas comes forward, and the window
+    /// takes its keys.
+    fn focus(&mut self, w: &RemoteWindow) {
+        self.inner.sink.send(Command::Activate(CANVAS, None));
+        self.with(|c| c.activate(w.id));
     }
 
     fn state_requested(&mut self, w: &RemoteWindow, state: pw_proto::common::WindowState, on: bool) {

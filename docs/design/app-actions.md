@@ -74,8 +74,17 @@ jump list, a dock menu and a web page's menu look the same to them.
   opening them as an ARIA menu; a choice invokes it. In desktop mode
   (`desktop.rs`) one Actions button beside Full screen offers the
   focused window's app's.
-- Windows' desktop mode is one window, so the apps' taskbar buttons, and
-  with them their jump lists, aren't there; it offers no actions yet.
+- Windows' desktop mode is one window with one taskbar button, the
+  desktop's (`org.post-wayland.Desktop`'s), so its jump list has every
+  app's actions, each titled with its app's name, the app id's last part
+  ("Actions: Take a Note"; the whole id where two apps' would be the same;
+  `jump_list::desktop_tasks`). Each task is an app's own, as above. The
+  action's window comes forward on the canvas: desktop mode now acts on
+  the session's `FocusWindow` (`Canvas::activate`: the window takes the
+  keys, and the authority shows its workspace and floats it above the
+  others), which it had ignored. The button is reachable when the canvas
+  isn't covering the taskbar (another monitor, or another program in
+  front).
 - Others don't offer them yet: macOS's dock menus would. On a Linux
   desktop the reference viewer has nowhere standard to put them (a
   launcher shows a `.desktop` file's actions, and the remote app has
@@ -110,3 +119,13 @@ jump list, a dock menu and a web page's menu look the same to them.
   each clicked reaching the app with a token, and the app's window
   raised above the console in front (its pixels on top after, the
   console's before).
+- In the VM in desktop mode, with the actions and pattern examples: the
+  desktop's jump list written with "Actions: Take a Note" and "Actions:
+  New Window" and their command lines; the Actions window moved to
+  workspace 2 (Super+Shift+2 by SendInput), the pattern alone on
+  workspace 1; the "Take a Note" task's command reaching the app with a
+  32-character token, and the canvas showing workspace 2, the Actions
+  window filling it. The canvas's test: the focused window's workspace
+  shown, the layout's focus written, the keys moving from one window to
+  the other, nothing for a window that isn't there, and a mirror moving
+  only the keys.

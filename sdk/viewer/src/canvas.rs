@@ -716,6 +716,29 @@ impl Canvas {
         }
     }
 
+    /// The session gives `window` the focus (a spent activation token, draft
+    /// 31: an app's action invoked, or a launch): it takes the keys, and the
+    /// layout's authority shows its workspace and floats it above the others.
+    pub fn activate(&mut self, window: WindowId) {
+        if !self.windows.contains_key(&window) {
+            return;
+        }
+        self.focus = Some(window);
+        if self.authority {
+            let mut record = self.layout.clone();
+            let holds = |ws: &vp::Workspace| {
+                ws.fullscreen == window || ws.floating.iter().any(|f| f.window == window) || tiles_hold(ws.tiles.as_ref(), window)
+            };
+            if let Some(ws) = record.workspaces.iter().find(|ws| holds(ws)) {
+                record.active_workspace = ws.id;
+            }
+            record.focus = window;
+            self.publish(record);
+        }
+        let told = self.tell_focus();
+        self.sent.extend(told);
+    }
+
     /// Makes `window` its workspace's fullscreen window (`on`), or no longer
     /// (an app asked, draft 34); only the layout's authority writes it.
     pub fn set_fullscreen(&mut self, window: WindowId, on: bool) {
@@ -1382,6 +1405,47 @@ mod tests {
         c.layout.screen_width = 0.0;
         c.rescene();
         assert_eq!(c.scene[0].rect.width, 500.0);
+    }
+
+    #[test]
+    fn the_session_focusing_a_window_shows_its_workspace_and_gives_it_the_keys() {
+        let mut c = authority((200, 100), &[(1, 10, 10), (2, 10, 10)]);
+        let key = |code: &str| {
+            canvas_input(E::Key(Key { code: code.into(), pressed: true, modifiers: Modifiers(Modifiers::META), ..Default::default() }))
+        };
+        c.translate(canvas_input(E::KeyboardFocus { focused: true }));
+        c.focus = Some(2);
+        // 2 to workspace 2, then back to workspace 1, where 1 is.
+        c.translate(canvas_input(E::Key(Key {
+            code: "Digit2".into(),
+            pressed: true,
+            modifiers: Modifiers(Modifiers::META | Modifiers::SHIFT),
+            ..Default::default()
+        })));
+        c.translate(key("Digit1"));
+        c.activate(1);
+        c.take_sent();
+        assert_eq!((c.layout.active_workspace, c.focus), (1, Some(1)));
+        // The session focuses 2: its workspace shown, the focus the layout's,
+        // and 1 told it lost the keys, 2 that it has them.
+        c.activate(2);
+        let sent = c.take_sent();
+        let record = layouts(sent.clone()).pop().expect("written");
+        assert_eq!((record.active_workspace, record.focus), (2, 2));
+        assert_eq!(c.focus, Some(2));
+        let focus = |window, focused| UiEvent::Input { window, event: E::KeyboardFocus { focused } };
+        assert!(sent.contains(&focus(1, false)) && sent.contains(&focus(2, true)), "{sent:?}");
+        // Again: nothing changes. A window gone (or never there): nothing.
+        c.activate(2);
+        assert!(c.take_sent().is_empty());
+        c.activate(9);
+        assert!(c.take_sent().is_empty());
+        assert_eq!(c.focus, Some(2));
+        // A mirror: the keys only (the authority writes the layout).
+        c.authority = false;
+        c.activate(1);
+        assert_eq!(c.take_sent(), [focus(2, false), focus(1, true)]);
+        assert_eq!(c.layout.active_workspace, 2);
     }
 
     #[test]

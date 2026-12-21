@@ -328,6 +328,7 @@ The plan's desktop mode: the whole session as one desktop, full screen, mirrorin
   - **Input.** A translator in front of the shell sends pointer events to the window under the pointer and keys to the window last clicked. The canvas shows the cursor of the window under the pointer (`Canvas::pointer`), the default over none.
   - **Sizes and hiding.** The canvas's size gives tiled windows their tiles' sizes. Hiding the canvas hides every window.
   - **Window manager.** While it's the authority, new toplevels join the active workspace's tile row, a first window-manager policy. Popups are placed by their rules and told to the host.
+  - **The session's focus.** A window the session focuses (a spent activation token: an app's action invoked, a launch) takes the keys, and while it's the authority its workspace is shown and it floats above the others (`Canvas::activate`); a mirror gives it the keys only.
   - **What it asks of the viewer.** What it sends the shell it queues for the viewer to take after each call, and what needs drawing again it says: everything, a window's place, or the on-screen keyboard.
 - **The reference viewer's `pw-viewer --desktop`** (`adapters/desktop-window/src/desktop_mode.rs`) works with both backends unchanged. A presenter keeps each window's latest picture, composes them into one canvas where the SDK places them, and shows it as one native window, made full screen (xdg-shell or winit).
 - **The web viewer's desktop mode** (`adapters/web/src/desktop.rs`): the same, on a canvas filling the page (`docs/design/web-viewer.md`).

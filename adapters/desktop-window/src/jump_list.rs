@@ -10,8 +10,12 @@
 //! the viewer itself and invokes the action once the host has told it that
 //! app's actions ([`JumpLists::new`]'s `pending`). Elsewhere, nothing yet
 //! (macOS's dock menus would be the place).
+//!
+//! Desktop mode is one window, so there's one taskbar button, the
+//! desktop's (`DESKTOP_APP_ID`'s): its jump list has every app's actions,
+//! each titled with its app's name ([`desktop_tasks`]).
 
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 
 use pw_proto::common::AppAction;
 use pw_viewer_sdk::UiEvent;
@@ -100,6 +104,39 @@ pub fn command_line(args: &[String]) -> String {
     line
 }
 
+/// Desktop mode's window's app id, whose taskbar button it is.
+pub const DESKTOP_APP_ID: &str = "org.post-wayland.Desktop";
+
+/// A jump list's task: it invokes `action` of the apps named `app_id`, and
+/// is shown as `title`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub app_id: String,
+    pub action: String,
+    pub title: String,
+}
+
+/// An app's own jump list: its actions, by their labels.
+pub fn app_tasks(app_id: &str, actions: &[AppAction]) -> Vec<Task> {
+    actions.iter().map(|a| Task { app_id: app_id.into(), action: a.id.clone(), title: a.label.clone() }).collect()
+}
+
+/// Desktop mode's jump list: every app's actions, in app ids' order, each
+/// titled "Name: Label", the name the app id's last part
+/// (`org.gnome.Nautilus`: Nautilus), or the whole id where two apps' last
+/// parts are the same.
+pub fn desktop_tasks(apps: &BTreeMap<String, Vec<AppAction>>) -> Vec<Task> {
+    let short = |id: &str| id.rsplit('.').next().filter(|s| !s.is_empty()).unwrap_or(id).to_string();
+    let mut tasks = Vec::new();
+    for (app_id, actions) in apps {
+        let name = short(app_id);
+        let shared = apps.keys().filter(|other| short(other) == name).count() > 1;
+        let name = if shared { app_id.clone() } else { name };
+        tasks.extend(actions.iter().map(|a| Task { app_id: app_id.clone(), action: a.id.clone(), title: format!("{name}: {}", a.label) }));
+    }
+    tasks
+}
+
 /// Hands an action to the viewer running with `args` (as
 /// [`relaunch_args`] gives them): whether one took it.
 pub fn pass_on(args: &[String], app_id: &str, action: &str) -> bool {
@@ -120,6 +157,10 @@ pub struct JumpLists {
     /// The action this process was started to invoke, until the host has
     /// told it that app's actions.
     pending: Mutex<Option<(String, String)>>,
+    /// Desktop mode's: every app's actions, by app id, for its one list
+    /// (None: each app has its own). Bound: the apps the SDK keeps actions
+    /// of (`pw_viewer_sdk::MAX_ACTION_APPS`), each `records::MAX_ACTIONS`.
+    desktop: Option<Mutex<BTreeMap<String, Vec<AppAction>>>>,
     #[cfg(windows)]
     lists: crate::windows_jump::Lists,
 }
@@ -127,8 +168,9 @@ pub struct JumpLists {
 impl JumpLists {
     /// Tasks that start this viewer with `args` (as [`relaunch_args`]
     /// gives them) and an action; their actions heard on the pipe go to
-    /// `ui`, as does `pending` once its app's actions are known.
-    pub fn new(ui: UnboundedSender<UiEvent>, args: Vec<String>, pending: Option<(String, String)>) -> JumpLists {
+    /// `ui`, as does `pending` once its app's actions are known. In
+    /// `desktop` mode, one list has every app's.
+    pub fn new(ui: UnboundedSender<UiEvent>, args: Vec<String>, pending: Option<(String, String)>, desktop: bool) -> JumpLists {
         #[cfg(windows)]
         let lists = crate::windows_jump::Lists::start(ui.clone(), args);
         #[cfg(not(windows))]
@@ -136,6 +178,7 @@ impl JumpLists {
         JumpLists {
             ui,
             pending: Mutex::new(pending),
+            desktop: desktop.then(Mutex::default),
             #[cfg(windows)]
             lists,
         }
@@ -143,8 +186,22 @@ impl JumpLists {
 
     /// The apps named `app_id` have these actions (none: none).
     pub(crate) fn set(&self, app_id: &str, actions: &[AppAction]) {
+        let (list, tasks) = match &self.desktop {
+            None => (app_id, app_tasks(app_id, actions)),
+            Some(apps) => {
+                let mut apps = apps.lock().unwrap();
+                if actions.is_empty() {
+                    apps.remove(app_id);
+                } else {
+                    apps.insert(app_id.into(), actions.to_vec());
+                }
+                (DESKTOP_APP_ID, desktop_tasks(&apps))
+            }
+        };
         #[cfg(windows)]
-        self.lists.set(app_id, actions);
+        self.lists.set(list, tasks);
+        #[cfg(not(windows))]
+        let _ = (list, tasks);
         let mut pending = self.pending.lock().unwrap();
         if pending.as_ref().is_some_and(|(app, action)| app == app_id && actions.iter().any(|a| a.id == *action))
             && let Some((app_id, action)) = pending.take()
@@ -192,9 +249,42 @@ mod tests {
     }
 
     #[test]
+    fn desktop_modes_list_has_every_apps_actions_titled_by_their_apps() {
+        let action = |id: &str, label: &str| AppAction { id: id.into(), label: label.into() };
+        let mut apps = BTreeMap::new();
+        apps.insert("org.gnome.Nautilus".to_string(), vec![action("new-window", "New Window")]);
+        apps.insert("foot".to_string(), vec![action("new", "New Terminal"), action("server", "Server")]);
+        let titles = |apps: &BTreeMap<String, Vec<AppAction>>| desktop_tasks(apps).into_iter().map(|t| t.title).collect::<Vec<_>>();
+        assert_eq!(titles(&apps), ["foot: New Terminal", "foot: Server", "Nautilus: New Window"]);
+        let first = &desktop_tasks(&apps)[0];
+        assert_eq!((first.app_id.as_str(), first.action.as_str()), ("foot", "new"), "each invokes its own app's");
+        // Two apps whose names would be the same: their whole ids.
+        apps.insert("org.example.Nautilus".to_string(), vec![action("x", "X")]);
+        assert_eq!(titles(&apps), ["foot: New Terminal", "foot: Server", "org.example.Nautilus: X", "org.gnome.Nautilus: New Window"]);
+        // An app's own list: its labels alone.
+        let own = app_tasks("foot", &apps["foot"]);
+        assert_eq!(own.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["New Terminal", "Server"]);
+    }
+
+    #[test]
+    fn in_desktop_mode_a_pending_action_is_invoked_too() {
+        let (ui, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let lists = JumpLists::new(ui, Vec::new(), Some(("foot".into(), "new".into())), true);
+        let action = |id: &str| AppAction { id: id.into(), label: id.into() };
+        lists.set("other", &[action("x")]);
+        lists.set("foot", &[action("new")]);
+        assert!(matches!(heard.try_recv(), Ok(UiEvent::InvokeAction { app_id, .. }) if app_id == "foot"));
+        let kept = lists.desktop.as_ref().map(|d| d.lock().unwrap().keys().cloned().collect::<Vec<_>>());
+        assert_eq!(kept, Some(vec!["foot".to_string(), "other".to_string()]));
+        lists.set("other", &[]);
+        let kept = lists.desktop.as_ref().map(|d| d.lock().unwrap().len());
+        assert_eq!(kept, Some(1), "an app without actions leaves the list");
+    }
+
+    #[test]
     fn a_pending_action_is_invoked_once_its_apps_actions_are_known() {
         let (ui, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let lists = JumpLists::new(ui, Vec::new(), Some(("foot".into(), "new".into())));
+        let lists = JumpLists::new(ui, Vec::new(), Some(("foot".into(), "new".into())), false);
         let action = |id: &str| AppAction { id: id.into(), label: id.into() };
         lists.set("other", &[action("new")]);
         lists.set("foot", &[action("old")]);
