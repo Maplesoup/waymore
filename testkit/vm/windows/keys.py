@@ -15,14 +15,15 @@ MODIFIER_CODES = {
 
 
 def rows(path):
-    """(kind, data, line number): ("lock", "numlock on"), ("layout", "00000407")
-    or ("key", (held, key, expected, text))."""
+    """(kind, data, line number): ("lock", "numlock on"), ("layout", "00000407"),
+    ("table", "KeyY=z,Z ...": keys the viewer's layout table, decision 23,
+    should have) or ("key", (held, key, expected, text))."""
     for n, line in enumerate(open(path, encoding="utf-8"), 1):
         line = line.split("  #")[0].rstrip("\n")
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         words = line.split()
-        if words[0] in ("lock", "layout"):
+        if words[0] in ("lock", "layout", "table"):
             yield words[0], " ".join(words[1:]), n
             continue
         scans = words[0].split("+")
@@ -35,6 +36,8 @@ def rows(path):
 
 def steps(path):
     for kind, data, _ in rows(path):
+        if kind == "table":
+            continue
         if kind in ("lock", "layout"):
             print(f"{kind} {data}")
             print("sleep 300" if kind == "layout" else "sleep 100")
@@ -50,10 +53,19 @@ def steps(path):
 
 def check(path):
     name = path.rsplit("/", 1)[-1]
-    events = [line.rstrip("\n").split(" ", 1) for line in sys.stdin if line.strip()]
+    lines = [line.rstrip("\n") for line in sys.stdin if line.strip()]
+    # Layout tables (decision 23) aren't keys: a table row needs one of them
+    # to have its keys so.
+    tables = [set(line.split(": ", 1)[-1].split()) for line in lines if line.startswith("layout ")]
+    events = [line.split(" ", 1) for line in lines if not line.startswith("layout ")]
     i, wrong = 0, 0
     for kind, data, n in rows(path):
         if kind == "layout":
+            continue
+        if kind == "table":
+            if not any(set(data.split()) <= table for table in tables):
+                print(f"{name}:{n}: no layout table had {data}; got {[' '.join(sorted(t)) for t in tables]}")
+                wrong += 1
             continue
         if kind == "lock":
             # The lock key's own press, if one was needed.

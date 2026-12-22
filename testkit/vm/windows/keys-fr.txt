@@ -3,6 +3,8 @@
 # this is. Codes are places on a US keyboard, so the key labelled A is
 # KeyQ; shortcut keys are the US layout's (apps match `key` first).
 layout 0000040c
+# The viewer's layout table (decision 23) has these keys so († dead):
+table KeyQ=a,A Semicolon=m,M Digit2=é,2,~†
 
 # Letters where they differ from US
 10              KeyQ a - q text a

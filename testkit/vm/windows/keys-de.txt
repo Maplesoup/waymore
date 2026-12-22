@@ -3,6 +3,8 @@
 # places on a US keyboard, so the key labelled Z is KeyY; shortcut keys are
 # the US layout's (apps match `key` first, so Ctrl+Z is still "z").
 layout 00000407
+# The viewer's layout table (decision 23) has these keys so († dead):
+table KeyY=z,Z KeyQ=q,Q,@ Semicolon=ö,Ö Equal=´†,`† Digit2=2,",²
 
 # Letters where they differ from US
 15              KeyY z - y text z

@@ -818,8 +818,11 @@ fn a_guests_keys_reach_an_app_that_binds_one_seat() {
 /// as text (decision 23), though the bridge's keymap (US, no table sent)
 /// types something else for those keys: a German device's Z, its dead
 /// acute then E, and Ö held (a repeat) type "zéöö"; A held, a key the
-/// keymap types alike, goes as the key, its commits not typed twice; and
-/// an input method's preedit, then its commit, type "日本".
+/// keymap types alike, goes as the key, its commits not typed twice;
+/// AltGr+Q as browsers on Windows report it (Control and Alt held) types
+/// "@", where
+/// Ctrl+Alt+A stays a shortcut; and an input method's preedit, then its
+/// commit, type "日本".
 #[test]
 fn what_the_device_composes_reaches_the_app_as_text() {
     use pw_proto::common::{InputEvent, TextEdit};
@@ -879,6 +882,34 @@ fn what_the_device_composes_reaches_the_app_as_text() {
             };
             typing.extend(held("Semicolon", "ö"));
             typing.extend(held("KeyA", "a"));
+            // AltGr+Q as browsers on Windows report it, Control and Alt held:
+            // "@" is text;
+            // Ctrl+Alt+A is still a shortcut, typing nothing.
+            let with = |code: &str, name: &str, pressed: bool, text: Option<&str>| {
+                pw_viewer_sdk::keys::events(
+                    code.into(),
+                    name.into(),
+                    pressed,
+                    false,
+                    pw_viewer_sdk::keys::modifiers(false, true, true, false),
+                    text,
+                )
+            };
+            typing.extend(pw_viewer_sdk::keys::events(
+                "ControlLeft".into(),
+                "Control".into(),
+                true,
+                false,
+                pw_viewer_sdk::keys::modifiers(false, true, false, false),
+                None,
+            ));
+            typing.extend(with("AltRight", "AltGraph", true, None));
+            typing.extend(with("KeyQ", "@", true, Some("@")));
+            typing.extend(with("KeyQ", "@", false, None));
+            typing.extend(with("KeyA", "a", true, None));
+            typing.extend(with("KeyA", "a", false, None));
+            typing.extend(with("AltRight", "AltGraph", false, None));
+            typing.extend(pw_viewer_sdk::keys::events("ControlLeft".into(), "Control".into(), false, false, Default::default(), None));
             typing.push(InputEvent::Text(TextEdit::Preedit { revision: 0, text: "にほ".into(), cursor: 2, segments: vec![] }));
             typing.push(InputEvent::Text(TextEdit::commit(0, "日本")));
             for event in typing {
@@ -888,8 +919,8 @@ fn what_the_device_composes_reaches_the_app_as_text() {
             tokio::time::sleep(Duration::from_millis(300)).await;
             Ok(())
         })?;
-        if !s.wait_for("text: zéööaa日本") {
-            return Err(format!("the entry didn't end as \"zéööaa日本\":\n{}", s.log()));
+        if !s.wait_for("text: zéööaa@日本") {
+            return Err(format!("the entry didn't end as \"zéööaa@日本\":\n{}", s.log()));
         }
         if s.log().lines().any(|l| l.contains("text: zéööaaa")) {
             return Err(format!("a commit typed what its key had:\n{}", s.log()));

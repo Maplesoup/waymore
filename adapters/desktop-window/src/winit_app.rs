@@ -125,15 +125,18 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         #[cfg(all(unix, not(target_vendor = "apple")))]
         x11: crate::x11::X11::new(on_x11),
         #[cfg(windows)]
+        layouts: Default::default(),
+        #[cfg(windows)]
         meta_grabbed: false,
         #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
         clipboard,
         #[cfg(windows)]
         drags,
     };
-    // The X display's keyboard layout, for bridges (decision 23); again
-    // whenever a window takes the keyboard, if it changed.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
+    // The X display's or Windows' keyboard layout, for bridges (decision
+    // 23); again whenever a window takes the keyboard (and on Windows at
+    // keys too, as its layout switches by window), if it changed.
+    #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
     app.tell_layout();
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -217,6 +220,9 @@ struct App {
     /// What's said to X11's window manager beside winit.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     x11: crate::x11::X11,
+    /// Windows' keyboard layout, told when it changes (decision 23).
+    #[cfg(windows)]
+    layouts: crate::windows_layout::Layouts,
     /// A Windows key the keyboard grab took is down (Windows, and so
     /// winit, never saw it): Meta is held for the session.
     #[cfg(windows)]
@@ -695,11 +701,16 @@ impl App {
         self.key_events(window, code_name(code), logical, pressed, key.repeat, m, text);
     }
 
-    /// The X display's keyboard layout to the session, if it changed.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
+    /// The X display's or Windows' keyboard layout to the session, if it
+    /// changed.
+    #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
     fn tell_layout(&mut self) {
-        if let Some(table) = self.x11.layout_changed() {
-            tracing::debug!(keys = table.keys.len(), "the X display's keyboard layout");
+        #[cfg(windows)]
+        let table = self.layouts.changed();
+        #[cfg(not(windows))]
+        let table = self.x11.layout_changed();
+        if let Some(table) = table {
+            tracing::debug!(keys = table.keys.len(), "the device's keyboard layout");
             self.send(UiEvent::KeyboardLayout(table));
         }
     }
@@ -1093,7 +1104,7 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::Focused(true) => {
                 tracing::debug!(window = remote, "focused");
-                #[cfg(all(unix, not(target_vendor = "apple")))]
+                #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
                 self.tell_layout();
                 self.focus.set(Some(remote));
                 if self.unfocused.is_some_and(|(w, _)| w == remote) {
@@ -1140,7 +1151,13 @@ impl ApplicationHandler<Command> for App {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => self.key(remote, event),
+            WindowEvent::KeyboardInput { event, .. } => {
+                // Its layout switched (Win+Space, the language bar): the
+                // table first, so the key's typed by the new one.
+                #[cfg(windows)]
+                self.tell_layout();
+                self.key(remote, event)
+            }
             WindowEvent::Ime(ime) => self.ime(remote, ime),
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = logical(position);

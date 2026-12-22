@@ -139,8 +139,11 @@ job builds and tests the adapter and the viewer on Windows and macOS.
   space or a letter it doesn't combine with; `keys-fr.txt`, French:
   AZERTY, the digit row shifted, AltGr, circumflex and diaeresis), the
   layout switched for the window by the harness (`layout KLID`): 32 and 20
-  rows, all as expected. A dead key's press is "Dead" and types nothing;
-  the next key's is the composed character ("â"). AltGr reaches the app
+  rows, all as expected, and the viewer's keyboard layout table each run
+  hears is its layout's (`table` rows; decision 23, `windows_layout.rs`,
+  read by `ToUnicodeEx` and told when the layout changes). A dead key's
+  press is "Dead" and types nothing; the next key's is the composed
+  character ("â"). AltGr reaches the app
   with no modifiers (Windows presses Control with it, but winit takes the
   pair as AltGr): it is a level of its own, as on Linux, and can't be
   taken for Ctrl+Alt's shortcuts, though browsers on Windows report it as

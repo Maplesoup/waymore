@@ -17,6 +17,7 @@ bytes.workspace = true
 thiserror.workspace = true
 softbuffer.workspace = true
 fontdue.workspace = true
+pw-keymap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 winit.workspace = true
@@ -26,7 +27,6 @@ xcursor.workspace = true
 accesskit_unix.workspace = true
 bytemuck.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-pw-keymap.workspace = true
 smithay-client-toolkit.workspace = true
 # smithay-client-toolkit's own, to read the desktop's keymap.
 xkbcommon = "0.7"

@@ -2,10 +2,13 @@
 //!
 //!     key <code> <key> <modifiers> <shortcut key>
 //!     text <text>
+//!     layout <n> keys: <code>=<levels, comma-separated> ...
 //!
-//! (modifiers as letters: S shift, C control, A alt, M meta; "-" for none),
-//! for checking a viewer's keyboard against what apps should get
-//! (`scripts/windows-vm.sh keys`). Spaces in a key are written as `␠`. It
+//! (modifiers as letters: S shift, C control, A alt, M meta; "-" for none;
+//! a layout line for each keyboard layout table the driving viewer sends,
+//! decision 23, a few of its keys, dead ones marked †), for checking a
+//! viewer's keyboard against what apps should get (`scripts/windows-vm.sh
+//! keys`). Spaces in a key are written as `␠`. It
 //! asks for the desktop's shortcuts, as a VM client would, so the keys a
 //! desktop keeps for itself (the Windows key, Alt+Tab) reach it too.
 //!
@@ -40,6 +43,22 @@ fn main() -> Result<(), pw_libap::Error> {
                 println!("key {} {} {} {}", k.code, word(&k.key), mods, word(&k.shortcut_key));
             }
             Some(Event::Input { event: InputEvent::Text(TextEdit::Commit { text, .. }), .. }) => println!("text {}", word(&text)),
+            Some(Event::KeyboardLayout(layout)) => {
+                let shown: Vec<String> = ["KeyY", "KeyQ", "Semicolon", "Equal", "Digit2"]
+                    .iter()
+                    .filter_map(|code| layout.keys.iter().find(|k| k.code == *code))
+                    .map(|k| {
+                        let levels: Vec<String> = k
+                            .levels
+                            .iter()
+                            .zip(k.dead.iter().chain(std::iter::repeat(&false)))
+                            .map(|(l, &d)| format!("{}{}", word(l), if d { "†" } else { "" }))
+                            .collect();
+                        format!("{}={}", k.code, levels.join(","))
+                    })
+                    .collect();
+                println!("layout {} keys: {}", layout.keys.len(), shown.join(" "));
+            }
             Some(Event::Disconnected) => return Ok(()),
             _ => {}
         }

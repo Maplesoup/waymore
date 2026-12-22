@@ -62,6 +62,8 @@ mod windows_grab;
 #[cfg(windows)]
 mod windows_jump;
 #[cfg(windows)]
+mod windows_layout;
+#[cfg(windows)]
 mod windows_menu;
 #[cfg(windows)]
 mod windows_notify;

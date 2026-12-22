@@ -2037,8 +2037,10 @@ impl Bridge {
     /// echoing it is dropped; one typing something else (the viewer's layout
     /// not the keymap's, a composed é) or a dead key (the device composes) is
     /// held back where the client takes text (`texts`), and its commit typed
-    /// instead. Shortcuts (Ctrl, Alt or Super held) always go as keys, and a
-    /// key sent as a key has its commit dropped.
+    /// instead. Shortcuts (Ctrl, Alt or Super held) always go as keys, but
+    /// for AltGr's text as browsers on Windows report it (Control and Alt
+    /// with a symbol),
+    /// and a key sent as a key has its commit dropped.
     fn text_or_key(&mut self, key: &pw_proto::common::Key, evdev: u32, texts: bool, typed: Option<char>) -> FilterResult<()> {
         use pw_proto::common::Modifiers;
         if !key.pressed {
@@ -2052,8 +2054,17 @@ impl Bridge {
         }
         self.echo = None;
         let means = one_char(&key.key);
-        let shortcut = key.modifiers.0 & (Modifiers::CONTROL | Modifiers::ALT | Modifiers::META) != 0;
-        let hold = texts && !shortcut && (key.key == "Dead" || means.is_some_and(|m| typed != Some(m)));
+        let held = key.modifiers.0;
+        // Browsers on Windows report AltGr as Control and Alt: with both, a
+        // symbol or a letter beyond ASCII (@, €, ą) is AltGr's text; a plain
+        // letter or digit (Ctrl+Alt+T) stays a shortcut.
+        let altgr = held & (Modifiers::CONTROL | Modifiers::ALT) == Modifiers::CONTROL | Modifiers::ALT
+            && held & Modifiers::META == 0
+            && means.is_some_and(|c| !c.is_ascii_alphanumeric());
+        let shortcut = !altgr && held & (Modifiers::CONTROL | Modifiers::ALT | Modifiers::META) != 0;
+        // AltGr's text always comes as the commit: with Ctrl held at the
+        // client, even the right keysym would be a Ctrl shortcut there.
+        let hold = texts && (altgr || !shortcut && (key.key == "Dead" || means.is_some_and(|m| typed != Some(m))));
         if hold && self.held_back.len() < HELD_BACK {
             self.held_back.push(evdev);
             return FilterResult::Intercept(());
