@@ -235,6 +235,9 @@ struct Panel {
     bar_slot: BarSlot,
     /// The menu the app last showed, while it's open.
     popup: Option<MenuView>,
+    /// The caret the input method was last told (logical pixels in the
+    /// window), so its candidates show by it.
+    caret: Option<[f64; 4]>,
     /// The window's icon in its title (hidden without one), and the icon
     /// drawn there.
     icon: (HtmlCanvasElement, pw_proto::common::Icon),
@@ -767,6 +770,22 @@ fn typed(event: &web_sys::KeyboardEvent) -> Option<String> {
     (key.chars().count() == 1 && !shortcut).then_some(key)
 }
 
+/// The focused text field's caret to the input method, if it moved, so its
+/// candidates show by it.
+fn tell_caret(panel: &mut Panel, window: &RemoteWindow) {
+    let caret = window
+        .text_field
+        .as_ref()
+        .filter(|(field, _)| field.enabled)
+        .and_then(|(field, _)| field.caret.as_ref()?.rect.map(|r| [r.x, r.y, r.width, r.height]));
+    if caret != panel.caret {
+        panel.caret = caret;
+        if let Some(caret) = caret {
+            crate::ime::caret(&panel.canvas, caret);
+        }
+    }
+}
+
 pub(crate) fn listen(target: &web_sys::EventTarget, name: &str, listeners: &mut Vec<Listener>, f: impl FnMut(web_sys::Event) + 'static) {
     let listener = Closure::<dyn FnMut(web_sys::Event)>::new(f);
     target.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref()).expect("listening");
@@ -928,6 +947,7 @@ impl Presenter for Screen {
                 bar: None,
                 bar_slot,
                 popup: None,
+                caret: None,
                 icon: (icon, Default::default()),
                 app_id: window.app_id.clone(),
                 actions,
@@ -940,6 +960,7 @@ impl Presenter for Screen {
     /// The window's menu bar drawn, changed or taken away as the app has it.
     fn window_changed(&mut self, window: &RemoteWindow) {
         let Some(panel) = self.panels.get_mut(&window.id) else { return };
+        tell_caret(panel, window);
         if panel.icon.1 != window.icon {
             panel.icon.1 = window.icon.clone();
             show_icon(&panel.icon.0, &window.icon);
@@ -994,6 +1015,7 @@ impl Presenter for Screen {
             let _ = style.set_property("width", &px(window.width));
             let _ = style.set_property("height", &px(window.height));
         }
+        tell_caret(panel, window);
     }
 
     /// The tree mirrored again into the canvas: elements kept and changed

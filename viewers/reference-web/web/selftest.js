@@ -21,6 +21,14 @@ export function capture() {
   }
   addEventListener("error", (e) => send("error", [e.message, `${e.filename}:${e.lineno}`]));
   addEventListener("unhandledrejection", (e) => send("error", ["unhandled", e.reason]));
+  // The caret's bounds the page gives an input method, recorded.
+  if (globalThis.EditContext) {
+    const bounds = EditContext.prototype.updateSelectionBounds;
+    EditContext.prototype.updateSelectionBounds = function (rect) {
+      globalThis.waymoreSelectionBounds = { rect, of: this };
+      return bounds.call(this, rect);
+    };
+  }
   // What the page writes to the browser's clipboard, recorded (and still written).
   globalThis.waymoreClipboardWrites = [];
   globalThis.waymoreClipboardItems = [];
@@ -612,6 +620,11 @@ async function runIme() {
   const context = canvas.editContext;
   await report({ step: "editcontext", has: !!context });
   if (!context) return;
+  // The app's caret, as the context's selection bounds, in the window.
+  await waitFor(() => globalThis.waymoreSelectionBounds?.of === context, () => "no selection bounds");
+  const at = canvas.getBoundingClientRect();
+  const { rect } = globalThis.waymoreSelectionBounds;
+  await report({ step: "caret", rect: [rect.x - at.x, rect.y - at.y, rect.width, rect.height] });
   const key = (type, code, key, isComposing) =>
     canvas.dispatchEvent(new KeyboardEvent(type, { code, key, isComposing, bubbles: true, cancelable: true }));
   const update = (text, start, end, at) =>

@@ -104,6 +104,18 @@ pub(crate) fn place(canvas: &web_sys::HtmlCanvasElement) {
     call(&context, "updateControlBounds", &[dom_rect.into()]);
 }
 
+/// The caret (logical pixels in the window, as the canvas's CSS pixels)
+/// as the context's selection bounds, so candidates show by it.
+pub(crate) fn caret(canvas: &web_sys::HtmlCanvasElement, [x, y, width, height]: [f64; 4]) {
+    let Ok(context) = Reflect::get(canvas, &"editContext".into()) else { return };
+    if context.is_null() || context.is_undefined() {
+        return;
+    }
+    let at = canvas.get_bounding_client_rect();
+    let Ok(rect) = web_sys::DomRect::new_with_x_and_y_and_width_and_height(at.x() + x, at.y() + y, width, height) else { return };
+    call(&context, "updateSelectionBounds", &[rect.into()]);
+}
+
 /// Empties the context, so it holds none of the app's text.
 fn empty(context: &JsValue) {
     let len = Reflect::get(context, &"text".into()).ok().and_then(|t| t.as_string()).map_or(0, |t| t.encode_utf16().count());

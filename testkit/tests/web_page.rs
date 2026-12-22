@@ -1714,7 +1714,8 @@ fn the_browsers_keyboard_layout_reaches_apps() {
 /// The browser's input method (decision 23) through the canvas's
 /// EditContext: a composition reaches the app as preedit then the commit,
 /// text inserted outside one as a commit, and the keys the input method
-/// takes come marked composing. (Headless Chromium has no input method:
+/// takes come marked composing; the app's caret is the context's selection
+/// bounds, so candidates show by it. (Headless Chromium has no input method:
 /// the page's self-test fires its events on the EditContext.)
 #[test]
 fn the_browsers_input_method_reaches_apps() {
@@ -1749,6 +1750,12 @@ fn the_browsers_input_method_reaches_apps() {
         let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebImeTest").unwrap();
         let window = conn.create_window("Ime", 200, 100).unwrap();
         conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        // A focused text field, its caret at (30, 40), 2 by 16.
+        let caret = pw_proto::common::TextCaret {
+            rect: Some(pw_proto::common::Rect { x: 30.0, y: 40.0, width: 2.0, height: 16.0 }),
+            ..Default::default()
+        };
+        conn.set_text_field(window, pw_proto::common::TextField { enabled: true, caret: Some(caret), ..Default::default() }, 0).unwrap();
         let mut got = Vec::new();
         loop {
             match conn.wait_event(Duration::from_millis(100)) {
@@ -1778,6 +1785,7 @@ fn the_browsers_input_method_reaches_apps() {
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     assert_eq!(reports.next("editcontext")["has"], true, "Chromium gives the canvas an EditContext");
+    assert_eq!(reports.next("caret")["rect"], serde_json::json!([30, 40, 2, 16]), "the app's caret, for candidates");
     reports.next("typed");
     let got = hear.recv_timeout(WAIT).expect("the app's input");
     assert_eq!(
