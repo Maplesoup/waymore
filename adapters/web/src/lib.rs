@@ -12,6 +12,7 @@ pub mod device;
 pub mod downloads;
 pub mod echo;
 pub mod files;
+mod ime;
 mod layout;
 mod menus;
 pub mod screen;

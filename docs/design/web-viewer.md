@@ -180,6 +180,24 @@ reference viewer is:
   (`adapters/web/src/layout.rs`; `keyboard-and-ime.md`); what it can't
   say comes as the commits sent with every key. Browsers without the API
   send none.
+- The input method (2026-12-22): a canvas isn't editable, so browsers gave
+  it no composition, and Japanese, Chinese or a phone's keyboard typed
+  nothing. Each window's canvas (and desktop mode's) now has an
+  EditContext (Chromium's; `adapters/web/src/ime.rs`), so focus and the
+  canvas's active descendant for screen readers stay as they were: its
+  composition goes as the protocol's preedit, its end as the commit, text
+  inserted outside one (an emoji picker, dictation) as a commit, and the
+  keys it takes ("Process", or keys while composing) are sent marked
+  composing and left to it. Its control bounds are the canvas's, so
+  candidates show by the window. The context holds only what's being
+  composed, emptied after each commit. Headless Chromium has no input
+  method, so `the_browsers_input_method_reaches_apps` fires the events
+  Chromium would on the context (a composition of にほ converted to 日本,
+  an emoji, a key it takes); not marking its keys composing fails it.
+  Not yet: a real input method in a real browser, a screen reader
+  listening to an editable canvas, the caret's own bounds for candidates,
+  and deletions (a phone's autocorrect); Firefox and Safari, without
+  EditContext, keep keys only.
 - A Mac's Command key (2026-12-22): in a browser on a Mac (or an iPad or
   iPhone; `navigator.platform`), Command is the session's Ctrl, so Cmd+C
   copies and Cmd+W closes as Mac users expect, and Control is the

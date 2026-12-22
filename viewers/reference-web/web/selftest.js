@@ -602,6 +602,35 @@ async function runCommand() {
   await report({ step: "typed" });
 }
 
+// An input method on the canvas's EditContext, as Chromium fires its
+// events: a key it takes ("Process"), a composition of にほ converted to
+// 日本, then an emoji inserted outside one, then Q.
+async function runIme() {
+  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
+  const canvas = firstCanvas();
+  canvas.focus();
+  const context = canvas.editContext;
+  await report({ step: "editcontext", has: !!context });
+  if (!context) return;
+  const key = (type, code, key, isComposing) =>
+    canvas.dispatchEvent(new KeyboardEvent(type, { code, key, isComposing, bubbles: true, cancelable: true }));
+  const update = (text, start, end, at) =>
+    context.dispatchEvent(
+      new TextUpdateEvent("textupdate", { text, updateRangeStart: start, updateRangeEnd: end, selectionStart: at, selectionEnd: at }),
+    );
+  key("keydown", "KeyN", "Process", false);
+  context.dispatchEvent(new CompositionEvent("compositionstart", {}));
+  update("に", 0, 0, 1);
+  key("keyup", "KeyN", "n", true);
+  update("ほ", 1, 1, 2);
+  update("日本", 0, 2, 2);
+  context.dispatchEvent(new CompositionEvent("compositionend", {}));
+  update("😀", 0, 0, 2);
+  key("keydown", "KeyQ", "q", false);
+  key("keyup", "KeyQ", "q", false);
+  await report({ step: "typed" });
+}
+
 // The window's menu bar, reported, then walked by keys to Zoom's Large.
 async function walkBar(canvas, lists, focused, key) {
   // The window's icon in its title, too.
@@ -630,6 +659,7 @@ export async function run(mode) {
   if (mode === "actions") return runActions();
   if (mode === "held") return runHeld();
   if (mode === "command") return runCommand();
+  if (mode === "ime") return runIme();
   if (mode === "downloads") return runDownloads();
   if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();

@@ -629,6 +629,10 @@ impl Screen {
             }
         };
         let target: &web_sys::EventTarget = canvas.as_ref();
+        // The browser's input method, where it gives a canvas one.
+        crate::ime::attach(canvas, listeners, std::rc::Rc::new(input.clone()));
+        let placed = canvas.clone();
+        listen(target, "focus", listeners, move |_| crate::ime::place(&placed));
         let send = input.clone();
         listen(target, "pointermove", listeners, move |e| {
             let e: web_sys::MouseEvent = e.unchecked_into();
@@ -672,6 +676,18 @@ impl Screen {
                 let mut events = pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref());
                 if command.get() {
                     events = events.into_iter().map(pw_viewer_sdk::keys::command_as_control).collect();
+                }
+                // A key the input method takes ("Process" while it
+                // composes): marked so, and left to it, its text coming as
+                // the composition's (`ime`).
+                if e.is_composing() || e.key() == "Process" {
+                    for mut event in events {
+                        if let InputEvent::Key(k) = &mut event {
+                            k.composing = true;
+                        }
+                        send(event);
+                    }
+                    return;
                 }
                 let paste = pressed && crate::clipboard::is_paste(&e.code(), e.ctrl_key(), e.shift_key(), e.alt_key(), e.meta_key());
                 if paste {
