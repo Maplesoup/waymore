@@ -91,7 +91,7 @@ Checked:
   - A guest's keys reach a GTK 4 entry through the fallback.
 
 Not yet:
-- **Text input, pointer constraints, the clipboard and the cursor** are seat 0's. A guest types by keys, so their input method isn't used.
+- **Pointer constraints, the clipboard and the cursor** are seat 0's. Text input is each seat's (2026-12-22): a client's text input is made for a seat and follows that seat's keyboard, so a guest's composed text and input method's commits reach the client they focus (a dead acute then E and a commit of 日 type "é日" in the guest's foot while I type "a" in mine, `a_guests_composed_text_reaches_their_seats_client`; ignoring guests' commits, or giving every text input to seat 0, fails it). Carets for predictive echo are seat 0's, and spare keys too, so a guest's commits for a client without text input are dropped (an X11 app takes a guest's on seat 0, as it takes their keys).
 - **The C viewer SDK** has no way to ask for a seat.
 - **Toolkits that bind every seat:** foot does. Qt does by its design; that's not checked here.
 

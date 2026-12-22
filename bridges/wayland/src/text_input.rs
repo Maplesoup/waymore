@@ -2,7 +2,10 @@
 //! cursor rectangle), so viewers can draw predicted keystrokes there
 //! (decision 21), and the text the viewer's device composed (decision 23:
 //! a dead key's é, an input method's commits and preedit), sent to the
-//! focused client as the input method's. (Ported from the spike.)
+//! focused client as the input method's. (Ported from the spike.) Each
+//! text input is made for a seat, and follows that seat's keyboard: the
+//! bridge's own (0) or a seat of another person's (draft 29), numbered by
+//! the bridge (`Bridge::seat_key`); carets are told for the bridge's own.
 //!
 //! Smithay has text-input-v3, but it only forwards the cursor rectangle to an
 //! input-method popup and gives the compositor no way to read it (see
@@ -32,45 +35,59 @@ struct Pending {
 
 struct Instance {
     object: ZwpTextInputV3,
+    /// The seat it was made for (`Bridge::seat_key`).
+    seat: usize,
     pending: Pending,
     enabled: bool,
     /// Commits received; `done` echoes it, as the protocol asks.
     commits: u32,
 }
 
-#[derive(Default)]
 pub struct TextInputs {
+    /// Clients' text inputs (Bound: one per object clients make, as any
+    /// Wayland object; gone with it).
     instances: Vec<Instance>,
-    /// The keyboard focus, which text input follows.
-    focus: Option<WlSurface>,
+    /// Each seat's keyboard focus, which its text inputs follow (Bound:
+    /// the seats, set at construction; a seat past them has none).
+    focus: Vec<Option<WlSurface>>,
 }
 
 impl TextInputs {
-    pub fn focus(&self) -> Option<&WlSurface> {
-        self.focus.as_ref()
+    /// For `seats` seats: the bridge's own (0) and others'.
+    pub fn new(seats: usize) -> Self {
+        TextInputs { instances: Vec::new(), focus: vec![None; seats] }
     }
 
-    pub fn add(&mut self, object: ZwpTextInputV3) {
-        tracing::debug!(focused = self.focus.is_some(), "text-input created");
-        if let Some(focus) = &self.focus
+    /// The bridge's own seat's focus (its caret's surface).
+    pub fn focus(&self) -> Option<&WlSurface> {
+        self.focus[0].as_ref()
+    }
+
+    pub fn add(&mut self, object: ZwpTextInputV3, seat: usize) {
+        let focus = self.focus.get(seat).and_then(Option::as_ref);
+        tracing::debug!(seat, focused = focus.is_some(), "text-input created");
+        if let Some(focus) = focus
             && object.id().same_client_as(&focus.id())
         {
             object.enter(focus);
         }
-        self.instances.push(Instance { object, pending: Pending::default(), enabled: false, commits: 0 });
+        self.instances.push(Instance { object, seat, pending: Pending::default(), enabled: false, commits: 0 });
     }
 
     pub fn remove(&mut self, object: &ZwpTextInputV3) {
         self.instances.retain(|i| i.object != *object);
     }
 
-    /// Follows the keyboard focus: leave the old surface's client, enter the new one's.
-    pub fn set_focus(&mut self, focus: Option<&WlSurface>) {
-        if self.focus.as_ref() == focus {
+    /// Follows a seat's keyboard focus: leave the old surface's client,
+    /// enter the new one's.
+    pub fn set_focus(&mut self, seat: usize, focus: Option<&WlSurface>) {
+        let Some(current) = self.focus.get(seat) else { return };
+        if current.as_ref() == focus {
             return;
         }
-        for instance in &mut self.instances {
-            if let Some(old) = &self.focus
+        let old = current.clone();
+        for instance in self.instances.iter_mut().filter(|i| i.seat == seat) {
+            if let Some(old) = &old
                 && instance.object.id().same_client_as(&old.id())
             {
                 instance.object.leave(old);
@@ -82,26 +99,27 @@ impl TextInputs {
                 instance.object.enter(new);
             }
         }
-        self.focus = focus.cloned();
+        self.focus[seat] = focus.cloned();
     }
 
-    /// Whether `surface`'s client has the keyboard focus and text input
-    /// enabled, so it takes text as an input method's.
-    pub fn enabled_on(&self, surface: &WlSurface) -> bool {
-        self.focus.as_ref().is_some_and(|f| f.id().same_client_as(&surface.id())) && self.enabled().next().is_some()
+    /// Whether `surface`'s client has a seat's keyboard focus and text
+    /// input enabled on it, so it takes text as an input method's.
+    pub fn enabled_on(&self, seat: usize, surface: &WlSurface) -> bool {
+        let focus = self.focus.get(seat).and_then(Option::as_ref);
+        focus.is_some_and(|f| f.id().same_client_as(&surface.id())) && self.enabled(seat).next().is_some()
     }
 
-    /// The focused client's enabled text inputs.
-    fn enabled(&self) -> impl Iterator<Item = &Instance> {
-        let focus = self.focus.as_ref();
-        self.instances.iter().filter(move |i| i.enabled && focus.is_some_and(|f| i.object.id().same_client_as(&f.id())))
+    /// The text inputs a seat's focused client enabled.
+    fn enabled(&self, seat: usize) -> impl Iterator<Item = &Instance> {
+        let focus = self.focus.get(seat).and_then(Option::as_ref);
+        self.instances.iter().filter(move |i| i.seat == seat && i.enabled && focus.is_some_and(|f| i.object.id().same_client_as(&f.id())))
     }
 
-    /// `text` committed at the caret, replacing any preedit, as the input
-    /// method's. Whether a client took it.
-    pub fn commit(&self, text: &str) -> bool {
+    /// `text` committed at a seat's caret, replacing any preedit, as the
+    /// input method's. Whether a client took it.
+    pub fn commit(&self, seat: usize, text: &str) -> bool {
         let mut sent = false;
-        for i in self.enabled() {
+        for i in self.enabled(seat) {
             i.object.preedit_string(None, 0, 0);
             i.object.commit_string(Some(text.to_string()));
             i.object.done(i.commits);
@@ -112,11 +130,11 @@ impl TextInputs {
 
     /// Text being composed, shown at the caret with the cursor `cursor`
     /// scalar values into it (empty: none). Whether a client took it.
-    pub fn preedit(&self, text: &str, cursor: u32) -> bool {
+    pub fn preedit(&self, seat: usize, text: &str, cursor: u32) -> bool {
         // text-input-v3 counts bytes.
         let at = text.char_indices().nth(cursor as usize).map_or(text.len(), |(i, _)| i) as i32;
         let mut sent = false;
-        for i in self.enabled() {
+        for i in self.enabled(seat) {
             i.object.preedit_string((!text.is_empty()).then(|| text.to_string()), at, at);
             i.object.done(i.commits);
             sent = true;
@@ -144,7 +162,11 @@ impl TextInputs {
                 if let Some(enable) = pending.enable {
                     instance.enabled = enable;
                 }
-                let focus = self.focus.clone().filter(|f| object.id().same_client_as(&f.id()))?;
+                // Carets are the bridge's own seat's.
+                if instance.seat != 0 {
+                    return None;
+                }
+                let focus = self.focus[0].clone().filter(|f| object.id().same_client_as(&f.id()))?;
                 let instance = self.instances.iter().find(|i| i.object == *object)?;
                 return match (instance.enabled, pending.rect) {
                     (true, Some(rect)) => Some((focus, CaretChange::Moved(rect))),

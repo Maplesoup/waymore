@@ -399,12 +399,13 @@ pub struct Bridge {
     scale: f64,
     /// Keys held back from the focused client because their text comes as
     /// the viewer's commit instead (`Bridge::text_or_key`), by evdev code,
-    /// so their releases are held back too (Bound: HELD_BACK; past it a
-    /// key goes to the client as before).
-    held_back: Vec<u32>,
-    /// The text the last key sent as a key means, so the commit the viewer
-    /// sends with it isn't typed too (`Bridge::text_or_key`).
-    echo: Option<char>,
+    /// so their releases are held back too, with their seats (`seat_key`;
+    /// Bound: HELD_BACK; past it a key goes to the client as before).
+    held_back: Vec<(usize, u32)>,
+    /// The text the last key each seat sent as a key means, so the commit
+    /// the viewer sends with it isn't typed too (`Bridge::text_or_key`;
+    /// Bound: SEATS, one per seat).
+    echo: [Option<char>; SEATS],
     /// Apps' text-input objects, for their carets (predictive echo).
     text_inputs: TextInputs,
     a11y: tokio::sync::mpsc::UnboundedSender<a11y::Request>,
@@ -681,9 +682,9 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         cursor_pictures: VecDeque::new(),
         output,
         scale: options.scale,
-        text_inputs: TextInputs::default(),
+        text_inputs: TextInputs::new(SEATS),
         held_back: Vec::new(),
-        echo: None,
+        echo: [None; SEATS],
         a11y,
         idle_frames: Vec::new(),
         gpu,
@@ -1899,6 +1900,12 @@ impl Bridge {
         }
     }
 
+    /// A Wayland seat's number among the bridge's: 0 its own, then others'
+    /// in the order they were made (below SEATS).
+    fn seat_key(&self, seat: &Seat<Bridge>) -> usize {
+        self.seats.iter().position(|(_, s)| s == seat).map_or(0, |i| i + 1)
+    }
+
     /// The Wayland seat for the host's seat `id` (AP draft 29): the bridge's
     /// own for 0; else the one given it, or a free slot, or a new seat while
     /// there are fewer than MAX_SEATS (past them, the bridge's own).
@@ -2097,10 +2104,10 @@ impl Bridge {
     /// Shortcuts (Ctrl, Alt or Super held) always go as keys, but for AltGr's
     /// text as browsers on Windows report it (Control and Alt with a symbol),
     /// and a key sent as a key has its commit dropped.
-    fn text_or_key(&mut self, key: &pw_proto::common::Key, evdev: u32, texts: bool, typed: Option<char>) -> FilterResult<()> {
+    fn text_or_key(&mut self, key: &pw_proto::common::Key, seat: usize, evdev: u32, texts: bool, typed: Option<char>) -> FilterResult<()> {
         use pw_proto::common::Modifiers;
         if !key.pressed {
-            return match self.held_back.iter().position(|&e| e == evdev) {
+            return match self.held_back.iter().position(|&e| e == (seat, evdev)) {
                 Some(i) => {
                     self.held_back.swap_remove(i);
                     FilterResult::Intercept(())
@@ -2108,7 +2115,7 @@ impl Bridge {
                 None => FilterResult::Forward,
             };
         }
-        self.echo = None;
+        self.echo[seat] = None;
         let means = one_char(&key.key);
         let held = key.modifiers.0;
         // Browsers on Windows report AltGr as Control and Alt: with both, a
@@ -2122,12 +2129,12 @@ impl Bridge {
         // client, even the right keysym would be a Ctrl shortcut there.
         let hold = texts && (altgr || !shortcut && (key.key == "Dead" || means.is_some_and(|m| typed != Some(m))));
         if hold && self.held_back.len() < HELD_BACK {
-            self.held_back.push(evdev);
+            self.held_back.push((seat, evdev));
             return FilterResult::Intercept(());
         }
         // Sent as a key, it typed what it typed: its commit isn't typed
         // again, even where they differ (text input not on yet).
-        self.echo = means;
+        self.echo[seat] = means;
         FilterResult::Forward
     }
 
@@ -2226,35 +2233,41 @@ impl Bridge {
                     .display_handle
                     .get_client(surface.id())
                     .is_ok_and(|c| c.get_data::<smithay::xwayland::XWaylandClientData>().is_some());
-                let texts = own && (x11 || self.text_inputs.enabled_on(&surface));
+                // (Spare keys are the bridge's own seat's.)
+                let key_of = self.seat_key(seat);
+                let texts = own && x11 || self.text_inputs.enabled_on(key_of, &surface);
                 if key.repeat {
                     // A repeat comes with its commit too (the SDK paces both):
                     // typed by the key, or by the commit if the key's held back.
-                    self.echo = None;
-                    if !self.held_back.contains(&evdev) {
+                    self.echo[key_of] = None;
+                    if !self.held_back.contains(&(key_of, evdev)) {
                         keyboard.input_repeat::<(), _>(self, keycode, serial, time, |_, _, _| FilterResult::Forward);
-                        self.echo = one_char(&key.key);
+                        self.echo[key_of] = one_char(&key.key);
                     }
                 } else {
                     keyboard.input::<(), _>(self, keycode, state, serial, time, |bridge, _, handle| {
-                        bridge.text_or_key(&key, evdev, texts, handle.modified_sym().key_char())
+                        bridge.text_or_key(&key, key_of, evdev, texts, handle.modified_sym().key_char())
                     });
                 }
             }
             // What the device typed or composed (decision 23), as the input
             // method's, unless its key typed it already.
-            InputEvent::Text(edit) if own => match edit {
-                pw_libap::TextEdit::Commit { text, .. } => {
-                    let echoed = self.echo.take().is_some_and(|c| text.chars().eq(std::iter::once(c)));
-                    if !echoed && !self.text_inputs.commit(&text) {
-                        self.type_by_spares(&text, seat, time);
+            // A seat of another person's has its own: its text inputs, its
+            // echo; the spare keys are the bridge's own seat's.
+            InputEvent::Text(edit) => {
+                let key_of = self.seat_key(seat);
+                match edit {
+                    pw_libap::TextEdit::Commit { text, .. } => {
+                        let echoed = self.echo[key_of].take().is_some_and(|c| text.chars().eq(std::iter::once(c)));
+                        if !echoed && !self.text_inputs.commit(key_of, &text) && own {
+                            self.type_by_spares(&text, seat, time);
+                        }
+                    }
+                    pw_libap::TextEdit::Preedit { text, cursor, .. } => {
+                        self.text_inputs.preedit(key_of, &text, cursor);
                     }
                 }
-                pw_libap::TextEdit::Preedit { text, cursor, .. } => {
-                    self.text_inputs.preedit(&text, cursor);
-                }
-            },
-            InputEvent::Text(_) => {}
+            }
             // The desktop focused the viewer's window, or something else
             // (draft 37): the seat's keyboard goes in or comes out, so the
             // app shows itself active as on any desktop.
@@ -3113,18 +3126,17 @@ impl SeatHandler for Bridge {
         let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
-        // Text input (and its caret) is the bridge's seat's.
-        if seat != &self.seat {
-            return;
-        }
-        // Text input follows the keyboard (not its own focus getter: the
-        // keyboard is locked while it calls us).
-        if let Some(old) = self.text_inputs.focus().cloned()
+        // Text input follows each seat's keyboard (not its own focus
+        // getter: the keyboard is locked while it calls us); the caret is
+        // the bridge's seat's.
+        let key = self.seat_key(seat);
+        if key == 0
+            && let Some(old) = self.text_inputs.focus().cloned()
             && Some(&old) != focused
         {
             self.caret_changed(&old, CaretChange::Gone);
         }
-        self.text_inputs.set_focus(focused);
+        self.text_inputs.set_focus(key, focused);
     }
 
     fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {
@@ -3582,6 +3594,9 @@ fn one_char(key: &str) -> Option<char> {
     chars.next().filter(|c| !c.is_control() && chars.next().is_none())
 }
 
+/// The bridge's seats: its own and others' (draft 29).
+const SEATS: usize = 1 + pw_libap::MAX_SEATS;
+
 /// Keys held back at once (`Bridge::held_back`): more than fingers.
 const HELD_BACK: usize = 16;
 
@@ -3603,9 +3618,10 @@ impl Dispatch2<ZwpTextInputManagerV3, Bridge> for TextInput {
         _: &DisplayHandle,
         init: &mut DataInit<'_, Bridge>,
     ) {
-        if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
+        if let zwp_text_input_manager_v3::Request::GetTextInput { id, seat } = request {
             let object = init.init(id, TextInput);
-            bridge.text_inputs.add(object);
+            let key = Seat::<Bridge>::from_resource(&seat).map_or(0, |seat| bridge.seat_key(&seat));
+            bridge.text_inputs.add(object, key);
         }
     }
 }
