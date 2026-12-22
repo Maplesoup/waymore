@@ -580,6 +580,28 @@ async function runHeld() {
   await report({ step: "let go", hidden: held().hidden, said: polite() });
 }
 
+// With #selftest=command: Cmd+C and Control+Left typed on the window as a
+// Mac's browser reports them (Command is metaKey), then Q to say they're
+// done; the test reads what the app heard (with &command=control, Ctrl+C
+// and Super+Left).
+async function runCommand() {
+  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
+  const target = firstCanvas();
+  target.focus();
+  const send = (type, code, key, mods = {}) => target.dispatchEvent(new KeyboardEvent(type, { code, key, bubbles: true, ...mods }));
+  send("keydown", "MetaLeft", "Meta", { metaKey: true });
+  send("keydown", "KeyC", "c", { metaKey: true });
+  send("keyup", "KeyC", "c", { metaKey: true });
+  send("keyup", "MetaLeft", "Meta");
+  send("keydown", "ControlLeft", "Control", { ctrlKey: true });
+  send("keydown", "ArrowLeft", "ArrowLeft", { ctrlKey: true });
+  send("keyup", "ArrowLeft", "ArrowLeft", { ctrlKey: true });
+  send("keyup", "ControlLeft", "Control");
+  send("keydown", "KeyQ", "q");
+  send("keyup", "KeyQ", "q");
+  await report({ step: "typed" });
+}
+
 // The window's menu bar, reported, then walked by keys to Zoom's Large.
 async function walkBar(canvas, lists, focused, key) {
   // The window's icon in its title, too.
@@ -607,6 +629,7 @@ export async function run(mode) {
   if (mode === "menus") return runMenus();
   if (mode === "actions") return runActions();
   if (mode === "held") return runHeld();
+  if (mode === "command") return runCommand();
   if (mode === "downloads") return runDownloads();
   if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();

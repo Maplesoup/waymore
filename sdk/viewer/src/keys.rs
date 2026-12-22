@@ -55,9 +55,79 @@ pub fn events(code: String, key: String, pressed: bool, repeat: bool, modifiers:
     out
 }
 
+/// A Mac's Command key as the session's Ctrl, for viewers on macOS (and
+/// browsers there), where people's shortcuts are Command's: Cmd+C copies,
+/// Cmd+W closes. Control then is the session's Super, so the session's own
+/// shortcuts (desktop mode's Super+arrows) stay in reach. The two keys'
+/// codes, names and modifier bits swap, in a key event and in the
+/// modifiers it carries; other events pass as they are. A viewer's
+/// platform layer applies it to the physical keys it reads (not to keys
+/// the viewer makes itself, such as the on-screen keyboard's); it's the
+/// device's setting, on by default on a Mac (keyboard-and-ime.md).
+pub fn command_as_control(event: InputEvent) -> InputEvent {
+    let InputEvent::Key(mut k) = event else { return event };
+    k.code = match k.code.as_str() {
+        "MetaLeft" | "OSLeft" => "ControlLeft".into(),
+        "MetaRight" | "OSRight" => "ControlRight".into(),
+        "ControlLeft" => "MetaLeft".into(),
+        "ControlRight" => "MetaRight".into(),
+        _ => k.code,
+    };
+    let swap = |name: &mut String| match name.as_str() {
+        "Meta" | "OS" => *name = "Control".into(),
+        "Control" => *name = "Meta".into(),
+        _ => {}
+    };
+    swap(&mut k.key);
+    swap(&mut k.shortcut_key);
+    let m = k.modifiers.0;
+    let (control, meta) = (m & Modifiers::CONTROL != 0, m & Modifiers::META != 0);
+    k.modifiers = Modifiers(
+        (m & !(Modifiers::CONTROL | Modifiers::META))
+            | if meta { Modifiers::CONTROL } else { 0 }
+            | if control { Modifiers::META } else { 0 },
+    );
+    InputEvent::Key(k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(code: &str, name: &str, modifiers: u32) -> InputEvent {
+        events(code.into(), name.into(), true, false, Modifiers(modifiers), None).remove(0)
+    }
+
+    #[test]
+    fn command_is_the_sessions_control_and_control_its_super() {
+        // Cmd, then Cmd+C: Ctrl, then Ctrl+C.
+        assert_eq!(command_as_control(key("MetaLeft", "Meta", Modifiers::META)), key("ControlLeft", "Control", Modifiers::CONTROL));
+        assert_eq!(command_as_control(key("MetaRight", "Meta", Modifiers::META)), key("ControlRight", "Control", Modifiers::CONTROL));
+        assert_eq!(command_as_control(key("KeyC", "c", Modifiers::META)), key("KeyC", "c", Modifiers::CONTROL));
+        // Control+Left: Super+Left.
+        assert_eq!(command_as_control(key("ControlLeft", "Control", Modifiers::CONTROL)), key("MetaLeft", "Meta", Modifiers::META));
+        assert_eq!(command_as_control(key("ArrowLeft", "ArrowLeft", Modifiers::CONTROL)), key("ArrowLeft", "ArrowLeft", Modifiers::META));
+        // Both, with Shift and Option: both still, Shift and Alt as they were.
+        let all = Modifiers::SHIFT | Modifiers::CONTROL | Modifiers::ALT | Modifiers::META;
+        assert_eq!(command_as_control(key("KeyZ", "z", all)), key("KeyZ", "z", all));
+        let cmd_shift = Modifiers::SHIFT | Modifiers::META;
+        assert_eq!(command_as_control(key("KeyZ", "Z", cmd_shift)), key("KeyZ", "Z", Modifiers::SHIFT | Modifiers::CONTROL));
+        // Older browsers' name for the key.
+        assert_eq!(command_as_control(key("OSLeft", "OS", Modifiers::META)), key("ControlLeft", "Control", Modifiers::CONTROL));
+        // Not keys: as they are.
+        let text = InputEvent::Text(TextEdit::commit(0, "a"));
+        assert_eq!(command_as_control(text.clone()), text);
+    }
+
+    proptest::proptest! {
+        /// Twice is as it was, for every modifier set and the keys it swaps.
+        #[test]
+        fn command_as_control_twice_is_nothing(bits in 0u32..16, i in 0usize..6) {
+            let (code, name) = [("MetaLeft", "Meta"), ("MetaRight", "Meta"), ("ControlLeft", "Control"), ("ControlRight", "Control"), ("KeyA", "a"), ("Enter", "Enter")][i];
+            let k = key(code, name, bits);
+            proptest::prop_assert_eq!(command_as_control(command_as_control(k.clone())), k);
+        }
+    }
 
     #[test]
     fn a_letter_types_text_and_shortcuts_follow_the_us_layout() {

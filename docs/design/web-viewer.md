@@ -174,6 +174,19 @@ reference viewer is:
 - Keys come from `KeyboardEvent.code` and `.key`, already W3C's (decision 23);
   shortcuts the browser keeps (Ctrl+W, Ctrl+T, Ctrl+N) need the page
   full-screen with the Keyboard Lock API, where the browser offers it.
+- A Mac's Command key (2026-12-22): in a browser on a Mac (or an iPad or
+  iPhone; `navigator.platform`), Command is the session's Ctrl, so Cmd+C
+  copies and Cmd+W closes as Mac users expect, and Control is the
+  session's Super, so desktop mode's Super shortcuts stay in reach
+  (`pw_viewer_sdk::keys::command_as_control`, as `keyboard-and-ime.md`
+  plans: the two keys' codes, names and modifier bits swap). `&command=
+  super` in the link leaves Command as it is, `&command=control` makes it
+  Ctrl anywhere. Applied to the keys the browser reports, not to the
+  on-screen keyboard's. Sticky keys sees the mapped key ("Ctrl latched").
+  Tested in headless Chromium (on Linux, so off by default):
+  `&command=control` turns Cmd+C and Control+Left, as a Mac's browser
+  reports them, into Ctrl+C and Super+Left at the app, and without it they
+  arrive as they were; each is the other's mutation. Not checked on a Mac.
 - Accessibility: each window's tree is mirrored into a hidden DOM tree with
   ARIA roles, names, states and live regions, so the browser's screen reader
   (or the OS's, through the browser) reads remote apps (decision 18). The

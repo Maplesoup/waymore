@@ -16,7 +16,12 @@ use wasm_bindgen::prelude::*;
 /// as ever. `hash_url`, if not empty, is where the
 /// host that served the page says the hash it has browsers pin now (it
 /// changes when the host restarts and every 9 to 13 days), asked before
-/// every connection, so the page reconnects across both.
+/// every connection, so the page reconnects across both. `command`: what a
+/// Mac's Command key is to the session, "control" (its Ctrl, and Control
+/// its Super: `pw_viewer_sdk::keys::command_as_control`) or "super" (as
+/// it is); anything else, the default: "control" in a browser on a Mac.
+// JavaScript's call, positional, is the page's options.
+#[allow(clippy::too_many_arguments)]
 #[wasm_bindgen]
 pub async fn start(
     host: String,
@@ -26,6 +31,7 @@ pub async fn start(
     desktop: bool,
     non_visual: bool,
     hash_url: String,
+    command: String,
 ) -> Result<(), JsValue> {
     let pinned = std::rc::Rc::new(std::cell::Cell::new(unhex(&cert_hash).ok_or("the host's certificate hash isn't 64 hex digits")?));
     let (ui, ui_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -38,6 +44,17 @@ pub async fn start(
     } else {
         Presenter::Panels(pw_web::screen::Screen::new("root", ui)?)
     };
+    let command = match command.as_str() {
+        "control" => Some(true),
+        "super" => Some(false),
+        _ => None,
+    };
+    if let Some(on) = command {
+        match &screen {
+            Presenter::Panels(s) => s.set_command_as_control(on),
+            Presenter::Desktop(d) => d.set_command_as_control(on),
+        }
+    }
     let mut viewer = pw_viewer_sdk::Viewer::with_video(pw_codec_ruzstd::Ruzstd::default(), video);
     // Predictive echo measures text in the browser's fonts.
     viewer.set_text_measure(Box::new(pw_web::echo::WebMeasure));

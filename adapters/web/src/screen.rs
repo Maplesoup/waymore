@@ -4,7 +4,11 @@
 //! as the protocol has it (decision 23: `KeyboardEvent.code` and `.key` are
 //! already W3C's).
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
 use pw_proto::{
     common::{A11yAction, A11yNode, A11yUpdate, AppAction, InputEvent, Selection, WindowStates},
@@ -304,6 +308,10 @@ pub struct Screen {
     /// Says, plainly, while the session hears this device's microphone and
     /// for which apps (decision 8); a status, so screen readers say it too.
     microphone: MicrophoneStatus,
+    /// A Mac's Command key as the session's Ctrl, and Control as its Super
+    /// ([`pw_viewer_sdk::keys::command_as_control`]): on by default in a
+    /// browser on a Mac. Shared with the key listeners.
+    command_as_control: Rc<Cell<bool>>,
     /// What the input aids hold ([`pw_viewer_sdk::aids::Held::shown`]),
     /// shown while there is any; its changes are said through `live`, not
     /// by this, so a latch let go by its key isn't said again.
@@ -489,6 +497,7 @@ impl Screen {
             next: FIRST,
             live,
             microphone,
+            command_as_control: Rc::new(Cell::new(on_a_mac())),
             held,
             clipboard,
             files,
@@ -518,6 +527,12 @@ impl Screen {
     }
 
     /// A window's Actions button shown while its app has actions.
+    /// Whether a Mac's Command key is the session's Ctrl (and Control its
+    /// Super), over the default (on on a Mac).
+    pub fn set_command_as_control(&self, on: bool) {
+        self.command_as_control.set(on);
+    }
+
     /// Has screen readers say `text` (interrupting if assertive).
     fn say(&self, text: &str, assertive: bool) {
         let region = &self.live[usize::from(assertive)];
@@ -647,12 +662,15 @@ impl Screen {
         listen(target, "contextmenu", listeners, |e| e.prevent_default());
         for (name, pressed) in [("keydown", true), ("keyup", false)] {
             let send = input.clone();
-            let (clipboard, ui) = (self.clipboard.clone(), self.ui.clone());
+            let (clipboard, ui, command) = (self.clipboard.clone(), self.ui.clone(), self.command_as_control.clone());
             listen(target, name, listeners, move |e| {
                 let e: web_sys::KeyboardEvent = e.unchecked_into();
                 let modifiers = pw_viewer_sdk::keys::modifiers(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key());
                 let text = if pressed { typed(&e) } else { None };
-                let events = pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref());
+                let mut events = pw_viewer_sdk::keys::events(e.code(), e.key(), pressed, e.repeat(), modifiers, text.as_deref());
+                if command.get() {
+                    events = events.into_iter().map(pw_viewer_sdk::keys::command_as_control).collect();
+                }
                 let paste = pressed && crate::clipboard::is_paste(&e.code(), e.ctrl_key(), e.shift_key(), e.alt_key(), e.meta_key());
                 if paste {
                     // Held for the paste event the browser fires next (its
@@ -713,6 +731,13 @@ impl Screen {
             });
         }
     }
+}
+
+/// Whether the browser runs on a Mac (or an iPad or iPhone, whose
+/// keyboards have Command too).
+fn on_a_mac() -> bool {
+    let platform = web_sys::window().and_then(|w| w.navigator().platform().ok()).unwrap_or_default();
+    platform.starts_with("Mac") || platform.starts_with("iP")
 }
 
 /// The text a key types, if any: a single character, unless a shortcut

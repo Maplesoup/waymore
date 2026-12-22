@@ -702,7 +702,13 @@ impl App {
         m: pw_proto::common::Modifiers,
         text: Option<&str>,
     ) {
-        for mut event in keys::events(code, logical, pressed, repeat, m, text) {
+        for event in keys::events(code, logical, pressed, repeat, m, text) {
+            // On a Mac, Command is the session's Ctrl (and Control its
+            // Super), as people's shortcuts there are Command's; a setting
+            // to leave it be comes with a macOS viewer.
+            #[cfg(target_os = "macos")]
+            let event = keys::command_as_control(event);
+            let mut event = event;
             // While the input method composes, its keys type nothing.
             match &mut event {
                 InputEvent::Key(k) if self.composing => k.composing = true,

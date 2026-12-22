@@ -406,6 +406,11 @@ impl WebDesktop {
         Ok(WebDesktop { inner, desk, _listeners: listeners, _resize: (resize, observer) })
     }
 
+    /// Whether a Mac's Command key is the session's Ctrl (the panels' screen's setting, whose key listeners the desk uses).
+    pub fn set_command_as_control(&self, on: bool) {
+        self.inner.set_command_as_control(on);
+    }
+
     /// The page's word on the microphone, for the speaker to say it's refused.
     pub fn microphone_status(&self) -> crate::screen::MicrophoneStatus {
         self.inner.microphone_status()
