@@ -36,6 +36,8 @@ pub struct Dispatch {
     aided: Vec<vp::ViewerMessage>,
     /// Visual alerts' flashes, kept to three a second (draft 36).
     flashes: pw_viewer_sdk::visual::Flashes,
+    /// What the input aids held when the presenter was last told.
+    held: pw_viewer_sdk::aids::Held,
 }
 
 impl Dispatch {
@@ -53,9 +55,10 @@ impl Dispatch {
     }
 
     /// The input aids' timers, at their deadline ([`Viewer::aids_deadline`]).
-    pub fn aids_tick<D: Decompressor, V: VideoCodec>(
+    pub fn aids_tick<D: Decompressor, V: VideoCodec, P: Presenter>(
         &mut self,
         viewer: &mut Viewer<D, V>,
+        presenter: &mut P,
         now_ms: u64,
         send: &mut impl ToHost,
     ) -> Result<(), ShellError> {
@@ -66,7 +69,24 @@ impl Dispatch {
         for msg in self.aided.drain(..) {
             send(msg)?;
         }
+        self.tell_held(viewer, presenter);
         Ok(())
+    }
+
+    /// Tells the presenter what the input aids hold, if it changed (by
+    /// input, by time with slow keys, or by the settings), and re-titles
+    /// the windows for presenters that mark them.
+    fn tell_held<D: Decompressor, V: VideoCodec, P: Presenter>(&mut self, viewer: &Viewer<D, V>, presenter: &mut P) {
+        let held = viewer.aids_held();
+        if held == self.held {
+            return;
+        }
+        let before = std::mem::replace(&mut self.held, held);
+        tracing::debug!(?held, "the input aids hold");
+        presenter.aids_held(&held, &before);
+        for w in viewer.windows() {
+            presenter.title_changed(w);
+        }
     }
 
     /// Handles a host message in the core; [`Dispatch::apply`] carries out
@@ -261,6 +281,8 @@ impl Dispatch {
                 }
             }
         }
+        // New settings may have turned an aid on or off.
+        self.tell_held(viewer, presenter);
         Ok(())
     }
 
@@ -306,6 +328,7 @@ impl Dispatch {
             for msg in self.aided.drain(..) {
                 send(msg)?;
             }
+            self.tell_held(viewer, presenter);
             if predicted(viewer) != before
                 && let Some(w) = viewer.window(window)
             {
@@ -610,7 +633,7 @@ where
                 if !ui.is_empty() {
                     continue;
                 }
-                dispatch.aids_tick(viewer, now_ms(), &mut send)?;
+                dispatch.aids_tick(viewer, presenter, now_ms(), &mut send)?;
             }
             msg = incoming.recv() => {
                 let msg = msg.ok_or(ShellError::Disconnected)?;

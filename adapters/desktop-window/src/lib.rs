@@ -289,6 +289,9 @@ pub struct DesktopPresenter {
     /// The apps in control (draft 25; empty: none), marked in every window's
     /// title while any are. Shared by the clones.
     in_control: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// What the input aids hold, in words ([`pw_viewer_sdk::aids::Held`];
+    /// None: nothing), marked in every window's title. Shared by the clones.
+    held: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The desktop's notification service, if given one.
     notifier: Option<notify::Notifier>,
     /// The window that has the device's keys, kept by the backend.
@@ -416,6 +419,15 @@ impl Presenter for DesktopPresenter {
         };
         if began && let Some(window) = self.focus.get() {
             self.sink.send(Command::Announce(window, in_control_words(apps), true));
+        }
+    }
+
+    /// Marked in every window's title (the shell re-titles them), and each
+    /// change said by the screen reader in the window with the keys.
+    fn aids_held(&mut self, held: &pw_viewer_sdk::aids::Held, before: &pw_viewer_sdk::aids::Held) {
+        *self.held.lock().unwrap() = held.shown();
+        if let (Some(told), Some(window)) = (held.told(before), self.focus.get()) {
+            self.sink.send(Command::Announce(window, told, false));
         }
     }
 
@@ -597,7 +609,7 @@ impl DesktopPresenter {
     /// A window's title as shown: a host-made window's marked system, and
     /// every one marked while the microphone is on.
     fn shown_title(&self, w: &RemoteWindow) -> String {
-        let title = marked_title(&w.title, w.system, &self.microphone.lock().unwrap(), &w.status);
+        let title = marked_title(&w.title, w.system, &self.microphone.lock().unwrap(), &w.status, self.held.lock().unwrap().as_deref());
         let in_control = self.in_control.lock().unwrap();
         if in_control.is_empty() { title } else { format!("[{}] {title}", in_control_words(&in_control)) }
     }
@@ -640,16 +652,21 @@ pub(crate) fn in_control_words(apps: &[String]) -> String {
     format!("Agent in control: {} (Ctrl+Alt+Esc takes it back)", apps.join(", "))
 }
 
-/// A title marked as a host-made window's, while the microphone is on, and
-/// with what its work is doing ("[Waiting for you] foot"): in the title bar,
-/// the taskbar, the window list, and to screen readers.
-fn marked_title(title: &str, system: bool, microphone: &[String], status: &pw_viewer_sdk::status::Records) -> String {
+/// A title marked as a host-made window's, while the microphone is on, with
+/// what its work is doing ("[Waiting for you] foot"), and with what the
+/// input aids hold ("[Shift latched] foot"): in the title bar, the taskbar,
+/// the window list, and to screen readers.
+fn marked_title(title: &str, system: bool, microphone: &[String], status: &pw_viewer_sdk::status::Records, held: Option<&str>) -> String {
     let title = if system { format!("System: {title}") } else { title.to_string() };
     let title = match pw_viewer_sdk::status::mark(status) {
         Some(mark) => format!("[{mark}] {title}"),
         None => title,
     };
-    if microphone.is_empty() { title } else { format!("[Microphone on: {}] {title}", microphone.join(", ")) }
+    let title = if microphone.is_empty() { title } else { format!("[Microphone on: {}] {title}", microphone.join(", ")) };
+    match held {
+        Some(held) => format!("[{held}] {title}"),
+        None => title,
+    }
 }
 
 #[cfg(test)]
@@ -658,13 +675,21 @@ mod tests {
     fn titles_say_when_the_microphone_is_on_which_windows_the_host_made_and_their_status() {
         use pw_proto::common::{StatusRecord, WorkState};
         let none = pw_viewer_sdk::status::Records::default();
-        assert_eq!(super::marked_title("foot", false, &[], &none), "foot");
-        assert_eq!(super::marked_title("Allow?", true, &[], &none), "System: Allow?");
+        assert_eq!(super::marked_title("foot", false, &[], &none, None), "foot");
+        assert_eq!(super::marked_title("Allow?", true, &[], &none, None), "System: Allow?");
         let apps = ["org.example.Call".to_string(), "pw-record".to_string()];
-        assert_eq!(super::marked_title("foot", false, &apps, &none), "[Microphone on: org.example.Call, pw-record] foot");
+        assert_eq!(super::marked_title("foot", false, &apps, &none, None), "[Microphone on: org.example.Call, pw-record] foot");
         let mut working = none.clone();
         working.apply(StatusRecord { state: WorkState::Working as i32, progress: Some(40), ..Default::default() });
-        assert_eq!(super::marked_title("foot", false, &apps, &working), "[Microphone on: org.example.Call, pw-record] [Working 40%] foot");
+        assert_eq!(
+            super::marked_title("foot", false, &apps, &working, None),
+            "[Microphone on: org.example.Call, pw-record] [Working 40%] foot"
+        );
+        assert_eq!(
+            super::marked_title("foot", false, &[], &none, Some("Shift latched · Ctrl locked")),
+            "[Shift latched · Ctrl locked] foot",
+            "what the input aids hold"
+        );
     }
 }
 

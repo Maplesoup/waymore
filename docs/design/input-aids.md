@@ -23,6 +23,26 @@ The core is pure: events come in with the time in milliseconds, events to send g
 
 State is bounded (decision 31). At most 32 keys can be held back or have their release swallowed; past that, presses pass straight through. Bounce keys remembers the last 32 releases and forgets the oldest. Sticky state is fixed at four modifiers.
 
+## What sticky keys and mouse keys hold (2026-12-22)
+
+A person using sticky keys needs to see which modifiers wait for the next key, and one using a screen reader to hear it; mouse keys' chosen button, and whether keypad 0 holds it down, likewise. Platforms' own aids show theirs (Windows' tray icons and sounds, GNOME's indicator), but these are the session's aids, which the device's desktop knows nothing of.
+
+`InputAids::held` gives an `aids::Held`: the modifiers latched and locked, and, while mouse keys is on, its button and whether it's held. Two pure functions give the words:
+- `Held::shown`, for what's on screen while anything is: "Shift latched", "Ctrl latched · Shift locked", "Mouse keys: secondary button held".
+- `Held::told(before)`, for what the screen reader says at a change: only what the person did. "Shift latched", "Shift locked", "Shift off" (a lock tapped away), "Mouse keys: middle button", "… held", "… let go". A latched modifier let go by the key it went with isn't said: the shortcut is the news. Mouse keys turned on or off is the settings', not said here.
+
+The viewer shell compares `Viewer::aids_held` after each input, each aids tick (slow keys accepting a modifier's press) and each host message (new settings turning an aid off), and on a change calls `Presenter::aids_held(held, before)`, then gives every window its title again, as for the microphone.
+- The reference viewer's own windows (Linux and Windows) mark every title ("[Shift latched] foot") and have the screen reader say the change in the window with the keys, politely.
+- Its desktop mode draws the words in the canvas's top-right corner, over the windows and unmagnified as the on-screen keyboard is, in the keyboard's latched accent, recomposing only that corner; the canvas's screen reader says the change.
+- The web page shows a notice at its top left, and says the change through its polite live region (the notice isn't a live region itself, so a latch let go by its key isn't said again); desktop mode the same.
+
+Checked by:
+- Unit tests of the words and of `held` through latch, lock, a key, unlock and sticky keys turned off, and mouse keys' button chosen, held and let go. The property test over random key streams now also checks, after every event, that a modifier shown held has its press at the app and not its release, that none is both latched and locked, and that the aids turned off hold nothing.
+- `sdk/viewer/shell/tests/aids.rs`: through the real shell, a presenter hears Shift latched, its latch let go unsaid, Alt locked, and Alt off when the settings turn sticky keys off, each with the windows titled again. Mutation-checked: no telling after input, and none after host messages.
+- Desktop mode's unit test: the corner's panel over a window, wider for longer words and narrower again, then gone, each recomposed just there and equal to composing the whole canvas, on both of its canvases. Mutation-checked: recomposing only the new place left the wider panel's edge on the other canvas.
+- `testkit/tests/web_page.rs`, in headless Chromium, windowed and in desktop mode: Shift tapped on the window is shown and said latched, A then reaches the app inside Shift's press and release, and the notice goes with nothing more said. Mutation-checked: the change not said.
+- The title marks by `marked_title`'s unit test.
+
 ## Colour filters
 
 `sdk/viewer/src/visual.rs` (`Filter`) turns the record's `color_filter` into a transform that presenters apply to pixels as they paint. Grayscale uses Rec. 709 luma, and invert takes each channel's complement. Protanopia, deuteranopia and tritanopia use daltonization (Fidaner et al.): what a viewer with that deficiency would lose is shifted into channels they see, `I + S·(I − Sim)` with Viénot-style simulation matrices in sRGB. These are approximate corrections, not simulations, and they leave greys alone. The arithmetic is fixed point, with no allocation.
@@ -118,4 +138,5 @@ Checked by:
 - Animated themed cursors (the first frame is shown).
 - The magnifier redraws the whole canvas when the view moves, once for each pointer motion. Coalescing to the desktop's frames would save work at high pointer rates.
 - Viewer-local settings: today the aids follow the session's record, which a controlling viewer sets. A device that needs aids that others in the session don't (an own-seat viewer, draft 29) would want its own.
-- Mouse keys and sticky keys feedback (a sound or an on-screen indicator of latched modifiers), which presenters would show.
+- Sounds for sticky keys' latches and locks, as Windows plays (the indicator and the screen reader's words are built).
+- The C viewer SDK's presenters don't hear what the aids hold: its ABI has no callback for it yet (an addition, when a C viewer needs it).

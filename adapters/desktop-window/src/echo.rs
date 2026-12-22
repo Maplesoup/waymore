@@ -81,6 +81,14 @@ fn colours(buffer: &[u32], width: usize, caret: (usize, usize, usize, usize), st
 }
 
 impl Fonts {
+    /// How wide `text` is, `size` pixels tall in the sans font [`Fonts::label`]
+    /// draws in (None: no font).
+    pub fn label_width(&self, text: &str, size: f32) -> Option<f32> {
+        let mut cache = self.inner.lock().ok()?;
+        let font = cache.font("sans")?;
+        Some(text.chars().map(|c| font.metrics(c, size).advance_width).sum())
+    }
+
     /// Draws `text` centred in `rect` (x, y, width, height: pixels of a
     /// BGRA canvas `width` pixels wide), `size` pixels tall in the sans
     /// font, in `colour` (red, green, blue) over what's there, within

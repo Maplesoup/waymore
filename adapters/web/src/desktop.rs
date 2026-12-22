@@ -561,6 +561,11 @@ impl Presenter for WebDesktop {
         self.inner.microphone_in_use(apps);
     }
 
+    /// What the input aids hold (the panels' screen's notice and words).
+    fn aids_held(&mut self, held: &pw_viewer_sdk::aids::Held, before: &pw_viewer_sdk::aids::Held) {
+        self.inner.aids_held(held, before);
+    }
+
     fn focus(&mut self, _w: &RemoteWindow) {
         let _ = self.desk.borrow().canvas.focus();
     }

@@ -304,6 +304,10 @@ pub struct Screen {
     /// Says, plainly, while the session hears this device's microphone and
     /// for which apps (decision 8); a status, so screen readers say it too.
     microphone: MicrophoneStatus,
+    /// What the input aids hold ([`pw_viewer_sdk::aids::Held::shown`]),
+    /// shown while there is any; its changes are said through `live`, not
+    /// by this, so a latch let go by its key isn't said again.
+    held: HtmlElement,
     clipboard: Rc<RefCell<Clipboard>>,
     /// Files pasted into the page, offered to the session (draft 47).
     files: Rc<RefCell<crate::files::DeviceFiles>>,
@@ -432,6 +436,10 @@ impl Screen {
         microphone.set_hidden(true);
         let _ = root.after_with_node_1(&microphone);
         let microphone = MicrophoneStatus(microphone);
+        let held: HtmlElement = element(&document, "p");
+        held.set_class_name("aids-held");
+        held.set_hidden(true);
+        let _ = root.after_with_node_1(&held);
         // On the page's focus: the session's text it couldn't write, and the
         // device's text where reading it is already allowed.
         let clipboard = Rc::new(RefCell::new(Clipboard::default()));
@@ -481,6 +489,7 @@ impl Screen {
             next: FIRST,
             live,
             microphone,
+            held,
             clipboard,
             files,
             pasted_image,
@@ -509,6 +518,13 @@ impl Screen {
     }
 
     /// A window's Actions button shown while its app has actions.
+    /// Has screen readers say `text` (interrupting if assertive).
+    fn say(&self, text: &str, assertive: bool) {
+        let region = &self.live[usize::from(assertive)];
+        region.set_text_content(None);
+        region.set_text_content(Some(text));
+    }
+
     fn show_actions(&self, id: WindowId) {
         let Some(panel) = self.panels.get(&id) else { return };
         let some = self.actions.borrow().get(&panel.app_id).is_some_and(|l| !l.is_empty());
@@ -1010,9 +1026,17 @@ impl Presenter for Screen {
     }
 
     fn announce(&mut self, _window: &RemoteWindow, text: &str, assertive: bool) {
-        let region = &self.live[usize::from(assertive)];
-        region.set_text_content(None);
-        region.set_text_content(Some(text));
+        self.say(text, assertive);
+    }
+
+    /// Shown at the page's top left; each change said.
+    fn aids_held(&mut self, held: &pw_viewer_sdk::aids::Held, before: &pw_viewer_sdk::aids::Held) {
+        let shown = held.shown();
+        self.held.set_text_content(shown.as_deref());
+        self.held.set_hidden(shown.is_none());
+        if let Some(told) = held.told(before) {
+            self.say(&told, false);
+        }
     }
 
     fn focus(&mut self, window: &RemoteWindow) {

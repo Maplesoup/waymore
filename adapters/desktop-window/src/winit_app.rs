@@ -90,6 +90,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         fonts: fonts.clone(),
         microphone: Default::default(),
         in_control: Default::default(),
+        held: Default::default(),
         notifier: None,
         focus: focus.clone(),
         filter: None,

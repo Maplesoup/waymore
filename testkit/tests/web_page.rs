@@ -1572,6 +1572,88 @@ fn actions(desktop: bool) {
     drop(runtime);
 }
 
+/// Sticky keys on: Shift tapped on the page's window is shown latched at
+/// the page's corner and said by its live region; A then types a capital
+/// at the app, Shift's latch let go, the notice gone and nothing more said.
+#[test]
+fn what_sticky_keys_holds_is_shown_and_said_on_the_page() {
+    held(false);
+}
+
+/// The same in desktop mode (`&desktop`).
+#[test]
+fn what_sticky_keys_holds_is_shown_and_said_on_the_desktop() {
+    held(true);
+}
+
+fn held(desktop: bool) {
+    use serde_json::json;
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwwebheld{}{}", if desktop { "desk" } else { "" }, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let settings = pw_proto::common::AccessibilitySettings { sticky_keys: true, ..Default::default() };
+        let session = pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory())
+            .with_identity(identity)
+            .with_records(Default::default(), settings);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    // The app's keys: code, pressed, and Shift's bit.
+    let (heard, hear) = mpsc::channel::<(String, bool, bool)>();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebHeldTest").unwrap();
+        let window = conn.create_window("Held", 200, 100).unwrap();
+        conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::Input { event: InputEvent::Key(k), .. }) => {
+                    let shift = k.modifiers.contains(pw_proto::common::Modifiers::SHIFT);
+                    let _ = heard.send((k.code, k.pressed, shift));
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=held{}",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
+    let mut reports = Reports { report, said: Vec::new() };
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let latched = reports.next("latched");
+    assert_eq!((&latched["shown"], &latched["said"]), (&json!("Shift latched"), &json!("Shift latched")), "{latched}");
+    let gone = reports.next("let go");
+    assert_eq!((&gone["hidden"], &gone["said"]), (&json!(true), &json!("Shift latched")), "the latch let go unsaid: {gone}");
+    let keys: Vec<_> = (0..4).map(|_| hear.recv_timeout(WAIT).expect("the app's keys")).collect();
+    assert_eq!(
+        keys,
+        [("ShiftLeft".into(), true, false), ("KeyA".into(), true, true), ("KeyA".into(), false, true), ("ShiftLeft".into(), false, false)],
+        "A inside Shift's press and release"
+    );
+    drop(_browser);
+    drop(runtime);
+}
+
 /// The windowed page's menu bar: its ARIA, and its walk to Large.
 fn walked_bar(reports: &mut Reports) {
     use serde_json::json;

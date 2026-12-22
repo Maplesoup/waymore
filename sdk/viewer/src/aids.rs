@@ -153,6 +153,93 @@ fn mouse_key(code: &str) -> Option<MouseKey> {
     })
 }
 
+/// What the aids hold for the person, for presenters to show plainly and
+/// screen readers to say, as platforms' own aids do (Windows' tray icons and
+/// sounds, GNOME's sticky keys indicator): sticky keys' modifiers, and
+/// mouse keys' button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Sticky keys' latched modifiers ([`Modifiers`] bits): held for the
+    /// next key or click.
+    pub latched: u32,
+    /// Sticky keys' locked modifiers: held until tapped again.
+    pub locked: u32,
+    /// While mouse keys is on: the button keypad 5 clicks (0 primary,
+    /// 1 middle, 2 secondary), and whether keypad 0 holds it down.
+    pub mouse: Option<(u32, bool)>,
+}
+
+/// The modifiers' names, in [`MODIFIER_BITS`]' order.
+const MODIFIER_NAMES: [&str; 4] = ["Shift", "Ctrl", "Alt", "Super"];
+
+/// The names of the modifiers in `bits`, joined: "Shift", "Shift and Ctrl",
+/// "Shift, Ctrl and Alt".
+fn names(bits: u32) -> Option<String> {
+    let named: Vec<&str> = MODIFIER_BITS.iter().zip(MODIFIER_NAMES).filter(|(b, _)| bits & **b != 0).map(|(_, n)| n).collect();
+    match named.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_string()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
+    }
+}
+
+fn button_name(button: u32) -> &'static str {
+    match button {
+        0 => "primary",
+        1 => "middle",
+        2 => "secondary",
+        _ => "other",
+    }
+}
+
+impl Held {
+    /// What a presenter shows while something is held or mouse keys is on
+    /// ("Shift latched", "Ctrl locked", "Mouse keys: secondary button
+    /// held"), parts joined by " · "; None while nothing is.
+    pub fn shown(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(n) = names(self.latched) {
+            parts.push(format!("{n} latched"));
+        }
+        if let Some(n) = names(self.locked) {
+            parts.push(format!("{n} locked"));
+        }
+        if let Some((button, down)) = self.mouse {
+            parts.push(format!("Mouse keys: {} button{}", button_name(button), if down { " held" } else { "" }));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// What a screen reader says when the aids go from `before` to this:
+    /// only what the person did, so a latched modifier let go by the key it
+    /// went with says nothing, as the key itself is the news. "Shift
+    /// latched", "Shift locked", "Shift off" (unlocked), "Mouse keys:
+    /// middle button", "Mouse keys: primary button held" and "… let go";
+    /// None when there is nothing to say. Mouse keys turned on or off is
+    /// the settings', not said here.
+    pub fn told(&self, before: &Held) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(n) = names(self.latched & !before.latched) {
+            parts.push(format!("{n} latched"));
+        }
+        if let Some(n) = names(self.locked & !before.locked) {
+            parts.push(format!("{n} locked"));
+        }
+        if let Some(n) = names(before.locked & !self.locked & !self.latched) {
+            parts.push(format!("{n} off"));
+        }
+        if let (Some((button, down)), Some((was, was_down))) = (self.mouse, before.mouse) {
+            if button != was && down == was_down {
+                parts.push(format!("Mouse keys: {} button", button_name(button)));
+            }
+            if down != was_down {
+                parts.push(format!("Mouse keys: {} button {}", button_name(button), if down { "held" } else { "let go" }));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 /// The aids' state for one viewer.
 #[derive(Debug, Default)]
 pub struct InputAids {
@@ -252,6 +339,20 @@ impl InputAids {
             _ => (DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_INTERVAL_MS),
         };
         (interval > 0).then_some((delay, interval))
+    }
+
+    /// What sticky keys and mouse keys hold now, for presenters to show.
+    pub fn held(&self) -> Held {
+        let (mut latched, mut locked) = (0, 0);
+        for (m, bit) in self.mods.iter().zip(MODIFIER_BITS) {
+            match m.state {
+                Sticky::Latched(..) => latched |= bit,
+                Sticky::Locked(..) => locked |= bit,
+                Sticky::Off => {}
+            }
+        }
+        let mouse = self.mouse.then(|| (self.holding.unwrap_or(self.button), self.holding.is_some()));
+        Held { latched, locked, mouse }
     }
 
     /// Whether any aid is on (else events pass unchanged): key repeat is,
@@ -814,6 +915,17 @@ mod tests {
                     if k.repeat {} else if k.pressed { physically.push(k.code.clone()) } else { physically.retain(|c| *c != k.code) }
                 }
                 a.input(now, 1, e, &mut out);
+                // What's shown held is what the app has held: a latched or
+                // locked modifier's press went, and its release hasn't.
+                let held = a.held();
+                prop_assert_eq!(held.latched & held.locked, 0);
+                let down = down_at_app(&out);
+                for (bit, codes) in MODIFIER_BITS.iter().zip([["ShiftLeft", "ShiftRight"], ["ControlLeft", "ControlRight"], ["AltLeft", "AltRight"], ["MetaLeft", "MetaRight"]]) {
+                    if (held.latched | held.locked) & bit != 0 {
+                        prop_assert!(codes.iter().any(|c| down.iter().any(|d| d == c)), "shown held, not down at the app: {bit}");
+                    }
+                }
+                prop_assert_eq!(held.mouse.is_some(), mouse);
             }
             for code in physically {
                 now += 1;
@@ -839,7 +951,89 @@ mod tests {
             }
             prop_assert!(down.is_empty(), "still down: {down:?}");
             prop_assert_eq!(buttons, 0);
+            prop_assert_eq!(a.held(), Held::default(), "the aids off hold nothing");
         }
+    }
+
+    /// The keys down at the app after `out`.
+    fn down_at_app(out: &[Aided]) -> Vec<String> {
+        let mut down: Vec<String> = Vec::new();
+        for (_, e) in out {
+            match e {
+                InputEvent::Key(k) if k.repeat => {}
+                InputEvent::Key(k) if k.pressed => down.push(k.code.clone()),
+                InputEvent::Key(k) => down.retain(|c| *c != k.code),
+                _ => {}
+            }
+        }
+        down
+    }
+
+    #[test]
+    fn held_shows_and_tells_what_sticky_keys_holds() {
+        let mut a = aids(|s| s.sticky_keys = true);
+        let none = Held::default();
+        assert_eq!(a.held(), none);
+        assert_eq!(none.shown(), None);
+        // Tapped once: latched.
+        feed(&mut a, &[(0, key("ShiftLeft", true)), (1, key("ShiftLeft", false))]);
+        let latched = a.held();
+        assert_eq!(latched, Held { latched: Modifiers::SHIFT, ..none });
+        assert_eq!(latched.shown().as_deref(), Some("Shift latched"));
+        assert_eq!(latched.told(&none).as_deref(), Some("Shift latched"));
+        // Again: locked.
+        feed(&mut a, &[(2, key("ShiftLeft", true)), (3, key("ShiftLeft", false))]);
+        let locked = a.held();
+        assert_eq!(locked, Held { locked: Modifiers::SHIFT, ..none });
+        assert_eq!(locked.told(&latched).as_deref(), Some("Shift locked"));
+        // A key doesn't let a lock go; Ctrl latches beside it.
+        feed(&mut a, &[(4, key("KeyA", true)), (5, key("KeyA", false)), (6, key("ControlLeft", true)), (7, key("ControlLeft", false))]);
+        let both = a.held();
+        assert_eq!(both, Held { latched: Modifiers::CONTROL, locked: Modifiers::SHIFT, mouse: None });
+        assert_eq!(both.shown().as_deref(), Some("Ctrl latched · Shift locked"));
+        assert_eq!(both.told(&locked).as_deref(), Some("Ctrl latched"));
+        // The key Ctrl latched for lets it go, unsaid: the shortcut is the news.
+        feed(&mut a, &[(8, key("KeyC", true)), (9, key("KeyC", false))]);
+        assert_eq!(a.held(), locked);
+        assert_eq!(locked.told(&both), None);
+        // A third tap: off, said.
+        feed(&mut a, &[(10, key("ShiftLeft", true)), (11, key("ShiftLeft", false))]);
+        assert_eq!(a.held(), none);
+        assert_eq!(none.told(&locked).as_deref(), Some("Shift off"));
+        // Sticky keys turned off lets everything go.
+        feed(&mut a, &[(12, key("AltLeft", true)), (13, key("AltLeft", false)), (14, key("AltLeft", true)), (15, key("AltLeft", false))]);
+        assert_eq!(a.held().locked, Modifiers::ALT);
+        a.configure(&AccessibilitySettings::default(), &mut Vec::new());
+        assert_eq!(a.held(), none);
+    }
+
+    #[test]
+    fn held_shows_and_tells_mouse_keys_button() {
+        let mut a = aids(|s| s.mouse_keys = true);
+        let primary = a.held();
+        assert_eq!(primary.mouse, Some((0, false)));
+        assert_eq!(primary.shown().as_deref(), Some("Mouse keys: primary button"));
+        feed(&mut a, &[(0, key("NumpadSubtract", true)), (1, key("NumpadSubtract", false))]);
+        let secondary = a.held();
+        assert_eq!(secondary.mouse, Some((2, false)));
+        assert_eq!(secondary.told(&primary).as_deref(), Some("Mouse keys: secondary button"));
+        feed(&mut a, &[(2, key("Numpad0", true)), (3, key("Numpad0", false))]);
+        let down = a.held();
+        assert_eq!(down.mouse, Some((2, true)));
+        assert_eq!(down.shown().as_deref(), Some("Mouse keys: secondary button held"));
+        assert_eq!(down.told(&secondary).as_deref(), Some("Mouse keys: secondary button held"));
+        feed(&mut a, &[(4, key("NumpadDecimal", true)), (5, key("NumpadDecimal", false))]);
+        assert_eq!(a.held().told(&down).as_deref(), Some("Mouse keys: secondary button let go"));
+        // Turned on or off is the settings' to say.
+        assert_eq!(Held::default().told(&a.held()), None);
+    }
+
+    #[test]
+    fn several_modifiers_are_named_together() {
+        let h = Held { latched: Modifiers::SHIFT | Modifiers::CONTROL | Modifiers::ALT, locked: Modifiers::META, mouse: None };
+        assert_eq!(h.shown().as_deref(), Some("Shift, Ctrl and Alt latched · Super locked"));
+        assert_eq!(h.told(&Held::default()).as_deref(), Some("Shift, Ctrl and Alt latched, Super locked"));
+        assert_eq!(Held::default().told(&Held { locked: Modifiers::SHIFT | Modifiers::META, ..h }).as_deref(), Some("Shift and Super off"));
     }
 
     /// Repeats as sent: (time due, code, repeat flag), with any text after.

@@ -92,6 +92,9 @@ pub struct Canvas {
     /// go to has any), and the window's logical size, drawn by the backend
     /// over the canvas where the window is.
     echo: Option<(WindowId, TextOverlay, (f64, f64))>,
+    /// What the input aids hold, in words ([`pw_viewer_sdk::aids::Held`]),
+    /// shown in the canvas's top-right corner while there is any.
+    held: Option<String>,
 }
 
 /// A composed canvas and what it hasn't caught up with yet.
@@ -133,6 +136,7 @@ pub fn canvas(shell: UnboundedSender<UiEvent>) -> Shared {
         cursors: BTreeMap::new(),
         cursor_of: None,
         echo: None,
+        held: None,
     }))
 }
 
@@ -204,6 +208,42 @@ impl Canvas {
                 let (w, h) = (f64::from(self.core.size().0), self.core.panel_height());
                 sink.send(Command::GraftA11y(CANVAS, OSK, kb.tree(w, h)));
             }
+        }
+    }
+
+    /// Where what the aids hold is shown (buffer pixels), if anything is:
+    /// the canvas's top-right corner, over the windows and unmagnified, as
+    /// the keyboard is.
+    fn held_place(&self) -> Option<(i64, i64, i64, i64)> {
+        let text = self.held.as_deref()?;
+        let scale = self.core.desk_scale();
+        let size = (HELD_TEXT * scale) as f32;
+        let wide = self.fonts.as_ref().and_then(|f| f.label_width(text, size)).unwrap_or(text.chars().count() as f32 * size * 0.55);
+        let (pad, margin) = ((HELD_PAD * scale).round() as i64, (HELD_MARGIN * scale).round() as i64);
+        let (w, h) = (wide.ceil() as i64 + 2 * pad, (HELD_TEXT * 1.8 * scale).round() as i64);
+        let canvas = i64::from(self.core.buffer_size().0);
+        Some(((canvas - margin - w).max(0), margin, w.min(canvas), h))
+    }
+
+    /// What the input aids hold changed (None: nothing): its corner of the
+    /// canvas composed again, where it was and where it is.
+    fn set_held(&mut self, held: Option<String>) {
+        if held == self.held {
+            return;
+        }
+        let before = self.held_place();
+        self.held = held;
+        let rect = match (before, self.held_place()) {
+            (Some(a), Some(b)) => {
+                let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+                Some((x0, y0, (a.0 + a.2).max(b.0 + b.2) - x0, (a.1 + a.3).max(b.1 + b.3) - y0))
+            }
+            (a, b) => a.or(b),
+        };
+        let Some(rect) = rect else { return };
+        let shown = self.compose_window_rect(rect);
+        if let Some(sink) = &self.sink {
+            sink.send(Command::Present(CANVAS, Shown { filter: self.filter, ..shown }));
         }
     }
 
@@ -329,6 +369,8 @@ impl Canvas {
         }
         let places: Vec<(WindowId, (i64, i64, i64, i64))> = self.core.scene().iter().map(|p| (p.id, self.core.place(p))).collect();
         let keyboard = self.core.keyboard().map(|kb| (*kb, self.core.panel_place(), self.fonts.clone()));
+        let held = self.held_place().zip(self.held.clone());
+        let fonts = self.fonts.clone();
         let scale = self.core.desk_scale();
         let target = &mut self.buffers[buffer];
         // Ours alone unless the backend still holds it from two pictures ago
@@ -381,8 +423,28 @@ impl Canvas {
         if let Some((kb, place, fonts)) = keyboard {
             paint_keyboard(pixels, width as usize, &kb, place, (cx0, cy0, cx1, cy1), scale, fonts.as_ref());
         }
+        // What the aids hold, over everything.
+        if let Some(((x, y, w, h), text)) = held {
+            let (x0, y0, x1, y1) = (x.max(cx0), y.max(cy0), (x + w).min(cx1), (y + h).min(cy1));
+            for row in y0..y1 {
+                for col in x0..x1 {
+                    pixels[(row as usize * width as usize + col as usize) * 4..][..4].copy_from_slice(&HELD_PANEL);
+                }
+            }
+            if let Some(fonts) = &fonts {
+                fonts.label(pixels, width as usize, (x, y, w, h), (cx0, cy0, cx1, cy1), &text, (HELD_TEXT * scale) as f32, [0xff; 3]);
+            }
+        }
     }
 }
+
+/// What the aids hold: its text's height, the panel's padding beside it and
+/// its margin from the canvas's corner (logical pixels), and its colour
+/// (BGRA: the keyboard's latched accent, under white text).
+const HELD_TEXT: f64 = 14.0;
+const HELD_PAD: f64 = 10.0;
+const HELD_MARGIN: f64 = 8.0;
+const HELD_PANEL: [u8; 4] = [0xe4, 0x84, 0x35, 0xff];
 
 /// The on-screen keyboard's panel at `place` (buffer pixels) within
 /// `clip`: keys with a gap between, lit ones in the accent, locked ones
@@ -580,6 +642,14 @@ impl Presenter for DesktopMode {
         self.inner.sink.send(Command::Title(CANVAS, title));
     }
 
+    /// Shown in the canvas's corner, each change said by the screen reader.
+    fn aids_held(&mut self, held: &pw_viewer_sdk::aids::Held, before: &pw_viewer_sdk::aids::Held) {
+        self.canvas.lock().unwrap().set_held(held.shown());
+        if let Some(told) = held.told(before) {
+            self.inner.sink.send(Command::Announce(CANVAS, told, false));
+        }
+    }
+
     /// The canvas's own title says so while this device's microphone is on.
     fn microphone_in_use(&mut self, apps: &[String]) {
         let title = if apps.is_empty() { "Session".to_string() } else { format!("[Microphone on: {}] Session", apps.join(", ")) };
@@ -739,6 +809,39 @@ mod tests {
         let shown = c.compose();
         let at = (99 * 200 + 1) * 4;
         assert_eq!(shown.pixels[at..at + 3], [0x22, 0x1e, 0x1e]);
+    }
+
+    #[test]
+    fn what_the_aids_hold_is_shown_in_the_corner_and_goes() {
+        let shared = shared((200, 100), &[toplevel(1, 10, 10)]);
+        let mut c = shared.lock().unwrap();
+        let at = |x: usize, y: usize| (y * 200 + x) * 4;
+        let (narrow, wide) = ("Shift latched", "Shift latched · Ctrl locked");
+        // Two canvases are kept, so after a whole compose the next is whole
+        // too: each check below follows one that recomposed only a corner.
+        c.compose();
+        c.set_held(Some(wide.into()));
+        c.set_held(Some("Alt latched".into()));
+        // Shown: the corner's panel over window 1, recomposed just there
+        // and the same as composing it all; on the canvas that last showed
+        // the wider panel too.
+        c.set_held(Some(narrow.into()));
+        let (x, y, w, h) = c.held_place().unwrap();
+        assert_eq!((x + w, y), (200 - 8, 8), "top right: {:?}", (x, y, w, h));
+        assert!(x > 0 && h > 0);
+        let partial = c.buffers[c.current].pixels.clone();
+        assert_eq!(partial[at(190, 12)..][..4], HELD_PANEL);
+        assert_eq!(partial[at(190, 50)], 1, "the window beneath, elsewhere");
+        assert_eq!(partial[at(60, 12)], 1, "where only the wider was");
+        assert_eq!(*partial, *c.compose().pixels);
+        // Gone: the window again, where either was.
+        c.set_held(Some(wide.into()));
+        assert!(c.held_place().unwrap().2 > w);
+        c.set_held(None);
+        assert_eq!(c.held_place(), None);
+        let partial = c.buffers[c.current].pixels.clone();
+        assert_eq!((partial[at(190, 12)], partial[at(60, 12)]), (1, 1));
+        assert_eq!(*partial, *c.compose().pixels);
     }
 
     #[test]

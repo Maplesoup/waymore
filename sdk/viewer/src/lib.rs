@@ -811,6 +811,13 @@ pub trait Presenter {
     /// [`visual::FLASH_MS`]. The shell keeps flashes at most
     /// [`visual::Flashes`] allows.
     fn flash(&mut self, _window: &RemoteWindow) {}
+    /// What the input aids hold changed from `before` (sticky keys'
+    /// modifiers latched or locked, mouse keys' button; [`aids::Held`]):
+    /// show [`aids::Held::shown`] plainly while there is something, and
+    /// have the screen reader say [`aids::Held::told`] in the window with
+    /// the keys. The shell then gives every window its title again, for
+    /// presenters that mark them.
+    fn aids_held(&mut self, _held: &aids::Held, _before: &aids::Held) {}
     /// Have the platform's screen reader say `text` now (interrupting if
     /// assertive). A system window's announcements must be told apart.
     fn announce(&mut self, _window: &RemoteWindow, _text: &str, _assertive: bool) {}
@@ -2057,6 +2064,13 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
     /// repeat at it unless the settings record says otherwise ([`aids`]).
     pub fn platform_repeat(&mut self, delay_ms: u32, rate: u32) {
         self.aids.platform_repeat(delay_ms, rate);
+    }
+
+    /// What sticky keys and mouse keys hold now ([`aids::Held`]), for the
+    /// presenter to show; the viewer shell tells it of each change
+    /// ([`Presenter::aids_held`]).
+    pub fn aids_held(&self) -> aids::Held {
+        self.aids.held()
     }
 
     /// When [`Viewer::aids_tick`] is next due, if the aids wait for time.

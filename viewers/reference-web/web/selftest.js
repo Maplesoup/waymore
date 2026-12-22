@@ -545,6 +545,41 @@ async function runActions() {
   await report({ step: "gone", hidden: button().hidden });
 }
 
+// With #selftest=held (sticky keys on in the session's settings; &desktop
+// too): Shift tapped on the window, then A. What the aids hold, shown and
+// said, reported after each: Shift latched, then nothing (let go by A, and
+// not said again).
+async function runHeld() {
+  const desktop = location.hash.includes("&desktop");
+  const canvas = () => (desktop ? document.querySelector("canvas.desktop") : firstCanvas());
+  await waitFor(() => canvas()?.width > 1, () => "no canvas");
+  const target = canvas();
+  if (desktop) {
+    // Driven (the pointer on it) once the app's window is drawn, and that
+    // clicked, so the keys go to it: before, they'd go to no window.
+    const middle = () => Array.from(target.getContext("2d").getImageData(target.width >> 1, target.height >> 1, 1, 1).data);
+    const at = (type) => {
+      const r = target.getBoundingClientRect();
+      target.dispatchEvent(new PointerEvent(type, { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, bubbles: true, pointerId: 1, button: 0 }));
+    };
+    await waitFor(() => (at("pointermove"), middle()[0] === 0xd0), () => `the window not drawn: ${middle()}`);
+    at("pointerdown");
+    at("pointerup");
+  }
+  target.focus();
+  const type = (code, key) => {
+    for (const t of ["keydown", "keyup"]) target.dispatchEvent(new KeyboardEvent(t, { code, key, bubbles: true }));
+  };
+  const held = () => document.querySelector(".aids-held");
+  const polite = () => document.querySelector(".sr-only[aria-live=polite]")?.textContent ?? "";
+  type("ShiftLeft", "Shift");
+  await waitFor(() => held() && !held().hidden, () => "nothing shown held");
+  await report({ step: "latched", shown: held().textContent, said: polite() });
+  type("KeyA", "A");
+  await waitFor(() => held().hidden, () => `still shown: ${held().textContent}`);
+  await report({ step: "let go", hidden: held().hidden, said: polite() });
+}
+
 // The window's menu bar, reported, then walked by keys to Zoom's Large.
 async function walkBar(canvas, lists, focused, key) {
   // The window's icon in its title, too.
@@ -571,6 +606,7 @@ async function walkBar(canvas, lists, focused, key) {
 export async function run(mode) {
   if (mode === "menus") return runMenus();
   if (mode === "actions") return runActions();
+  if (mode === "held") return runHeld();
   if (mode === "downloads") return runDownloads();
   if (mode === "nonvisual") return runNonVisual();
   if (mode === "cursors") return runCursors();
