@@ -2199,11 +2199,25 @@ impl Bridge {
             self.set_keymap(seat);
         }
         let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
+        // Control and Alt held (a browser's AltGr on Windows is Control and
+        // Alt) would make the keys shortcuts: let go of them around the
+        // keys, and press them again after, as `xdotool type
+        // --clearmodifiers` does.
+        let held: Vec<Keycode> = keyboard.pressed_keys().into_iter().filter(|k| CONTROL_ALT.contains(&k.raw().saturating_sub(8))).collect();
+        let send = |bridge: &mut Bridge, keycode: Keycode, state: KeyState| {
+            keyboard.input::<(), _>(bridge, keycode, state, SERIAL_COUNTER.next_serial(), time, |_, _, _| FilterResult::Forward);
+        };
+        for &k in &held {
+            send(self, k, KeyState::Released);
+        }
         for &slot in slots {
             let keycode = Keycode::from(layout::spare_key(slot) + 8);
             for state in [KeyState::Pressed, KeyState::Released] {
-                keyboard.input::<(), _>(self, keycode, state, SERIAL_COUNTER.next_serial(), time, |_, _, _| FilterResult::Forward);
+                send(self, keycode, state);
             }
+        }
+        for &k in &held {
+            send(self, k, KeyState::Pressed);
         }
         debug!(keys = slots.len(), changed, "a commit typed by spare keys");
     }
@@ -3621,6 +3635,9 @@ fn one_char(key: &str) -> Option<char> {
 
 /// The bridge's seats: its own and others' (draft 29).
 const SEATS: usize = 1 + pw_libap::MAX_SEATS;
+
+/// Control and Alt's keys, by evdev code: left and right of each.
+const CONTROL_ALT: [u32; 4] = [29, 97, 56, 100];
 
 /// The most characters a commit deletes by keys (`Bridge::delete_by_keys`).
 const DELETE_KEYS: u32 = 256;

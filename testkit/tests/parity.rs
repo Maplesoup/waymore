@@ -1107,6 +1107,19 @@ fn what_the_device_composes_reaches_an_x11_app() {
             typing.extend(typed("KeyB", "b", Some("b")));
             // A commit deleting two characters first: by Backspace keys.
             typing.push(InputEvent::Text(TextEdit::Commit { revision: 0, text: "Ω".into(), delete_before: 2, delete_after: 0 }));
+            // AltGr+Q as browsers on Windows report it, Control and Alt
+            // held: "@", its spare key typed with them let go.
+            let mods = pw_viewer_sdk::keys::modifiers(false, true, true, false);
+            let with = |code: &str, name: &str, pressed: bool, text: Option<&str>| {
+                pw_viewer_sdk::keys::events(code.into(), name.into(), pressed, false, mods, text)
+            };
+            let control = pw_viewer_sdk::keys::modifiers(false, true, false, false);
+            typing.extend(pw_viewer_sdk::keys::events("ControlLeft".into(), "Control".into(), true, false, control, None));
+            typing.extend(with("AltRight", "AltGraph", true, None));
+            typing.extend(with("KeyQ", "@", true, Some("@")));
+            typing.extend(with("KeyQ", "@", false, None));
+            typing.extend(with("AltRight", "AltGraph", false, None));
+            typing.extend(pw_viewer_sdk::keys::events("ControlLeft".into(), "Control".into(), false, false, Default::default(), None));
             for event in typing {
                 host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1114,8 +1127,8 @@ fn what_the_device_composes_reaches_an_x11_app() {
             tokio::time::sleep(Duration::from_millis(300)).await;
             Ok(())
         })?;
-        if !s.wait_for("text: aé日本€Ω") {
-            return Err(format!("the entry didn't end as \"aé日本€Ω\":\n{}", s.log()));
+        if !s.wait_for("text: aé日本€Ω@") {
+            return Err(format!("the entry didn't end as \"aé日本€Ω@\":\n{}", s.log()));
         }
         Ok(())
     })();
