@@ -707,7 +707,7 @@ impl App {
             // Super), as people's shortcuts there are Command's; a setting
             // to leave it be comes with a macOS viewer.
             #[cfg(target_os = "macos")]
-            let event = keys::command_as_control(event);
+            let event = pw_viewer_sdk::keys::command_as_control(event);
             let mut event = event;
             // While the input method composes, its keys type nothing.
             match &mut event {
