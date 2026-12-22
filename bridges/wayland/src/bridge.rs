@@ -2174,6 +2174,21 @@ impl Bridge {
         self.press_spares(&pressing, changed, seat, time);
     }
 
+    /// A commit's deletions as keys: Backspace `before` times, Delete
+    /// `after` (at most DELETE_KEYS each, more than any input method's).
+    fn delete_by_keys(&mut self, seat: &Seat<Bridge>, before: u32, after: u32, time: smithay::backend::input::InputTime) {
+        let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
+        for (evdev, times) in [(14u32, before), (111, after)] {
+            for _ in 0..times.min(DELETE_KEYS) {
+                for state in [KeyState::Pressed, KeyState::Released] {
+                    keyboard.input::<(), _>(self, Keycode::from(evdev + 8), state, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
+                        FilterResult::Forward
+                    });
+                }
+            }
+        }
+    }
+
     /// Presses and lets go of spare keys, the keymap sent first if their
     /// characters changed.
     fn press_spares(&mut self, slots: &[usize], changed: bool, seat: &Seat<Bridge>, time: smithay::backend::input::InputTime) {
@@ -2257,9 +2272,19 @@ impl Bridge {
             InputEvent::Text(edit) => {
                 let key_of = self.seat_key(seat);
                 match edit {
-                    pw_libap::TextEdit::Commit { text, .. } => {
-                        let echoed = self.echo[key_of].take().is_some_and(|c| text.chars().eq(std::iter::once(c)));
-                        if !echoed && !self.text_inputs.commit(key_of, &text) && own {
+                    pw_libap::TextEdit::Commit { text, mut delete_before, mut delete_after, .. } => {
+                        let deletes = delete_before > 0 || delete_after > 0;
+                        let echoed = self.echo[key_of].take().is_some_and(|c| !deletes && text.chars().eq(std::iter::once(c)));
+                        if echoed {
+                            return;
+                        }
+                        // Deletions a client can't be told in its bytes (no
+                        // surrounding text, or no text input) go as keys.
+                        if deletes && !self.text_inputs.knows_surrounding(key_of) {
+                            self.delete_by_keys(seat, delete_before, delete_after, time);
+                            (delete_before, delete_after) = (0, 0);
+                        }
+                        if !self.text_inputs.commit(key_of, &text, delete_before, delete_after) && own {
                             self.type_by_spares(&text, seat, time);
                         }
                     }
@@ -3596,6 +3621,9 @@ fn one_char(key: &str) -> Option<char> {
 
 /// The bridge's seats: its own and others' (draft 29).
 const SEATS: usize = 1 + pw_libap::MAX_SEATS;
+
+/// The most characters a commit deletes by keys (`Bridge::delete_by_keys`).
+const DELETE_KEYS: u32 = 256;
 
 /// Keys held back at once (`Bridge::held_back`): more than fingers.
 const HELD_BACK: usize = 16;

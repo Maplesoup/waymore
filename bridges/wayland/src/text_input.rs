@@ -31,6 +31,7 @@ pub enum CaretChange {
 struct Pending {
     enable: Option<bool>,
     rect: Option<Rectangle<i32, Logical>>,
+    surrounding: Option<(String, u32)>,
 }
 
 struct Instance {
@@ -41,6 +42,10 @@ struct Instance {
     enabled: bool,
     /// Commits received; `done` echoes it, as the protocol asks.
     commits: u32,
+    /// The text around the caret the client last said, and the caret's byte
+    /// offset in it (Bound: the protocol's 4,000 bytes, as wl_display's
+    /// messages; replaced at each commit that sets it).
+    surrounding: Option<(String, u32)>,
 }
 
 pub struct TextInputs {
@@ -71,7 +76,7 @@ impl TextInputs {
         {
             object.enter(focus);
         }
-        self.instances.push(Instance { object, seat, pending: Pending::default(), enabled: false, commits: 0 });
+        self.instances.push(Instance { object, seat, pending: Pending::default(), enabled: false, commits: 0, surrounding: None });
     }
 
     pub fn remove(&mut self, object: &ZwpTextInputV3) {
@@ -115,12 +120,31 @@ impl TextInputs {
         self.instances.iter().filter(move |i| i.seat == seat && i.enabled && focus.is_some_and(|f| i.object.id().same_client_as(&f.id())))
     }
 
+    /// Whether every client text input a seat's commit would reach knows
+    /// its surrounding text, so a commit's deletions (in characters) can be
+    /// told it in its bytes.
+    pub fn knows_surrounding(&self, seat: usize) -> bool {
+        let mut enabled = self.enabled(seat).peekable();
+        enabled.peek().is_some() && enabled.all(|i| i.surrounding.is_some())
+    }
+
     /// `text` committed at a seat's caret, replacing any preedit, as the
-    /// input method's. Whether a client took it.
-    pub fn commit(&self, seat: usize, text: &str) -> bool {
+    /// input method's, `before` and `after` characters around the caret
+    /// deleted first (each client's surrounding text gives their bytes; a
+    /// client that sent none deletes nothing: see `knows_surrounding`).
+    /// Whether a client took it.
+    pub fn commit(&self, seat: usize, text: &str, before: u32, after: u32) -> bool {
         let mut sent = false;
         for i in self.enabled(seat) {
             i.object.preedit_string(None, 0, 0);
+            if let Some((around, cursor)) = i.surrounding.as_ref().filter(|_| before > 0 || after > 0) {
+                let at = (*cursor as usize).min(around.len());
+                let at = (0..=at).rev().find(|&b| around.is_char_boundary(b)).unwrap_or(0);
+                let bytes =
+                    |chars: &mut dyn Iterator<Item = char>, n: u32| chars.take(n as usize).map(char::len_utf8).sum::<usize>() as u32;
+                let (b, a) = (bytes(&mut around[..at].chars().rev(), before), bytes(&mut around[at..].chars(), after));
+                i.object.delete_surrounding_text(b, a);
+            }
             i.object.commit_string(Some(text.to_string()));
             i.object.done(i.commits);
             sent = true;
@@ -149,6 +173,9 @@ impl TextInputs {
         match request {
             zwp_text_input_v3::Request::Enable => instance.pending.enable = Some(true),
             zwp_text_input_v3::Request::Disable => instance.pending.enable = Some(false),
+            zwp_text_input_v3::Request::SetSurroundingText { text, cursor, .. } => {
+                instance.pending.surrounding = Some((text, cursor.max(0) as u32));
+            }
             zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
                 instance.pending.rect = Some(Rectangle::new((x, y).into(), (width, height).into()));
             }
@@ -161,6 +188,12 @@ impl TextInputs {
                 let was_enabled = instance.enabled;
                 if let Some(enable) = pending.enable {
                     instance.enabled = enable;
+                    // Enabling starts afresh: what's around the caret is
+                    // what this commit says, if anything.
+                    instance.surrounding = None;
+                }
+                if pending.surrounding.is_some() {
+                    instance.surrounding = pending.surrounding;
                 }
                 // Carets are the bridge's own seat's.
                 if instance.seat != 0 {

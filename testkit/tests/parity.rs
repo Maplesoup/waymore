@@ -1029,6 +1029,9 @@ fn what_the_device_composes_reaches_the_app_as_text() {
             typing.extend(pw_viewer_sdk::keys::events("ControlLeft".into(), "Control".into(), false, false, Default::default(), None));
             typing.push(InputEvent::Text(TextEdit::Preedit { revision: 0, text: "にほ".into(), cursor: 2, segments: vec![] }));
             typing.push(InputEvent::Text(TextEdit::commit(0, "日本")));
+            // An input method replacing the last character (a conversion
+            // redone): deleted through the entry's surrounding text.
+            typing.push(InputEvent::Text(TextEdit::Commit { revision: 0, text: "語".into(), delete_before: 1, delete_after: 0 }));
             for event in typing {
                 host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1036,8 +1039,8 @@ fn what_the_device_composes_reaches_the_app_as_text() {
             tokio::time::sleep(Duration::from_millis(300)).await;
             Ok(())
         })?;
-        if !s.wait_for("text: zéööaa@日本") {
-            return Err(format!("the entry didn't end as \"zéööaa@日本\":\n{}", s.log()));
+        if !s.wait_for("text: zéööaa@日語") {
+            return Err(format!("the entry didn't end as \"zéööaa@日語\":\n{}", s.log()));
         }
         if s.log().lines().any(|l| l.contains("text: zéööaaa")) {
             return Err(format!("a commit typed what its key had:\n{}", s.log()));
@@ -1102,6 +1105,8 @@ fn what_the_device_composes_reaches_an_x11_app() {
             typing.push(InputEvent::Text(TextEdit::commit(0, "日本")));
             typing.push(InputEvent::Text(TextEdit::commit(0, "€é")));
             typing.extend(typed("KeyB", "b", Some("b")));
+            // A commit deleting two characters first: by Backspace keys.
+            typing.push(InputEvent::Text(TextEdit::Commit { revision: 0, text: "Ω".into(), delete_before: 2, delete_after: 0 }));
             for event in typing {
                 host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1109,8 +1114,8 @@ fn what_the_device_composes_reaches_an_x11_app() {
             tokio::time::sleep(Duration::from_millis(300)).await;
             Ok(())
         })?;
-        if !s.wait_for("text: aé日本€éb") {
-            return Err(format!("the entry didn't end as \"aé日本€éb\":\n{}", s.log()));
+        if !s.wait_for("text: aé日本€Ω") {
+            return Err(format!("the entry didn't end as \"aé日本€Ω\":\n{}", s.log()));
         }
         Ok(())
     })();
