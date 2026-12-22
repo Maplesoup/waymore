@@ -814,6 +814,91 @@ fn a_guests_keys_reach_an_app_that_binds_one_seat() {
 /// types one character into a bridged GTK entry (the app doesn't repeat it
 /// itself, so a late release can't run on), and a key the viewer repeats
 /// twice types three.
+/// What a device types or composes reaches a GTK entry behind the bridge
+/// as text (decision 23), though the bridge's keymap (US, no table sent)
+/// types something else for those keys: a German device's Z, its dead
+/// acute then E, and Ö held (a repeat) type "zéöö"; A held, a key the
+/// keymap types alike, goes as the key, its commits not typed twice; and
+/// an input method's preedit, then its commit, type "日本".
+#[test]
+fn what_the_device_composes_reaches_the_app_as_text() {
+    use pw_proto::common::{InputEvent, TextEdit};
+    use pw_viewer_sdk::{Effect, Viewer};
+    let Some(s) = Setup::new("pwcommit", "entry") else { return };
+    let outcome = (|| {
+        s._runtime.block_on(async {
+            let mut host =
+                pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("composing")).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let window = loop {
+                if started.elapsed() > GIVE_UP {
+                    return Err("the entry's window never showed".to_string());
+                }
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                        if let Effect::Send(m) = effect {
+                            host.outgoing.send(m).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                if let Some(w) = viewer.windows().find(|w| w.app_id == "org.waymore.EntryTest").map(|w| w.id) {
+                    break w;
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // As the SDK makes them: the key, then (pressed) the text it types.
+            let typed = |code: &str, name: &str, text: Option<&str>| {
+                let mut events = pw_viewer_sdk::keys::events(code.into(), name.into(), true, false, Default::default(), text);
+                events.extend(pw_viewer_sdk::keys::events(code.into(), name.into(), false, false, Default::default(), None));
+                events
+            };
+            // The desktop focuses the window first (draft 37), so the entry
+            // turns its text input on.
+            host.outgoing.send(viewer.input(window, InputEvent::KeyboardFocus { focused: true })).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut typing = Vec::new();
+            typing.extend(typed("KeyY", "z", Some("z")));
+            typing.extend(typed("Equal", "Dead", None));
+            typing.extend(typed("KeyE", "é", Some("é")));
+            // Each held a while: a repeat and the commit the SDK paces with it.
+            let repeated = |code: &str, name: &str| {
+                let mut events = pw_viewer_sdk::keys::events(code.into(), name.into(), true, true, Default::default(), None);
+                events.push(InputEvent::Text(TextEdit::commit(0, name)));
+                events
+            };
+            let held = |code: &str, name: &str| {
+                let mut events = typed(code, name, Some(name));
+                let release = events.pop().unwrap();
+                events.extend(repeated(code, name));
+                events.push(release);
+                events
+            };
+            typing.extend(held("Semicolon", "ö"));
+            typing.extend(held("KeyA", "a"));
+            typing.push(InputEvent::Text(TextEdit::Preedit { revision: 0, text: "にほ".into(), cursor: 2, segments: vec![] }));
+            typing.push(InputEvent::Text(TextEdit::commit(0, "日本")));
+            for event in typing {
+                host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        })?;
+        if !s.wait_for("text: zéööaa日本") {
+            return Err(format!("the entry didn't end as \"zéööaa日本\":\n{}", s.log()));
+        }
+        if s.log().lines().any(|l| l.contains("text: zéööaaa")) {
+            return Err(format!("a commit typed what its key had:\n{}", s.log()));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
 /// A viewer's keyboard layout table (decision 23) is the bridge's keymap: a
 /// German table's Z (`KeyY`), Shift+7 and AltGr+Q type "z/@" in a GTK
 /// entry, where the bridge's own US layout typed "y" for the same key

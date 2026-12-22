@@ -397,6 +397,14 @@ pub struct Bridge {
     cursor_pictures: VecDeque<(ObjectId, cursor::Picture)>,
     output: Output,
     scale: f64,
+    /// Keys held back from the focused client because their text comes as
+    /// the viewer's commit instead (`Bridge::text_or_key`), by evdev code,
+    /// so their releases are held back too (Bound: HELD_BACK; past it a
+    /// key goes to the client as before).
+    held_back: Vec<u32>,
+    /// The text the last key sent as a key means, so the commit the viewer
+    /// sends with it isn't typed too (`Bridge::text_or_key`).
+    echo: Option<char>,
     /// Apps' text-input objects, for their carets (predictive echo).
     text_inputs: TextInputs,
     a11y: tokio::sync::mpsc::UnboundedSender<a11y::Request>,
@@ -665,6 +673,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         output,
         scale: options.scale,
         text_inputs: TextInputs::default(),
+        held_back: Vec::new(),
+        echo: None,
         a11y,
         idle_frames: Vec::new(),
         gpu,
@@ -2021,6 +2031,39 @@ impl Bridge {
         }
     }
 
+    /// A key's press or release at the keyboard's filter: to the client, or
+    /// held back when its text comes as the viewer's commit. A key typing
+    /// through the keymap what the viewer says it means goes, and the commit
+    /// echoing it is dropped; one typing something else (the viewer's layout
+    /// not the keymap's, a composed é) or a dead key (the device composes) is
+    /// held back where the client takes text (`texts`), and its commit typed
+    /// instead. Shortcuts (Ctrl, Alt or Super held) always go as keys, and a
+    /// key sent as a key has its commit dropped.
+    fn text_or_key(&mut self, key: &pw_proto::common::Key, evdev: u32, texts: bool, typed: Option<char>) -> FilterResult<()> {
+        use pw_proto::common::Modifiers;
+        if !key.pressed {
+            return match self.held_back.iter().position(|&e| e == evdev) {
+                Some(i) => {
+                    self.held_back.swap_remove(i);
+                    FilterResult::Intercept(())
+                }
+                None => FilterResult::Forward,
+            };
+        }
+        self.echo = None;
+        let means = one_char(&key.key);
+        let shortcut = key.modifiers.0 & (Modifiers::CONTROL | Modifiers::ALT | Modifiers::META) != 0;
+        let hold = texts && !shortcut && (key.key == "Dead" || means.is_some_and(|m| typed != Some(m)));
+        if hold && self.held_back.len() < HELD_BACK {
+            self.held_back.push(evdev);
+            return FilterResult::Intercept(());
+        }
+        // Sent as a key, it typed what it typed: its commit isn't typed
+        // again, even where they differ (text input not on yet).
+        self.echo = means;
+        FilterResult::Forward
+    }
+
     fn handle_input(&mut self, client: &AppKey, window: ApWindow, event: InputEvent, seat: &Seat<Bridge>) {
         let Some((surface, origin)) = self.by_ap(client, window).map(|w| (w.surface().clone(), w.origin)) else { return };
         // A client that never bound the seat (GTK 4 binds only the first, as
@@ -2054,14 +2097,35 @@ impl Bridge {
                 // XKB keycodes are evdev + 8. A repeat is the seat's
                 // (compositor-side) repeat of the held key: see viewer_repeats.
                 let keycode = Keycode::from(evdev + 8);
+                // Text from the device, where the client takes it as text.
+                let texts = own && self.text_inputs.enabled_on(&surface);
                 if key.repeat {
-                    keyboard.input_repeat::<(), _>(self, keycode, serial, time, |_, _, _| FilterResult::Forward);
+                    // A repeat comes with its commit too (the SDK paces both):
+                    // typed by the key, or by the commit if the key's held back.
+                    self.echo = None;
+                    if !self.held_back.contains(&evdev) {
+                        keyboard.input_repeat::<(), _>(self, keycode, serial, time, |_, _, _| FilterResult::Forward);
+                        self.echo = one_char(&key.key);
+                    }
                 } else {
-                    keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| FilterResult::Forward);
+                    keyboard.input::<(), _>(self, keycode, state, serial, time, |bridge, _, handle| {
+                        bridge.text_or_key(&key, evdev, texts, handle.modified_sym().key_char())
+                    });
                 }
             }
-            // Text input (zwp_text_input_v3) comes in a later slice; keys carry
-            // typing meanwhile.
+            // What the device typed or composed (decision 23), as the input
+            // method's, unless its key typed it already.
+            InputEvent::Text(edit) if own => match edit {
+                pw_libap::TextEdit::Commit { text, .. } => {
+                    let echoed = self.echo.take().is_some_and(|c| text.chars().eq(std::iter::once(c)));
+                    if !echoed && !self.text_inputs.commit(&text) {
+                        debug!(text, "a commit for a client without text input");
+                    }
+                }
+                pw_libap::TextEdit::Preedit { text, cursor, .. } => {
+                    self.text_inputs.preedit(&text, cursor);
+                }
+            },
             InputEvent::Text(_) => {}
             // The desktop focused the viewer's window, or something else
             // (draft 37): the seat's keyboard goes in or comes out, so the
@@ -3384,6 +3448,15 @@ impl Bridge {
 
 /// text-input v3's objects' user data (the bridge's own protocol handling,
 /// dispatched by Smithay's `Dispatch2`).
+/// A key's value if it's one printable character (the character it types).
+fn one_char(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    chars.next().filter(|c| !c.is_control() && chars.next().is_none())
+}
+
+/// Keys held back at once (`Bridge::held_back`): more than fingers.
+const HELD_BACK: usize = 16;
+
 pub(crate) struct TextInput;
 
 impl GlobalDispatch2<ZwpTextInputManagerV3, Bridge> for TextInput {
