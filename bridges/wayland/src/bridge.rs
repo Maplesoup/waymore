@@ -461,6 +461,11 @@ pub struct Bridge {
     /// The driving viewer's layout table as a keymap (`layout`), over
     /// `keyboard`'s, for every seat and seats made later.
     layout_keymap: Option<String>,
+    /// What the bridge's own seat's spare keys type, by slot (`layout::
+    /// spare_key`; Bound: layout::SPARES, the oldest bound's slot given to
+    /// the next character at the limit), and the next slot to give.
+    spares: [Option<char>; layout::SPARES],
+    next_spare: usize,
     /// The bridge's PipeWire, apps' audio streams carried (Bound:
     /// audio::STREAMS, as the PipeWire thread captures at most that many),
     /// and the connections of apps that only play sound (Bound: one per
@@ -684,6 +689,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         focused: Vec::new(),
         added_modifiers: Vec::new(),
         layout_keymap: None,
+        spares: [None; layout::SPARES],
+        next_spare: 0,
         keyboard: (
             options.kb_layout.clone(),
             options.kb_variant.clone(),
@@ -1837,7 +1844,14 @@ impl Bridge {
     /// A seat's keymap: the viewer's layout's, else the bridge's own.
     fn set_keymap(&mut self, seat: &Seat<Bridge>) {
         let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
-        let result = match self.layout_keymap.clone() {
+        // The bridge's own seat's spare keys too, once any types something.
+        let spares = (seat == &self.seat && self.spares.iter().any(Option::is_some))
+            .then(|| {
+                let (layout, variant, options, ..) = &self.keyboard;
+                layout::with_spares(self.layout_keymap.as_deref(), (layout, variant, options.as_deref()), &self.spares)
+            })
+            .flatten();
+        let result = match spares.or_else(|| self.layout_keymap.clone()) {
             Some(keymap) => keyboard.set_keymap_from_string(self, keymap),
             None => {
                 let (layout, variant, options, ..) = self.keyboard.clone();
@@ -2036,10 +2050,11 @@ impl Bridge {
     /// through the keymap what the viewer says it means goes, and the commit
     /// echoing it is dropped; one typing something else (the viewer's layout
     /// not the keymap's, a composed é) or a dead key (the device composes) is
-    /// held back where the client takes text (`texts`), and its commit typed
-    /// instead. Shortcuts (Ctrl, Alt or Super held) always go as keys, but
-    /// for AltGr's text as browsers on Windows report it (Control and Alt
-    /// with a symbol),
+    /// held back where the client takes text (`texts`: text input on, or an
+    /// X11 app, which takes commits by spare keys), and its commit typed
+    /// instead.
+    /// Shortcuts (Ctrl, Alt or Super held) always go as keys, but for AltGr's
+    /// text as browsers on Windows report it (Control and Alt with a symbol),
     /// and a key sent as a key has its commit dropped.
     fn text_or_key(&mut self, key: &pw_proto::common::Key, evdev: u32, texts: bool, typed: Option<char>) -> FilterResult<()> {
         use pw_proto::common::Modifiers;
@@ -2075,6 +2090,61 @@ impl Bridge {
         FilterResult::Forward
     }
 
+    /// A commit for a client without text input (an X11 app, through
+    /// Xwayland; a Wayland client that never turned it on): each character
+    /// typed by a spare key (`layout::SPARES`) the seat's keymap binds to
+    /// it, as `xdotool type` does, the keymap sent again when a character
+    /// isn't bound yet. Past the spare keys in one commit, the keys typed so
+    /// far go before their slots are bound again (an X client reading its
+    /// keymap late may then read a key by the newer one: the same race as
+    /// xdotool's).
+    fn type_by_spares(&mut self, text: &str, seat: &Seat<Bridge>, time: smithay::backend::input::InputTime) {
+        let mut pressing: Vec<usize> = Vec::with_capacity(layout::SPARES);
+        let mut changed = false;
+        for c in text.chars().filter(|c| !c.is_control()) {
+            let slot = match self.spares.iter().position(|s| *s == Some(c)) {
+                Some(slot) => slot,
+                None => {
+                    let slot = self.next_spare;
+                    if pressing.contains(&slot) {
+                        self.press_spares(&pressing, changed, seat, time);
+                        pressing.clear();
+                    }
+                    self.next_spare = (slot + 1) % layout::SPARES;
+                    self.spares[slot] = Some(c);
+                    changed = true;
+                    slot
+                }
+            };
+            pressing.push(slot);
+            if pressing.len() == layout::SPARES {
+                self.press_spares(&pressing, changed, seat, time);
+                pressing.clear();
+                changed = false;
+            }
+        }
+        self.press_spares(&pressing, changed, seat, time);
+    }
+
+    /// Presses and lets go of spare keys, the keymap sent first if their
+    /// characters changed.
+    fn press_spares(&mut self, slots: &[usize], changed: bool, seat: &Seat<Bridge>, time: smithay::backend::input::InputTime) {
+        if slots.is_empty() {
+            return;
+        }
+        if changed {
+            self.set_keymap(seat);
+        }
+        let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
+        for &slot in slots {
+            let keycode = Keycode::from(layout::spare_key(slot) + 8);
+            for state in [KeyState::Pressed, KeyState::Released] {
+                keyboard.input::<(), _>(self, keycode, state, SERIAL_COUNTER.next_serial(), time, |_, _, _| FilterResult::Forward);
+            }
+        }
+        debug!(keys = slots.len(), changed, "a commit typed by spare keys");
+    }
+
     fn handle_input(&mut self, client: &AppKey, window: ApWindow, event: InputEvent, seat: &Seat<Bridge>) {
         let Some((surface, origin)) = self.by_ap(client, window).map(|w| (w.surface().clone(), w.origin)) else { return };
         // A client that never bound the seat (GTK 4 binds only the first, as
@@ -2108,8 +2178,14 @@ impl Bridge {
                 // XKB keycodes are evdev + 8. A repeat is the seat's
                 // (compositor-side) repeat of the held key: see viewer_repeats.
                 let keycode = Keycode::from(evdev + 8);
-                // Text from the device, where the client takes it as text.
-                let texts = own && self.text_inputs.enabled_on(&surface);
+                // Text from the device, where the client takes it as text,
+                // or never can (X11 apps take commits by spare keys); a
+                // Wayland client that hasn't turned text input on gets keys.
+                let x11 = self
+                    .display_handle
+                    .get_client(surface.id())
+                    .is_ok_and(|c| c.get_data::<smithay::xwayland::XWaylandClientData>().is_some());
+                let texts = own && (x11 || self.text_inputs.enabled_on(&surface));
                 if key.repeat {
                     // A repeat comes with its commit too (the SDK paces both):
                     // typed by the key, or by the commit if the key's held back.
@@ -2130,7 +2206,7 @@ impl Bridge {
                 pw_libap::TextEdit::Commit { text, .. } => {
                     let echoed = self.echo.take().is_some_and(|c| text.chars().eq(std::iter::once(c)));
                     if !echoed && !self.text_inputs.commit(&text) {
-                        debug!(text, "a commit for a client without text input");
+                        self.type_by_spares(&text, seat, time);
                     }
                 }
                 pw_libap::TextEdit::Preedit { text, cursor, .. } => {

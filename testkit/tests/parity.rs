@@ -51,6 +51,8 @@ fn gtk4_python() -> bool {
 struct Extras {
     audio: bool,
     prompt: bool,
+    /// The bridge's Xwayland on, and the app on GTK's X11 backend.
+    x11: bool,
 }
 
 /// A host (as host/src/main.rs wires it), the bridge running `app`
@@ -123,9 +125,13 @@ impl Setup {
         let mut cmd = Command::new(bridge);
         bus.apply(&mut cmd);
         let audio = if extras.audio { "on" } else { "off" };
-        cmd.arg("--socket").arg(&socket).args(["--x11", "off", "--audio", audio, "--"]);
+        let x11 = if extras.x11 { "on" } else { "off" };
+        cmd.arg("--socket").arg(&socket).args(["--x11", x11, "--audio", audio, "--"]);
         cmd.arg("python3").arg(root().join(format!("testkit/apps/{app}.py")));
         cmd.envs([("GTK_THEME", "Adwaita"), ("GSETTINGS_BACKEND", "memory"), ("GSK_RENDERER", "cairo")]).env("XDG_RUNTIME_DIR", &dir);
+        if extras.x11 {
+            cmd.envs([("GDK_BACKEND", "x11"), ("GDK_SCALE", "1")]);
+        }
         let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
         cmd.stdout(log.try_clone().unwrap()).stderr(log);
         let bridge = Running::spawn(cmd).unwrap();
@@ -578,7 +584,7 @@ fn a_bridged_app_shares_a_window_through_the_screencast_portal() {
     if !has("pipewire") || !has("gst-launch-1.0") {
         return println!("parity: PipeWire or GStreamer isn't installed: skipped");
     }
-    let extras = Extras { audio: true, prompt: true };
+    let extras = Extras { audio: true, prompt: true, x11: false };
     let Some(s) = Setup::with("pwsc", "screencast", &[("org.waymore.CastTest", Capability::ScreenCapture)], extras) else { return };
     let outcome = (|| {
         let _portal = s
@@ -924,6 +930,76 @@ fn what_the_device_composes_reaches_the_app_as_text() {
         }
         if s.log().lines().any(|l| l.contains("text: zéööaaa")) {
             return Err(format!("a commit typed what its key had:\n{}", s.log()));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
+/// What the device composes reaches an X11 app too, which has no text
+/// input: an input method's commit, a dead key's é and a euro sign typed
+/// by keys the bridge binds to them in its keymap (spare keys no viewer
+/// sends), its own keys still typing as they did, in GTK's X11 entry
+/// through the bridge's Xwayland.
+#[test]
+fn what_the_device_composes_reaches_an_x11_app() {
+    use pw_proto::common::{InputEvent, TextEdit};
+    use pw_viewer_sdk::{Effect, Viewer};
+    if Command::new("Xwayland").arg("-version").stderr(Stdio::null()).status().map_or(true, |s| !s.success()) {
+        return println!("parity: Xwayland isn't installed: skipped");
+    }
+    let extras = Extras { x11: true, ..Extras::default() };
+    let Some(s) = Setup::with("pwcommitx", "entry", &[], extras) else { return };
+    let outcome = (|| {
+        s._runtime.block_on(async {
+            let mut host =
+                pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("composing")).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let window = loop {
+                if started.elapsed() > GIVE_UP {
+                    return Err("the entry's window never showed".to_string());
+                }
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                        if let Effect::Send(m) = effect {
+                            host.outgoing.send(m).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                // The app's only window (its app id is X11's class there).
+                if let Some(w) = viewer.windows().next().map(|w| w.id) {
+                    break w;
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let typed = |code: &str, name: &str, text: Option<&str>| {
+                let mut events = pw_viewer_sdk::keys::events(code.into(), name.into(), true, false, Default::default(), text);
+                events.extend(pw_viewer_sdk::keys::events(code.into(), name.into(), false, false, Default::default(), None));
+                events
+            };
+            host.outgoing.send(viewer.input(window, InputEvent::KeyboardFocus { focused: true })).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut typing = Vec::new();
+            typing.extend(typed("KeyA", "a", Some("a")));
+            typing.extend(typed("Equal", "Dead", None));
+            typing.extend(typed("KeyE", "é", Some("é")));
+            typing.push(InputEvent::Text(TextEdit::Preedit { revision: 0, text: "にほ".into(), cursor: 2, segments: vec![] }));
+            typing.push(InputEvent::Text(TextEdit::commit(0, "日本")));
+            typing.push(InputEvent::Text(TextEdit::commit(0, "€é")));
+            typing.extend(typed("KeyB", "b", Some("b")));
+            for event in typing {
+                host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        })?;
+        if !s.wait_for("text: aé日本€éb") {
+            return Err(format!("the entry didn't end as \"aé日本€éb\":\n{}", s.log()));
         }
         Ok(())
     })();
