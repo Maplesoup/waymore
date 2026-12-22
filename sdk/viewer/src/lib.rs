@@ -343,6 +343,10 @@ pub struct GpuPicture {
 /// device offers places for.
 pub const MAX_ACTION_APPS: usize = 256;
 
+/// The keys a keyboard layout table keeps ([`Viewer::keyboard_layout`]):
+/// more than a keyboard's printable keys.
+pub const LAYOUT_KEYS: usize = 128;
+
 /// What the viewer must do after a host message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -643,6 +647,8 @@ pub enum UiEvent {
     Appearance {
         dark: bool,
     },
+    /// The device's keyboard layout as a table (now, or changed; decision 23).
+    KeyboardLayout(KeyboardLayout),
     /// The layout's authority writes the layout (desktop mode).
     SetLayout(vp::LayoutRecord),
     /// The platform can (or can't) show the window now: minimized, on
@@ -1065,6 +1071,9 @@ pub struct Viewer<D, V: VideoCodec = NoVideo> {
     credentials: (Vec<u8>, String),
     /// Its device's light or dark preference, if known (draft 16).
     dark: Option<bool>,
+    /// Its device's keyboard layout table, if it has one (Bound:
+    /// LAYOUT_KEYS keys of four levels, `keyboard_layout`).
+    keyboard: Option<KeyboardLayout>,
     /// It shows the session as one desktop: it claims the layout on every connection.
     desktop: bool,
     /// Another person: input as a seat of its own (draft 29), sent in every Hello.
@@ -1209,6 +1218,7 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
             all_hidden: false,
             credentials: (Vec::new(), String::new()),
             dark: None,
+            keyboard: None,
             desktop: false,
             own_seat: false,
             non_visual: false,
@@ -1347,6 +1357,9 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         out.extend(self.hidden.iter().map(|&window| ViewerMessage::WindowShown { window, shown: false }));
         if let Some(dark) = self.dark {
             out.push(ViewerMessage::DeviceAppearance { dark });
+        }
+        if let Some(layout) = &self.keyboard {
+            out.push(ViewerMessage::KeyboardLayout(layout.clone()));
         }
         if self.desktop {
             out.push(ViewerMessage::ClaimLayout);
@@ -1865,7 +1878,23 @@ impl<D: Decompressor, V: VideoCodec> Viewer<D, V> {
         ViewerMessage::ConstraintChanged { window, active }
     }
 
-    pub fn keyboard_layout(&self, layout: KeyboardLayout) -> ViewerMessage {
+    /// The device's keyboard layout as a table (decision 23), told again
+    /// on every connection ([`Viewer::greeting`]), so bridges type as the
+    /// device does. Kept within the protocol's limits: the first
+    /// [`LAYOUT_KEYS`] keys, four levels each, a level of at most 16 bytes
+    /// (longer ones left empty).
+    pub fn keyboard_layout(&mut self, mut layout: KeyboardLayout) -> ViewerMessage {
+        layout.keys.truncate(LAYOUT_KEYS);
+        for key in &mut layout.keys {
+            key.levels.truncate(4);
+            key.dead.truncate(4);
+            for level in &mut key.levels {
+                if level.len() > 16 {
+                    level.clear();
+                }
+            }
+        }
+        self.keyboard = Some(layout.clone());
         ViewerMessage::KeyboardLayout(layout)
     }
 
@@ -2609,6 +2638,16 @@ mod tests {
         assert!(!v.greeting("v").iter().any(|m| matches!(m, ViewerMessage::WindowShown { .. })), "a window gone is forgotten");
         v.device_appearance(true);
         assert!(v.greeting("v").contains(&ViewerMessage::DeviceAppearance { dark: true }), "its appearance too");
+        use pw_proto::common::KeyLevels;
+        let long =
+            KeyLevels { code: "KeyA".into(), levels: vec!["a".into(), "x".repeat(17), "b".into(), "c".into(), "d".into()], dead: vec![] };
+        let sent = v.keyboard_layout(KeyboardLayout { keys: vec![long; LAYOUT_KEYS + 1] });
+        let ViewerMessage::KeyboardLayout(kept) = &sent else { panic!("{sent:?}") };
+        assert_eq!(
+            (kept.keys.len(), &kept.keys[0].levels[..]),
+            (LAYOUT_KEYS, &["a".to_string(), String::new(), "b".into(), "c".into()][..])
+        );
+        assert!(v.greeting("v").contains(&sent), "and its keyboard layout");
     }
 
     #[test]

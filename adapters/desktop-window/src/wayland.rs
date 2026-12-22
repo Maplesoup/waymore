@@ -219,6 +219,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         toplevel_icons,
         icons: BTreeMap::new(),
         evdev_keycodes: true,
+        layout: (None, 0, None),
         cursor_size: None,
         themed: Default::default(),
         handle: event_loop.handle(),
@@ -450,6 +451,10 @@ pub struct State {
     /// Whether the desktop's keymap numbers keys as evdev does (a real
     /// keyboard's), or its own way (a virtual keyboard's).
     evdev_keycodes: bool,
+    /// The desktop's last keymap from a real keyboard (a virtual one's says
+    /// nothing of the layout), its active layout, and the table told to the
+    /// session (decision 23).
+    layout: (Option<String>, u32, Option<pw_proto::common::KeyboardLayout>),
     /// Large cursors: the size to show them at (None: the desktop's, by
     /// cursor-shape), and the theme's shapes drawn for it.
     cursor_size: Option<f64>,
@@ -1438,6 +1443,18 @@ impl SeatHandler for State {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
 }
 
+impl State {
+    /// The desktop's layout as a table for the session, if it changed.
+    fn tell_layout(&mut self) {
+        let Some(table) = self.layout.0.clone().and_then(|k| crate::layout_table::from_keymap(k, self.layout.1)) else { return };
+        if self.layout.2.as_ref() != Some(&table) {
+            tracing::debug!(keys = table.keys.len(), group = self.layout.1, "the desktop's keyboard layout");
+            self.layout.2 = Some(table.clone());
+            self.send(UiEvent::KeyboardLayout(table));
+        }
+    }
+}
+
 impl KeyboardHandler for State {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, surface: &WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
         self.keyboard_focus = self.by_surface(surface);
@@ -1486,8 +1503,13 @@ impl KeyboardHandler for State {
         self.key(&event, false, false);
     }
 
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, modifiers: Modifiers, _: u32) {
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, modifiers: Modifiers, group: u32) {
         self.modifiers = modifiers;
+        // Another of the desktop's layouts (us,de with a switch).
+        if group != self.layout.1 {
+            self.layout.1 = group;
+            self.tell_layout();
+        }
     }
 
     /// A virtual keyboard's keymap numbers keys its own way: their codes
@@ -1499,8 +1521,13 @@ impl KeyboardHandler for State {
         _: &WlKeyboard,
         keymap: smithay_client_toolkit::seat::keyboard::Keymap<'_>,
     ) {
-        self.evdev_keycodes = pw_keymap::evdev_keycodes(&keymap.as_string());
+        let text = keymap.as_string();
+        self.evdev_keycodes = pw_keymap::evdev_keycodes(&text);
         tracing::debug!(evdev = self.evdev_keycodes, "the desktop's keymap");
+        if self.evdev_keycodes {
+            self.layout.0 = Some(text);
+            self.tell_layout();
+        }
     }
 
     /// The desktop's key repeat: the SDK repeats held keys at it.

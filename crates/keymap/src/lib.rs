@@ -393,7 +393,7 @@ const PRINTABLE: [(&str, &str); 49] = [
 
 /// XKB's dead keys by the diacritic a layout table names them with, spacing
 /// (as Windows and macOS report them) or combining.
-const DEAD: [(&[char], &str); 13] = [
+const DEAD: [(&[char], &str); 14] = [
     (&['`', '\u{300}'], "dead_grave"),
     (&['´', '\'', '\u{301}'], "dead_acute"),
     (&['^', 'ˆ', '\u{302}'], "dead_circumflex"),
@@ -407,6 +407,7 @@ const DEAD: [(&[char], &str); 13] = [
     (&['ˇ', '\u{30c}'], "dead_caron"),
     (&['¸', '\u{327}'], "dead_cedilla"),
     (&['˛', '\u{328}'], "dead_ogonek"),
+    (&['\u{323}'], "dead_belowdot"),
 ];
 
 /// An XKB keymap (its text form) typing what a viewer's layout table
@@ -440,9 +441,19 @@ pub fn xkb_keymap<'a>(
             let mut chars = s.chars();
             chars.next().filter(|c| !c.is_control() && chars.next().is_none())
         };
-        let levels: Vec<Option<char>> = levels.iter().take(4).map(one).collect();
+        let mut levels: Vec<Option<char>> = levels.iter().take(4).map(one).collect();
         let Some(Some(base)) = levels.first().copied() else { continue };
         seen[at] = true;
+        // A browser's table has first levels only: a letter's capital is
+        // its Shift level.
+        if levels.len() == 1 && !dead.first().copied().unwrap_or(false) {
+            let mut upper = base.to_uppercase();
+            if let (Some(u), None) = (upper.next(), upper.next())
+                && u != base
+            {
+                levels.push(Some(u));
+            }
+        }
         let keysym = |i: usize| match levels.get(i).copied().flatten() {
             None => "NoSymbol".to_string(),
             Some(c) if dead.get(i).copied().unwrap_or(false) => match DEAD.iter().find(|(cs, _)| cs.contains(&c)) {
@@ -464,8 +475,10 @@ pub fn xkb_keymap<'a>(
         };
         let syms: Vec<String> = (0..count).map(keysym).collect();
         let name = PRINTABLE[at].1;
+        // Replaced whole: an override keeps the base's levels a table leaves
+        // empty (US's ¦ on German's three-level <> key).
         symbols
-            .push_str(&format!("    override key <{name}> {{ type[Group1] = \"{kind}\", symbols[Group1] = [ {} ] }};\n", syms.join(", ")));
+            .push_str(&format!("    replace key <{name}> {{ type[Group1] = \"{kind}\", symbols[Group1] = [ {} ] }};\n", syms.join(", ")));
     }
     if symbols.is_empty() {
         return None;
@@ -474,6 +487,18 @@ pub fn xkb_keymap<'a>(
     Some(format!(
         "xkb_keymap {{\n  xkb_keycodes {{ include \"evdev+aliases(qwerty)\" }};\n  xkb_types {{ include \"complete\" }};\n  xkb_compat {{ include \"complete\" }};\n  xkb_symbols {{\n    include \"{base}\"\n{symbols}  }};\n}};\n"
     ))
+}
+
+/// The W3C codes of the keys a layout table describes (the printable ones;
+/// [`xkb_keymap`] sets these and no others), with their evdev codes.
+pub fn printable_keys() -> impl Iterator<Item = (&'static str, u32)> {
+    PRINTABLE.iter().filter_map(|&(code, _)| Some((code, evdev_from_code(code)?)))
+}
+
+/// The diacritic a layout table names an XKB dead key by (`dead_acute`:
+/// '´'), spacing, as [`xkb_keymap`] reads it back.
+pub fn diacritic(dead_keysym: &str) -> Option<char> {
+    DEAD.iter().find(|(_, name)| *name == dead_keysym).map(|(chars, _)| chars[0])
 }
 
 /// A character's keysym by its code point (`U00E9`), which XKB reads as
@@ -559,7 +584,7 @@ mod tests {
         assert!(line("AE12").contains("\"TWO_LEVEL\", symbols[Group1] = [ dead_acute, dead_grave ]"), "{}", line("AE12"));
         assert!(line("AE11").contains("\"FOUR_LEVEL\", symbols[Group1] = [ U00DF, U003F, U005C, U1E9E ]"), "{}", line("AE11"));
         assert!(line("AE07").contains("\"FOUR_LEVEL\""), "{}", line("AE07"));
-        assert_eq!(keymap.matches("override key").count(), 6);
+        assert_eq!(keymap.matches("replace key").count(), 6);
     }
 
     #[test]
@@ -567,15 +592,22 @@ mod tests {
         // Two levels only: Right Alt stays Alt.
         let us = table(&[("KeyA", &["a", "A"], &[])]);
         assert!(compiled(&us).unwrap().contains("include \"pc+us+inet(evdev)\"\n"));
-        // A browser's table, the first level only.
-        let base = table(&[("Digit7", &["7"], &[])]);
-        assert!(compiled(&base).unwrap().contains("\"ONE_LEVEL\", symbols[Group1] = [ U0037 ]"));
+        // A browser's table, the first level only: letters get their capitals.
+        let base = table(&[("Digit7", &["7"], &[]), ("KeyY", &["z"], &[]), ("Semicolon", &["ö"], &[]), ("Minus", &["ß"], &[])]);
+        let keymap = compiled(&base).unwrap();
+        assert!(keymap.contains("\"ONE_LEVEL\", symbols[Group1] = [ U0037 ]"), "{keymap}");
+        assert!(keymap.contains("<AD06> { type[Group1] = \"ALPHABETIC\", symbols[Group1] = [ U007A, U005A ]"), "{keymap}");
+        assert!(keymap.contains("[ U00F6, U00D6 ]"), "{keymap}");
+        assert!(
+            keymap.contains("<AE11> { type[Group1] = \"ONE_LEVEL\", symbols[Group1] = [ U00DF ]"),
+            "ß's capital is two letters: {keymap}"
+        );
         // Not printable keys, not one character, a code twice, nothing.
         let none = table(&[("Enter", &["\n"], &[]), ("KeyA", &["ab"], &[]), ("KeyB", &[], &[]), ("KeyC", &["\u{7}"], &[])]);
         assert_eq!(compiled(&none), None);
         assert_eq!(compiled(&[]), None);
         let twice = table(&[("KeyA", &["x"], &[]), ("KeyA", &["y"], &[])]);
-        assert_eq!(compiled(&twice).unwrap().matches("override key").count(), 1);
+        assert_eq!(compiled(&twice).unwrap().matches("replace key").count(), 1);
         assert!(compiled(&twice).unwrap().contains("U0078"), "the first counts");
         // Past four levels; an unknown dead key as its character.
         let many = table(&[("KeyA", &["a", "A", "b", "B", "c"], &[false, false, false, false, true]), ("KeyS", &["ʼ"], &[true])]);
@@ -589,6 +621,17 @@ mod tests {
         for (code, _) in PRINTABLE {
             assert!(evdev_from_code(code).is_some(), "{code}");
         }
+        assert_eq!(printable_keys().count(), PRINTABLE.len());
+    }
+
+    #[test]
+    fn dead_keys_read_back_as_the_diacritics_they_were_written_by() {
+        for (chars, name) in DEAD {
+            assert_eq!(diacritic(name), Some(chars[0]));
+            let written = compiled(&table(&[("KeyA", &[&chars[0].to_string()], &[true])])).unwrap();
+            assert!(written.contains(&format!("[ {name} ]")), "{written}");
+        }
+        assert_eq!(diacritic("dead_greek"), None);
     }
 
     #[test]

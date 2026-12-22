@@ -39,6 +39,8 @@ mod fit;
 mod icon;
 pub mod jump_list;
 mod keys;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod layout_table;
 pub mod notify;
 mod paint;
 #[cfg(all(unix, not(target_vendor = "apple")))]

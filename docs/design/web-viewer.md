@@ -174,6 +174,12 @@ reference viewer is:
 - Keys come from `KeyboardEvent.code` and `.key`, already W3C's (decision 23);
   shortcuts the browser keeps (Ctrl+W, Ctrl+T, Ctrl+N) need the page
   full-screen with the Keyboard Lock API, where the browser offers it.
+- The keyboard's layout (2026-12-22): the page sends the Keyboard API's
+  layout map (`navigator.keyboard.getLayoutMap()`, Chromium's; first
+  levels only) as the device's table, so bridges type by it
+  (`adapters/web/src/layout.rs`; `keyboard-and-ime.md`); what it can't
+  say comes as the commits sent with every key. Browsers without the API
+  send none.
 - A Mac's Command key (2026-12-22): in a browser on a Mac (or an iPad or
   iPhone; `navigator.platform`), Command is the session's Ctrl, so Cmd+C
   copies and Cmd+W closes as Mac users expect, and Control is the

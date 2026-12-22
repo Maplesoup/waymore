@@ -13,6 +13,7 @@ pw-transport.workspace = true
 pw-viewer-sdk.workspace = true
 pw-frame.workspace = true
 pw-files.workspace = true
+pw-keymap.workspace = true
 crc32fast = "1.5"
 bytes.workspace = true
 tracing.workspace = true

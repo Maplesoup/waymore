@@ -1654,6 +1654,63 @@ fn held(desktop: bool) {
     drop(runtime);
 }
 
+/// The browser's keyboard layout (the Keyboard API's layout map: headless
+/// Chromium's is US) reaches the session's apps as the driving viewer's
+/// table (decision 23), first levels only.
+#[test]
+fn the_browsers_keyboard_layout_reaches_apps() {
+    let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
+    let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
+    let dir = std::env::temp_dir().join(format!("pwweblayout{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _scratch = Scratch(dir.clone());
+    let (socket, cert) = (dir.join("host.sock"), dir.join("host.der"));
+    let mut identity = pw_session::Identity::new(Vec::new(), [3; 32], [0x5a; 32]);
+    let code = identity.new_code(pw_session::Role::Control, "", 0);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let app_socket = socket.clone();
+    let vp = runtime.block_on(async move {
+        let (sink, events) = pw_session_shell::channel();
+        let (apps, accept_apps) = pw_ap_socket::bind(&socket, sink.clone()).unwrap();
+        let options = pw_quic::server::ServerOptions { new_coder: pw_fec_rs::ReedSolomon::default, sender: Default::default() };
+        let viewers = pw_quic::server::listen("127.0.0.1:0".parse().unwrap(), &cert, sink, options).unwrap();
+        tokio::spawn(accept_apps);
+        tokio::spawn(viewers.accept);
+        let session =
+            pw_session::Session::with_shared_memory(pw_codec_zstd::Zstd::new(1).unwrap(), apps.shared_memory()).with_identity(identity);
+        tokio::spawn(pw_session_shell::run(session, events, apps, viewers.server));
+        viewers.local_addr
+    });
+    let hash = std::fs::read_to_string(dir.join("web-cert-hash")).unwrap();
+    let (heard, hear) = mpsc::channel::<pw_proto::common::KeyboardLayout>();
+    std::thread::spawn(move || {
+        let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebLayoutTest").unwrap();
+        let window = conn.create_window("Layout", 200, 100).unwrap();
+        conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
+        loop {
+            match conn.wait_event(Duration::from_millis(100)) {
+                Some(AppEvent::KeyboardLayout(layout)) => {
+                    let _ = heard.send(layout);
+                }
+                Some(AppEvent::Disconnected) => return,
+                _ => {}
+            }
+        }
+    });
+    let (reports, _report) = mpsc::channel();
+    let port = serve(page, reports);
+    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium", hash.trim());
+    let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
+    let layout = hear.recv_timeout(WAIT).expect("the browser's layout, at the app");
+    let level = |code: &str| layout.keys.iter().find(|k| k.code == code).map(|k| k.levels.clone());
+    assert_eq!(level("KeyY"), Some(vec!["y".to_string()]), "{layout:?}");
+    assert_eq!(level("Slash"), Some(vec!["/".to_string()]), "{layout:?}");
+    assert!(layout.keys.len() >= 47 && layout.keys.iter().all(|k| k.levels.len() == 1), "{layout:?}");
+    drop(_browser);
+    drop(runtime);
+}
+
 /// `&command=control` (a Mac's default): Cmd+C, as a Mac's browser
 /// reports it, reaches the app as Ctrl+C, and Control+Left as Super+Left.
 #[test]

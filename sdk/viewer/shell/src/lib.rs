@@ -409,6 +409,7 @@ impl Dispatch {
             UiEvent::ConstraintChanged { window, active } => viewer.constraint_changed(window, active),
             UiEvent::WindowShown { window, shown } => viewer.window_shown(window, shown),
             UiEvent::Appearance { dark } => viewer.device_appearance(dark),
+            UiEvent::KeyboardLayout(layout) => viewer.keyboard_layout(layout),
             UiEvent::SetLayout(record) => viewer.set_layout(record),
             UiEvent::ClipboardOffer { selection, types } => viewer.clipboard_offer(selection, types),
             UiEvent::DragOver { window, x, y, types, actions } => viewer.drag_over(window, x, y, types, actions),

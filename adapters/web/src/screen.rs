@@ -489,6 +489,8 @@ impl Screen {
             let mime = "text/uri-list".to_string();
             let _ = sender.send(UiEvent::ClipboardRead { request, selection: Selection::Clipboard, mime });
         });
+        // What the keys type here, for bridges (decision 23).
+        crate::layout::tell(ui.clone());
         Ok(Screen {
             document,
             root,

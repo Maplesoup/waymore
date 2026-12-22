@@ -28,6 +28,8 @@ bytemuck.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 pw-keymap.workspace = true
 smithay-client-toolkit.workspace = true
+# smithay-client-toolkit's own, to read the desktop's keymap.
+xkbcommon = "0.7"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 x11rb = { workspace = true, features = ["xfixes", "shape", "image"] }
 

@@ -3405,6 +3405,7 @@ dependencies = [
  "winit 0.30.13",
  "x11rb 0.13.2",
  "xcursor",
+ "xkbcommon 0.7.0",
  "zbus",
 ]
 
@@ -3884,6 +3885,7 @@ dependencies = [
  "pw-audio",
  "pw-files",
  "pw-frame",
+ "pw-keymap",
  "pw-proto",
  "pw-transport",
  "pw-viewer-sdk",
