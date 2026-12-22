@@ -51,10 +51,10 @@ Rules:
 
 | Viewer event | Wayland side |
 |---|---|
-| Key, not composing | `wl_keyboard.key`, through a keymap compiled from the sending viewer's layout table; its commit is dropped when the keymap yields the same text |
+| Key, not composing | `wl_keyboard.key`, through a keymap compiled from the sending viewer's layout table; its commit is dropped when the keymap yields the same text. Built 2026-12-22 for the table: the driving viewer's table (the session sends only its) is every seat's keymap, compiled by `pw_keymap::xkb_keymap` on a US layout (the printable keys it names set at up to four levels, each character xkbcommon's keysym for it, `EuroSign` rather than `U20AC`; dead keys as `dead_acute` and the like; Right Alt AltGr only when the table has third levels; letters follow Caps Lock), an empty or unusable table giving back the bridge's `--kb-layout`. A German table's Z, Shift+7 and AltGr+Q type "z/@" in a bridged GTK entry, where US typed "y" (`a_viewers_layout_table_is_the_bridges_keymap`; xkbcommon reads the compiled keymap key by key in the bridge's unit tests). Not yet: viewers sending their tables, a seat of another person's having its own (the session sends one table), and a takeover's first key may beat the new driver's table to the bridge (they cross on different connections). |
 | Key, composing | Not forwarded (fcitx works the same way when it holds the keyboard) |
 | A key's modifiers, with no modifier key held | Built 2026-12-09: before a press, the bridge presses the left key of each modifier the event carries that its seat doesn't hold, and lets it go at the next press without it. Wayland apps read modifiers from the keys held, and a desktop can say Ctrl is down with no Ctrl key pressed (a virtual keyboard's modifiers, as `wtype -M ctrl`; Ctrl held before the window took the keyboard). Until then Ctrl+A typed "a" (`on_sway_modifiers_without_their_keys_reach_the_app`). |
-| Other commits, preedit | text-input-v3 `commit_string` or `preedit_string` if the client enabled it (GTK 3 and 4, Qt 6.7+, Chromium since 2025, winit) |
+| Other commits, preedit | text-input-v3 `commit_string` or `preedit_string` if the client enabled it (GTK 3 and 4, Qt 6.7+, Chromium since 2025, winit). Not yet built: the bridge drops commits, so what the device composes (a dead key's é, an input method's text) doesn't reach bridged apps. |
 | Commit, client has no text-input | A temporary keymap containing the keysym, then the key (the virtual-keyboard technique). Legacy fallback only. |
 
 ## Decisions 7, 19 and 21

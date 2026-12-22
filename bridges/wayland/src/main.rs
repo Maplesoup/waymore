@@ -17,6 +17,7 @@ mod clipboard;
 mod cursor;
 mod gpu;
 mod icons;
+mod layout;
 mod settings;
 mod status;
 mod text_input;
@@ -37,8 +38,8 @@ struct Args {
     /// Output scale offered to apps.
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
-    /// XKB layout, variant and options (match the viewer's desktop until
-    /// viewers send their layout, decision 23).
+    /// XKB layout, variant and options, until the driving viewer sends its
+    /// layout table (decision 23), and again if it sends an empty one.
     #[arg(long, default_value = "us")]
     kb_layout: String,
     #[arg(long, default_value = "")]

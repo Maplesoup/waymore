@@ -4340,3 +4340,28 @@ fn activation_tokens_depend_on_the_secret_key() {
     assert!(a.iter().all(|t| !b.contains(t)), "another key gives other tokens");
     assert_eq!(a, tokens([1; 32]), "the same key and count give the same token");
 }
+
+/// The driving viewer's keyboard layout table (decision 23) reaches apps,
+/// and an app greeted later gets it too; another viewer's waits until it
+/// drives.
+#[test]
+fn the_driving_viewers_layout_reaches_apps() {
+    use pw_proto::common::{KeyLevels, KeyboardLayout};
+    let layout = |c: &str| KeyboardLayout { keys: vec![KeyLevels { code: c.into(), levels: vec!["z".into()], dead: vec![] }] };
+    let sent = |out: &[Effect]| {
+        out.iter()
+            .filter_map(|e| match e {
+                Effect::ToApp(_, ap::HostMessage::KeyboardLayout(k)) => Some(k.keys[0].code.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut s = session();
+    app_with_window(&mut s);
+    attach(&mut s, ViewerId(1));
+    let out = s.handle(Event::FromViewer(ViewerId(1), ViewerMessage::KeyboardLayout(layout("KeyY"))));
+    assert_eq!(sent(&out), ["KeyY"], "{out:?}");
+    attach(&mut s, ViewerId(2));
+    let out = s.handle(Event::FromViewer(ViewerId(2), ViewerMessage::KeyboardLayout(layout("KeyZ"))));
+    assert_eq!(sent(&out), ["KeyZ"], "the newest attached drives: {out:?}");
+}

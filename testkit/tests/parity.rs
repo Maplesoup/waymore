@@ -814,6 +814,91 @@ fn a_guests_keys_reach_an_app_that_binds_one_seat() {
 /// types one character into a bridged GTK entry (the app doesn't repeat it
 /// itself, so a late release can't run on), and a key the viewer repeats
 /// twice types three.
+/// A viewer's keyboard layout table (decision 23) is the bridge's keymap: a
+/// German table's Z (`KeyY`), Shift+7 and AltGr+Q type "z/@" in a GTK
+/// entry, where the bridge's own US layout typed "y" for the same key
+/// before. (Dead keys come from viewers as composing keys and a commit,
+/// which the bridge doesn't deliver yet.)
+#[test]
+fn a_viewers_layout_table_is_the_bridges_keymap() {
+    use pw_proto::common::{InputEvent, Key, KeyLevels, KeyboardLayout, Modifiers};
+    use pw_viewer_sdk::{Effect, Viewer};
+    let Some(s) = Setup::new("pwlayout", "entry") else { return };
+    let outcome = (|| {
+        s._runtime.block_on(async {
+            let mut host =
+                pw_quic::client::connect(s.addr, &std::fs::read(s.dir.join("host.der")).unwrap(), pw_fec_rs::ReedSolomon::default)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut viewer = Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
+            host.outgoing.send(viewer.hello("german")).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let window = loop {
+                if started.elapsed() > GIVE_UP {
+                    return Err("the entry's window never showed".to_string());
+                }
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(100), host.incoming.recv()).await {
+                    for effect in viewer.handle(msg).map_err(|e| e.to_string())? {
+                        if let Effect::Send(m) = effect {
+                            host.outgoing.send(m).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                if let Some(w) = viewer.windows().find(|w| w.app_id == "org.waymore.EntryTest").map(|w| w.id) {
+                    break w;
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let key = |code: &str, name: &str, pressed: bool, modifiers: u32| {
+                InputEvent::Key(Key { code: code.into(), key: name.into(), pressed, modifiers: Modifiers(modifiers), ..Default::default() })
+            };
+            let tap = |code: &str, name: &str, modifiers: u32| [key(code, name, true, modifiers), key(code, name, false, modifiers)];
+            // The bridge's own layout first: the key German calls Z types y.
+            for event in tap("KeyY", "z", 0) {
+                host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let levels = |code: &str, levels: &[&str], dead: &[bool]| KeyLevels {
+                code: code.into(),
+                levels: levels.iter().map(|l| l.to_string()).collect(),
+                dead: dead.to_vec(),
+            };
+            let german = KeyboardLayout {
+                keys: vec![
+                    levels("KeyY", &["z", "Z", "←", "¥"], &[]),
+                    levels("KeyZ", &["y", "Y", "»", "›"], &[]),
+                    levels("KeyQ", &["q", "Q", "@", "Ω"], &[]),
+                    levels("Digit7", &["7", "/", "{", "⅞"], &[]),
+                ],
+            };
+            // The driving viewer's (this one's, since it typed), to the bridge.
+            host.outgoing.send(viewer.keyboard_layout(german)).map_err(|e| e.to_string())?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            const SHIFT: u32 = Modifiers::SHIFT;
+            let mut typing = Vec::new();
+            typing.extend(tap("KeyY", "z", 0));
+            typing.push(key("ShiftLeft", "Shift", true, SHIFT));
+            typing.extend(tap("Digit7", "/", SHIFT));
+            typing.push(key("ShiftLeft", "Shift", false, 0));
+            // AltGr as a Wayland desktop reports it: Right Alt, no Alt bit.
+            typing.push(key("AltRight", "AltGraph", true, 0));
+            typing.extend(tap("KeyQ", "@", 0));
+            typing.push(key("AltRight", "AltGraph", false, 0));
+            for event in typing {
+                host.outgoing.send(viewer.input(window, event)).map_err(|e| e.to_string())?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        })?;
+        if !s.wait_for("text: yz/@") {
+            return Err(format!("the entry didn't end as \"yz/@\":\n{}", s.log()));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
 #[test]
 fn held_keys_repeat_from_the_viewer_not_the_app() {
     use pw_proto::common::{InputEvent, Key};

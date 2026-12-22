@@ -44,7 +44,7 @@ use pw_libap::{
 };
 
 use crate::{
-    bus, gpu, status,
+    bus, gpu, layout, status,
     text_input::{CaretChange, TextInputs},
 };
 use smithay::{
@@ -450,6 +450,9 @@ pub struct Bridge {
     added_modifiers: Vec<(Seat<Bridge>, u32)>,
     /// The keymap and repeat, for seats made later.
     keyboard: (String, String, Option<String>, i32, i32),
+    /// The driving viewer's layout table as a keymap (`layout`), over
+    /// `keyboard`'s, for every seat and seats made later.
+    layout_keymap: Option<String>,
     /// The bridge's PipeWire, apps' audio streams carried (Bound:
     /// audio::STREAMS, as the PipeWire thread captures at most that many),
     /// and the connections of apps that only play sound (Bound: one per
@@ -670,6 +673,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         seats: Vec::new(),
         focused: Vec::new(),
         added_modifiers: Vec::new(),
+        layout_keymap: None,
         keyboard: (
             options.kb_layout.clone(),
             options.kb_variant.clone(),
@@ -1792,6 +1796,7 @@ impl Bridge {
             },
             ApEvent::Disconnected => self.signal.stop(),
             ApEvent::Seats(seats) => self.seats_changed(&seats),
+            ApEvent::KeyboardLayout(layout) => self.keyboard_layout(&layout),
             // Its apps' settings portal answers from it.
             ApEvent::Theme(theme) => {
                 if let Some(bus) = &self.bus {
@@ -1799,6 +1804,38 @@ impl Bridge {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The driving viewer's keyboard layout (decision 23): its table as
+    /// every seat's keymap, or the bridge's own layout again when it says
+    /// nothing usable. The session sends only the driving viewer's, so a
+    /// seat of another person's types by it too.
+    fn keyboard_layout(&mut self, layout: &pw_libap::KeyboardLayout) {
+        let keymap = layout::keymap(layout);
+        if keymap == self.layout_keymap {
+            return;
+        }
+        info!(keys = layout.keys.len(), own = keymap.is_none(), "the viewer's keyboard layout");
+        self.layout_keymap = keymap;
+        let seats: Vec<Seat<Bridge>> = std::iter::once(self.seat.clone()).chain(self.seats.iter().map(|(_, s)| s.clone())).collect();
+        for seat in &seats {
+            self.set_keymap(seat);
+        }
+    }
+
+    /// A seat's keymap: the viewer's layout's, else the bridge's own.
+    fn set_keymap(&mut self, seat: &Seat<Bridge>) {
+        let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
+        let result = match self.layout_keymap.clone() {
+            Some(keymap) => keyboard.set_keymap_from_string(self, keymap),
+            None => {
+                let (layout, variant, options, ..) = self.keyboard.clone();
+                keyboard.set_xkb_config(self, XkbConfig { layout: &layout, variant: &variant, options, ..XkbConfig::default() })
+            }
+        };
+        if let Err(e) = result {
+            warn!("a seat's keymap failed ({e}): it keeps the one it had");
         }
     }
 
@@ -1830,6 +1867,9 @@ impl Bridge {
                 warn!("a seat's keymap failed ({e}): its input goes to the bridge's seat");
                 return self.seat.clone();
             }
+        }
+        if self.layout_keymap.is_some() {
+            self.set_keymap(&seat);
         }
         viewer_repeats(&seat, rate);
         seat.add_pointer();

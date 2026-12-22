@@ -336,6 +336,152 @@ pub fn us_key(ch: char) -> Option<(&'static str, bool)> {
     }
 }
 
+/// The printable keys a layout table may set, by W3C code, with XKB's names
+/// for their positions (as `evdev+aliases(qwerty)` names them). Other keys
+/// (Enter, arrows, the numeric keypad, modifiers) keep their usual symbols.
+const PRINTABLE: [(&str, &str); 49] = [
+    ("Backquote", "TLDE"),
+    ("Digit1", "AE01"),
+    ("Digit2", "AE02"),
+    ("Digit3", "AE03"),
+    ("Digit4", "AE04"),
+    ("Digit5", "AE05"),
+    ("Digit6", "AE06"),
+    ("Digit7", "AE07"),
+    ("Digit8", "AE08"),
+    ("Digit9", "AE09"),
+    ("Digit0", "AE10"),
+    ("Minus", "AE11"),
+    ("Equal", "AE12"),
+    ("IntlYen", "AE13"),
+    ("KeyQ", "AD01"),
+    ("KeyW", "AD02"),
+    ("KeyE", "AD03"),
+    ("KeyR", "AD04"),
+    ("KeyT", "AD05"),
+    ("KeyY", "AD06"),
+    ("KeyU", "AD07"),
+    ("KeyI", "AD08"),
+    ("KeyO", "AD09"),
+    ("KeyP", "AD10"),
+    ("BracketLeft", "AD11"),
+    ("BracketRight", "AD12"),
+    ("Backslash", "BKSL"),
+    ("KeyA", "AC01"),
+    ("KeyS", "AC02"),
+    ("KeyD", "AC03"),
+    ("KeyF", "AC04"),
+    ("KeyG", "AC05"),
+    ("KeyH", "AC06"),
+    ("KeyJ", "AC07"),
+    ("KeyK", "AC08"),
+    ("KeyL", "AC09"),
+    ("Semicolon", "AC10"),
+    ("Quote", "AC11"),
+    ("IntlBackslash", "LSGT"),
+    ("KeyZ", "AB01"),
+    ("KeyX", "AB02"),
+    ("KeyC", "AB03"),
+    ("KeyV", "AB04"),
+    ("KeyB", "AB05"),
+    ("KeyN", "AB06"),
+    ("KeyM", "AB07"),
+    ("Comma", "AB08"),
+    ("Period", "AB09"),
+    ("Slash", "AB10"),
+];
+
+/// XKB's dead keys by the diacritic a layout table names them with, spacing
+/// (as Windows and macOS report them) or combining.
+const DEAD: [(&[char], &str); 13] = [
+    (&['`', '\u{300}'], "dead_grave"),
+    (&['´', '\'', '\u{301}'], "dead_acute"),
+    (&['^', 'ˆ', '\u{302}'], "dead_circumflex"),
+    (&['~', '˜', '\u{303}'], "dead_tilde"),
+    (&['¯', '\u{304}'], "dead_macron"),
+    (&['˘', '\u{306}'], "dead_breve"),
+    (&['˙', '\u{307}'], "dead_abovedot"),
+    (&['¨', '"', '\u{308}'], "dead_diaeresis"),
+    (&['°', '˚', '\u{30a}'], "dead_abovering"),
+    (&['˝', '\u{30b}'], "dead_doubleacute"),
+    (&['ˇ', '\u{30c}'], "dead_caron"),
+    (&['¸', '\u{327}'], "dead_cedilla"),
+    (&['˛', '\u{328}'], "dead_ogonek"),
+];
+
+/// An XKB keymap (its text form) typing what a viewer's layout table
+/// (decision 23: per W3C code, the key's value at up to four levels, none,
+/// Shift, AltGr and Shift+AltGr, dead keys marked) says, so a bridge's
+/// apps read the device's layout from their keycodes. Built on a US layout:
+/// the table sets the printable keys ([`PRINTABLE`]) it names, the rest keep
+/// US's; Right Alt is AltGr only when the table has third or fourth levels,
+/// else it stays Alt. A level is one character (as a keysym by its code
+/// point, `U00E9`), or a dead key by its diacritic (`dead_acute`); a key
+/// whose first level isn't one character, a code repeated (the first counts)
+/// and levels past four are left out. Letters (a lower case first level
+/// with its upper case second) follow Caps Lock. `None` when nothing in the
+/// table can be used: the bridge's own layout then. `keysym` names a
+/// character's keysym: [`unicode_keysym`], or xkbcommon's own choice
+/// (`utf32_to_keysym`, which picks the legacy keysyms layouts use, such as
+/// `EuroSign`, that apps' shortcuts may match).
+pub fn xkb_keymap<'a>(
+    keys: impl IntoIterator<Item = (&'a str, &'a [String], &'a [bool])>,
+    keysym: impl Fn(char) -> String,
+) -> Option<String> {
+    let mut seen = [false; PRINTABLE.len()];
+    let mut symbols = String::new();
+    let mut altgr = false;
+    for (code, levels, dead) in keys {
+        let Some(at) = PRINTABLE.iter().position(|(c, _)| *c == code) else { continue };
+        if seen[at] {
+            continue;
+        }
+        let one = |s: &String| {
+            let mut chars = s.chars();
+            chars.next().filter(|c| !c.is_control() && chars.next().is_none())
+        };
+        let levels: Vec<Option<char>> = levels.iter().take(4).map(one).collect();
+        let Some(Some(base)) = levels.first().copied() else { continue };
+        seen[at] = true;
+        let keysym = |i: usize| match levels.get(i).copied().flatten() {
+            None => "NoSymbol".to_string(),
+            Some(c) if dead.get(i).copied().unwrap_or(false) => match DEAD.iter().find(|(cs, _)| cs.contains(&c)) {
+                Some((_, name)) => (*name).to_string(),
+                None => keysym(c),
+            },
+            Some(c) => keysym(c),
+        };
+        let shifted = levels.get(1).copied().flatten();
+        let letter = base.is_lowercase() && shifted.is_some_and(|s| base.to_uppercase().eq(std::iter::once(s)));
+        let four = levels.len() > 2 && levels[2..].iter().any(Option::is_some);
+        altgr |= four;
+        let (kind, count) = match (four, letter, levels.len()) {
+            (true, true, _) => ("FOUR_LEVEL_SEMIALPHABETIC", 4),
+            (true, false, _) => ("FOUR_LEVEL", 4),
+            (false, true, _) => ("ALPHABETIC", 2),
+            (false, false, 1) => ("ONE_LEVEL", 1),
+            (false, false, _) => ("TWO_LEVEL", 2),
+        };
+        let syms: Vec<String> = (0..count).map(keysym).collect();
+        let name = PRINTABLE[at].1;
+        symbols
+            .push_str(&format!("    override key <{name}> {{ type[Group1] = \"{kind}\", symbols[Group1] = [ {} ] }};\n", syms.join(", ")));
+    }
+    if symbols.is_empty() {
+        return None;
+    }
+    let base = if altgr { "pc+us+inet(evdev)+level3(ralt_switch)" } else { "pc+us+inet(evdev)" };
+    Some(format!(
+        "xkb_keymap {{\n  xkb_keycodes {{ include \"evdev+aliases(qwerty)\" }};\n  xkb_types {{ include \"complete\" }};\n  xkb_compat {{ include \"complete\" }};\n  xkb_symbols {{\n    include \"{base}\"\n{symbols}  }};\n}};\n"
+    ))
+}
+
+/// A character's keysym by its code point (`U00E9`), which XKB reads as
+/// the character's Latin-1 keysym below 0x100 and its Unicode keysym above.
+pub fn unicode_keysym(c: char) -> String {
+    format!("U{:04X}", u32::from(c))
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -379,6 +525,70 @@ mod tests {
         assert_eq!(trigger("CTRL+"), None);
         assert_eq!(trigger("CTRL+udiaeresis"), None, "not on a US layout");
         assert_eq!(describe("KeyK", CONTROL | ALT), "Ctrl+Alt+K");
+    }
+
+    fn table(keys: &[(&str, &[&str], &[bool])]) -> Vec<(String, Vec<String>, Vec<bool>)> {
+        keys.iter().map(|(c, l, d)| (c.to_string(), l.iter().map(|s| s.to_string()).collect(), d.to_vec())).collect()
+    }
+
+    fn compiled(keys: &[(String, Vec<String>, Vec<bool>)]) -> Option<String> {
+        xkb_keymap(keys.iter().map(|(c, l, d)| (c.as_str(), l.as_slice(), d.as_slice())), unicode_keysym)
+    }
+
+    #[test]
+    fn a_layout_table_becomes_a_keymap_over_us() {
+        // German's Y and Z swapped, AltGr+Q's @, its dead acute and ß.
+        let de = table(&[
+            ("KeyY", &["z", "Z", "←", "¥"], &[]),
+            ("KeyZ", &["y", "Y"], &[]),
+            ("KeyQ", &["q", "Q", "@"], &[]),
+            ("Equal", &["´", "`"], &[true, true]),
+            ("Minus", &["ß", "?", "\\", "ẞ"], &[]),
+            ("Digit7", &["7", "/", "{"], &[]),
+        ]);
+        let keymap = compiled(&de).unwrap();
+        assert!(keymap.contains("include \"pc+us+inet(evdev)+level3(ralt_switch)\""), "AltGr, as there are third levels:\n{keymap}");
+        let line = |name: &str| keymap.lines().find(|l| l.contains(&format!("<{name}>"))).unwrap_or_default().to_string();
+        assert!(
+            line("AD06").contains("\"FOUR_LEVEL_SEMIALPHABETIC\", symbols[Group1] = [ U007A, U005A, U2190, U00A5 ]"),
+            "{}",
+            line("AD06")
+        );
+        assert!(line("AB01").contains("\"ALPHABETIC\", symbols[Group1] = [ U0079, U0059 ]"), "{}", line("AB01"));
+        assert!(line("AD01").contains("[ U0071, U0051, U0040, NoSymbol ]"), "{}", line("AD01"));
+        assert!(line("AE12").contains("\"TWO_LEVEL\", symbols[Group1] = [ dead_acute, dead_grave ]"), "{}", line("AE12"));
+        assert!(line("AE11").contains("\"FOUR_LEVEL\", symbols[Group1] = [ U00DF, U003F, U005C, U1E9E ]"), "{}", line("AE11"));
+        assert!(line("AE07").contains("\"FOUR_LEVEL\""), "{}", line("AE07"));
+        assert_eq!(keymap.matches("override key").count(), 6);
+    }
+
+    #[test]
+    fn what_a_table_cant_say_is_left_out() {
+        // Two levels only: Right Alt stays Alt.
+        let us = table(&[("KeyA", &["a", "A"], &[])]);
+        assert!(compiled(&us).unwrap().contains("include \"pc+us+inet(evdev)\"\n"));
+        // A browser's table, the first level only.
+        let base = table(&[("Digit7", &["7"], &[])]);
+        assert!(compiled(&base).unwrap().contains("\"ONE_LEVEL\", symbols[Group1] = [ U0037 ]"));
+        // Not printable keys, not one character, a code twice, nothing.
+        let none = table(&[("Enter", &["\n"], &[]), ("KeyA", &["ab"], &[]), ("KeyB", &[], &[]), ("KeyC", &["\u{7}"], &[])]);
+        assert_eq!(compiled(&none), None);
+        assert_eq!(compiled(&[]), None);
+        let twice = table(&[("KeyA", &["x"], &[]), ("KeyA", &["y"], &[])]);
+        assert_eq!(compiled(&twice).unwrap().matches("override key").count(), 1);
+        assert!(compiled(&twice).unwrap().contains("U0078"), "the first counts");
+        // Past four levels; an unknown dead key as its character.
+        let many = table(&[("KeyA", &["a", "A", "b", "B", "c"], &[false, false, false, false, true]), ("KeyS", &["ʼ"], &[true])]);
+        let keymap = compiled(&many).unwrap();
+        assert!(keymap.contains("[ U0061, U0041, U0062, U0042 ]") && !keymap.contains("U0063"), "{keymap}");
+        assert!(keymap.contains("[ U02BC ]"), "{keymap}");
+    }
+
+    #[test]
+    fn every_printable_key_has_an_evdev_code() {
+        for (code, _) in PRINTABLE {
+            assert!(evdev_from_code(code).is_some(), "{code}");
+        }
     }
 
     #[test]
