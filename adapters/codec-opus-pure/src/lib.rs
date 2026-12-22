@@ -82,7 +82,24 @@ mod tests {
     const FRAME: usize = FRAME_SAMPLES / 2;
 
     /// Half a second of a chord with a sweep, stereo: music, not silence.
+    /// Over a noise floor about 24 dB down, as recorded sound has: concealing
+    /// pure tones fits an all-pole filter to a signal that is almost exactly
+    /// predictable, and where the fit stops (at Levinson-Durbin's 30 dB gain)
+    /// is then decided by rounding. In one such frame, computed exactly, it
+    /// sat on the threshold itself; opus-pure's fit stopped a step before
+    /// libopus's, so its frame failed the explosion check and went silent.
+    /// libopus disagrees with itself there too: its SIMD and plain C builds,
+    /// decoding the same packets of 864 such tones, part below 60 dB on 182
+    /// (2026-12-21); with the floor, opus-pure and libopus on none (74 dB at
+    /// worst). libopus's packets differ by CPU, likely since its PVQ search
+    /// takes `rsqrtps`, which Intel and AMD round differently: the tones
+    /// alone fell to 27.4 dB on GitHub's Intel runners and nowhere else.
     fn signal(frames: usize) -> Vec<f32> {
+        let mut seed = 0x1234_5678u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        };
         (0..frames * FRAME)
             .flat_map(|i| {
                 let t = i as f32 / PLAY_RATE as f32;
@@ -90,6 +107,7 @@ mod tests {
                 let sweep = (std::f32::consts::TAU * (200.0 + 1800.0 * t) * t).sin();
                 [0.3 * tone(440.0) + 0.2 * tone(660.0) + 0.1 * sweep, 0.3 * tone(330.0) + 0.2 * sweep]
             })
+            .map(|x| x + 0.03 * noise())
             .collect()
     }
 
@@ -140,9 +158,8 @@ mod tests {
         let agree = snr(&by_libopus, &by_us);
         let interop = snr(&ours_by_libopus, &ours_by_us);
         // The machine, since libopus and opus-pure each choose their code
-        // paths by its CPU: agreement through loss was 27.4 dB on one of
-        // GitHub's runners on AWS (2026-12-17) and 65 to 79 dB everywhere
-        // else tried, emulated CPUs included.
+        // paths by its CPU, and libopus's packets depend on it (see
+        // `signal`).
         let cpu = std::fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|c| c.lines().find(|l| l.starts_with("model name")).map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string()))
