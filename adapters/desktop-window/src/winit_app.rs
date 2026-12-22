@@ -68,11 +68,12 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
     // On an X display, its clipboard and primary selection are the session's
     // (x11_clipboard).
     #[cfg(all(unix, not(target_vendor = "apple")))]
-    let clipboard = {
+    let on_x11 = {
         use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-        let x11 = event_loop.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)));
-        x11.then(|| crate::x11_clipboard::Clipboard::start(ui.clone())).flatten()
+        event_loop.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)))
     };
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    let clipboard = on_x11.then(|| crate::x11_clipboard::Clipboard::start(ui.clone())).flatten();
     // On Windows, its clipboard is (windows_clipboard).
     // Files this device offers (draft 47): its clipboard's and drags'.
     let offered = crate::offered::OfferedFiles::new(ui.clone());
@@ -122,7 +123,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         #[cfg(any(windows, target_vendor = "apple"))]
         dark: None,
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        x11: Default::default(),
+        x11: crate::x11::X11::new(on_x11),
         #[cfg(windows)]
         meta_grabbed: false,
         #[cfg(any(all(unix, not(target_vendor = "apple")), windows))]
@@ -130,6 +131,10 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         #[cfg(windows)]
         drags,
     };
+    // The X display's keyboard layout, for bridges (decision 23); again
+    // whenever a window takes the keyboard, if it changed.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    app.tell_layout();
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -690,6 +695,15 @@ impl App {
         self.key_events(window, code_name(code), logical, pressed, key.repeat, m, text);
     }
 
+    /// The X display's keyboard layout to the session, if it changed.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn tell_layout(&mut self) {
+        if let Some(table) = self.x11.layout_changed() {
+            tracing::debug!(keys = table.keys.len(), "the X display's keyboard layout");
+            self.send(UiEvent::KeyboardLayout(table));
+        }
+    }
+
     /// A key's events for the session, from `window`.
     #[allow(clippy::too_many_arguments)]
     fn key_events(
@@ -1079,6 +1093,8 @@ impl ApplicationHandler<Command> for App {
             }
             WindowEvent::Focused(true) => {
                 tracing::debug!(window = remote, "focused");
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                self.tell_layout();
                 self.focus.set(Some(remote));
                 if self.unfocused.is_some_and(|(w, _)| w == remote) {
                     self.unfocused = None;

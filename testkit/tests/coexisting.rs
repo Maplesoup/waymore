@@ -6180,3 +6180,92 @@ fn bridged_apps_read_the_sessions_theme_through_the_settings_portal() {
     drop(service);
     finish(outcome, &dir, &["bridge-settings.log"]);
 }
+
+/// On an X display set to German (Xvfb, its XKB names German's), the viewer on
+/// winit tells the session the display's keyboard layout as a table
+/// (decision 23): an app hears German's Z where US has Y, and AltGr+Q's @.
+#[test]
+fn on_x11_the_displays_keyboard_layout_reaches_apps() {
+    let Some(viewer) = binary("pw-viewer") else { return println!("coexisting: the viewer isn't built: skipped") };
+    let have = |p: &str| Command::new(p).arg("-help").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+    if !have("Xvfb") {
+        return println!("coexisting: Xvfb isn't installed: skipped");
+    }
+    let dir = private_dir("pwxkb");
+    let outcome = (|| -> Result<(), String> {
+        // A display of its own, by a number no server holds: never Xvfb's
+        // own choice (`-displayfd` alone), which took :0 from a desktop's
+        // Xwayland that keeps no lock Xvfb honours and no abstract socket,
+        // unlinking its socket file. Xvfb writes the number when ready.
+        let number = free_display().ok_or("no free X display number")?;
+        let mut xvfb = Command::new("Xvfb");
+        xvfb.arg(format!(":{number}"))
+            .args(["-displayfd", "1", "-noreset", "-nolisten", "tcp", "-screen", "0", "640x480x24"])
+            .stdout(Stdio::piped());
+        let mut x = Running::spawn(xvfb).map_err(|e| e.to_string())?;
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(x.stdout().ok_or("no stdout")?), &mut ready).map_err(|e| e.to_string())?;
+        if ready.trim() != number.to_string() {
+            return Err(format!("Xvfb said display {ready:?}, not {number}"));
+        }
+        let display = format!(":{number}");
+        // German's XKB names on the root window, as setxkbmap writes them on
+        // Xorg (Xvfb, a user's process, loads no keymap setxkbmap asks for,
+        // and so writes no names).
+        {
+            use x11rb::{
+                connection::Connection as _,
+                protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode},
+                wrapper::ConnectionExt as _,
+            };
+            let c = x11_connect(&display, None)?;
+            let root = c.setup().roots[0].root;
+            let atom = c.intern_atom(false, b"_XKB_RULES_NAMES").map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?.atom;
+            c.change_property8(PropMode::REPLACE, root, atom, AtomEnum::STRING, b"evdev\0pc105\0de\0\0\0").map_err(|e| e.to_string())?;
+            c.sync().map_err(|e| e.to_string())?;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let addr = host(&runtime, &dir, "xkb");
+        let (heard, hear) = std::sync::mpsc::channel();
+        let socket = dir.join("xkb.sock");
+        std::thread::spawn(move || {
+            let mut conn = pw_libap::Connection::connect_to(&socket, "org.waymore.XkbTest").unwrap();
+            let window = conn.create_window("Layout", 64, 64).unwrap();
+            conn.commit(window, 64, 64, 1.0, &[0x80; 64 * 64 * 4], &[], 0).unwrap();
+            loop {
+                match conn.wait_event(Duration::from_millis(100)) {
+                    Some(pw_libap::Event::KeyboardLayout(layout)) => {
+                        let _ = heard.send(layout);
+                    }
+                    Some(pw_libap::Event::Disconnected) => return,
+                    _ => {}
+                }
+            }
+        });
+        let mut cmd = Command::new(&viewer);
+        cmd.env("DISPLAY", &display).env("PW_VIEWER_BACKEND", "winit").env("XDG_CONFIG_HOME", &dir).env("RUST_LOG", "debug");
+        cmd.arg("--connect").arg(addr.to_string()).arg("--cert").arg(dir.join("xkb.der"));
+        cmd.args(["--audio", "off", "--no-notifications"]);
+        let _viewer = spawn(cmd, &dir.join("viewer.log"));
+        let layout = hear.recv_timeout(GIVE_UP).map_err(|_| "no layout reached the app".to_string())?;
+        let levels = |code: &str| layout.keys.iter().find(|k| k.code == code).map(|k| k.levels.clone()).unwrap_or_default();
+        if levels("KeyY")[..2] != ["z", "Z"] || levels("KeyQ").get(2).map(String::as_str) != Some("@") {
+            return Err(format!("not German's: Y {:?}, Q {:?}", levels("KeyY"), levels("KeyQ")));
+        }
+        drop(runtime);
+        Ok(())
+    })();
+    finish(outcome, &dir, &["viewer.log"]);
+}
+
+/// An X display number no server holds: no lock file and no socket, in
+/// the filesystem or abstract, by that name; from 90, well past desktops'.
+fn free_display() -> Option<u32> {
+    let sockets = std::fs::read_to_string("/proc/net/unix").ok()?;
+    (90..130).find(|n| {
+        let socket = format!("/tmp/.X11-unix/X{n}");
+        !Path::new(&format!("/tmp/.X{n}-lock")).exists()
+            && !Path::new(&socket).exists()
+            && !sockets.lines().any(|l| l.split_whitespace().last().is_some_and(|p| p.trim_start_matches('@') == socket))
+    })
+}

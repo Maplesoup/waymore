@@ -15,6 +15,22 @@ pub(crate) fn from_keymap(keymap: String, group: u32) -> Option<KeyboardLayout> 
     Some(table(&keymap, group))
 }
 
+/// The table of the layout XKB names this way (an X display's
+/// `_XKB_RULES_NAMES`) at layout `group`; None if xkbcommon can't compile
+/// it.
+pub(crate) fn from_names(
+    rules: &str,
+    model: &str,
+    layout: &str,
+    variant: &str,
+    options: Option<String>,
+    group: u32,
+) -> Option<KeyboardLayout> {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_names(&context, rules, model, layout, variant, options, xkb::KEYMAP_COMPILE_NO_FLAGS)?;
+    Some(table(&keymap, group))
+}
+
 fn table(keymap: &xkb::Keymap, group: u32) -> KeyboardLayout {
     let mut keys = Vec::new();
     for (code, evdev) in pw_keymap::printable_keys() {
@@ -91,5 +107,7 @@ mod tests {
         assert_eq!(levels(&from_keymap(both.clone(), 0).unwrap(), "KeyQ").0[..2], ["q", "Q"]);
         assert_eq!(levels(&from_keymap(both, 1).unwrap(), "KeyQ").0[..2], ["a", "A"], "French's A where US has Q");
         assert_eq!(from_keymap("not a keymap".into(), 0), None);
+        let named = from_names("evdev", "pc105", "us,fr", "", None, 1).unwrap();
+        assert_eq!(levels(&named, "KeyQ").0[..2], ["a", "A"], "by the X display's names");
     }
 }
