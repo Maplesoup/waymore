@@ -107,6 +107,10 @@ fn every_app_message_round_trips() {
         ap::HostMessage::KeyboardLayout(KeyboardLayout {
             keys: vec![KeyLevels { code: "KeyQ".into(), levels: vec!["a".into(), "A".into()], dead: vec![false, false] }],
         }),
+        ap::HostMessage::SeatKeyboardLayout {
+            seat: 2,
+            layout: KeyboardLayout { keys: vec![KeyLevels { code: "KeyY".into(), levels: vec!["z".into()], dead: vec![] }] },
+        },
         ap::HostMessage::PopupConfigured { window: 3, geometry: rect() },
         ap::HostMessage::MenuChosen { window: 1, menu: 7, item: 2 },
         ap::HostMessage::MenuClosed { window: 1, menu: 7 },

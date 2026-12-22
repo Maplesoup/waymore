@@ -75,12 +75,14 @@ The viewers above are one person's devices: whichever is used drives, and handin
 - **Leaving.** What a seat holds is let go on that seat before `SeatsChanged` says it's gone.
 - **The bridge.** Each seat gets a Wayland seat of its own (`post-wayland-N`), made when the host announces it, so clients bind it before its first key. Each has its own keyboard focus, keymap state and pointer. Toplevels show as active while any seat's keyboard is in them. Seats can't be taken out of a Wayland display, so the bridge keeps at most 16 and gives a gone seat's Wayland seat to the next.
 - **Clients that bind one seat.** GTK 4 binds only the first `wl_seat`, and Xwayland is one client. Such a client gets a guest's input on the bridge's own seat: the keys arrive, but modifiers are shared.
+- **Each seat's keyboard layout** (draft 50, 2026-12-22). A guest's device's table (decision 23) is its seat's: `KeyboardLayoutChanged` carries the seat's number, sent to apps speaking draft 50 or later when the guest sends it and after Welcome; seat 0's stays the driving viewer's, which a guest's seat types by until theirs comes. The bridge compiles it into that Wayland seat's keymap (at most 16, as the seats; a reused seat's last person's goes). A guest whose device says German types "z" with the key US calls Y, while I type "y" with it, at once (`two_people_type_by_their_own_keyboard_layouts`; the bridge ignoring seats' layouts fails it). Clients that bind one seat type a guest's keys by seat 0's keymap.
 
 Checked:
 - **Session tests:**
   - A guest types on seat 1 while the first viewer's Shift stays held. Its size never applies, and leaving releases its held key on its seat, before the seat goes.
   - Alone, a viewer with its own seat drives; a seat-0 viewer attaching takes over without releasing the guest's keys.
   - Apps greeted later hear the seats. The 17th guest shares seat 0, and a freed number goes to the next guest.
+  - A guest's layout reaches apps on its seat, and apps greeted later; an app on draft 49 hears seat 0's only.
 - **Protocol:** round trips, and refusals past 16 seats, of seat 0, of a seat named twice, and of names too long.
 - **Conformance case** (37 cases; 142 of 143 messages).
 - **End to end** (`testkit/tests/parity.rs`, the real bridge, two viewers over QUIC):

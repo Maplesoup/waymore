@@ -366,7 +366,11 @@ fn events(conn: &mut Connection, peer: &mut Peer) {
         (HostMessage::A11yResync { window: 12 }, event!(A11yResync { window: 12 })),
         (HostMessage::Theme(Box::new(theme.clone())), is!(Event::Theme(Box::new(theme)))),
         (HostMessage::AccessibilitySettings(settings), is!(Event::AccessibilitySettings(settings))),
-        (HostMessage::KeyboardLayout(layout.clone()), is!(Event::KeyboardLayout(layout))),
+        (HostMessage::KeyboardLayout(layout.clone()), is!(Event::KeyboardLayout(layout.clone()))),
+        (
+            HostMessage::SeatKeyboardLayout { seat: 2, layout: layout.clone() },
+            event!(SeatKeyboardLayout { seat: 2, layout: layout.clone() }),
+        ),
         (HostMessage::PopupConfigured { window: 13, geometry }, event!(PopupConfigured { window: 13, geometry: geometry })),
         (HostMessage::MenuChosen { window: 14, menu: 15, item: 16 }, event!(MenuChosen { window: 14, menu: 15, item: 16 })),
         (HostMessage::MenuClosed { window: 17, menu: 18 }, event!(MenuClosed { window: 17, menu: 18 })),

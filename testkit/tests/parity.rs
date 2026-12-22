@@ -690,6 +690,11 @@ struct TestViewer {
 
 impl TestViewer {
     fn attach(s: &Setup, name: &str, own_seat: bool) -> TestViewer {
+        Self::attach_with(s, name, own_seat, None)
+    }
+
+    /// As [`TestViewer::attach`], its device's keyboard layout table sent.
+    fn attach_with(s: &Setup, name: &str, own_seat: bool, layout: Option<pw_proto::common::KeyboardLayout>) -> TestViewer {
         let (send, mut inputs) = tokio::sync::mpsc::unbounded_channel::<(String, pw_proto::common::InputEvent)>();
         let titles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (addr, cert, name, seen) = (s.addr, std::fs::read(s.dir.join("host.der")).unwrap(), name.to_string(), titles.clone());
@@ -698,6 +703,9 @@ impl TestViewer {
             let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
             viewer.set_own_seat(own_seat);
             host.outgoing.send(viewer.hello(&name)).unwrap();
+            if let Some(layout) = layout {
+                let _ = host.outgoing.send(viewer.keyboard_layout(layout));
+            }
             let by_title = |viewer: &pw_viewer_sdk::Viewer<_>, title: &str| viewer.windows().find(|w| w.title == title).map(|w| w.id);
             loop {
                 tokio::select! {
@@ -743,6 +751,55 @@ impl TestViewer {
     fn send(&self, input: (String, pw_proto::common::InputEvent)) {
         self.send.send(input).unwrap();
     }
+}
+
+/// Each person types by their own keyboard layout (draft 50): the guest's
+/// German table is their seat's keymap, so the key US calls Y types "z"
+/// for them and "y" for me, at once, in two windows.
+#[test]
+fn two_people_type_by_their_own_keyboard_layouts() {
+    use pw_proto::common::{KeyLevels, KeyboardLayout};
+    let Some(s) = Setup::new("pwseatkb", "seats") else { return };
+    let outcome = (|| {
+        s.window("org.waymore.SeatsTest")?;
+        let german = KeyboardLayout {
+            keys: vec![
+                KeyLevels { code: "KeyY".into(), levels: vec!["z".into(), "Z".into()], dead: vec![] },
+                KeyLevels { code: "KeyZ".into(), levels: vec!["y".into(), "Y".into()], dead: vec![] },
+            ],
+        };
+        // I attach first, so I drive (alone, the guest would, by their table).
+        let me = TestViewer::attach(&s, "me", false);
+        let started = Instant::now();
+        while !me.has("Seat A") {
+            if started.elapsed() > GIVE_UP {
+                return Err("my viewer never had the windows".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let guest = TestViewer::attach_with(&s, "guest", true, Some(german));
+        while !(me.has("Seat A") && guest.has("Seat B")) {
+            if started.elapsed() > GIVE_UP {
+                return Err("the viewers never had both windows".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        me.click("Seat A");
+        guest.click("Seat B");
+        for (viewer, window) in [(&guest, "Seat B"), (&me, "Seat A")] {
+            for (code, pressed) in [("KeyY", true), ("KeyY", false), ("Enter", true), ("Enter", false)] {
+                viewer.key(window, code, pressed);
+            }
+        }
+        if !s.wait_for("Seat B: z") {
+            return Err("the guest's KeyY didn't type \"z\" by their German layout".into());
+        }
+        if !s.wait_for("Seat A: y") {
+            return Err("my KeyY didn't type \"y\": the guest's layout reached my seat".into());
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
 }
 
 /// Two people at once (draft 29): one holds Shift in one terminal while the

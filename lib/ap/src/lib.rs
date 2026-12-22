@@ -232,6 +232,11 @@ pub enum Event {
     AccessibilitySettings(AccessibilitySettings),
     /// The driving viewer's keyboard layout (empty: unknown).
     KeyboardLayout(KeyboardLayout),
+    /// A seat of another person's keyboard layout (draft 50): its device's,
+    /// for the keys that come on that seat (`Event::Input`'s `seat`); until
+    /// one comes, a seat types by the driving viewer's.
+    #[non_exhaustive]
+    SeatKeyboardLayout { seat: u32, layout: KeyboardLayout },
     /// Where the viewer put a popup, in its parent's logical pixels.
     #[non_exhaustive]
     PopupConfigured { window: Window, geometry: LogicalRect },
@@ -1202,6 +1207,7 @@ fn read_loop(mut stream: UnixStream, welcome: mpsc::Sender<(u32, Vec<GpuFormat>)
                 ap::HostMessage::Theme(t) => Event::Theme(t),
                 ap::HostMessage::AccessibilitySettings(s) => Event::AccessibilitySettings(s),
                 ap::HostMessage::KeyboardLayout(k) => Event::KeyboardLayout(k),
+                ap::HostMessage::SeatKeyboardLayout { seat, layout } => Event::SeatKeyboardLayout { seat, layout },
                 ap::HostMessage::PopupConfigured { window, geometry } => Event::PopupConfigured { window, geometry },
                 ap::HostMessage::MenuChosen { window, menu, item } => Event::MenuChosen { window, menu, item },
                 ap::HostMessage::MenuClosed { window, menu } => Event::MenuClosed { window, menu },

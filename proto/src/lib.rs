@@ -87,8 +87,10 @@ use bytes::{Buf, Bytes, BytesMut};
 /// the other way (an app's copied files offered to viewers as a list, which
 /// a device pulls from the host when one of its programs pastes them);
 /// draft 49 apps' actions (offered by viewers where their platform offers a
-/// program's, such as Windows' jump lists, and invoked from there).
-pub const VERSION: u32 = 49;
+/// program's, such as Windows' jump lists, and invoked from there); draft
+/// 50 each seat's keyboard layout (another person's seat types by its own
+/// device's layout).
+pub const VERSION: u32 = 50;
 
 /// The oldest draft an app may speak (libap 1.0.0's, frozen 2026-12-10).
 /// Drafts since are additions an app opts into, so the host takes an app

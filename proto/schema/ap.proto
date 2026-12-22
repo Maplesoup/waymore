@@ -807,8 +807,12 @@ message AccessibilitySettingsChanged {
 
 // The driving viewer's keyboard layout (decision 23), when it's known and
 // when it changes (empty: unknown). Bridges compile it into a keymap.
+// Draft 50: a seat of another person's (draft 29) has its own, its device's,
+// sent with the seat's id to apps speaking draft 50 or later; 0 is the
+// driving viewer's, which the other seats type by until theirs comes.
 message KeyboardLayoutChanged {
   common.v0.KeyboardLayout layout = 1;
+  uint32 seat = 2;
 }
 
 // Where the viewer put a popup, in its parent's logical pixels (it may have

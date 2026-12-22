@@ -427,6 +427,12 @@ pub enum HostMessage {
     Theme(Box<Theme>),
     AccessibilitySettings(AccessibilitySettings),
     KeyboardLayout(KeyboardLayout),
+    /// A seat of another person's keyboard layout (draft 50; `seat` never 0,
+    /// which is [`HostMessage::KeyboardLayout`]'s).
+    SeatKeyboardLayout {
+        seat: u32,
+        layout: KeyboardLayout,
+    },
     PopupConfigured {
         window: LocalWindow,
         geometry: Rect,
@@ -1138,6 +1144,7 @@ impl Message for HostMessage {
             Msg::A11yResync(r) => HostMessage::A11yResync { window: r.window },
             Msg::Theme(t) => HostMessage::Theme(Box::new(records::theme(t.theme.unwrap_or_default())?)),
             Msg::AccessibilitySettings(s) => HostMessage::AccessibilitySettings(s.settings.unwrap_or_default()),
+            Msg::KeyboardLayout(k) if k.seat != 0 => HostMessage::SeatKeyboardLayout { seat: k.seat, layout: k.layout.unwrap_or_default() },
             Msg::KeyboardLayout(k) => HostMessage::KeyboardLayout(k.layout.unwrap_or_default()),
             Msg::PopupConfigured(p) => HostMessage::PopupConfigured { window: p.window, geometry: rect(p.geometry, "popup geometry")? },
             Msg::MenuChosen(m) => HostMessage::MenuChosen { window: m.window, menu: m.menu, item: m.item },
@@ -1298,7 +1305,10 @@ impl HostMessage {
             HostMessage::A11yResync { window } => Msg::A11yResync(w::A11yResync { window: *window }),
             HostMessage::Theme(t) => Msg::Theme(w::ThemeChanged { theme: Some((**t).clone()) }),
             HostMessage::AccessibilitySettings(s) => Msg::AccessibilitySettings(w::AccessibilitySettingsChanged { settings: Some(*s) }),
-            HostMessage::KeyboardLayout(k) => Msg::KeyboardLayout(w::KeyboardLayoutChanged { layout: Some(k.clone()) }),
+            HostMessage::KeyboardLayout(k) => Msg::KeyboardLayout(w::KeyboardLayoutChanged { layout: Some(k.clone()), seat: 0 }),
+            HostMessage::SeatKeyboardLayout { seat, layout } => {
+                Msg::KeyboardLayout(w::KeyboardLayoutChanged { layout: Some(layout.clone()), seat: *seat })
+            }
             HostMessage::PopupConfigured { window, geometry } => {
                 Msg::PopupConfigured(w::PopupConfigured { window: *window, geometry: Some(*geometry) })
             }

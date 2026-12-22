@@ -466,6 +466,10 @@ pub struct Bridge {
     /// the next character at the limit), and the next slot to give.
     spares: [Option<char>; layout::SPARES],
     next_spare: usize,
+    /// Seats of other people's own layouts as keymaps (AP draft 50), by the
+    /// host's seat id (Bound: pw_libap::MAX_SEATS, as `seats`; one past
+    /// them is dropped, its seat typing by the driving viewer's).
+    seat_keymaps: Vec<(u32, String)>,
     /// The bridge's PipeWire, apps' audio streams carried (Bound:
     /// audio::STREAMS, as the PipeWire thread captures at most that many),
     /// and the connections of apps that only play sound (Bound: one per
@@ -691,6 +695,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         layout_keymap: None,
         spares: [None; layout::SPARES],
         next_spare: 0,
+        seat_keymaps: Vec::new(),
         keyboard: (
             options.kb_layout.clone(),
             options.kb_variant.clone(),
@@ -1736,6 +1741,7 @@ impl Bridge {
             | ApEvent::Theme(_)
             | ApEvent::AccessibilitySettings(_)
             | ApEvent::KeyboardLayout(_)
+            | ApEvent::SeatKeyboardLayout { .. }
             | ApEvent::MenuChosen { .. }
             | ApEvent::MenuClosed { .. }
             | ApEvent::ActivationToken { .. }
@@ -1814,6 +1820,7 @@ impl Bridge {
             ApEvent::Disconnected => self.signal.stop(),
             ApEvent::Seats(seats) => self.seats_changed(&seats),
             ApEvent::KeyboardLayout(layout) => self.keyboard_layout(&layout),
+            ApEvent::SeatKeyboardLayout { seat, layout, .. } => self.seat_keyboard_layout(seat, &layout),
             // Its apps' settings portal answers from it.
             ApEvent::Theme(theme) => {
                 if let Some(bus) = &self.bus {
@@ -1841,7 +1848,30 @@ impl Bridge {
         }
     }
 
-    /// A seat's keymap: the viewer's layout's, else the bridge's own.
+    /// A seat of another person's layout (AP draft 50): its keymap, for its
+    /// Wayland seat now and if it's made later; an empty or unusable table
+    /// gives it the driving viewer's again.
+    fn seat_keyboard_layout(&mut self, id: u32, layout: &pw_libap::KeyboardLayout) {
+        let keymap = layout::keymap(layout);
+        let at = self.seat_keymaps.iter().position(|(s, _)| *s == id);
+        match (keymap, at) {
+            (Some(k), Some(i)) if self.seat_keymaps[i].1 == k => return,
+            (Some(k), Some(i)) => self.seat_keymaps[i].1 = k,
+            (Some(k), None) if self.seat_keymaps.len() < pw_libap::MAX_SEATS => self.seat_keymaps.push((id, k)),
+            (Some(_), None) => return debug!(id, "a layout for more seats than the limit: dropped"),
+            (None, Some(i)) => {
+                self.seat_keymaps.swap_remove(i);
+            }
+            (None, None) => return,
+        }
+        info!(id, keys = layout.keys.len(), "a seat's own keyboard layout");
+        if let Some(seat) = self.seats.iter().find(|(s, _)| *s == Some(id)).map(|(_, s)| s.clone()) {
+            self.set_keymap(&seat);
+        }
+    }
+
+    /// A seat's keymap: its own layout's (a seat of another person's that
+    /// sent one), else the driving viewer's, else the bridge's own.
     fn set_keymap(&mut self, seat: &Seat<Bridge>) {
         let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
         // The bridge's own seat's spare keys too, once any types something.
@@ -1851,7 +1881,13 @@ impl Bridge {
                 layout::with_spares(self.layout_keymap.as_deref(), (layout, variant, options.as_deref()), &self.spares)
             })
             .flatten();
-        let result = match spares.or_else(|| self.layout_keymap.clone()) {
+        let own = self
+            .seats
+            .iter()
+            .find(|(_, s)| s == seat)
+            .and_then(|(id, _)| *id)
+            .and_then(|id| self.seat_keymaps.iter().find(|(s, _)| *s == id).map(|(_, k)| k.clone()));
+        let result = match spares.or(own).or_else(|| self.layout_keymap.clone()) {
             Some(keymap) => keyboard.set_keymap_from_string(self, keymap),
             None => {
                 let (layout, variant, options, ..) = self.keyboard.clone();
@@ -1875,7 +1911,10 @@ impl Bridge {
         }
         if let Some(slot) = self.seats.iter_mut().find(|(s, _)| s.is_none()) {
             slot.0 = Some(id);
-            return slot.1.clone();
+            let seat = slot.1.clone();
+            // Its last person's keymap goes: this one's, or the driver's.
+            self.set_keymap(&seat);
+            return seat;
         }
         if self.seats.len() >= pw_libap::MAX_SEATS {
             debug!(id, "more seats than the limit: input goes to the bridge's seat");
@@ -1892,13 +1931,14 @@ impl Bridge {
                 return self.seat.clone();
             }
         }
-        if self.layout_keymap.is_some() {
+        // The seats are recorded first, so its own layout is found.
+        self.seats.push((Some(id), seat.clone()));
+        if self.layout_keymap.is_some() || self.seat_keymaps.iter().any(|(s, _)| *s == id) {
             self.set_keymap(&seat);
         }
         viewer_repeats(&seat, rate);
         seat.add_pointer();
         info!(id, "a seat of its own for another person");
-        self.seats.push((Some(id), seat.clone()));
         seat
     }
 
@@ -1914,6 +1954,7 @@ impl Bridge {
                 seat.clone()
             })
             .collect();
+        self.seat_keymaps.retain(|(id, _)| now.iter().any(|s| s.id == *id));
         for seat in gone {
             let serial = SERIAL_COUNTER.next_serial();
             let time = self.now();

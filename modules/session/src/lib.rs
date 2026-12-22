@@ -586,6 +586,9 @@ pub struct Session<C, S = NoSharedMemory, A: AudioCodec = NoAudio, V: VideoCodec
     recent_input: std::collections::VecDeque<(u64, ViewerId, u64)>,
     /// The driving viewer when the last event was handled.
     last_driver: Option<ViewerId>,
+    /// Whether apps were last told a driving viewer's keyboard layout (not
+    /// none), so a driver with none tells them it's unknown.
+    layout_told: bool,
     /// Bound: one entry per pixel format, each within MAX_GPU_LAYOUTS (truncated in `set_gpu_formats`).
     /// The GPU buffers the host reads, offered in apps' Welcome.
     gpu_formats: Vec<ap::GpuFormat>,
@@ -669,6 +672,7 @@ impl<C: Compressor, S: SharedMemory> Session<C, S> {
             tokens: BTreeMap::new(),
             recent_input: Default::default(),
             last_driver: None,
+            layout_told: false,
             gpu_formats: Vec::new(),
             identity: None,
             permissions: Permissions::default(),
@@ -735,6 +739,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec> Session<C, S, A, NoVideo> {
             tokens: self.tokens,
             recent_input: Default::default(),
             last_driver: None,
+            layout_told: self.layout_told,
             gpu_formats: self.gpu_formats,
             identity: self.identity,
             permissions: self.permissions,
@@ -799,6 +804,7 @@ impl<C: Compressor, S: SharedMemory, V: VideoCodec> Session<C, S, NoAudio, V> {
             tokens: self.tokens,
             recent_input: Default::default(),
             last_driver: None,
+            layout_told: self.layout_told,
             gpu_formats: self.gpu_formats,
             identity: self.identity,
             permissions: self.permissions,
@@ -906,15 +912,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         self.drag_idle(out);
         self.close_silent(out);
         self.on_event(event, out);
-        let driver = self.driver();
-        if driver != self.last_driver {
-            self.last_driver = driver;
-            // A drag belongs to the device that was driving.
-            self.drag_party_changed(out);
-            if let Some(v) = driver {
-                self.driver_changed(v, out);
-            }
-        }
+        self.driver_check(out);
         // Whoever drives now, and whichever streams are open: who captures.
         self.microphone_route(out);
         self.notices_route(out);
@@ -2141,6 +2139,22 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
     /// `viewer` becomes the one the user drives (it attached or was used):
     /// audio follows it, what the last driver held is released, and its
     /// window sizes apply (decision: the active viewer sets sizes, others scale).
+    /// Whoever drives now, if that changed: the new driver's records out
+    /// (its keyboard layout, its device's selections, ...). A takeover runs
+    /// it at once, so they go before the input that took the session over
+    /// (its first key typed by its own layout).
+    fn driver_check(&mut self, out: &mut Vec<Effect>) {
+        let driver = self.driver();
+        if driver != self.last_driver {
+            self.last_driver = driver;
+            // A drag belongs to the device that was driving.
+            self.drag_party_changed(out);
+            if let Some(v) = driver {
+                self.driver_changed(v, out);
+            }
+        }
+    }
+
     fn take_over(&mut self, viewer: ViewerId, out: &mut Vec<Effect>) {
         let before = self.driver();
         self.activity += 1;
@@ -2164,6 +2178,7 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 self.layout_authority = Some(viewer);
                 self.broadcast_layout(out);
             }
+            self.driver_check(out);
         }
     }
 

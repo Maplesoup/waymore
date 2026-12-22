@@ -1906,6 +1906,81 @@ mod several_viewers {
         assert_eq!(order, [true, false], "held keys let go before the seat goes");
     }
 
+    /// Each seat of another person's has its own keyboard layout (draft
+    /// 50), told to apps that speak it with the seat's id, and to apps
+    /// greeted later; the driving viewer's stays seat 0's.
+    #[test]
+    fn a_seat_of_its_own_has_its_own_keyboard_layout() {
+        use pw_proto::common::{KeyLevels, KeyboardLayout};
+        let layout = |c: &str| KeyboardLayout { keys: vec![KeyLevels { code: c.into(), levels: vec!["z".into()], dead: vec![] }] };
+        let layouts = |out: &[Effect]| {
+            to_app(out)
+                .into_iter()
+                .filter_map(|m| match m {
+                    ap::HostMessage::KeyboardLayout(k) => Some((0, k.keys[0].code.clone())),
+                    ap::HostMessage::SeatKeyboardLayout { seat, layout } => Some((*seat, layout.keys[0].code.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        let out = s.handle(Event::FromViewer(V1, ViewerMessage::KeyboardLayout(layout("KeyA"))));
+        assert_eq!(layouts(&out), [(0, "KeyA".to_string())]);
+        attach_own_seat(&mut s, V2, "guest");
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::KeyboardLayout(layout("KeyY"))));
+        assert_eq!(layouts(&out), [(1, "KeyY".to_string())], "the guest's, on its seat; seat 0's stays V1's");
+        // An app greeted later hears both.
+        s.handle(Event::AppConnected(AppId(2)));
+        let out = s.handle(Event::FromApp(AppId(2), AppMessage::Hello { version: VERSION, app_id: "b".into() }));
+        assert_eq!(layouts(&out), [(0, "KeyA".to_string()), (1, "KeyY".to_string())]);
+        // An app on draft 49 hears seat 0's only.
+        s.handle(Event::AppConnected(AppId(3)));
+        let out = s.handle(Event::FromApp(AppId(3), AppMessage::Hello { version: 49, app_id: "c".into() }));
+        assert_eq!(layouts(&out), [(0, "KeyA".to_string())]);
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::KeyboardLayout(layout("KeyZ"))));
+        let to = |app: AppId| {
+            out.iter().filter(|e| matches!(e, Effect::ToApp(a, ap::HostMessage::SeatKeyboardLayout { .. }) if *a == app)).count()
+        };
+        assert_eq!((to(AppId(1)), to(AppId(2)), to(AppId(3))), (1, 1, 0), "{out:?}");
+    }
+
+    /// A takeover's first key is typed by the new driver's layout: its
+    /// table reaches apps before the key; a driver with none tells apps the
+    /// layout's unknown, never leaving them the last driver's.
+    #[test]
+    fn a_new_drivers_layout_reaches_apps_before_its_first_key() {
+        use pw_proto::common::{KeyLevels, KeyboardLayout};
+        let layout = |c: &str| KeyboardLayout { keys: vec![KeyLevels { code: c.into(), levels: vec!["z".into()], dead: vec![] }] };
+        let order = |out: &[Effect]| {
+            to_app(out)
+                .into_iter()
+                .filter_map(|m| match m {
+                    ap::HostMessage::KeyboardLayout(k) => Some(format!("layout {}", k.keys.first().map_or("none", |k| k.code.as_str()))),
+                    ap::HostMessage::Input { event: InputEvent::Key(k), .. } => Some(format!("key {}", k.code)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut s = session();
+        app_with_window(&mut s);
+        attach(&mut s, V1);
+        resize(&mut s, V1, 800, 600);
+        s.handle(Event::FromViewer(V1, ViewerMessage::KeyboardLayout(layout("KeyA"))));
+        attach(&mut s, V2);
+        resize(&mut s, V2, 800, 600);
+        let out = s.handle(Event::FromViewer(V2, ViewerMessage::KeyboardLayout(layout("KeyB"))));
+        assert_eq!(order(&out), ["layout KeyB"], "V2 attached last, so drives");
+        let out = send(&mut s, V1, 1, key("KeyQ", true));
+        assert_eq!(order(&out), ["layout KeyA", "key KeyQ"], "V1's table first, then its key");
+        send(&mut s, V1, 2, key("KeyQ", false));
+        let out = attach(&mut s, ViewerId(3));
+        assert_eq!(order(&out), ["layout none"], "ViewerId(3) sent none: unknown, not V1's");
+        let out = send(&mut s, ViewerId(3), 1, key("KeyW", true));
+        assert_eq!(order(&out), ["key KeyW"], "still ViewerId(3)'s: nothing more to tell");
+    }
+
     #[test]
     fn alone_a_viewer_with_its_own_seat_drives() {
         let mut s = session();

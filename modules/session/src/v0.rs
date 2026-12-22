@@ -175,6 +175,14 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
         if let Some(layout) = self.driver().and_then(|v| self.viewers.get(&v)).and_then(|v| v.keyboard.clone()) {
             out.push(Effect::ToApp(app, ap::HostMessage::KeyboardLayout(layout)));
         }
+        // Each seat of another person's own (draft 50).
+        if self.apps.get(&app).is_some_and(|a| a.version >= SEAT_LAYOUT_DRAFT) {
+            for v in self.viewers.values().filter(|v| v.seat != 0) {
+                if let Some(layout) = v.keyboard.clone() {
+                    out.push(Effect::ToApp(app, ap::HostMessage::SeatKeyboardLayout { seat: v.seat, layout }));
+                }
+            }
+        }
         for (selection, types) in [Selection::Clipboard, Selection::Primary].map(|s| (s, self.clipboard.types(to_clip(s)).to_vec())) {
             if !types.is_empty() {
                 out.push(Effect::ToApp(app, ap::HostMessage::ClipboardOffered { selection, types }));
@@ -316,8 +324,12 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 out.push(Effect::ToViewer(viewer, vp::HostMessage::TextField { window: w.id, field: field.clone(), input_seq }));
             }
         }
-        if let Some(layout) = state.keyboard.clone() {
-            self.to_greeted_apps(out, ap::HostMessage::KeyboardLayout(layout));
+        // Its table, or none (unknown) if apps had another's: never the
+        // last driver's.
+        let layout = state.keyboard.clone();
+        if layout.is_some() || self.layout_told {
+            self.layout_told = layout.is_some();
+            self.to_greeted_apps(out, ap::HostMessage::KeyboardLayout(layout.unwrap_or_default()));
         }
         let mut clip = Vec::new();
         self.clipboard.new_device(viewer, &mut clip);
@@ -760,10 +772,21 @@ impl<C: Compressor, S: SharedMemory, A: AudioCodec, V: VideoCodec> Session<C, S,
                 }
             }
             vp::ViewerMessage::KeyboardLayout(layout) => {
-                if let Some(state) = self.viewers.get_mut(&viewer) {
+                let seat = self.viewers.get_mut(&viewer).map_or(0, |state| {
                     state.keyboard = Some(layout.clone());
+                    state.seat
+                });
+                // A seat of another person's types by its own (draft 50).
+                if seat != 0 {
+                    let msg = ap::HostMessage::SeatKeyboardLayout { seat, layout: layout.clone() };
+                    for app in self.greeted_apps() {
+                        if self.apps.get(&app).is_some_and(|a| a.version >= SEAT_LAYOUT_DRAFT) {
+                            out.push(Effect::ToApp(app, msg.clone()));
+                        }
+                    }
                 }
                 if driving {
+                    self.layout_told = true;
                     self.to_greeted_apps(out, ap::HostMessage::KeyboardLayout(layout));
                 }
             }
@@ -1204,6 +1227,8 @@ fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
 const MENU_BAR_DRAFT: u32 = 44;
 /// The draft whose apps join selection data sent in parts.
 const PARTS_DRAFT: u32 = 46;
+/// The draft whose apps hear each seat's keyboard layout.
+const SEAT_LAYOUT_DRAFT: u32 = 50;
 /// More than a ClipboardContents' fields and framing take besides its data.
 const CONTENTS_OVERHEAD: usize = 64;
 use pw_proto::records::CLIPBOARD_PART;
