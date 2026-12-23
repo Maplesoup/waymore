@@ -238,6 +238,10 @@ struct Panel {
     /// The caret the input method was last told (logical pixels in the
     /// window), so its candidates show by it.
     caret: Option<[f64; 4]>,
+    /// The canvas's input method, if the browser gives it one, and the
+    /// field's text it was last told (before and after the caret).
+    ime: Option<crate::ime::Handle>,
+    told: (String, String),
     /// The window's icon in its title (hidden without one), and the icon
     /// drawn there.
     icon: (HtmlCanvasElement, pw_proto::common::Icon),
@@ -624,7 +628,15 @@ impl Screen {
     /// Listens on `canvas` for input to window `id` (its pointer, wheel,
     /// keys, paste and focus, and a screen reader's actions on the mirror
     /// inside it), sent to the shell; `page_height`, what a wheel's page is.
-    pub(crate) fn listen_input(&self, canvas: &HtmlCanvasElement, id: WindowId, page_height: u32, listeners: &mut Vec<Listener>) {
+    /// The canvas's input, and its input method's handle if the browser
+    /// gives it one (`ime`).
+    pub(crate) fn listen_input(
+        &self,
+        canvas: &HtmlCanvasElement,
+        id: WindowId,
+        page_height: u32,
+        listeners: &mut Vec<Listener>,
+    ) -> Option<crate::ime::Handle> {
         let input = {
             let ui = self.ui.clone();
             move |event: InputEvent| {
@@ -633,7 +645,7 @@ impl Screen {
         };
         let target: &web_sys::EventTarget = canvas.as_ref();
         // The browser's input method, where it gives a canvas one.
-        crate::ime::attach(canvas, listeners, std::rc::Rc::new(input.clone()));
+        let ime = crate::ime::attach(canvas, listeners, std::rc::Rc::new(input.clone()));
         let placed = canvas.clone();
         listen(target, "focus", listeners, move |_| crate::ime::place(&placed));
         let send = input.clone();
@@ -751,6 +763,7 @@ impl Screen {
                 }
             });
         }
+        ime
     }
 }
 
@@ -783,6 +796,23 @@ fn tell_caret(panel: &mut Panel, window: &RemoteWindow) {
         if let Some(caret) = caret {
             crate::ime::caret(&panel.canvas, caret);
         }
+    }
+    // And its text, for the input method's edits around the caret.
+    let (before, after) = field_text(window);
+    if let Some(ime) = &panel.ime
+        && (before, after) != (panel.told.0.as_str(), panel.told.1.as_str())
+    {
+        panel.told = (before.to_string(), after.to_string());
+        crate::ime::field(ime, before, after);
+    }
+}
+
+/// A window's focused field's text before and after the caret, as the
+/// session mirrors it (none: no field, or a sensitive one).
+pub(crate) fn field_text(window: &RemoteWindow) -> (&str, &str) {
+    match window.text_field.as_ref().map(|(f, _)| f).filter(|f| f.enabled && f.hints & 1 == 0) {
+        Some(f) => (f.before.as_str(), f.after.as_str()),
+        None => ("", ""),
     }
 }
 
@@ -864,7 +894,7 @@ impl Presenter for Screen {
                 e.stop_immediate_propagation();
             }
         });
-        self.listen_input(&canvas, id, window.height, &mut listeners);
+        let ime = self.listen_input(&canvas, id, window.height, &mut listeners);
         self.listen_drops(&canvas, id, &mut listeners);
         let ui = self.ui.clone();
         listen(close.as_ref(), "click", &mut listeners, move |_| {
@@ -948,6 +978,8 @@ impl Presenter for Screen {
                 bar_slot,
                 popup: None,
                 caret: None,
+                ime,
+                told: Default::default(),
                 icon: (icon, Default::default()),
                 app_id: window.app_id.clone(),
                 actions,

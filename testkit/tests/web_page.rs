@@ -1772,12 +1772,20 @@ fn ime(desktop: bool) {
             rect: Some(pw_proto::common::Rect { x: 30.0, y: 40.0, width: 2.0, height: 16.0 }),
             ..Default::default()
         };
-        conn.set_text_field(window, pw_proto::common::TextField { enabled: true, caret: Some(caret), ..Default::default() }, 0).unwrap();
+        let field = pw_proto::common::TextField { enabled: true, caret: Some(caret), ..Default::default() };
+        conn.set_text_field(window, field.clone(), 0).unwrap();
         let mut got = Vec::new();
         loop {
             match conn.wait_event(Duration::from_millis(100)) {
-                Some(AppEvent::Input { event: InputEvent::Key(k), .. }) if k.code == "KeyQ" => {
-                    let _ = heard.send(std::mem::take(&mut got));
+                // Q ends the first round: then the field has 日本 before
+                // its caret. W ends the second.
+                Some(AppEvent::Input { event: InputEvent::Key(k), .. }) if k.code == "KeyQ" || k.code == "KeyW" => {
+                    if k.pressed {
+                        let _ = heard.send(std::mem::take(&mut got));
+                    }
+                    if k.pressed && k.code == "KeyQ" {
+                        conn.set_text_field(window, pw_proto::common::TextField { before: "日本".into(), ..field.clone() }, 0).unwrap();
+                    }
                 }
                 Some(AppEvent::Input { event: InputEvent::Key(k), .. }) => {
                     got.push(format!(
@@ -1790,7 +1798,12 @@ fn ime(desktop: bool) {
                 Some(AppEvent::Input { event: InputEvent::Text(TextEdit::Preedit { text, cursor, .. }), .. }) => {
                     got.push(format!("preedit {text} {cursor}"));
                 }
-                Some(AppEvent::Input { event: InputEvent::Text(TextEdit::Commit { text, .. }), .. }) => got.push(format!("commit {text}")),
+                Some(AppEvent::Input { event: InputEvent::Text(TextEdit::Commit { text, delete_before, delete_after, .. }), .. }) => {
+                    got.push(match (delete_before, delete_after) {
+                        (0, 0) => format!("commit {text}"),
+                        (b, a) => format!("commit {text} deleting {b} before {a} after"),
+                    });
+                }
                 Some(AppEvent::Disconnected) => return,
                 _ => {}
             }
@@ -1824,6 +1837,13 @@ fn ime(desktop: bool) {
             "commit 😀",
         ],
     );
+    // The field's text in the context, and an input method's correction
+    // of 本 to 語 (its range around the caret): a commit with its deletion.
+    assert_eq!(reports.next("surrounding")["text"], "日本", "the field's text in the EditContext");
+    reports.next("corrected");
+    let got = hear.recv_timeout(WAIT).expect("the app's input");
+    // (Q's own text first: a key's commit follows it.)
+    assert_eq!(got, ["commit q", "commit 語 deleting 1 before 0 after"]);
     drop(_browser);
     drop(runtime);
 }

@@ -642,10 +642,18 @@ async function runIme() {
   update("ほ", 1, 1, 2);
   update("日本", 0, 2, 2);
   context.dispatchEvent(new CompositionEvent("compositionend", {}));
-  update("😀", 0, 0, 2);
+  update("😀", 2, 2, 4);
   key("keydown", "KeyQ", "q", false);
   key("keyup", "KeyQ", "q", false);
   await report({ step: "typed" });
+  // Then the app's field has 日本 before the caret: the context holds it,
+  // and an input method corrects 本 to 語.
+  await waitFor(() => context.text === "日本", () => `the context holds ${JSON.stringify(context.text)}`);
+  await report({ step: "surrounding", text: context.text, selection: context.selectionStart });
+  update("語", 1, 2, 2);
+  key("keydown", "KeyW", "w", false);
+  key("keyup", "KeyW", "w", false);
+  await report({ step: "corrected" });
 }
 
 // The window's menu bar, reported, then walked by keys to Zoom's Large.

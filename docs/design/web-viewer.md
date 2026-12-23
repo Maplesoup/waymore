@@ -196,13 +196,27 @@ reference viewer is:
   canvas shows it (2026-12-23): beside another window, the caret is at
   (430, 40) on an 800-pixel canvas, the window tiled on its right half
   (`the_browsers_input_method_on_the_desktop_reaches_apps`, the same
-  composition and keys too; without the window's place it fails). The context holds only what's being
-  composed, emptied after each commit. Headless Chromium has no input
+  composition and keys too; without the window's place it fails). The
+  context holds the focused field's text around the caret as the session
+  mirrors it (2026-12-23; none for a sensitive field), so the input
+  method works on it: text it replaces around the caret (a phone's
+  autocorrect, a conversion redone) goes as a commit with the characters
+  it deletes before and after, and existing text it takes into a
+  composition (reconverting a word) is deleted from the app as the
+  composition starts, then composed as preedit (`adapters/web/src/
+  edit_context.rs`, pure and unit-tested; a field from the app while
+  composing waits for its end). Reconverting text away from the caret
+  isn't placed there: the protocol can't move the app's caret, so the
+  composition shows at the caret. Headless Chromium has no input
   method, so `the_browsers_input_method_reaches_apps` fires the events
   Chromium would on the context (a composition of にほ converted to 日本,
-  an emoji, a key it takes); not marking its keys composing fails it.
-  Not yet: a real input method in a real browser, a screen reader
-  listening to an editable canvas, and deletions (a phone's autocorrect); Firefox and Safari, without
+  an emoji, a key it takes; then the app's field has 日本 before the
+  caret, the context holds it, and a correction of 本 to 語 reaches the
+  app as a commit of 語 deleting one character before); not marking its
+  keys composing fails it, and so do not telling the context the field
+  (in panels and in desktop mode, each) and dropping the deletions.
+  Not yet: a real input method in a real browser, and a screen reader
+  listening to an editable canvas; Firefox and Safari, without
   EditContext, keep keys only.
 - A Mac's Command key (2026-12-22): in a browser on a Mac (or an iPad or
   iPhone; `navigator.platform`), Command is the session's Ctrl, so Cmd+C

@@ -11,6 +11,7 @@ pub mod desktop;
 pub mod device;
 pub mod downloads;
 pub mod echo;
+mod edit_context;
 pub mod files;
 mod ime;
 mod layout;

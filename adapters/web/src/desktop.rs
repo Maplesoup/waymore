@@ -76,6 +76,8 @@ struct Window {
     app_id: String,
     /// Its focused text field's caret (logical pixels in the window).
     caret: Option<pw_proto::common::Rect>,
+    /// And its text before and after the caret, as the session mirrors it.
+    text: (String, String),
 }
 
 /// The desktop's state, shared by the presenter and the translator.
@@ -112,6 +114,10 @@ struct Desk {
     /// The caret the input method was last told (logical pixels on the
     /// canvas), so its candidates show by it.
     caret: Option<[f64; 4]>,
+    /// The canvas's input method, if the browser gives it one, and the
+    /// text it was last told (the focused window's field's).
+    ime: Option<crate::ime::Handle>,
+    told: (String, String),
 }
 
 impl Desk {
@@ -201,6 +207,15 @@ impl Desk {
             if let Some(caret) = caret {
                 crate::ime::caret(&self.canvas, caret);
             }
+        }
+        // And its text, for the input method's edits around the caret.
+        let text = self.core.focus().and_then(|id| self.windows.get(&id)).map_or(("", ""), |w| (w.text.0.as_str(), w.text.1.as_str()));
+        if let Some(ime) = &self.ime
+            && text != (self.told.0.as_str(), self.told.1.as_str())
+        {
+            let (before, after) = text;
+            crate::ime::field(ime, before, after);
+            self.told = (before.to_string(), after.to_string());
         }
     }
 
@@ -376,6 +391,8 @@ impl WebDesktop {
             known: inner.known_actions(),
             actions_menu: None,
             caret: None,
+            ime: None,
+            told: Default::default(),
         }));
         let translator = desk.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -410,7 +427,8 @@ impl WebDesktop {
             });
         }
         let page_height = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|h| h.as_f64()).unwrap_or(800.0);
-        inner.listen_input(&canvas, CANVAS, page_height as u32, &mut listeners);
+        let ime = inner.listen_input(&canvas, CANVAS, page_height as u32, &mut listeners);
+        desk.borrow_mut().ime = ime;
         // Drops too: the SDK's canvas gives them to the window under them.
         inner.listen_drops(&canvas, CANVAS, &mut listeners);
         // The canvas's size (logical) and the device's pixel density are the
@@ -456,7 +474,8 @@ impl Presenter for WebDesktop {
             let group: HtmlElement = d.document.create_element("div").expect("a div").unchecked_into();
             let _ = group.set_attribute("role", "group");
             let _ = group.set_attribute("aria-label", &w.title);
-            let window = Window { picture, group, mirror: Mirror::new(), focus: 0, app_id: w.app_id.clone(), caret: None };
+            let window =
+                Window { picture, group, mirror: Mirror::new(), focus: 0, app_id: w.app_id.clone(), caret: None, text: Default::default() };
             d.windows.insert(w.id, window);
         }
         let info = desktop::Shown {
@@ -543,6 +562,10 @@ impl Presenter for WebDesktop {
         let caret = w.text_field.as_ref().and_then(|(f, _)| f.caret.as_ref()).and_then(|caret| caret.rect);
         if let Some(window) = self.desk.borrow_mut().windows.get_mut(&w.id) {
             window.caret = caret.filter(|_| w.text_field.as_ref().is_some_and(|(f, _)| f.enabled));
+            let (before, after) = crate::screen::field_text(w);
+            if (before, after) != (window.text.0.as_str(), window.text.1.as_str()) {
+                window.text = (before.to_string(), after.to_string());
+            }
         }
         self.with(|c| c.caret_moved(w.id, caret));
     }
