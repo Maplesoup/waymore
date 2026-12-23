@@ -462,11 +462,12 @@ pub struct Bridge {
     /// The driving viewer's layout table as a keymap (`layout`), over
     /// `keyboard`'s, for every seat and seats made later.
     layout_keymap: Option<String>,
-    /// What the bridge's own seat's spare keys type, by slot (`layout::
-    /// spare_key`; Bound: layout::SPARES, the oldest bound's slot given to
-    /// the next character at the limit), and the next slot to give.
-    spares: [Option<char>; layout::SPARES],
-    next_spare: usize,
+    /// What each seat's spare keys type, by `seat_key` then slot
+    /// (`layout::spare_key`; Bound: SEATS by layout::SPARES, the oldest
+    /// bound's slot given to the next character at the limit; a seat's
+    /// emptied when its person goes), and each seat's next slot to give.
+    spares: [[Option<char>; layout::SPARES]; SEATS],
+    next_spare: [usize; SEATS],
     /// Seats of other people's own layouts as keymaps (AP draft 50), by the
     /// host's seat id (Bound: pw_libap::MAX_SEATS, as `seats`; one past
     /// them is dropped, its seat typing by the driving viewer's).
@@ -694,8 +695,8 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         focused: Vec::new(),
         added_modifiers: Vec::new(),
         layout_keymap: None,
-        spares: [None; layout::SPARES],
-        next_spare: 0,
+        spares: [[None; layout::SPARES]; SEATS],
+        next_spare: [0; SEATS],
         seat_keymaps: Vec::new(),
         keyboard: (
             options.kb_layout.clone(),
@@ -1875,19 +1876,23 @@ impl Bridge {
     /// sent one), else the driving viewer's, else the bridge's own.
     fn set_keymap(&mut self, seat: &Seat<Bridge>) {
         let keyboard = seat.get_keyboard().expect("the seat has a keyboard");
-        // The bridge's own seat's spare keys too, once any types something.
-        let spares = (seat == &self.seat && self.spares.iter().any(Option::is_some))
-            .then(|| {
-                let (layout, variant, options, ..) = &self.keyboard;
-                layout::with_spares(self.layout_keymap.as_deref(), (layout, variant, options.as_deref()), &self.spares)
-            })
-            .flatten();
         let own = self
             .seats
             .iter()
             .find(|(_, s)| s == seat)
             .and_then(|(id, _)| *id)
             .and_then(|id| self.seat_keymaps.iter().find(|(s, _)| *s == id).map(|(_, k)| k.clone()));
+        // The seat's spare keys too, once any types something, over its keymap.
+        let slots = &self.spares[self.seat_key(seat)];
+        let spares = slots
+            .iter()
+            .any(Option::is_some)
+            .then(|| {
+                let (layout, variant, options, ..) = &self.keyboard;
+                let base = own.as_deref().or(self.layout_keymap.as_deref());
+                layout::with_spares(base, (layout, variant, options.as_deref()), slots)
+            })
+            .flatten();
         let result = match spares.or(own).or_else(|| self.layout_keymap.clone()) {
             Some(keymap) => keyboard.set_keymap_from_string(self, keymap),
             None => {
@@ -1963,6 +1968,9 @@ impl Bridge {
             .collect();
         self.seat_keymaps.retain(|(id, _)| now.iter().any(|s| s.id == *id));
         for seat in gone {
+            // The next person on the seat starts with none of these.
+            let key_of = self.seat_key(&seat);
+            (self.spares[key_of], self.next_spare[key_of]) = ([None; layout::SPARES], 0);
             let serial = SERIAL_COUNTER.next_serial();
             let time = self.now();
             if let Some(keyboard) = seat.get_keyboard() {
@@ -2147,19 +2155,20 @@ impl Bridge {
     /// keymap late may then read a key by the newer one: the same race as
     /// xdotool's).
     fn type_by_spares(&mut self, text: &str, seat: &Seat<Bridge>, time: smithay::backend::input::InputTime) {
+        let key_of = self.seat_key(seat);
         let mut pressing: Vec<usize> = Vec::with_capacity(layout::SPARES);
         let mut changed = false;
         for c in text.chars().filter(|c| !c.is_control()) {
-            let slot = match self.spares.iter().position(|s| *s == Some(c)) {
+            let slot = match self.spares[key_of].iter().position(|s| *s == Some(c)) {
                 Some(slot) => slot,
                 None => {
-                    let slot = self.next_spare;
+                    let slot = self.next_spare[key_of];
                     if pressing.contains(&slot) {
                         self.press_spares(&pressing, changed, seat, time);
                         pressing.clear();
                     }
-                    self.next_spare = (slot + 1) % layout::SPARES;
-                    self.spares[slot] = Some(c);
+                    self.next_spare[key_of] = (slot + 1) % layout::SPARES;
+                    self.spares[key_of][slot] = Some(c);
                     changed = true;
                     slot
                 }
@@ -2262,9 +2271,8 @@ impl Bridge {
                     .display_handle
                     .get_client(surface.id())
                     .is_ok_and(|c| c.get_data::<smithay::xwayland::XWaylandClientData>().is_some());
-                // (Spare keys are the bridge's own seat's.)
                 let key_of = self.seat_key(seat);
-                let texts = own && x11 || self.text_inputs.enabled_on(key_of, &surface);
+                let texts = x11 || self.text_inputs.enabled_on(key_of, &surface);
                 if key.repeat {
                     // A repeat comes with its commit too (the SDK paces both):
                     // typed by the key, or by the commit if the key's held back.
@@ -2282,7 +2290,7 @@ impl Bridge {
             // What the device typed or composed (decision 23), as the input
             // method's, unless its key typed it already.
             // A seat of another person's has its own: its text inputs, its
-            // echo; the spare keys are the bridge's own seat's.
+            // echo, its spare keys.
             InputEvent::Text(edit) => {
                 let key_of = self.seat_key(seat);
                 match edit {
@@ -2298,7 +2306,7 @@ impl Bridge {
                             self.delete_by_keys(seat, delete_before, delete_after, time);
                             (delete_before, delete_after) = (0, 0);
                         }
-                        if !self.text_inputs.commit(key_of, &text, delete_before, delete_after) && own {
+                        if !self.text_inputs.commit(key_of, &text, delete_before, delete_after) {
                             self.type_by_spares(&text, seat, time);
                         }
                     }

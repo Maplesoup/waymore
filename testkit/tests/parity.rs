@@ -856,6 +856,60 @@ fn a_guests_composed_text_reaches_their_seats_client() {
     s.finish(outcome);
 }
 
+/// A guest's text for a client without text input (foot with its input
+/// method off, on the guest's seat): typed by the guest's seat's own spare
+/// keys, as the bridge's own seat's are for X11 apps; my terminal, its
+/// input method on, still takes mine as text.
+#[test]
+fn a_guests_text_reaches_a_client_without_text_input_by_their_spare_keys() {
+    use pw_proto::common::{InputEvent, TextEdit};
+    let Some(s) = Setup::new("pwseatspare", "seats_no_ime") else { return };
+    let outcome = (|| {
+        s.window("org.waymore.SeatsTest")?;
+        let me = TestViewer::attach(&s, "me", false);
+        let started = Instant::now();
+        while !me.has("Seat A") {
+            if started.elapsed() > GIVE_UP {
+                return Err("my viewer never had the windows".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let guest = TestViewer::attach(&s, "guest", true);
+        while !guest.has("Seat B") {
+            if started.elapsed() > GIVE_UP {
+                return Err("the guest's viewer never had the windows".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        me.click("Seat A");
+        guest.click("Seat B");
+        let typed = |viewer: &TestViewer, window: &str, code: &str, name: &str, text: Option<&str>| {
+            for pressed in [true, false] {
+                let events =
+                    pw_viewer_sdk::keys::events(code.into(), name.into(), pressed, false, Default::default(), text.filter(|_| pressed));
+                for event in events {
+                    viewer.send((window.into(), event));
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        };
+        typed(&guest, "Seat B", "KeyA", "a", Some("a"));
+        guest.send(("Seat B".into(), InputEvent::Text(TextEdit::commit(0, "日本"))));
+        me.send(("Seat A".into(), InputEvent::Text(TextEdit::commit(0, "語"))));
+        std::thread::sleep(Duration::from_millis(100));
+        typed(&guest, "Seat B", "Enter", "Enter", None);
+        typed(&me, "Seat A", "Enter", "Enter", None);
+        if !s.wait_for("Seat B: a日本") {
+            return Err("the guest's foot (input method off) didn't get \"a日本\"".into());
+        }
+        if !s.wait_for("Seat A: 語") {
+            return Err("my foot didn't get \"語\"".into());
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
 /// Two people at once (draft 29): one holds Shift in one terminal while the
 /// other, on a seat of their own, types into another. Each gets only its
 /// typist's keys, with its own modifiers (foot binds every seat).
