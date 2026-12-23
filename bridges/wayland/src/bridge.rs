@@ -40,7 +40,7 @@ use std::{
 use anyhow::{Context, Result};
 use pw_libap::{
     BufferId, Connection, ConstraintKind, CursorShape, Event as ApEvent, IconImage, InputEvent, LogicalRect, NewWindow, PixelFormat,
-    Positioner, Region, Source, TextCaret, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
+    Positioner, Region, Source, TextField, Window as ApWindow, WindowRole, WindowState, WindowStates,
 };
 
 use crate::{
@@ -468,6 +468,8 @@ pub struct Bridge {
     /// emptied when its person goes), and each seat's next slot to give.
     spares: [[Option<char>; layout::SPARES]; SEATS],
     next_spare: [usize; SEATS],
+    /// The text fields sent so far: each the next revision.
+    field_revision: u64,
     /// Seats of other people's own layouts as keymaps (AP draft 50), by the
     /// host's seat id (Bound: pw_libap::MAX_SEATS, as `seats`; one past
     /// them is dropped, its seat typing by the driving viewer's).
@@ -697,6 +699,7 @@ pub fn run(options: Options, command: Vec<String>) -> Result<()> {
         layout_keymap: None,
         spares: [[None; layout::SPARES]; SEATS],
         next_spare: [0; SEATS],
+        field_revision: 0,
         seat_keymaps: Vec::new(),
         keyboard: (
             options.kb_layout.clone(),
@@ -896,20 +899,9 @@ impl Bridge {
         else {
             return;
         };
+        self.field_revision += 1;
         let field = match change {
-            CaretChange::Moved(r) => TextField {
-                enabled: true,
-                caret: Some(TextCaret {
-                    rect: Some(LogicalRect {
-                        x: f64::from(r.loc.x - origin.0),
-                        y: f64::from(r.loc.y - origin.1),
-                        width: f64::from(r.size.w),
-                        height: f64::from(r.size.h),
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            CaretChange::Moved(field) => field.text_field(origin, self.field_revision),
             CaretChange::Gone => TextField::default(),
         };
         let Some(app) = self.apps.get_mut(&client) else { return };

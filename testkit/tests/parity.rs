@@ -686,6 +686,8 @@ fn a_bridged_app_shares_a_window_through_the_screencast_portal() {
 struct TestViewer {
     send: tokio::sync::mpsc::UnboundedSender<(String, pw_proto::common::InputEvent)>,
     titles: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Each window's text field, by title, as the session sent it.
+    fields: std::sync::Arc<std::sync::Mutex<Vec<(String, pw_proto::common::TextField)>>>,
 }
 
 impl TestViewer {
@@ -697,7 +699,9 @@ impl TestViewer {
     fn attach_with(s: &Setup, name: &str, own_seat: bool, layout: Option<pw_proto::common::KeyboardLayout>) -> TestViewer {
         let (send, mut inputs) = tokio::sync::mpsc::unbounded_channel::<(String, pw_proto::common::InputEvent)>();
         let titles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fields = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (addr, cert, name, seen) = (s.addr, std::fs::read(s.dir.join("host.der")).unwrap(), name.to_string(), titles.clone());
+        let fielded = fields.clone();
         s._runtime.spawn(async move {
             let mut host = pw_quic::client::connect(addr, &cert, pw_fec_rs::ReedSolomon::default).await.unwrap();
             let mut viewer = pw_viewer_sdk::Viewer::new(pw_codec_zstd::Zstd::new(1).unwrap());
@@ -717,6 +721,8 @@ impl TestViewer {
                             }
                         }
                         *seen.lock().unwrap() = viewer.windows().map(|w| w.title.clone()).collect();
+                        *fielded.lock().unwrap() =
+                            viewer.windows().filter_map(|w| Some((w.title.clone(), w.text_field.as_ref()?.0.clone()))).collect();
                     }
                     Some((title, event)) = inputs.recv() => {
                         if let Some(id) = by_title(&viewer, &title) {
@@ -726,7 +732,24 @@ impl TestViewer {
                 }
             }
         });
-        TestViewer { send, titles }
+        TestViewer { send, titles, fields }
+    }
+
+    /// A window's text field as the session last sent it.
+    fn field(&self, title: &str) -> Option<pw_proto::common::TextField> {
+        self.fields.lock().unwrap().iter().find(|(t, _)| t == title).map(|(_, f)| f.clone())
+    }
+
+    /// Waits for a window's text field to be as `wanted` says.
+    fn wait_field(&self, title: &str, wanted: impl Fn(&pw_proto::common::TextField) -> bool) -> Result<(), String> {
+        let started = Instant::now();
+        while !self.field(title).is_some_and(|f| wanted(&f)) {
+            if started.elapsed() > GIVE_UP {
+                return Err(format!("{title}'s text field was never as wanted: {:?}", self.field(title)));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 
     fn has(&self, title: &str) -> bool {
@@ -751,6 +774,76 @@ impl TestViewer {
     fn send(&self, input: (String, pw_proto::common::InputEvent)) {
         self.send.send(input).unwrap();
     }
+}
+
+/// The focused field's text reaches the driving viewer (decision 23), so
+/// its device's input method can work on it: the bridge sends a GTK
+/// entry's surrounding text, from text-input-v3, split at the caret, with
+/// the selection's other end.
+#[test]
+fn a_fields_surrounding_text_reaches_the_driving_viewer() {
+    use pw_proto::common::{InputEvent, TextEdit};
+    let Some(s) = Setup::new("pwfield", "entry") else { return };
+    let outcome = (|| {
+        s.window("org.waymore.EntryTest")?;
+        let me = TestViewer::attach(&s, "me", false);
+        let started = Instant::now();
+        while !me.has("Entry") {
+            if started.elapsed() > GIVE_UP {
+                return Err("my viewer never had the window".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        me.click("Entry");
+        me.send(("Entry".into(), InputEvent::Text(TextEdit::commit(0, "日本語"))));
+        if !s.wait_for("text: 日本語") {
+            return Err("the entry didn't get 日本語".into());
+        }
+        me.wait_field("Entry", |f| f.enabled && f.before == "日本語" && f.after.is_empty())?;
+        // The caret one back (Left), then Shift+Home selecting what's before.
+        me.key("Entry", "ArrowLeft", true);
+        me.key("Entry", "ArrowLeft", false);
+        me.wait_field("Entry", |f| f.before == "日本" && f.after == "語" && f.selection_anchor == 0)?;
+        me.key("Entry", "ShiftLeft", true);
+        me.key("Entry", "Home", true);
+        me.key("Entry", "Home", false);
+        me.key("Entry", "ShiftLeft", false);
+        // The caret at the start, the selection's other end 2 ahead.
+        me.wait_field("Entry", |f| f.before.is_empty() && f.after == "日本語" && f.selection_anchor == 2)?;
+        Ok(())
+    })();
+    s.finish(outcome);
+}
+
+/// A password's text never leaves the app: a GTK password entry's field
+/// reaches the viewer as sensitive, its purpose a password's, with no text.
+#[test]
+fn a_password_fields_text_stays_in_the_app() {
+    use pw_proto::common::{InputEvent, TextEdit, TextPurpose};
+    let Some(s) = Setup::new("pwfieldpw", "password_entry") else { return };
+    let outcome = (|| {
+        s.window("org.waymore.PasswordTest")?;
+        let me = TestViewer::attach(&s, "me", false);
+        let started = Instant::now();
+        while !me.has("Password") {
+            if started.elapsed() > GIVE_UP {
+                return Err("my viewer never had the window".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        me.click("Password");
+        me.send(("Password".into(), InputEvent::Text(TextEdit::commit(0, "hunter2"))));
+        if !s.wait_for("length: 7") {
+            return Err("the password entry didn't get the text".into());
+        }
+        me.wait_field("Password", |f| f.enabled && f.purpose == TextPurpose::Password as i32)?;
+        let f = me.field("Password").unwrap_or_default();
+        if !f.before.is_empty() || !f.after.is_empty() || f.hints & 1 == 0 {
+            return Err(format!("the password's field said its text, or not that it's sensitive: {f:?}"));
+        }
+        Ok(())
+    })();
+    s.finish(outcome);
 }
 
 /// Each person types by their own keyboard layout (draft 50): the guest's
