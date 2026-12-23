@@ -1719,10 +1719,21 @@ fn the_browsers_keyboard_layout_reaches_apps() {
 /// the page's self-test fires its events on the EditContext.)
 #[test]
 fn the_browsers_input_method_reaches_apps() {
+    ime(false);
+}
+
+/// The same on the desktop's canvas (`&desktop`), beside another window:
+/// the caret is told where the focused window shows it on the canvas.
+#[test]
+fn the_browsers_input_method_on_the_desktop_reaches_apps() {
+    ime(true);
+}
+
+fn ime(desktop: bool) {
     use pw_proto::common::TextEdit;
     let Some(page) = page() else { return println!("web_page: the page isn't built (scripts/web.sh): skipped") };
     let Some(chromium) = chromium() else { return println!("web_page: no Chromium: skipped") };
-    let dir = std::env::temp_dir().join(format!("pwwebime{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pwwebime{}{}", if desktop { "desk" } else { "" }, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _scratch = Scratch(dir.clone());
@@ -1748,6 +1759,12 @@ fn the_browsers_input_method_reaches_apps() {
     let (heard, hear) = mpsc::channel::<Vec<String>>();
     std::thread::spawn(move || {
         let mut conn = Connection::connect_to(&app_socket, "org.waymore.WebImeTest").unwrap();
+        // On the desktop, a window first, so the text field's isn't at the
+        // canvas's corner.
+        if desktop {
+            let other = conn.create_window("Other", 200, 100).unwrap();
+            conn.commit(other, 200, 100, 1.0, &[0x80; 200 * 100 * 4], &[], 0).unwrap();
+        }
         let window = conn.create_window("Ime", 200, 100).unwrap();
         conn.commit(window, 200, 100, 1.0, &[0xd0; 200 * 100 * 4], &[], 0).unwrap();
         // A focused text field, its caret at (30, 40), 2 by 16.
@@ -1781,11 +1798,18 @@ fn the_browsers_input_method_reaches_apps() {
     });
     let (reports, report) = mpsc::channel();
     let port = serve(page, reports);
-    let url = format!("http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=ime", hash.trim());
+    let url = format!(
+        "http://127.0.0.1:{port}/index.html#host={vp}&hash={}&code={code}&name=chromium&selftest=ime{}",
+        hash.trim(),
+        if desktop { "&desktop" } else { "" }
+    );
     let mut reports = Reports { report, said: Vec::new() };
     let Some(_browser) = launch(&chromium, &dir, &url, &[]) else { return println!("web_page: no dbus-daemon: skipped") };
     assert_eq!(reports.next("editcontext")["has"], true, "Chromium gives the canvas an EditContext");
-    assert_eq!(reports.next("caret")["rect"], serde_json::json!([30, 40, 2, 16]), "the app's caret, for candidates");
+    // On the desktop, the window tiled on the canvas's right half.
+    let caret = reports.next("caret");
+    let x = if desktop { caret["width"].as_f64().unwrap() / 2.0 + 30.0 } else { 30.0 };
+    assert_eq!(caret["rect"], serde_json::json!([x, 40.0, 2.0, 16.0].map(|v: f64| v as i64)), "the app's caret, for candidates: {caret}");
     reports.next("typed");
     let got = hear.recv_timeout(WAIT).expect("the app's input");
     assert_eq!(

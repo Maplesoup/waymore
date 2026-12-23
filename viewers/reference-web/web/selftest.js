@@ -614,8 +614,12 @@ async function runCommand() {
 // events: a key it takes ("Process"), a composition of にほ converted to
 // 日本, then an emoji inserted outside one, then Q.
 async function runIme() {
-  await waitFor(() => firstCanvas()?.width > 1, () => "no canvas");
-  const canvas = firstCanvas();
+  // In desktop mode (&desktop), the desktop's canvas, the caret where its
+  // window is on it.
+  const desktop = location.hash.includes("&desktop");
+  const find = () => (desktop ? document.querySelector("canvas.desktop") : firstCanvas());
+  await waitFor(() => find()?.width > 1, () => "no canvas");
+  const canvas = find();
   canvas.focus();
   const context = canvas.editContext;
   await report({ step: "editcontext", has: !!context });
@@ -624,7 +628,7 @@ async function runIme() {
   await waitFor(() => globalThis.waymoreSelectionBounds?.of === context, () => "no selection bounds");
   const at = canvas.getBoundingClientRect();
   const { rect } = globalThis.waymoreSelectionBounds;
-  await report({ step: "caret", rect: [rect.x - at.x, rect.y - at.y, rect.width, rect.height] });
+  await report({ step: "caret", rect: [rect.x - at.x, rect.y - at.y, rect.width, rect.height], width: at.width });
   const key = (type, code, key, isComposing) =>
     canvas.dispatchEvent(new KeyboardEvent(type, { code, key, isComposing, bubbles: true, cancelable: true }));
   const update = (text, start, end, at) =>

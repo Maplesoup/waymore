@@ -74,6 +74,8 @@ struct Window {
     focus: u64,
     /// Its app, whose actions the Actions button offers while it's focused.
     app_id: String,
+    /// Its focused text field's caret (logical pixels in the window).
+    caret: Option<pw_proto::common::Rect>,
 }
 
 /// The desktop's state, shared by the presenter and the translator.
@@ -107,6 +109,9 @@ struct Desk {
     known: Rc<RefCell<BTreeMap<String, Vec<AppAction>>>>,
     /// The focused app's actions as a menu, while it's open.
     actions_menu: Option<MenuView>,
+    /// The caret the input method was last told (logical pixels on the
+    /// canvas), so its candidates show by it.
+    caret: Option<[f64; 4]>,
 }
 
 impl Desk {
@@ -181,6 +186,22 @@ impl Desk {
         }
         // Keys may have gone to another window (a click, Super+arrows).
         self.point_at_focus();
+        self.tell_caret();
+    }
+
+    /// The caret of the window keys go to, where it's shown on the canvas,
+    /// to the input method if it moved, so its candidates show by it.
+    fn tell_caret(&mut self) {
+        let caret = self.core.focus().and_then(|id| {
+            let r = self.core.window_on_canvas(id, self.windows.get(&id)?.caret?)?;
+            Some([r.x, r.y, r.width, r.height])
+        });
+        if caret != self.caret {
+            self.caret = caret;
+            if let Some(caret) = caret {
+                crate::ime::caret(&self.canvas, caret);
+            }
+        }
     }
 
     /// Draws the canvas within `clip` (display pixels: x, y, width, height;
@@ -354,6 +375,7 @@ impl WebDesktop {
             actions: actions.clone(),
             known: inner.known_actions(),
             actions_menu: None,
+            caret: None,
         }));
         let translator = desk.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -434,7 +456,7 @@ impl Presenter for WebDesktop {
             let group: HtmlElement = d.document.create_element("div").expect("a div").unchecked_into();
             let _ = group.set_attribute("role", "group");
             let _ = group.set_attribute("aria-label", &w.title);
-            let window = Window { picture, group, mirror: Mirror::new(), focus: 0, app_id: w.app_id.clone() };
+            let window = Window { picture, group, mirror: Mirror::new(), focus: 0, app_id: w.app_id.clone(), caret: None };
             d.windows.insert(w.id, window);
         }
         let info = desktop::Shown {
@@ -519,6 +541,9 @@ impl Presenter for WebDesktop {
     /// The magnifier follows the text caret.
     fn window_changed(&mut self, w: &RemoteWindow) {
         let caret = w.text_field.as_ref().and_then(|(f, _)| f.caret.as_ref()).and_then(|caret| caret.rect);
+        if let Some(window) = self.desk.borrow_mut().windows.get_mut(&w.id) {
+            window.caret = caret.filter(|_| w.text_field.as_ref().is_some_and(|(f, _)| f.enabled));
+        }
         self.with(|c| c.caret_moved(w.id, caret));
     }
 
