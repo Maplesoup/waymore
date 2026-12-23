@@ -2397,6 +2397,61 @@ fn rules_and_typing(compositor: Compositor) {
     finish(outcome, &dir, &["viewer.log", "bridge-app.log", log]);
 }
 
+/// On a real compositor: the desktop's input method reaches the app
+/// (decision 23). The reference viewer enables sway's text-input-v3 on the
+/// window with the keys and tells it the bridged GTK entry's field; a
+/// scripted input method (`examples/scripted_ime.rs`, on input-method-v2)
+/// composes にほ, commits 日本, and once told 日本 around the caret,
+/// deletes the 本 (its bytes) and commits 語, as a conversion redone does:
+/// the entry reads "日本", then "日語".
+#[test]
+fn on_sway_the_desktops_input_method_reaches_the_app() {
+    let (Some(bridge), Some(viewer)) = (binary("pw-bridge-wayland"), binary("pw-viewer")) else {
+        return println!("coexisting: the bridge or viewer isn't built (cargo build -p pw-bridge-wayland -p pw-viewer-linux): skipped");
+    };
+    let Some(ime) = binary("examples/scripted_ime") else {
+        return println!(
+            "coexisting: the scripted input method isn't built (cargo build -p pw-desktop-window --example scripted_ime): skipped"
+        );
+    };
+    if !gtk4_python() {
+        return println!("coexisting: GTK 4's Python bindings aren't installed: skipped");
+    }
+    let dir = private_dir("pwime");
+    let Some(desk) = Compositor::Sway.start_with(&dir, &Setup::default()) else { return };
+    // A keyboard (headless sway has none), for the seat's keyboard focus,
+    // which text input follows.
+    let Some(keyboard) = desk.keyboard(true) else {
+        return println!("coexisting: wtype isn't installed: skipped");
+    };
+    // The input method first, so it's there when the text input is enabled.
+    let _ime = spawn(desk.command(ime.to_str().unwrap()), &dir.join("ime.log"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_running, _) = on_desktop(&runtime, &dir, &bridge, &viewer, &*desk, "entry");
+    let log = dir.join("bridge-app.log");
+    let printed = |line: &str| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let ime_said = |line: &str| std::fs::read_to_string(dir.join("ime.log")).unwrap_or_default().lines().any(|l| l.trim() == line);
+    let started = Instant::now();
+    while !printed("text: 日語") && started.elapsed() < GIVE_UP {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let outcome = if !ime_said("activated") {
+        Err("the input method was never activated: the viewer didn't enable text input".into())
+    } else if !printed("text: 日本") {
+        Err("the input method's commit never reached the entry".into())
+    } else if !ime_said("surrounding 日本 6") {
+        Err("the input method was never told the entry's text around the caret".into())
+    } else if !printed("text: 日語") {
+        Err("the input method's deletion and commit never made the entry \"日語\"".into())
+    } else {
+        Ok(())
+    };
+    let log = desk.log();
+    drop(keyboard);
+    drop(desk);
+    finish(outcome, &dir, &["viewer.log", "bridge-app.log", "ime.log", log]);
+}
+
 /// On a real compositor: a key held on sway's virtual keyboard repeats in
 /// the bridged entry as sway's repeat says, and stops when it's let go
 /// (decision 23: the viewer repeats; here smithay-client-toolkit's repeats

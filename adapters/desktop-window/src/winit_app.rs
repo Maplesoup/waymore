@@ -97,6 +97,7 @@ pub fn run(ui: mpsc::UnboundedSender<UiEvent>, start: impl FnOnce(DesktopPresent
         filter: None,
         menu_bars: HashMap::new(),
         icons: HashMap::new(),
+        fields: HashMap::new(),
         files: offered.clone(),
         file_store: None,
         jump_lists: None,
@@ -911,6 +912,15 @@ impl ApplicationHandler<Command> for App {
             Command::GrabbedKey(key) => self.grabbed_key(key),
             Command::MenuBar(id, menu) => self.menu_bar(id, &menu),
             Command::Icon(id, icon) => self.icon(id, &icon),
+            // The input method's candidates by the caret.
+            Command::TextField(id, field) => {
+                if let (Some(native), Some(r)) = (self.native(id), field.and_then(|f| f.caret?.rect)) {
+                    native.window.set_ime_cursor_area(
+                        winit::dpi::LogicalPosition::new(r.x, r.y),
+                        winit::dpi::LogicalSize::new(r.width.max(1.0), r.height.max(1.0)),
+                    );
+                }
+            }
             Command::ShowMenu(id, menu, items, anchor) => self.show_menu(id, menu, &items, anchor),
             Command::Title(id, title) => {
                 if let Some(native) = self.by_remote.get(&id).and_then(|n| self.windows.get_mut(n)) {

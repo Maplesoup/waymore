@@ -188,6 +188,10 @@ enum Command {
     Remove(WindowId),
     /// Desktop mode's canvas covers the screen.
     Fullscreen(WindowId),
+    /// The window's focused text field (decision 23; None: none), for the
+    /// desktop's input method: its candidates by the caret, its edits
+    /// around it.
+    TextField(WindowId, Option<pw_proto::common::TextField>),
     /// The window's app asks to enter (or leave) a state (draft 34).
     State(WindowId, pw_proto::common::WindowState, bool),
     /// The window takes the desktop's keyboard shortcuts while it has the
@@ -310,6 +314,9 @@ pub struct DesktopPresenter {
     /// The icons sent to the backend, likewise. Bound: one per window with
     /// an icon, each removed with its window.
     icons: HashMap<WindowId, pw_proto::common::Icon>,
+    /// The text fields sent to the backend, likewise. Bound: one per window
+    /// with a text field, each removed with its window.
+    fields: HashMap<WindowId, pw_proto::common::TextField>,
     /// Files this device offered (draft 47), shared with the backend.
     files: offered::OfferedFiles,
     /// Where apps' files pulled for the device's pastes go (draft 48), if
@@ -400,6 +407,7 @@ impl Presenter for DesktopPresenter {
     fn window_removed(&mut self, id: WindowId) {
         self.menu_bars.remove(&id);
         self.icons.remove(&id);
+        self.fields.remove(&id);
         self.sink.send(Command::Remove(id));
         self.alert_gone(id);
     }
@@ -473,6 +481,14 @@ impl Presenter for DesktopPresenter {
                 self.icons.insert(w.id, icon.clone());
             }
             self.sink.send(Command::Icon(w.id, icon.clone()));
+        }
+        let field = w.text_field.as_ref().map(|(f, _)| f).filter(|f| f.enabled);
+        if self.fields.get(&w.id) != field {
+            match field {
+                Some(f) => self.fields.insert(w.id, f.clone()),
+                None => self.fields.remove(&w.id),
+            };
+            self.sink.send(Command::TextField(w.id, field.cloned()));
         }
     }
 

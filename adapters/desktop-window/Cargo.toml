@@ -69,6 +69,9 @@ png = "0.17"
 [dev-dependencies]
 accesskit_consumer = "0.39"
 png = "0.17"
+# The scripted input method (examples/scripted_ime.rs, for testkit's
+# nested-compositor tests): input-method-v2's client side.
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 
 [lints]
 workspace = true

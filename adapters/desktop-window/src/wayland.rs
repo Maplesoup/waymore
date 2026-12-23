@@ -65,6 +65,10 @@ use smithay_client_toolkit::{
                     zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
                     zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
                 },
+                text_input::zv3::client::{
+                    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+                    zwp_text_input_v3::{self, ZwpTextInputV3},
+                },
                 viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
             },
             xdg::shell::client::{xdg_positioner, xdg_surface},
@@ -101,6 +105,7 @@ use tokio::sync::mpsc;
 use winit::window::CursorIcon;
 
 mod clipboard;
+mod text_input;
 
 use crate::{A11yRequest, Command, DesktopPresenter, Error, LINE_PIXELS, NewNative, Shown, Sink, a11y, cursor, echo, keys, paint};
 
@@ -158,6 +163,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
     let activation = ActivationState::bind(&globals, &qh).ok();
     let bell = globals.bind::<XdgSystemBellV1, State, ()>(&qh, 1..=1, ()).ok();
     let toplevel_icons = globals.bind::<XdgToplevelIconManagerV1, State, ()>(&qh, 1..=1, ()).ok();
+    let text_input_manager = globals.bind::<ZwpTextInputManagerV3, State, ()>(&qh, 1..=1, ()).ok();
     let focus = crate::Focus::default();
     start(DesktopPresenter {
         sink: Sink::Wayland(tx.clone()),
@@ -170,6 +176,7 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         filter: None,
         menu_bars: Default::default(),
         icons: Default::default(),
+        fields: Default::default(),
         files: crate::offered::OfferedFiles::new(ui.clone()),
         file_store: None,
         jump_lists: None,
@@ -217,6 +224,9 @@ pub fn run(connected: Connected, ui: mpsc::UnboundedSender<UiEvent>, start: impl
         clipboard,
         bell,
         toplevel_icons,
+        text_input_manager,
+        text_input: None,
+        text_fields: BTreeMap::new(),
         icons: BTreeMap::new(),
         evdev_keycodes: true,
         layout: (None, 0, None),
@@ -448,6 +458,12 @@ pub struct State {
     /// Bound: one per remote window, removed with it.
     toplevel_icons: Option<XdgToplevelIconManagerV1>,
     icons: BTreeMap<WindowId, (pw_proto::common::Icon, Vec<Buffer>)>,
+    /// text-input-v3, if the desktop has it: the seat's text input (the
+    /// desktop's input method, decision 23), and each window's focused text
+    /// field it's told. Bound: one field per remote window, removed with it.
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input: Option<text_input::TextInput>,
+    text_fields: BTreeMap<WindowId, pw_proto::common::TextField>,
     /// Whether the desktop's keymap numbers keys as evdev does (a real
     /// keyboard's), or its own way (a virtual keyboard's).
     evdev_keycodes: bool,
@@ -499,7 +515,19 @@ impl State {
             Command::ClipboardContents(request, data) => self.paste_contents(request, data),
             Command::DragStarted(id, types, actions, icon) => self.start_session_drag(id, types, actions, icon),
             Command::DragStatus(id, accepted, action, finished) => self.drag_status(id, accepted, action, finished),
-            Command::Remove(id) => self.remove(id),
+            Command::Remove(id) => {
+                self.text_fields.remove(&id);
+                self.remove(id);
+            }
+            Command::TextField(id, field) => {
+                match field {
+                    Some(f) => self.text_fields.insert(id, f),
+                    None => self.text_fields.remove(&id),
+                };
+                if let Some(ti) = self.text_input.as_mut().filter(|ti| ti.entered == Some(id)) {
+                    ti.tell(self.text_fields.get(&id));
+                }
+            }
             Command::State(id, state, on) => {
                 use pw_proto::common::WindowState as S;
                 if let Some(Shell::Window(w)) = self.natives.get(&id).map(|n| &n.shell) {
@@ -1411,6 +1439,11 @@ impl SeatHandler for State {
                 Ok(k) => self.keyboard = Some(k),
                 Err(e) => tracing::warn!(error = %e, "no keyboard"),
             }
+            if self.text_input.is_none()
+                && let Some(manager) = &self.text_input_manager
+            {
+                self.text_input = Some(text_input::TextInput::new(manager.get_text_input(&seat, qh, ())));
+            }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
             match self.seats.get_pointer(qh, &seat) {
@@ -1689,6 +1722,67 @@ impl Dispatch<ZwpConfinedPointerV1, WindowId> for State {
         match event {
             zwp_confined_pointer_v1::Event::Confined => state.constraint_active(*window, true),
             zwp_confined_pointer_v1::Event::Unconfined => state.constraint_active(*window, false),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpTextInputManagerV3,
+        _: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+/// The desktop's input method on the window with the keys: enabled there
+/// and told its field; its edits, at each `done`, the window's text.
+impl Dispatch<ZwpTextInputV3, ()> for State {
+    fn event(state: &mut Self, _: &ZwpTextInputV3, event: zwp_text_input_v3::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let window = match &event {
+            zwp_text_input_v3::Event::Enter { surface } => state.by_surface(surface),
+            _ => None,
+        };
+        let Some(ti) = state.text_input.as_mut() else { return };
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => {
+                ti.entered = window;
+                if let Some(id) = window {
+                    ti.enable(state.text_fields.get(&id));
+                }
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                let left = ti.entered.take();
+                ti.object.disable();
+                ti.object.commit();
+                // What it was composing goes with it.
+                if std::mem::take(&mut ti.composing)
+                    && let Some(window) = left
+                {
+                    let edit = pw_proto::common::TextEdit::Preedit { revision: 0, text: String::new(), cursor: 0, segments: Vec::new() };
+                    state.send(UiEvent::Input { window, event: InputEvent::Text(edit) });
+                }
+            }
+            zwp_text_input_v3::Event::PreeditString { text, cursor_begin, .. } => {
+                ti.pending.preedit = text.filter(|t| !t.is_empty()).map(|t| (t, cursor_begin));
+            }
+            zwp_text_input_v3::Event::CommitString { text } => ti.pending.commit = text,
+            zwp_text_input_v3::Event::DeleteSurroundingText { before_length, after_length } => {
+                ti.pending.delete = (before_length, after_length);
+            }
+            zwp_text_input_v3::Event::Done { .. } => {
+                let edits = ti.done();
+                if let Some(window) = ti.entered {
+                    tracing::debug!(edits = edits.len(), "the desktop's input method");
+                    for edit in edits {
+                        state.send(UiEvent::Input { window, event: InputEvent::Text(edit) });
+                    }
+                }
+            }
             _ => {}
         }
     }

@@ -12,6 +12,7 @@ cargo build --locked -p pw-bridge-wayland -p pw-portal -p pw-viewer-linux -p pw-
 # The winit backend's test app (testkit/tests/toolkits.rs).
 cargo build --locked -p pw-winit --example checkers --example transfer --example a11y
 cargo build --locked -p pw-winit-twin
+cargo build --locked -p pw-desktop-window --example scripted_ime
 # SDL with the waymore video driver (testkit/tests/toolkits.rs runs an SDL app on
 # it, and through the bridge): built from SDL's pinned release tarball.
 if command -v cmake >/dev/null && command -v cc >/dev/null; then
